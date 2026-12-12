@@ -4034,6 +4034,15 @@ impl Context {
     ) -> EvalResult {
         #[cfg(feature = "jit")]
         {
+            if crate::emacs_core::mini_jit::enabled() {
+                if let Some(res) =
+                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &args, func_value)
+                {
+                    return res;
+                }
+                let mut vm = super::super::bytecode::Vm::from_context(self);
+                return vm.execute_with_func_value(bc_data, args, func_value);
+            }
             let mut args = args;
             let mut func_value = func_value;
             if self.legacy_jit_withdrawn() {
@@ -4579,6 +4588,18 @@ impl Context {
         mut arg0: Value,
         mut func_value: Value,
     ) -> EvalResult {
+        if crate::emacs_core::mini_jit::enabled() {
+            let one = [arg0];
+            if let Some(res) =
+                crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &one, func_value)
+            {
+                return res;
+            }
+            let mut args = LispArgVec::new();
+            args.push(arg0);
+            let mut vm = super::super::bytecode::Vm::from_context(self);
+            return vm.execute_with_func_value(bc_data, args, func_value);
+        }
         if self.legacy_jit_withdrawn() {
             let mut bc_data = bc_data;
             if let Some(dispatch) = self.probe_nmjit_on_main(bc_data) {
@@ -4772,6 +4793,15 @@ impl Context {
         args: &[Value; 2],
         mut function: Value,
     ) -> EvalResult {
+        if crate::emacs_core::mini_jit::enabled() {
+            if let Some(res) =
+                crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, args, function)
+            {
+                return res;
+            }
+            let mut vm = super::super::bytecode::Vm::from_context(self);
+            return vm.execute_with_func_value(bc_data, LispArgVec::from_slice(args), function);
+        }
         if self.legacy_jit_withdrawn() {
             let mut bc_data = bc_data;
             let mut two = *args;
@@ -4886,6 +4916,18 @@ impl Context {
     ) -> BytecodeStackCallDispatch {
         #[cfg(feature = "jit")]
         {
+            if crate::emacs_core::mini_jit::enabled() {
+                let fval = *func_value;
+                // 先把实参拷出 bc_buf，防止编译或重入扩容 bc_buf 导致切片失效
+                let copied: smallvec::SmallVec<[Value; 8]> =
+                    self.bc_buf[args_start..args_start + nargs].into();
+                if let Some(res) =
+                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &copied, fval)
+                {
+                    return BytecodeStackCallDispatch::Complete(res);
+                }
+                return BytecodeStackCallDispatch::Interpret;
+            }
             if self.legacy_jit_withdrawn() {
                 if nargs <= 4
                     && let Some(dispatch) = self.probe_nmjit_on_main(bc_data)
