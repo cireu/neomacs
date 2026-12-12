@@ -1846,6 +1846,12 @@ impl<'a> Parser<'a> {
             for a in &args {
                 vargs.push(self.materialize_tagged(cur_bb, a));
             }
+            // 先在 CallSelf 指令发射之前将 caller_stack_after_pop 转为 ExitValueSource，
+            // 防止其中 AbsVal::Bool 在 CallSelf 之后才发射 BoolToLisp，导致 safepoint 根未定义。
+            let mut post_stack = SmallVec::with_capacity(caller_stack_after_pop.len() + 1);
+            for v in caller_stack_after_pop.iter() {
+                post_stack.push(self.abs_to_exit_source(cur_bb, v));
+            }
             let exit_after = self.ir.add_exit(IrExitSnapshot {
                 frames: SmallVec::new(),
             });
@@ -1863,6 +1869,7 @@ impl<'a> Parser<'a> {
                 )
                 .unwrap();
             caller_stack_after_pop.push(AbsVal::VReg(ret));
+            post_stack.push(ExitValueSource::VReg(ret));
             let mut frames = SmallVec::with_capacity(self.outer_frames.len() + 1);
             for outer in &self.outer_frames {
                 frames.push(LogicalFrameSnapshot {
@@ -1870,10 +1877,6 @@ impl<'a> Parser<'a> {
                     resume_pc: outer.resume_pc,
                     stack: outer.stack.clone(),
                 });
-            }
-            let mut post_stack = SmallVec::with_capacity(caller_stack_after_pop.len());
-            for v in caller_stack_after_pop.iter() {
-                post_stack.push(self.abs_to_exit_source(cur_bb, v));
             }
             self.pin_value(caller_func_val);
             frames.push(LogicalFrameSnapshot {
@@ -1968,6 +1971,17 @@ impl<'a> Parser<'a> {
         for a in args {
             vargs.push(self.materialize_tagged(cur_bb, a));
         }
+        // 先在 CallHost 指令发射之前将 caller_stack_after_pop 转为 ExitValueSource，
+        // 确保 AbsVal::Bool 触发的 BoolToLisp 严格支配 CallHost 本身（safepoint 根已定义）。
+        let mut post_stack = if may_reenter {
+            let mut ps = SmallVec::with_capacity(caller_stack_after_pop.len() + 1);
+            for v in caller_stack_after_pop.iter() {
+                ps.push(self.abs_to_exit_source(cur_bb, v));
+            }
+            ps
+        } else {
+            SmallVec::new()
+        };
         // 先占位申请一个 ExitId，发射 CallHost 得到返回寄存器后立刻回填 `pc + 1` 快照
         let exit_after = if may_reenter {
             self.ir.add_exit(IrExitSnapshot {
@@ -1993,6 +2007,7 @@ impl<'a> Parser<'a> {
         caller_stack_after_pop.push(AbsVal::VReg(ret));
         if may_reenter {
             // 构建“调用返回后（已把 ret 压栈，从 call_pc + 1 续跑）”的精确 OSR-Exit 快照
+            post_stack.push(ExitValueSource::VReg(ret));
             let mut frames = SmallVec::with_capacity(self.outer_frames.len() + 1);
             for outer in &self.outer_frames {
                 frames.push(LogicalFrameSnapshot {
@@ -2000,10 +2015,6 @@ impl<'a> Parser<'a> {
                     resume_pc: outer.resume_pc,
                     stack: outer.stack.clone(),
                 });
-            }
-            let mut post_stack = SmallVec::with_capacity(caller_stack_after_pop.len());
-            for v in caller_stack_after_pop.iter() {
-                post_stack.push(self.abs_to_exit_source(cur_bb, v));
             }
             self.pin_value(caller_func_val);
             frames.push(LogicalFrameSnapshot {
