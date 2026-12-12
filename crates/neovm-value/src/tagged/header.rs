@@ -727,11 +727,26 @@ impl GnuPvecType {}
 
 use std::sync::OnceLock;
 
-/// Slot storage for vectorlike objects that can either be ordinary Rust-owned
-/// storage or a borrowed slice in a mapped pdump image.
+/// 固定 `#[repr(C)]` 三字布局的向量槽存储，同时覆盖 Rust 堆拥有（Owned）与 pdump 映射（Mapped）。
+///
+/// 布局不变量（编译期 `offset_of!` 与尺寸断言锁死，彻底取代运行时扫内存探测）：
+/// - `ptr`（偏移 0）：指向连续的 `AtomicTaggedValue` 数组（空切片时为非空对齐悬垂指针）；
+/// - `len`（偏移 8）：当前有效元素个数；
+/// - `cap`（偏移 16）：`MAPPED_CAP_SENTINEL (usize::MAX)` 表示只读映射切片，否则为堆拥有容量。
+#[repr(C)]
 pub struct LispValueVec {
-    storage: LispValueVecStorage,
+    ptr: *mut AtomicTaggedValue,
+    len: usize,
+    cap: usize,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<LispValueVec>() == 3 * std::mem::size_of::<usize>());
+    assert!(std::mem::offset_of!(LispValueVec, ptr) == 0);
+    assert!(std::mem::offset_of!(LispValueVec, len) == std::mem::size_of::<usize>());
+    assert!(std::mem::offset_of!(LispValueVec, cap) == 2 * std::mem::size_of::<usize>());
+};
 
 /// Byte storage that may alias the mapped dump image — the byte twin of
 /// [`LispValueVec`]. Both kinds are read-only; every consumer of the
@@ -866,19 +881,20 @@ impl std::fmt::Debug for LispByteVec {
 
 pub use super::slice_view::{LispValueSlice, LispValueSliceIter};
 
-enum LispValueVecStorage {
-    Owned(Vec<AtomicTaggedValue>),
-    Mapped {
-        ptr: *const AtomicTaggedValue,
-        len: usize,
-    },
-}
+// 向量元素承载 Lisp 值，仅归所属 mutator 线程使用；并发标记器通过只读快照扫描。
+static_assertions::assert_not_impl_any!(LispValueVec: Send, Sync);
 
-// Vector payloads hold Lisp values, so they stay on their mutator thread like
-// the values themselves; the collector reads them only through typed scan
-// snapshots. Mapped slots are read-only through shared references, and
-// mutation paths use `ensure_owned` before exposing `&mut Vec<TaggedValue>`.
-static_assertions::assert_not_impl_any!(LispValueVecStorage: Send, Sync);
+impl Drop for LispValueVec {
+    #[inline]
+    fn drop(&mut self) {
+        if self.cap != Self::MAPPED_CAP_SENTINEL {
+            // SAFETY: `Owned` 状态的 `(ptr, len, cap)` 由 `Vec<AtomicTaggedValue>` 拆出并保持有效。
+            unsafe {
+                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            }
+        }
+    }
+}
 
 impl std::fmt::Debug for LispValueVec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -887,39 +903,56 @@ impl std::fmt::Debug for LispValueVec {
 }
 
 impl LispValueVec {
-    pub fn owned(items: Vec<TaggedValue>) -> Self {
+    /// 编译期固定的元素指针字段字节偏移。
+    pub const PTR_OFFSET: usize = std::mem::offset_of!(Self, ptr);
+    /// 编译期固定的长度字段字节偏移。
+    pub const LEN_OFFSET: usize = std::mem::offset_of!(Self, len);
+    /// 编译期固定的容量/状态字段字节偏移。
+    pub const CAP_OFFSET: usize = std::mem::offset_of!(Self, cap);
+    /// `cap` 字段取此哨兵值表示 pdump 只读映射切片（合法堆容量上限 <= isize::MAX / 8，永不冲突）。
+    pub const MAPPED_CAP_SENTINEL: usize = usize::MAX;
+
+    #[inline]
+    fn from_owned_cells(cells: Vec<AtomicTaggedValue>) -> Self {
+        let mut cells = std::mem::ManuallyDrop::new(cells);
+        let cap = cells.capacity();
+        debug_assert!(cap != Self::MAPPED_CAP_SENTINEL);
         Self {
-            storage: LispValueVecStorage::Owned(value_vec::into_cells(items)),
+            ptr: cells.as_mut_ptr(),
+            len: cells.len(),
+            cap,
+            _not_send_sync: std::marker::PhantomData,
         }
     }
 
-    /// Build slot storage whose contents live in a mapped pdump image.
+    pub fn owned(items: Vec<TaggedValue>) -> Self {
+        Self::from_owned_cells(value_vec::into_cells(items))
+    }
+
+    /// 构造指向 pdump 映射镜像的只读向量槽视图。
     ///
     /// # Safety
-    /// `ptr..ptr+len` must remain mapped and immutable for the lifetime of the
-    /// returned storage unless a mutation first copies the slots into owned
-    /// storage, and `ptr` must carry provenance compatible with shared
-    /// [`AtomicTaggedValue`] reads (for example a private `PROT_READ | PROT_WRITE`
-    /// pdump mapping or an `[AtomicTaggedValue]` backing, never a `SharedReadOnly`
-    /// `&[TaggedValue]` borrow).
+    /// 调用方须保证 `ptr..ptr+len` 在本对象存活（或升级为 Owned）期间持续有效且只读，
+    /// 且具备合法的共享 `AtomicTaggedValue` 读取 provenance。
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) unsafe fn mapped(ptr: *const AtomicTaggedValue, len: usize) -> Self {
+        let raw_ptr = if len == 0 && ptr.is_null() {
+            std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr()
+        } else {
+            ptr.cast_mut()
+        };
         Self {
-            storage: LispValueVecStorage::Mapped { ptr, len },
+            ptr: raw_ptr,
+            len,
+            cap: Self::MAPPED_CAP_SENTINEL,
+            _not_send_sync: std::marker::PhantomData,
         }
     }
 
-    /// Build mapped slot storage from a pdump image byte pointer.
-    ///
-    /// Exists for `neovm-eval`'s pdump loader so [`AtomicTaggedValue`] stays
-    /// crate-private (outside `test-support`).
+    /// 从 pdump 镜像字节指针构造 Mapped 向量槽存储。
     ///
     /// # Safety
-    /// `ptr` must be aligned to `align_of::<AtomicTaggedValue>()` and address
-    /// `len` initialized `TaggedValue` words inside a private
-    /// `PROT_READ | PROT_WRITE` pdump mapping (carrying shared-read-write
-    /// provenance, never a `SharedReadOnly` `&[TaggedValue]` borrow) that
-    /// remains mapped and immutable for the lifetime of the returned storage.
+    /// `ptr` 必须按 `AtomicTaggedValue` 对齐且指向 `len` 个已初始化词，生命周期覆盖本对象。
     #[doc(hidden)]
     pub unsafe fn mapped_from_pdump_bytes(ptr: *const u8, len: usize) -> Self {
         if len > 0 {
@@ -933,281 +966,194 @@ impl LispValueVec {
                 "pdump mapped slot pointer must be aligned to AtomicTaggedValue"
             );
         }
-        // SAFETY: caller upholds initialization, lifetime, and
-        // `PROT_READ | PROT_WRITE` pdump provenance for `len` atomic words, and
-        // non-null + alignment were asserted above for `len > 0`.
+        // SAFETY: 同调用方契约。
         unsafe { Self::mapped(ptr.cast::<AtomicTaggedValue>(), len) }
     }
 
-    /// Byte offsets, within a `LispValueVec`, of the element pointer and the
-    /// length — when an owned and a mapped vector keep both at the same
-    /// offsets, which compiled code then reads directly (`None` otherwise:
-    /// the storage enum's layout is the compiler's choice, so it is measured
-    /// here rather than assumed).
+    /// 返回编译期固定的 `(ptr_offset, len_offset)`（已由 `#[repr(C)]` 彻底锁死，零运行时探测）。
+    #[inline(always)]
     #[doc(hidden)]
-    pub fn jit_slice_offsets() -> Option<(usize, usize)> {
-        static OFFSETS: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
-        *OFFSETS.get_or_init(|| {
-            const WORD: usize = std::mem::size_of::<usize>();
-            let words = std::mem::size_of::<LispValueVec>() / WORD;
-            let read = |v: &LispValueVec| -> Vec<usize> {
-                let base = v as *const LispValueVec as *const usize;
-                // SAFETY: reads `words` whole words inside the value.
-                (0..words)
-                    .map(|i| unsafe { base.add(i).read_unaligned() })
-                    .collect()
-            };
-            let find = |words: &[usize], want: usize| -> Option<usize> {
-                let mut hits = words.iter().enumerate().filter(|&(_, &w)| w == want);
-                let (i, _) = hits.next()?;
-                hits.next().is_none().then_some(i * WORD)
-            };
-            let mut items = Vec::with_capacity(7);
-            items.extend([TaggedValue::NIL; 3]);
-            let owned = LispValueVec::owned(items);
-            let owned_words = read(&owned);
-            let owned_ptr = find(&owned_words, owned.as_slice().as_ptr() as usize)?;
-            let owned_len = find(&owned_words, 3)?;
-            let backing = [const { AtomicTaggedValue::new(TaggedValue::T) }; 5];
-            // SAFETY: `backing` outlives `mapped`, which is never mutated.
-            let mapped = unsafe { LispValueVec::mapped(backing.as_ptr(), 5) };
-            let mapped_words = read(&mapped);
-            let mapped_ptr = find(&mapped_words, backing.as_ptr() as usize)?;
-            let mapped_len = find(&mapped_words, 5)?;
-            (owned_ptr == mapped_ptr && owned_len == mapped_len).then_some((owned_ptr, owned_len))
-        })
+    pub const fn jit_slice_offsets() -> Option<(usize, usize)> {
+        Some((Self::PTR_OFFSET, Self::LEN_OFFSET))
     }
 
-    /// Where, within a `LispValueVec`, compiled code can tell mapped
-    /// storage from owned: `(byte offset, word)` such that every `Mapped`
-    /// value holds `word` at that offset and no `Owned` value does — the
-    /// storage enum's niche discriminant. `None` when no single word
-    /// separates them. The enum's layout is the compiler's choice, so it is
-    /// measured here rather than assumed: owned storage of several
-    /// capacities (empty, exact, spare) against mapped storage of two
-    /// different pointers and lengths.
+    /// 返回编译期固定的 Mapped 判别位置 `(cap_offset, MAPPED_CAP_SENTINEL)`（零运行时探测）。
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    #[inline(always)]
     #[doc(hidden)]
-    pub fn jit_owned_probe() -> Option<(usize, usize)> {
-        static PROBE: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
-        *PROBE.get_or_init(|| {
-            const WORD: usize = std::mem::size_of::<usize>();
-            let words = std::mem::size_of::<LispValueVec>() / WORD;
-            let read = |v: &LispValueVec| -> Vec<usize> {
-                let base = v as *const LispValueVec as *const usize;
-                // SAFETY: reads `words` whole words inside the value.
-                (0..words)
-                    .map(|i| unsafe { base.add(i).read_unaligned() })
-                    .collect()
-            };
-            let mut spare = Vec::with_capacity(1000);
-            spare.extend([TaggedValue::T; 7]);
-            let owned = [
-                LispValueVec::owned(Vec::new()),
-                LispValueVec::owned(vec![TaggedValue::NIL; 3]),
-                LispValueVec::owned(spare),
-            ];
-            let backing_a = [const { AtomicTaggedValue::new(TaggedValue::T) }; 5];
-            let backing_b = [const { AtomicTaggedValue::new(TaggedValue::NIL) }; 2];
-            // SAFETY: both backings outlive their views, never mutated.
-            let mapped = unsafe {
-                [
-                    LispValueVec::mapped(backing_a.as_ptr(), 5),
-                    LispValueVec::mapped(backing_b.as_ptr(), 2),
-                ]
-            };
-            let owned_words: Vec<Vec<usize>> = owned.iter().map(read).collect();
-            let mapped_words: Vec<Vec<usize>> = mapped.iter().map(read).collect();
-            let mut hits = (0..words).filter_map(|i| {
-                let word = mapped_words[0][i];
-                (mapped_words.iter().all(|w| w[i] == word)
-                    && owned_words.iter().all(|w| w[i] != word))
-                .then_some((i * WORD, word))
-            });
-            let hit = hits.next()?;
-            hits.next().is_none().then_some(hit)
-        })
+    pub const fn jit_owned_probe() -> Option<(usize, usize)> {
+        Some((Self::CAP_OFFSET, Self::MAPPED_CAP_SENTINEL))
     }
 
-    /// Borrow these slots as an atomic-read [`LispValueSlice`].
-    ///
-    /// Preserves the `AtomicTaggedValue` cell provenance for both owned and
-    /// mapped backings without casting through `&[TaggedValue]`.
+    /// 将当前槽借用为原子只读视图 [`LispValueSlice`]。
     #[inline(always)]
     pub(crate) fn as_value_slice(&self) -> &LispValueSlice {
-        match self.storage {
-            LispValueVecStorage::Owned(ref items) => {
-                LispValueSlice::from_atomic_slice(items.as_slice())
-            }
-            LispValueVecStorage::Mapped { ptr, len } => {
-                if len == 0 {
-                    LispValueSlice::empty()
-                } else {
-                    // SAFETY: `LispValueVec::mapped`'s contract guarantees
-                    // `ptr..ptr+len` is valid for shared `AtomicTaggedValue`
-                    // reads for `&self`.
-                    unsafe { LispValueSlice::from_raw_atomic_parts(ptr, len) }
-                }
-            }
+        if self.len == 0 {
+            LispValueSlice::empty()
+        } else {
+            // SAFETY: Owned 与 Mapped 在 `len > 0` 时均保证 `ptr..ptr+len` 为合法 `AtomicTaggedValue` 区间。
+            unsafe { LispValueSlice::from_raw_atomic_parts(self.ptr.cast_const(), self.len) }
         }
     }
 
+    #[inline(always)]
     pub fn as_slice(&self) -> &[TaggedValue] {
-        match self.storage {
-            LispValueVecStorage::Owned(ref items) => {
-                // SAFETY: cells have the same word layout. This owner-only
-                // read view never supplies the concurrent marker's provenance.
-                unsafe {
-                    &*(items.as_slice() as *const [AtomicTaggedValue] as *const [TaggedValue])
-                }
-            }
-            LispValueVecStorage::Mapped { ptr, len } => {
-                if len == 0 {
-                    &[]
-                } else {
-                    // SAFETY: mapped slots are immutable for `&self` and
-                    // `AtomicTaggedValue` is `#[repr(transparent)]` over
-                    // `TaggedValue`.
-                    unsafe { std::slice::from_raw_parts(ptr.cast::<TaggedValue>(), len) }
-                }
-            }
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `AtomicTaggedValue` 对 `TaggedValue` 透明布局；本只读视图仅由 mutator 线程使用。
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<TaggedValue>().cast_const(), self.len) }
         }
     }
 
-    /// Exclusive bulk mutation of an uncaptured backing. The barriered bulk
-    /// seams retire captured allocations before creating this in-place view.
+    /// 确保当前存储为 Owned（若是 Mapped 则拷贝升级为独立堆缓冲）。
+    #[inline]
+    fn promote_to_owned(&mut self) {
+        if self.cap == Self::MAPPED_CAP_SENTINEL {
+            let owned = Self::owned(self.as_value_slice().to_vec());
+            // 原对象为 Mapped，直接覆盖字段无需释放旧 ptr
+            let owned = std::mem::ManuallyDrop::new(owned);
+            self.ptr = owned.ptr;
+            self.len = owned.len;
+            self.cap = owned.cap;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn as_owned_mut_slice(&mut self) -> &mut [TaggedValue] {
+        debug_assert!(self.is_owned());
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: 调用方已保证独占 Owned 缓冲，无并发标记快照引用。
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<TaggedValue>(), self.len) }
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_owned(&mut self, value: TaggedValue) {
+        debug_assert!(self.is_owned());
+        if self.len < self.cap {
+            // 快路径：容量充足直接原位写入，无需重组 Vec
+            unsafe {
+                self.ptr.add(self.len).write(AtomicTaggedValue::new(value));
+            }
+            self.len += 1;
+            return;
+        }
+        // 慢路径：需要扩容时安全拆出 Vec，先将原位重置为空防异常 double-free
+        let old_ptr = self.ptr;
+        let old_len = self.len;
+        let old_cap = self.cap;
+        self.ptr = std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr();
+        self.len = 0;
+        self.cap = 0;
+        let mut vec = unsafe { Vec::from_raw_parts(old_ptr, old_len, old_cap) };
+        vec.push(AtomicTaggedValue::new(value));
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        self.ptr = vec.as_mut_ptr();
+        self.len = vec.len();
+        self.cap = vec.capacity();
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_owned(&mut self) {
+        debug_assert!(self.is_owned());
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    pub(super) fn truncate_owned(&mut self, len: usize) {
+        debug_assert!(self.is_owned());
+        if len < self.len {
+            self.len = len;
+        }
+    }
+
+    /// 独占原位批量可变视图（若当前为 Mapped 则先升级为 Owned）。
     #[inline]
     pub fn ensure_owned(&mut self) -> OwnedValueVec<'_> {
-        OwnedValueVec::new(self.owned_cells())
+        self.promote_to_owned();
+        OwnedValueVec::new(self)
     }
 
-    /// Replace the entire backing with a fresh owned allocation in place.
+    /// 用新的 Owned 堆缓冲整体替换当前底层。
     #[inline]
     pub fn replace_owned(&mut self, items: Vec<TaggedValue>) {
-        self.storage = LispValueVecStorage::Owned(value_vec::into_cells(items));
+        *self = Self::owned(items);
     }
 
-    /// Promote immutable mapped words without borrowing any owned slot uniquely
-    /// or materializing `&[TaggedValue]` over mapped `AtomicTaggedValue` slots.
-    #[inline]
-    fn owned_cells(&mut self) -> &mut Vec<AtomicTaggedValue> {
-        match self.storage {
-            LispValueVecStorage::Owned(ref mut items) => items,
-            LispValueVecStorage::Mapped { .. } => {
-                let items = value_vec::into_cells(self.as_value_slice().to_vec());
-                self.storage = LispValueVecStorage::Owned(items);
-                self.owned_cells()
-            }
-        }
-    }
-
+    #[inline(always)]
     pub(crate) fn owned_capacity(&self) -> usize {
-        match self.storage {
-            LispValueVecStorage::Owned(ref items) => items.capacity(),
-            LispValueVecStorage::Mapped { .. } => 0,
+        if self.cap == Self::MAPPED_CAP_SENTINEL {
+            0
+        } else {
+            self.cap
         }
     }
 
-    /// Atomic (acquire) load of element `i`, for GC tracing that may run on a
-    /// concurrent collector thread while the mutator stores via `store_atomic`
-    /// (see the publication-ordering contract on [`load_value_atomic`]).
-    /// Returns None for an out-of-bounds index.
+    /// 并发 GC 安全的原子读取第 `i` 个元素。
     #[inline]
     pub fn load_atomic(&self, i: usize) -> Option<TaggedValue> {
-        match &self.storage {
-            LispValueVecStorage::Owned(items) => items.get(i).map(AtomicTaggedValue::load_atomic),
-            // Mapped image words are immutable, never published in place; read
-            // via `as_value_slice` so no `&[TaggedValue]` view is formed.
-            LispValueVecStorage::Mapped { .. } => self.as_value_slice().get(i),
+        if i >= self.len {
+            return None;
         }
+        // SAFETY: `i < self.len`，Owned/Mapped 均指向有效 `AtomicTaggedValue`。
+        Some(unsafe { &*self.ptr.add(i) }.load_atomic())
     }
 
-    /// Release-publish an existing slot through its actual cell.
-    ///
-    /// On an `Owned` backing, writes in place through `AtomicTaggedValue`
-    /// without forming `&mut Vec<AtomicTaggedValue>`, so any live
-    /// `&LispValueSlice` observes the update. On a `Mapped` backing, promotion
-    /// allocates a fresh `Owned` `Vec<AtomicTaggedValue>` without mutating the
-    /// mapped image, so any previously borrowed `&LispValueSlice` remains a
-    /// sound, immutable snapshot of the pre-promotion mapped slots.
-    /// Returns false for an out-of-bounds index.
+    /// 通过 `AtomicTaggedValue` 原位 Release 发布写槽（Mapped 时先克隆升级为 Owned）。
     #[inline]
     pub fn store_atomic(&mut self, i: usize, value: TaggedValue) -> bool {
-        if let LispValueVecStorage::Owned(ref items) = self.storage {
-            let Some(slot) = items.get(i) else {
-                return false;
-            };
-            slot.store_atomic(value);
-            return true;
-        }
-        let Some(slot) = self.owned_cells().get(i) else {
+        if i >= self.len {
             return false;
-        };
-        slot.store_atomic(value);
+        }
+        self.promote_to_owned();
+        // SAFETY: 已确认为 Owned 且 `i < self.len`。
+        unsafe { &*self.ptr.add(i) }.store_atomic(value);
         true
     }
 
-    /// Acquire owned cells; read immutable mapped words via `as_value_slice`.
-    /// Both iterators retain their actual storage's provenance.
+    /// 按原子加载遍历全部槽位。
     #[inline]
     pub(crate) fn iter_atomic(&self) -> impl Iterator<Item = TaggedValue> + '_ {
-        let (owned, mapped) = match &self.storage {
-            LispValueVecStorage::Owned(items) => (items.as_slice(), None),
-            LispValueVecStorage::Mapped { .. } => (&[][..], Some(self.as_value_slice().iter())),
-        };
-        owned
-            .iter()
-            .map(AtomicTaggedValue::load_atomic)
-            .chain(mapped.into_iter().flatten())
+        self.as_value_slice().iter()
     }
 
-    /// Stage 2 Tier B CONCURRENT VECTOR SCAN: capture this backing's base pointer,
-    /// length, and storage kind for the start-of-cycle [`VectorScanSnapshot`].
-    /// The GC reads owned cells atomically and immutable mapped words plainly.
-    ///
-    /// The base pointer is the backing's contiguous `TaggedValue` array — the `Vec`'s
-    /// heap buffer for `Owned`, the immutable mapped span for `Mapped`. It stays
-    /// valid for the whole cycle because: a `Mapped` backing addresses the immutable
-    /// pdump image; an `Owned` backing is retired (kept alive to join) the instant a
-    /// mutation would reallocate/replace it (clone-on-write in `with_vector_data_mut`).
+    /// 捕获并发向量扫描快照条目（Owned 与 Mapped 共用固定 `(ptr, len)` 偏移）。
     #[inline]
     pub(crate) fn scan_entry(&self) -> VectorScanEntry {
-        match self.storage {
-            LispValueVecStorage::Owned(ref items) => VectorScanEntry::Owned {
-                base: items.as_ptr(),
-                len: items.len(),
-            },
-            LispValueVecStorage::Mapped { ptr, len } => VectorScanEntry::Mapped {
-                base: ptr.cast::<TaggedValue>(),
-                len,
-            },
+        if self.is_owned() {
+            VectorScanEntry::Owned {
+                base: self.ptr.cast_const(),
+                len: self.len,
+            }
+        } else {
+            VectorScanEntry::Mapped {
+                base: self.ptr.cast::<TaggedValue>().cast_const(),
+                len: self.len,
+            }
         }
     }
 
-    /// Stage 2 Tier B CONCURRENT VECTOR SCAN clone-on-write: whether this backing is
-    /// currently `Owned`. Only `Owned` backings need cloning before a concurrent
-    /// mutation (a `Mapped` backing reads the immutable dump; `ensure_owned` promotes
-    /// it to a fresh `Owned` the GC's snapshot never points at, so no clone needed).
+    /// 是否为堆拥有的 Owned 存储（非 pdump Mapped）。
     #[inline]
     #[doc(hidden)]
     pub fn is_owned(&self) -> bool {
-        matches!(self.storage, LispValueVecStorage::Owned(_))
+        self.cap != Self::MAPPED_CAP_SENTINEL
     }
 
-    /// Stage 2 Tier B CONCURRENT VECTOR SCAN clone-on-write: replace this `Owned`
-    /// backing's `Vec` with a clone and return the ORIGINAL `Vec` so the caller can
-    /// retire it (keep it alive + immutable until the GC thread joins). The GC's
-    /// snapshot pointer still addresses the returned original; subsequent mutations
-    /// touch the fresh clone. Mapped backings return None.
+    /// 并发向量扫描写时复制：克隆当前 Owned 底层并返回原始 `Vec` 交由 GC 延迟回收。
     #[inline]
     pub(crate) fn clone_owned_backing(&mut self) -> Option<Vec<AtomicTaggedValue>> {
-        match self.storage {
-            LispValueVecStorage::Owned(ref mut items) => {
-                let clone = items.clone();
-                Some(std::mem::replace(items, clone))
-            }
-            LispValueVecStorage::Mapped { .. } => None,
+        if !self.is_owned() {
+            return None;
         }
+        let cloned = Self::owned(self.as_value_slice().to_vec());
+        let old = std::mem::replace(self, cloned);
+        let old = std::mem::ManuallyDrop::new(old);
+        // SAFETY: `old` 确认为 Owned，所有权完整移交给返回的 `Vec`。
+        Some(unsafe { Vec::from_raw_parts(old.ptr, old.len, old.cap) })
     }
 }
 
@@ -1396,10 +1342,8 @@ impl std::ops::Deref for LispValueVec {
 
 impl std::ops::DerefMut for LispValueVec {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let items = self.owned_cells();
-        // SAFETY: this exclusive owner mutation must follow the bulk COW seam
-        // if a scan captured the backing. No cell reference escapes this view.
-        unsafe { std::slice::from_raw_parts_mut(items.as_mut_ptr().cast(), items.len()) }
+        self.promote_to_owned();
+        self.as_owned_mut_slice()
     }
 }
 

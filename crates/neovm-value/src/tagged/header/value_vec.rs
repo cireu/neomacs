@@ -1,79 +1,60 @@
-//! Exclusive in-place bulk views over owned `Vec<AtomicTaggedValue>` storage.
+//! 针对 `#[repr(C)] LispValueVec` Owned 底层缓冲的独占原位批量视图。
 //!
-//! `OwnedValueVec` never moves the `Vec` out via `std::mem::take`: the
-//! allocation stays in place inside the heap object at all times, and
-//! `&[TaggedValue]` / `&mut [TaggedValue]` are projected directly over its
-//! buffer while exclusive `&mut` access guarantees no concurrent marker
-//! snapshot is reading it.
+//! `OwnedValueVec` 始终原位操作堆对象内部的 `(ptr, len, cap)`，不移走底层缓冲，
+//! 满足并发标记快照退休后的独占可变视图契约且无需额外 `Drop`。
 
-use super::{AtomicTaggedValue, TaggedValue};
+use super::{AtomicTaggedValue, LispValueVec, TaggedValue};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 
 #[inline(always)]
 pub(super) fn into_cells(values: Vec<TaggedValue>) -> Vec<AtomicTaggedValue> {
     let mut values = ManuallyDrop::new(values);
-    // SAFETY: both word types have identical size/alignment and no drop glue.
-    // AtomicTaggedValue transparently wraps an UnsafeCell of this same Value.
-    // Ownership is transferred, so no old Value references remain live.
+    // SAFETY: 两者具有完全相同的尺寸、对齐且均无 drop glue；
+    // `AtomicTaggedValue` 是 `UnsafeCell<TaggedValue>` 的透明包装，所有权已完整移交。
     unsafe { Vec::from_raw_parts(values.as_mut_ptr().cast(), values.len(), values.capacity()) }
 }
 
-/// A sole-owner in-place bulk view over a `Vec<AtomicTaggedValue>`.
-///
-/// Captured backings must be retired before this view is constructed.
-/// Nothing is moved out of `destination`, so the backing remains live and
-/// rooted in place across every operation and unwind without requiring `Drop`.
+/// 对已确保为 Owned 状态的 `LispValueVec` 的独占原位批量可变视图。
 pub struct OwnedValueVec<'a> {
-    destination: &'a mut Vec<AtomicTaggedValue>,
+    destination: &'a mut LispValueVec,
 }
 
 impl<'a> OwnedValueVec<'a> {
     #[inline(always)]
-    pub(super) fn new(destination: &'a mut Vec<AtomicTaggedValue>) -> Self {
+    pub(super) fn new(destination: &'a mut LispValueVec) -> Self {
+        debug_assert!(destination.is_owned());
         Self { destination }
     }
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[TaggedValue] {
-        // SAFETY: `&self` holds exclusive ownership of `destination` (captured
-        // marker snapshots were retired before constructing `OwnedValueVec`),
-        // and `AtomicTaggedValue` is `#[repr(transparent)]` over
-        // `UnsafeCell<TaggedValue>`.
-        unsafe {
-            &*(self.destination.as_slice() as *const [AtomicTaggedValue] as *const [TaggedValue])
-        }
+        self.destination.as_slice()
     }
 
     #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [TaggedValue] {
-        // SAFETY: `&mut self` holds exclusive access to `destination` (no
-        // concurrent marker snapshot), and `AtomicTaggedValue` has identical
-        // size, alignment, and bit validity to `TaggedValue`.
-        unsafe {
-            &mut *(self.destination.as_mut_slice() as *mut [AtomicTaggedValue]
-                as *mut [TaggedValue])
-        }
+        self.destination.as_owned_mut_slice()
     }
 
     #[inline(always)]
     pub fn push(&mut self, value: TaggedValue) {
-        self.destination.push(AtomicTaggedValue::new(value));
+        self.destination.push_owned(value);
     }
 
     #[inline(always)]
     pub fn clear(&mut self) {
-        self.destination.clear();
+        self.destination.clear_owned();
     }
 
     #[inline(always)]
     pub fn truncate(&mut self, len: usize) {
-        self.destination.truncate(len);
+        self.destination.truncate_owned(len);
     }
 
     #[inline(always)]
     pub fn replace(&mut self, values: Vec<TaggedValue>) {
-        *self.destination = into_cells(values);
+        self.destination.replace_owned(values);
     }
 }
 
