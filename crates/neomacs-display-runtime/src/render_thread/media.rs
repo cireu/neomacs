@@ -138,7 +138,7 @@ impl RenderApp {
         let ascent = cell_h * 0.8;
         let default_font = frame.default_resolved_font();
         let mut extra_glyphs = Vec::new();
-        let mut extra_faces = rustc_hash::FxHashMap::default();
+        let mut extra_faces = FrameFaceMap::default();
 
         for glyph in &frame.glyphs {
             let FrameGlyph::Terminal {
@@ -251,7 +251,7 @@ impl RenderApp {
         >,
     ) -> (Vec<FrameGlyph>, FrameFaceMap) {
         let mut glyphs = Vec::new();
-        let mut faces = rustc_hash::FxHashMap::default();
+        let mut faces = FrameFaceMap::default();
         let cell_w = frame.char_width;
         let cell_h = frame.char_height;
         let ascent = cell_h * 0.8;
@@ -759,7 +759,7 @@ impl RenderApp {
 
         // Render floating terminals
         let mut float_glyphs = Vec::new();
-        let mut float_faces = rustc_hash::FxHashMap::default();
+        let mut float_faces = FrameFaceMap::default();
         for &id in &terminal_ids {
             if let Some(view) = self.terminal_manager.get(id) {
                 if view.target != TerminalDisplayTarget::Floating {

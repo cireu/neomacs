@@ -370,7 +370,7 @@ impl RenderApp {
         self.for_each_face_source(|frame_id, _generation, frame_faces, terminal_faces| {
             for (face_id, face) in frame_faces
                 .iter()
-                .chain(terminal_faces.into_iter().flat_map(HashMap::iter))
+                .chain(terminal_faces.into_iter().flat_map(|faces| faces.iter()))
             {
                 occurrences.push(FaceOccurrence {
                     face_id: *face_id,
@@ -404,15 +404,32 @@ impl RenderApp {
         // (for_each_top_level_window iterates the full window map), so the
         // former second primary-window pass was pure duplication - and
         // panicked when no primary window existed.
-        let mut faces = rustc_hash::FxHashMap::default();
+        // 单帧且无额外终端 face 时直接 O(1) 共享 Arc，多来源时再合并。
+        let mut single_source: Option<FrameFaceMap> = None;
+        let mut merged_faces: Option<FrameFaceMap> = None;
         self.for_each_face_source(|_frame_id, _generation, frame_faces, terminal_faces| {
+            let has_terminal = terminal_faces.is_some_and(|tf| !tf.is_empty());
+            if merged_faces.is_none() && single_source.is_none() && !has_terminal {
+                single_source = Some(frame_faces.clone());
+                return;
+            }
+            let target = merged_faces.get_or_insert_with(|| {
+                let mut acc = FrameFaceMap::default();
+                if let Some(prev) = single_source.take() {
+                    for (id, face) in &prev {
+                        acc.insert(*id, face.clone());
+                    }
+                }
+                acc
+            });
             for (face_id, face) in frame_faces
                 .iter()
-                .chain(terminal_faces.into_iter().flat_map(HashMap::iter))
+                .chain(terminal_faces.into_iter().flat_map(|faces| faces.iter()))
             {
-                faces.entry(*face_id).or_insert_with(|| face.clone());
+                target.entry(*face_id).or_insert_with(|| face.clone());
             }
         });
+        let faces = merged_faces.or(single_source).unwrap_or_default();
 
         // NO face-table change clears the glyph atlas. Atlas entries are
         // content-addressed: single-glyph keys hash the raster-relevant face

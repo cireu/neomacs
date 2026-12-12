@@ -1352,7 +1352,7 @@ impl RenderApp {
             device_lost: super::device_loss::DeviceLossDetector::new(),
             startup_adapter_choice: super::gpu_startup::StartupAdapterChoice::Ranked,
             startup_adapter_exhausted: false,
-            faces: rustc_hash::FxHashMap::default(),
+            faces: neomacs_display_protocol::FrameFaceMap::default(),
             faces_signature: Vec::new(),
             modifiers: 0,
             modifier_policy: neomacs_display_protocol::ModifierPolicy::gnu_ns_default(),

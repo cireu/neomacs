@@ -31,6 +31,9 @@ use super::xwidget_extent::{
 };
 use super::{FrameSpace, GeometryPoint, GeometryRect, LogicalPixels};
 use crate::face::FrameFaceMap;
+
+/// 帧级 fringe 位图共享映射表（`Arc` CoW 共享，避免每帧物化深拷贝）。
+pub type FringeBitmapTable = crate::shared_map::SharedFxMap<u16, FringeBitmapData>;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use rustc_hash::FxHashMap as HashMap;
 
@@ -2314,7 +2317,7 @@ pub struct FrameDisplayState {
     pub phys_cursor: Option<PhysCursor>,
     /// Resolved fringe bitmaps for this frame, keyed by registry index. Each
     /// `GlyphRow::left_fringe_bitmap` references one of these by `bitmap_index`.
-    pub fringe_bitmaps: HashMap<u16, FringeBitmapData>,
+    pub fringe_bitmaps: FringeBitmapTable,
 }
 
 #[cfg(debug_assertions)]
@@ -2820,7 +2823,7 @@ impl FrameDisplayState {
                 b: 0.0,
                 a: 1.0,
             },
-            faces: HashMap::default(),
+            faces: FrameFaceMap::default(),
             font_catalog_generation: crate::font::FontCatalogGeneration::default(),
             desktop_font_render_options: None,
             fonts: crate::font::ResolvedFontTable::default(),
@@ -2854,7 +2857,7 @@ impl FrameDisplayState {
             cursor_effects_by_window: HashMap::default(),
             scroll_bars: Vec::new(),
             phys_cursor: None,
-            fringe_bitmaps: HashMap::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
         }
     }
 
@@ -3118,26 +3121,19 @@ impl FrameDisplayState {
         buf.frame_alpha = self.frame_alpha;
         buf.no_accept_focus = self.no_accept_focus;
 
-        // Copy faces
-        for (id, face) in &self.faces {
-            buf.faces.insert(*id, face.clone());
-        }
+        // 通过 Arc 引用计数 O(1) 共享只读资源大表，避免每帧深拷贝。
+        buf.faces = self.faces.clone();
 
         buf.font_catalog_generation = self.font_catalog_generation;
         buf.desktop_font_render_options = self.desktop_font_render_options;
-        // Copy resolved fonts
-        for (id, font) in &self.fonts {
-            buf.fonts.insert(*id, font.clone());
-        }
+        buf.fonts = self.fonts.clone();
         buf.char_fonts = self.char_fonts.clone();
         buf.shaped_clusters = self.shaped_clusters.clone();
 
-        // Copy window_infos
-        for info in &self.window_infos {
-            buf.window_infos.push(info.clone());
-        }
+        // 一次性克隆 window_infos，避免循环 push 触发多次扩容。
+        buf.window_infos = self.window_infos.clone();
 
-        // Copy fringe bitmaps (the bits referenced by each row's fringe info).
+        // O(1) 共享 fringe 位图表。
         buf.fringe_bitmaps = self.fringe_bitmaps.clone();
 
         // --- Grid conversion ---
@@ -3147,6 +3143,24 @@ impl FrameDisplayState {
         buf.frame_chrome = self.frame_chrome.clone();
 
         // --- Materialize all glyphs in canonical row/overlay order ---
+        // 按已知背景、窗口矩阵与 chrome 行规模预分配容量，减少 Vec 扩容搬移。
+        let mut est_glyphs = self.backgrounds.len()
+            + self.face_fills.len()
+            + self.fringe_backgrounds.len()
+            + self.borders.len()
+            + self.scroll_bars.len();
+        for band in self.frame_chrome.bands() {
+            if let FrameChromeContent::DisplayRow(content) = band.content() {
+                let row = content.row();
+                est_glyphs += row.glyphs[0].len() + row.glyphs[1].len() + row.glyphs[2].len();
+            }
+        }
+        for entry in &self.window_matrices {
+            for row in &entry.matrix.rows {
+                est_glyphs += row.glyphs[0].len() + row.glyphs[1].len() + row.glyphs[2].len();
+            }
+        }
+        buf.glyphs.reserve(est_glyphs);
         self.for_each_glyph(|g| buf.glyphs.push(g));
 
         // --- Materialize cursors ---

@@ -1025,7 +1025,7 @@ pub struct ResolvedFont {
 }
 
 /// Resolved font table carried by frame state, keyed by [`ResolvedFontId`].
-pub type ResolvedFontTable = HashMap<ResolvedFontId, ResolvedFont>;
+pub type ResolvedFontTable = crate::shared_map::SharedFxMap<ResolvedFontId, ResolvedFont>;
 
 /// Backend-neutral glyph index in one exact [`ResolvedFont`].
 ///
@@ -1091,7 +1091,7 @@ pub struct ResolvedGlyph {
 /// this publishes the exact shaped output — glyph ids in exact fonts — so
 /// the render thread rasterizes those glyphs instead of re-shaping the
 /// cluster text and risking a different font or cluster segmentation.
-pub type ShapedClusterTable = HashMap<FaceId, HashMap<Box<str>, Vec<ResolvedGlyph>>>;
+pub type ShapedClusterTable = crate::shared_map::SharedFxMap<FaceId, HashMap<Box<str>, Vec<ResolvedGlyph>>>;
 
 /// Exact layout answer for one visible scalar under one face.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1108,7 +1108,7 @@ pub struct ResolvedCharGlyph {
 /// for characters actually on screen. Both primary and fallback characters
 /// carry the exact glyph index, so rendering performs neither font selection
 /// nor a second charmap lookup.
-pub type CharFontTable = HashMap<FaceId, HashMap<char, ResolvedCharGlyph>>;
+pub type CharFontTable = crate::shared_map::SharedFxMap<FaceId, HashMap<char, ResolvedCharGlyph>>;
 
 /// One coherent, borrowed projection of every font binding needed to draw a
 /// frame.

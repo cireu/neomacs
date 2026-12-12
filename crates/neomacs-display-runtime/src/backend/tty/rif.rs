@@ -985,7 +985,7 @@ impl TtyRif {
             cursor_shape: TerminalCursorShape::Block,
             very_visible_cursor: true,
             terminal_cursor_shape: TerminalCursorShapeMemory::default(),
-            faces: rustc_hash::FxHashMap::default(),
+            faces: FrameFaceMap::default(),
             default_bg: None,
             default_fg: None,
             caps: TermCaps::default(),

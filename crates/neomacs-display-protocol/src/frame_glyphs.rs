@@ -1369,7 +1369,7 @@ pub struct FrameGlyphBuffer {
     /// Resolved fringe bitmaps for this frame, keyed by registry index. Embedded
     /// once per frame from the evaluator's user-bitmap registry so the renderer
     /// can expand a [`FrameGlyph::FringeBitmap`]'s `bitmap_index` to its bits.
-    pub fringe_bitmaps: HashMap<u16, FringeBitmapData>,
+    pub fringe_bitmaps: crate::FringeBitmapTable,
 }
 
 /// A window's geometry is treated as unchanged within this many pixels.
@@ -1696,13 +1696,13 @@ impl FrameGlyphBuffer {
             current_window_id: DisplayWindowId::new(0),
             current_row_role: GlyphRowRole::Text,
             current_clip_rect: None,
-            faces: HashMap::default(),
+            faces: FrameFaceMap::default(),
             font_catalog_generation: crate::font::FontCatalogGeneration::default(),
             desktop_font_render_options: None,
             fonts: crate::font::ResolvedFontTable::default(),
             char_fonts: crate::font::CharFontTable::default(),
             shaped_clusters: crate::font::ShapedClusterTable::default(),
-            fringe_bitmaps: HashMap::default(),
+            fringe_bitmaps: crate::FringeBitmapTable::default(),
         }
     }
 
