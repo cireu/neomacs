@@ -3333,7 +3333,7 @@ pub(crate) fn builtin_make_pipe_process_impl(
             vec![Value::string(format!("Creating pipe: {error}"))],
         )
     })?;
-    let pipe_reader = ChildOutputReader::Shared(pipe_reader);
+    let pipe_reader = ChildOutputReader::from_shared_with_poller(pipe_reader, processes.wait_backend.poller_arc());
 
     let id = processes.create_process_with_kind_lisp(
         name,

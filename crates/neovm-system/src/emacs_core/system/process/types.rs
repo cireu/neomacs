@@ -412,6 +412,9 @@ pub(super) fn duplicate_module_pipe_writer(
 pub(super) fn peek_child_output_readiness(
     stdout: &ChildOutputReader,
 ) -> std::io::Result<Option<usize>> {
+    if let Some(result) = stdout.windows_async_peek() {
+        return result;
+    }
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
@@ -5348,13 +5351,17 @@ impl SystemProcessExt for ProcessManager {
         let os_pid = Some(child.id());
         let child_status_source = os_pid.and_then(ChildStatusSource::open);
 
+        let wait_poller = stderr_transfer.wait_backend.poller_arc();
         let stdout = match shared_output_reader {
-            Some(reader) => Some(ChildOutputReader::Shared(reader)),
+            Some(reader) => Some(ChildOutputReader::from_shared_with_poller(
+                reader,
+                wait_poller,
+            )),
             // A separate `:stderr` leaves stdout on the pipe `Command::spawn`
             // created; enlarge it here, where its read end first exists.
             None => child.stdout.take().map(|stdout| {
                 enlarge_child_output_pipe(&stdout, readmax);
-                ChildOutputReader::Stdout(stdout)
+                ChildOutputReader::from_stdout_with_poller(stdout, wait_poller)
             }),
         };
 
@@ -6786,7 +6793,11 @@ impl SystemProcessExt for ProcessManager {
                     ));
                 }
             }
-            match peek_child_output_readiness(stdout)? {
+            let readiness = match stdout.windows_async_wait_ready(timeout) {
+                Some(res) => res?,
+                None => peek_child_output_readiness(stdout)?,
+            };
+            match readiness {
                 Some(available) if available > 0 => Ok(()),
                 Some(_) | None => Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
