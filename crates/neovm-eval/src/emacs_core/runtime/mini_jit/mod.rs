@@ -157,15 +157,55 @@ unsafe extern "C" fn mini_jit_cons(ctx_ptr: *mut u8, car_bits: i64, cdr_bits: i6
     ctx.tagged_heap.alloc_cons(car, cdr).bits() as i64
 }
 
-/// 宿主辅助函数：直调 `length(seq)`（兼容 vector/list/string，跳过 `ctx.apply`）。
-unsafe extern "C" fn mini_jit_length(
+/// 宿主辅助函数：单参原语统一直调入口（`Length` / `Nreverse`，跳过 `ctx.apply`）。
+unsafe extern "C" fn mini_jit_prim1(
     ctx_ptr: *mut u8,
-    seq_bits: i64,
+    kind_raw: i64,
+    arg_bits: i64,
     out_val: *mut usize,
 ) -> i64 {
     let ctx = unsafe { &mut *(ctx_ptr as *mut Context) };
-    let seq = unsafe { Value::from_bits(seq_bits as usize) };
-    match crate::emacs_core::builtins::builtin_length_1(ctx, seq) {
+    let arg = unsafe { Value::from_bits(arg_bits as usize) };
+    let res = match kind_raw as u8 {
+        0 => crate::emacs_core::builtins::builtin_length_1(ctx, arg),
+        1 => crate::emacs_core::builtins::builtin_nreverse_1(ctx, arg),
+        _ => unreachable!("invalid mini_jit_prim1 kind: {kind_raw}"),
+    };
+    match res {
+        Ok(v) => {
+            unsafe { *out_val = v.bits() };
+            STATUS_OK
+        }
+        Err(flow) => {
+            MINI_JIT.with(|cell| {
+                cell.borrow_mut().pending_flow = Some(flow);
+            });
+            STATUS_SIGNAL
+        }
+    }
+}
+
+/// 宿主辅助函数：双参列表原语统一直调入口（`Nth` / `Nthcdr` / `Elt` / `Setcar` / `Setcdr` / `Nconc`）。
+unsafe extern "C" fn mini_jit_prim2(
+    ctx_ptr: *mut u8,
+    kind_raw: i64,
+    a_bits: i64,
+    b_bits: i64,
+    out_val: *mut usize,
+) -> i64 {
+    let ctx = unsafe { &mut *(ctx_ptr as *mut Context) };
+    let a = unsafe { Value::from_bits(a_bits as usize) };
+    let b = unsafe { Value::from_bits(b_bits as usize) };
+    let res = match kind_raw as u8 {
+        0 => crate::emacs_core::builtins::bytecode_nth_values(a, b),
+        1 => crate::emacs_core::builtins::builtin_nthcdr_2(ctx, a, b),
+        2 => crate::emacs_core::builtins::builtin_elt_2(ctx, a, b),
+        3 => crate::emacs_core::builtins::builtin_setcar_2(ctx, a, b),
+        4 => crate::emacs_core::builtins::builtin_setcdr_2(ctx, a, b),
+        5 => crate::emacs_core::builtins::builtin_nconc_slice_values(&[a, b]),
+        _ => unreachable!("invalid mini_jit_prim2 kind: {kind_raw}"),
+    };
+    match res {
         Ok(v) => {
             unsafe { *out_val = v.bits() };
             STATUS_OK
@@ -203,7 +243,8 @@ fn compile_entry(
                 mini_jit_var_ref as *const () as *const u8,
                 mini_jit_var_set as *const () as *const u8,
                 mini_jit_cons as *const () as *const u8,
-                mini_jit_length as *const () as *const u8,
+                mini_jit_prim1 as *const () as *const u8,
+                mini_jit_prim2 as *const () as *const u8,
             )?;
             st.jit_module = Some(m);
         }

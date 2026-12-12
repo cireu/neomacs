@@ -47,7 +47,8 @@ pub(crate) fn create_jit_module(
     helper_var_ref: *const u8,
     helper_var_set: *const u8,
     helper_cons: *const u8,
-    helper_length: *const u8,
+    helper_prim1: *const u8,
+    helper_prim2: *const u8,
 ) -> Result<JITModule, String> {
     let mut flag_builder = settings::builder();
     let _ = flag_builder.set("opt_level", "speed");
@@ -63,7 +64,8 @@ pub(crate) fn create_jit_module(
     builder.symbol("mini_jit_var_ref", helper_var_ref);
     builder.symbol("mini_jit_var_set", helper_var_set);
     builder.symbol("mini_jit_cons", helper_cons);
-    builder.symbol("mini_jit_length", helper_length);
+    builder.symbol("mini_jit_prim1", helper_prim1);
+    builder.symbol("mini_jit_prim2", helper_prim2);
     Ok(JITModule::new(builder))
 }
 
@@ -74,7 +76,8 @@ struct HostFuncIds {
     var_ref: FuncId,
     var_set: FuncId,
     cons: FuncId,
-    length: FuncId,
+    prim1: FuncId,
+    prim2: FuncId,
 }
 
 fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
@@ -135,14 +138,27 @@ fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
         .declare_function("mini_jit_cons", Linkage::Import, &sig_cons)
         .map_err(|e| e.to_string())?;
 
-    // mini_jit_length(ctx, seq_bits, out_val) -> i64
-    let mut sig_len = Signature::new(cc);
-    sig_len.params.push(AbiParam::new(ptr_ty));
-    sig_len.params.push(AbiParam::new(types::I64));
-    sig_len.params.push(AbiParam::new(ptr_ty));
-    sig_len.returns.push(AbiParam::new(types::I64));
-    let length = module
-        .declare_function("mini_jit_length", Linkage::Import, &sig_len)
+    // mini_jit_prim1(ctx, kind_i64, arg_bits, out_val) -> i64
+    let mut sig_p1 = Signature::new(cc);
+    sig_p1.params.push(AbiParam::new(ptr_ty));
+    sig_p1.params.push(AbiParam::new(types::I64));
+    sig_p1.params.push(AbiParam::new(types::I64));
+    sig_p1.params.push(AbiParam::new(ptr_ty));
+    sig_p1.returns.push(AbiParam::new(types::I64));
+    let prim1 = module
+        .declare_function("mini_jit_prim1", Linkage::Import, &sig_p1)
+        .map_err(|e| e.to_string())?;
+
+    // mini_jit_prim2(ctx, kind_i64, a_bits, b_bits, out_val) -> i64
+    let mut sig_p2 = Signature::new(cc);
+    sig_p2.params.push(AbiParam::new(ptr_ty));
+    sig_p2.params.push(AbiParam::new(types::I64));
+    sig_p2.params.push(AbiParam::new(types::I64));
+    sig_p2.params.push(AbiParam::new(types::I64));
+    sig_p2.params.push(AbiParam::new(ptr_ty));
+    sig_p2.returns.push(AbiParam::new(types::I64));
+    let prim2 = module
+        .declare_function("mini_jit_prim2", Linkage::Import, &sig_p2)
         .map_err(|e| e.to_string())?;
 
     Ok(HostFuncIds {
@@ -151,7 +167,8 @@ fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
         var_ref,
         var_set,
         cons,
-        length,
+        prim1,
+        prim2,
     })
 }
 
@@ -282,7 +299,8 @@ pub(crate) fn compile_ir(
                 IrOp::VarRef { live_roots, .. }
                 | IrOp::VarSet { live_roots, .. }
                 | IrOp::DirectCons { live_roots, .. }
-                | IrOp::DirectLength { live_roots, .. } => {
+                | IrOp::DirectUnary { live_roots, .. }
+                | IrOp::DirectBinary { live_roots, .. } => {
                     ir_may_alloc_gc = true;
                     max_root_slots = max_root_slots.max(live_roots.len());
                 }
@@ -328,7 +346,8 @@ pub(crate) fn compile_ir(
     let var_ref_ref: FuncRef = module.declare_func_in_func(helpers.var_ref, b.func);
     let var_set_ref: FuncRef = module.declare_func_in_func(helpers.var_set, b.func);
     let cons_ref: FuncRef = module.declare_func_in_func(helpers.cons, b.func);
-    let length_ref: FuncRef = module.declare_func_in_func(helpers.length, b.func);
+    let prim1_ref: FuncRef = module.declare_func_in_func(helpers.prim1, b.func);
+    let prim2_ref: FuncRef = module.declare_func_in_func(helpers.prim2, b.func);
     let self_ref: FuncRef = module.declare_func_in_func(func_id, b.func);
 
     // 为所有 IR 基本块创建对应的 Cranelift Block
@@ -576,6 +595,21 @@ pub(crate) fn compile_ir(
                     b.switch_to_block(cont_bb);
                     Some(neg)
                 }
+                IrOp::IBitAnd { a, b: rhs } => {
+                    let av = vmap[a.0 as usize].unwrap();
+                    let bv = vmap[rhs.0 as usize].unwrap();
+                    Some(b.ins().band(av, bv))
+                }
+                IrOp::IBitOr { a, b: rhs } => {
+                    let av = vmap[a.0 as usize].unwrap();
+                    let bv = vmap[rhs.0 as usize].unwrap();
+                    Some(b.ins().bor(av, bv))
+                }
+                IrOp::IBitXor { a, b: rhs } => {
+                    let av = vmap[a.0 as usize].unwrap();
+                    let bv = vmap[rhs.0 as usize].unwrap();
+                    Some(b.ins().bxor(av, bv))
+                }
                 IrOp::ICmp { pred, a, b: rhs } => {
                     let av = vmap[a.0 as usize].unwrap();
                     let bv = vmap[rhs.0 as usize].unwrap();
@@ -661,7 +695,11 @@ pub(crate) fn compile_ir(
                     let elem_ptr = b.ins().iadd(slots, byte_off);
                     Some(b.ins().load(types::I64, MemFlagsData::trusted(), elem_ptr, 0))
                 }
-                IrOp::PrimCons { .. } | IrOp::PrimAref { .. } | IrOp::PrimLength { .. } => {
+                IrOp::PrimCons { .. }
+                | IrOp::PrimAref { .. }
+                | IrOp::PrimLength { .. }
+                | IrOp::PrimList1 { .. }
+                | IrOp::PrimList2 { .. } => {
                     return Err("unexpanded Prim* op reached codegen".to_string());
                 }
                 IrOp::DirectCons {
@@ -677,11 +715,38 @@ pub(crate) fn compile_ir(
                     clear_roots(&mut b, live_roots.len());
                     Some(res)
                 }
-                IrOp::DirectLength { seq, live_roots } => {
+                IrOp::DirectUnary {
+                    kind,
+                    arg,
+                    live_roots,
+                } => {
                     write_roots(&mut b, live_roots, &vmap);
-                    let seq_v = vmap[seq.0 as usize].unwrap();
+                    let kind_v = b.ins().iconst(types::I64, *kind as u8 as i64);
+                    let arg_v = vmap[arg.0 as usize].unwrap();
                     let ret_ptr = b.ins().stack_addr(ptr_ty, host_ret_slot, 0);
-                    let call = b.ins().call(length_ref, &[p_ctx, seq_v, ret_ptr]);
+                    let call = b.ins().call(prim1_ref, &[p_ctx, kind_v, arg_v, ret_ptr]);
+                    let status = b.inst_results(call)[0];
+                    clear_roots(&mut b, live_roots.len());
+                    let is_ok = b.ins().icmp_imm(IntCC::Equal, status, STATUS_OK);
+                    let cont_bb = b.create_block();
+                    b.ins().brif(is_ok, cont_bb, &[], sig_exit_bb, &[]);
+                    b.switch_to_block(cont_bb);
+                    Some(b.ins().stack_load(ptr_ty, types::I64, host_ret_slot, 0))
+                }
+                IrOp::DirectBinary {
+                    kind,
+                    a,
+                    b: rhs,
+                    live_roots,
+                } => {
+                    write_roots(&mut b, live_roots, &vmap);
+                    let kind_v = b.ins().iconst(types::I64, *kind as u8 as i64);
+                    let av = vmap[a.0 as usize].unwrap();
+                    let bv = vmap[rhs.0 as usize].unwrap();
+                    let ret_ptr = b.ins().stack_addr(ptr_ty, host_ret_slot, 0);
+                    let call = b
+                        .ins()
+                        .call(prim2_ref, &[p_ctx, kind_v, av, bv, ret_ptr]);
                     let status = b.inst_results(call)[0];
                     clear_roots(&mut b, live_roots.len());
                     let is_ok = b.ins().icmp_imm(IntCC::Equal, status, STATUS_OK);

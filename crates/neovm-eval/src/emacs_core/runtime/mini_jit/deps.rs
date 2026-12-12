@@ -358,7 +358,7 @@ pub(crate) fn stats_enabled() -> bool {
     })
 }
 
-/// 触发 MiniJIT 编译的调用次数阈值（默认 2，可通过 `NEOVM_MINI_JIT_THRESHOLD` 调整）。
+/// 触发 MiniJIT 编译的调用次数阈值（默认 32，可通过 `NEOVM_MINI_JIT_THRESHOLD` 调整）。
 #[inline]
 pub(crate) fn compile_threshold() -> u32 {
     *THRESHOLD.get_or_init(|| {
@@ -366,7 +366,7 @@ pub(crate) fn compile_threshold() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(2)
+            .unwrap_or(32)
     })
 }
 
