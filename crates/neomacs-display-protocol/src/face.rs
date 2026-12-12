@@ -38,7 +38,7 @@ pub fn empty_face_string() -> FaceString {
 /// once here rather than respelled at each boundary.  The hasher is `Fx`, not
 /// the default SipHash: the keys are engine-minted dense ids, never
 /// attacker-supplied, and redisplay probes this table once per glyph.
-pub type FrameFaceMap = rustc_hash::FxHashMap<FaceId, Face>;
+pub type FrameFaceMap = crate::shared_map::SharedMap<FaceId, Face, rustc_hash::FxBuildHasher>;
 
 bitflags! {
     /// Face attributes flags

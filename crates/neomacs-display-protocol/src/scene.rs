@@ -288,7 +288,7 @@ impl Scene {
             windows: Vec::new(),
             root: None,
             dirty: None,
-            faces: rustc_hash::FxHashMap::default(),
+            faces: FrameFaceMap::default(),
             floating_videos: Vec::new(),
             floating_images: Vec::new(),
             borders: Vec::new(),

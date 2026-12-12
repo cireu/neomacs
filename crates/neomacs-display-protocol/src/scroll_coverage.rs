@@ -141,7 +141,7 @@ pub(crate) struct RejectedCoverageInputs {
     scroll_bars: Vec<crate::glyph_matrix::ScrollBarItem>,
     // Conservatively retain the whole map: a missing bitmap may become
     // available even though no successful surface identified its resources.
-    fringe_bitmaps: rustc_hash::FxHashMap<u16, crate::frame_glyphs::FringeBitmapData>,
+    fringe_bitmaps: crate::FringeBitmapTable,
     resources_compatible: bool,
 }
 
@@ -693,23 +693,35 @@ impl ScrollSurface {
                 .entry(*index)
                 .or_insert_with(|| bitmap.clone());
         }
-        for (id, face) in &self.coverage.faces {
-            frame.faces.entry(*id).or_insert_with(|| face.clone());
-        }
-        for (id, font) in &self.coverage.fonts {
-            frame.fonts.entry(*id).or_insert_with(|| font.clone());
-        }
-        for (face, chars) in &self.coverage.char_fonts {
-            let table = frame.char_fonts.entry(*face).or_default();
-            for (ch, glyph) in chars {
-                table.entry(*ch).or_insert(*glyph);
+        if !frame.faces.ptr_eq(&self.coverage.faces) {
+            for (id, face) in &self.coverage.faces {
+                if !frame.faces.contains_key(id) {
+                    frame.faces.insert(*id, face.clone());
+                }
             }
         }
-        for (face, clusters) in &self.coverage.shaped_clusters {
-            let table = frame.shaped_clusters.entry(*face).or_default();
-            for (text, glyphs) in clusters {
-                if !table.contains_key(text.as_ref()) {
-                    table.insert(text.clone(), glyphs.clone());
+        if !frame.fonts.ptr_eq(&self.coverage.fonts) {
+            for (id, font) in &self.coverage.fonts {
+                if !frame.fonts.contains_key(id) {
+                    frame.fonts.insert(*id, font.clone());
+                }
+            }
+        }
+        if !frame.char_fonts.ptr_eq(&self.coverage.char_fonts) {
+            for (face, chars) in &self.coverage.char_fonts {
+                let table = frame.char_fonts.entry(*face).or_default();
+                for (ch, glyph) in chars {
+                    table.entry(*ch).or_insert(*glyph);
+                }
+            }
+        }
+        if !frame.shaped_clusters.ptr_eq(&self.coverage.shaped_clusters) {
+            for (face, clusters) in &self.coverage.shaped_clusters {
+                let table = frame.shaped_clusters.entry(*face).or_default();
+                for (text, glyphs) in clusters {
+                    if !table.contains_key(text.as_ref()) {
+                        table.insert(text.clone(), glyphs.clone());
+                    }
                 }
             }
         }

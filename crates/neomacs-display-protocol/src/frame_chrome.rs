@@ -12,6 +12,7 @@ use crate::geometry::{BandSpace, FrameSpace, LayoutRect, SpaceTranslation};
 use crate::glyph_matrix::GlyphRow;
 use crate::types::{Color, Rect};
 use crate::ui_types::ToolBarItem;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FrameSize {
@@ -650,9 +651,17 @@ impl FrameChromeBand {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FrameChrome {
-    bands: Vec<FrameChromeBand>,
+    /// 采用 `Arc` 共享只读 chrome band 列表，避免每帧物化深拷贝。
+    bands: Arc<Vec<FrameChromeBand>>,
+}
+
+impl PartialEq for FrameChrome {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bands, &other.bands) || *self.bands == *other.bands
+    }
 }
 
 impl FrameChrome {
@@ -705,7 +714,7 @@ impl FrameChrome {
             });
             y += request.height;
         }
-        Ok(Self { bands })
+        Ok(Self { bands: Arc::new(bands) })
     }
 
     pub fn bands(&self) -> &[FrameChromeBand] {
