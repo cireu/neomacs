@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::ir::{
-    BlockId, ExitId, ExitValueSource, ICmpPred, IrExitSnapshot, IrFunc, IrOp,
+    BlockId, ExitId, ExitValueSource, ICmpPred, IrExitSnapshot, IrFunc, IrOp, ListPrim1, ListPrim2,
     LogicalFrameSnapshot, Terminator, VReg, ValType, in_fixnum_range, value_as_fixnum,
 };
 
@@ -168,6 +168,13 @@ impl<'a> Parser<'a> {
                 | Op::Cons
                 | Op::Aref
                 | Op::Length
+                | Op::Nreverse
+                | Op::Nth
+                | Op::Nthcdr
+                | Op::Elt
+                | Op::Setcar
+                | Op::Setcdr
+                | Op::Nconc
                 | Op::List(_)
                 | Op::Eq
                 | Op::Null
@@ -195,9 +202,6 @@ impl<'a> Parser<'a> {
                 }
                 Op::Concat(_) | Op::Substring | Op::StringEqual | Op::StringLessp => {
                     return Err("op:StringOp");
-                }
-                Op::Nth | Op::Nthcdr | Op::Setcar | Op::Setcdr | Op::Elt | Op::Nconc | Op::Nreverse => {
-                    return Err("op:ListOp");
                 }
                 Op::Div | Op::Rem | Op::Max | Op::Min => return Err("op:ArithExtra"),
                 Op::SymbolValue | Op::SymbolFunction | Op::Set | Op::Fset | Op::Get | Op::Put => {
@@ -308,13 +312,133 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// 将抽象栈整体物化为 `Tagged` `VReg` 列表（用于基本块跳转参数）。
-    fn materialize_stack(&mut self, bb: BlockId, stack: &[AbsVal]) -> SmallVec<[VReg; 8]> {
+    /// 将抽象栈中需要传入汇聚点的可变槽位物化为 `Tagged` `VReg` 列表。
+    ///
+    /// 仅对 `slot >= written.len() || written[slot]` 的槽位传参；
+    /// 对函数体内从未被写入/弹出的初始槽位（如只读形参 `pred`/`fn`/`orig-fn`），
+    /// 直接沿支配路径保留其精确 `AbsVal`（含 `Const` 与 `VirtualRest`），避免制造非最小化 Phi。
+    fn materialize_join_args(
+        &mut self,
+        bb: BlockId,
+        stack: &[AbsVal],
+        written: &[bool],
+    ) -> SmallVec<[VReg; 8]> {
         let mut out = SmallVec::with_capacity(stack.len());
-        for v in stack {
-            out.push(self.materialize_tagged(bb, v));
+        for (slot, v) in stack.iter().enumerate() {
+            if slot >= written.len() || written[slot] {
+                out.push(self.materialize_tagged(bb, v));
+            }
         }
         out
+    }
+
+    /// 静态分析函数体内哪些初始栈槽位 `0..init_len` 可能被修改或弹出。
+    ///
+    /// 未被标记的初始槽位在整个函数体所有可达基本块中均保持 `init_stack[slot]` 不变，
+    /// 因此无需在 `join_blocks` 创建冗余块参数（等价于在解析阶段避免产生非最小化 Phi）。
+    fn compute_written_slots(ops: &[Op], depths: &[Option<usize>], init_len: usize) -> Vec<bool> {
+        let mut written = vec![false; init_len];
+        let mark_from = |start: usize, w: &mut [bool]| {
+            if start < w.len() {
+                for slot in &mut w[start..] {
+                    *slot = true;
+                }
+            }
+        };
+        for (pc, op) in ops.iter().enumerate() {
+            let Some(d) = depths[pc] else {
+                continue;
+            };
+            if d < init_len {
+                mark_from(d, &mut written);
+            }
+            match *op {
+                Op::Constant(_)
+                | Op::Nil
+                | Op::True
+                | Op::Dup
+                | Op::StackRef(_)
+                | Op::VarRef(_)
+                | Op::Goto(_) => {}
+                Op::Pop
+                | Op::VarSet(_)
+                | Op::GotoIfNil(_)
+                | Op::GotoIfNotNil(_)
+                | Op::GotoIfNilElsePop(_)
+                | Op::GotoIfNotNilElsePop(_)
+                | Op::Return
+                | Op::Add1
+                | Op::Sub1
+                | Op::Negate
+                | Op::Car
+                | Op::Cdr
+                | Op::CarSafe
+                | Op::CdrSafe
+                | Op::Length
+                | Op::Nreverse
+                | Op::Null
+                | Op::Not
+                | Op::Consp
+                | Op::Integerp => {
+                    mark_from(d.saturating_sub(1), &mut written);
+                }
+                Op::StackSet(n) => {
+                    // 弹出 d-1 并写回 (d-1)-n
+                    let top = d.saturating_sub(1);
+                    mark_from(top, &mut written);
+                    if n > 0 {
+                        let target = top.saturating_sub(n as usize);
+                        if target < written.len() {
+                            written[target] = true;
+                        }
+                    }
+                }
+                Op::DiscardN(raw) => {
+                    let preserve = (raw & 0x80) != 0;
+                    let n = (raw & 0x7F) as usize;
+                    if n > 0 {
+                        let start = if preserve {
+                            d.saturating_sub(1 + n)
+                        } else {
+                            d.saturating_sub(n)
+                        };
+                        mark_from(start, &mut written);
+                    }
+                }
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Eqlsign
+                | Op::Gtr
+                | Op::Lss
+                | Op::Leq
+                | Op::Geq
+                | Op::Cons
+                | Op::Aref
+                | Op::Nth
+                | Op::Nthcdr
+                | Op::Elt
+                | Op::Setcar
+                | Op::Setcdr
+                | Op::Nconc
+                | Op::Eq => {
+                    mark_from(d.saturating_sub(2), &mut written);
+                }
+                Op::List(n) => {
+                    mark_from(d.saturating_sub(n as usize), &mut written);
+                }
+                Op::CallBuiltin(_, n) | Op::CallBuiltinSym(_, n) => {
+                    mark_from(d.saturating_sub(n as usize), &mut written);
+                }
+                Op::Call(n) | Op::Apply(n) => {
+                    mark_from(d.saturating_sub(n as usize + 1), &mut written);
+                }
+                _ => {
+                    mark_from(0, &mut written);
+                }
+            }
+        }
+        written
     }
 
     /// 确保 `val` 是未装箱的 `I64` fixnum；若为未知类型则插入 `GuardFixnum + UnboxFixnum`。
@@ -447,6 +571,7 @@ impl<'a> Parser<'a> {
                 | Op::CarSafe
                 | Op::CdrSafe
                 | Op::Length
+                | Op::Nreverse
                 | Op::Null
                 | Op::Not
                 | Op::Consp
@@ -466,6 +591,12 @@ impl<'a> Parser<'a> {
                 | Op::Geq
                 | Op::Cons
                 | Op::Aref
+                | Op::Nth
+                | Op::Nthcdr
+                | Op::Elt
+                | Op::Setcar
+                | Op::Setcdr
+                | Op::Nconc
                 | Op::Eq => {
                     if d < 2 {
                         return Err(());
@@ -603,16 +734,19 @@ impl<'a> Parser<'a> {
         is_entry: bool,
     ) -> Result<Option<(BlockId, AbsVal)>, ()> {
         let ops = func.executable_ops();
+        let written = Self::compute_written_slots(ops, depths, init_stack.len());
 
-        // 为每个跳转目标 PC 预创建 IR 基本块并声明对应数量的 Tagged 块参数
+        // 为每个跳转目标 PC 预创建 IR 基本块，仅对可变槽位声明 Tagged 块参数（最小化 Phi）
         let mut join_blocks: FxHashMap<usize, BlockId> = FxHashMap::default();
         let mut sorted_joins: Vec<usize> = join_pcs.iter().copied().collect();
         sorted_joins.sort_unstable();
         for &jpc in &sorted_joins {
             let d = depths[jpc].ok_or(())?;
             let bb = self.ir.new_block();
-            for _ in 0..d {
-                self.ir.add_block_param(bb, ValType::Tagged);
+            for slot in 0..d {
+                if slot >= written.len() || written[slot] {
+                    self.ir.add_block_param(bb, ValType::Tagged);
+                }
             }
             join_blocks.insert(jpc, bb);
         }
@@ -629,19 +763,33 @@ impl<'a> Parser<'a> {
         let mut scheduled_joins: FxHashSet<usize> = FxHashSet::default();
         let mut worklist: VecDeque<(usize, BlockId, Vec<AbsVal>)> = VecDeque::new();
 
+        let build_join_stack = |jpc: usize, bb: BlockId, ir: &IrFunc| -> Result<Vec<AbsVal>, ()> {
+            let d = depths[jpc].ok_or(())?;
+            let params = &ir.blocks[bb.0 as usize].params;
+            let mut p_idx = 0usize;
+            let mut pstack = Vec::with_capacity(d);
+            for slot in 0..d {
+                if slot < init_stack.len() && !written[slot] {
+                    pstack.push(init_stack[slot].clone());
+                } else {
+                    let &(v, _) = params.get(p_idx).ok_or(())?;
+                    p_idx += 1;
+                    pstack.push(AbsVal::VReg(v));
+                }
+            }
+            debug_assert_eq!(p_idx, params.len());
+            Ok(pstack)
+        };
+
         // 若 pc=0 本身也是循环头，先从 start_bb 跳入 join_blocks[0]
         if let Some(&bb0) = join_blocks.get(&0) {
-            let args = self.materialize_stack(start_bb, &init_stack);
+            let args = self.materialize_join_args(start_bb, &init_stack, &written);
             self.ir.set_term(start_bb, Terminator::Jump { target: bb0, args });
             scheduled_joins.insert(0);
-            let pstack = self.ir.blocks[bb0.0 as usize]
-                .params
-                .iter()
-                .map(|&(v, _)| AbsVal::VReg(v))
-                .collect();
+            let pstack = build_join_stack(0, bb0, &self.ir)?;
             worklist.push_back((0, bb0, pstack));
         } else {
-            worklist.push_back((0, start_bb, init_stack));
+            worklist.push_back((0, start_bb, init_stack.clone()));
         }
 
         let enqueue_target = |target_pc: usize,
@@ -652,11 +800,7 @@ impl<'a> Parser<'a> {
          -> Result<BlockId, ()> {
             let bb = *join_blocks.get(&target_pc).ok_or(())?;
             if scheduled.insert(target_pc) {
-                let pstack = ir.blocks[bb.0 as usize]
-                    .params
-                    .iter()
-                    .map(|&(v, _)| AbsVal::VReg(v))
-                    .collect();
+                let pstack = build_join_stack(target_pc, bb, ir)?;
                 worklist.push_back((target_pc, bb, pstack));
             }
             Ok(bb)
@@ -675,7 +819,7 @@ impl<'a> Parser<'a> {
                 if !first_in_block
                     && let Some(&target_bb) = join_blocks.get(&pc)
                 {
-                    let args = self.materialize_stack(cur_bb, &stack);
+                    let args = self.materialize_join_args(cur_bb, &stack, &written);
                     self.ir
                         .set_term(cur_bb, Terminator::Jump { target: target_bb, args });
                     let _ = enqueue_target(pc, &join_blocks, &mut scheduled_joins, &self.ir, &mut worklist)?;
@@ -705,7 +849,7 @@ impl<'a> Parser<'a> {
                             &self.ir,
                             &mut worklist,
                         )?;
-                        let args = self.materialize_stack(cur_bb, &stack);
+                        let args = self.materialize_join_args(cur_bb, &stack, &written);
                         self.ir
                             .set_term(cur_bb, Terminator::Jump { target: target_bb, args });
                         break;
@@ -737,7 +881,7 @@ impl<'a> Parser<'a> {
                             (nb, false)
                         };
 
-                        let target_args = self.materialize_stack(cur_bb, &stack);
+                        let target_args = self.materialize_join_args(cur_bb, &stack, &written);
                         let fall_args = if fall_is_join {
                             target_args.clone()
                         } else {
@@ -800,7 +944,7 @@ impl<'a> Parser<'a> {
                             &mut worklist,
                         )?;
                         // 跳转路径保留栈顶；顺序路径弹出栈顶
-                        let target_args = self.materialize_stack(cur_bb, &stack);
+                        let target_args = self.materialize_join_args(cur_bb, &stack, &written);
                         let mut popped_stack = stack.clone();
                         popped_stack.pop();
 
@@ -813,7 +957,7 @@ impl<'a> Parser<'a> {
                                 &self.ir,
                                 &mut worklist,
                             )?;
-                            let fa = self.materialize_stack(cur_bb, &popped_stack);
+                            let fa = self.materialize_join_args(cur_bb, &popped_stack, &written);
                             (jb, fa)
                         } else {
                             let nb = self.ir.new_block();
@@ -1142,6 +1286,46 @@ impl<'a> Parser<'a> {
                         cur_bb,
                         Some(ValType::Tagged),
                         IrOp::PrimLength { seq: seq_v, exit },
+                    )
+                    .unwrap();
+                stack.push(AbsVal::VReg(r));
+            }
+            Op::Nreverse => {
+                let val = stack.pop().ok_or(())?;
+                let v = self.materialize_tagged(cur_bb, &val);
+                let r = self
+                    .ir
+                    .push_inst(
+                        cur_bb,
+                        Some(ValType::Tagged),
+                        IrOp::PrimList1 {
+                            kind: ListPrim1::Nreverse,
+                            arg: v,
+                        },
+                    )
+                    .unwrap();
+                stack.push(AbsVal::VReg(r));
+            }
+            Op::Nth | Op::Nthcdr | Op::Elt | Op::Setcar | Op::Setcdr | Op::Nconc => {
+                let b = stack.pop().ok_or(())?;
+                let a = stack.pop().ok_or(())?;
+                let av = self.materialize_tagged(cur_bb, &a);
+                let bv = self.materialize_tagged(cur_bb, &b);
+                let kind = match *op {
+                    Op::Nth => ListPrim2::Nth,
+                    Op::Nthcdr => ListPrim2::Nthcdr,
+                    Op::Elt => ListPrim2::Elt,
+                    Op::Setcar => ListPrim2::Setcar,
+                    Op::Setcdr => ListPrim2::Setcdr,
+                    Op::Nconc => ListPrim2::Nconc,
+                    _ => unreachable!(),
+                };
+                let r = self
+                    .ir
+                    .push_inst(
+                        cur_bb,
+                        Some(ValType::Tagged),
+                        IrOp::PrimList2 { kind, a: av, b: bv },
                     )
                     .unwrap();
                 stack.push(AbsVal::VReg(r));
@@ -1527,6 +1711,60 @@ impl<'a> Parser<'a> {
                         cur_bb,
                         Some(ValType::Tagged),
                         IrOp::PrimLength { seq: seq_v, exit },
+                    )
+                    .unwrap();
+                Some(AbsVal::VReg(r))
+            }
+            ("logand" | "logior" | "logxor", 2) => {
+                // 两操作数均经 ensure_fixnum_i64 发射 GuardFixnum（bignum 或非整数直接 OSR-Exit 退回 VM）；
+                // 62 位有符号 fixnum（符号扩展至 i64）做按位与/或/异或结果数学上恒落在 fixnum 范围内。
+                self.record_dep(sym);
+                let ai =
+                    self.ensure_fixnum_i64(cur_bb, &args[0], caller_func_val, call_pc, pre_call_stack);
+                let bi =
+                    self.ensure_fixnum_i64(cur_bb, &args[1], caller_func_val, call_pc, pre_call_stack);
+                let op = match name {
+                    "logand" => IrOp::IBitAnd { a: ai, b: bi },
+                    "logior" => IrOp::IBitOr { a: ai, b: bi },
+                    _ => IrOp::IBitXor { a: ai, b: bi },
+                };
+                let r = self.ir.push_inst(cur_bb, Some(ValType::I64), op).unwrap();
+                Some(AbsVal::VReg(r))
+            }
+            ("nreverse", 1) => {
+                self.record_dep(sym);
+                let v = self.materialize_tagged(cur_bb, &args[0]);
+                let r = self
+                    .ir
+                    .push_inst(
+                        cur_bb,
+                        Some(ValType::Tagged),
+                        IrOp::PrimList1 {
+                            kind: ListPrim1::Nreverse,
+                            arg: v,
+                        },
+                    )
+                    .unwrap();
+                Some(AbsVal::VReg(r))
+            }
+            ("nth" | "nthcdr" | "elt" | "setcar" | "setcdr" | "nconc", 2) => {
+                self.record_dep(sym);
+                let av = self.materialize_tagged(cur_bb, &args[0]);
+                let bv = self.materialize_tagged(cur_bb, &args[1]);
+                let kind = match name {
+                    "nth" => ListPrim2::Nth,
+                    "nthcdr" => ListPrim2::Nthcdr,
+                    "elt" => ListPrim2::Elt,
+                    "setcar" => ListPrim2::Setcar,
+                    "setcdr" => ListPrim2::Setcdr,
+                    _ => ListPrim2::Nconc,
+                };
+                let r = self
+                    .ir
+                    .push_inst(
+                        cur_bb,
+                        Some(ValType::Tagged),
+                        IrOp::PrimList2 { kind, a: av, b: bv },
                     )
                     .unwrap();
                 Some(AbsVal::VReg(r))

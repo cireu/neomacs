@@ -44,6 +44,43 @@ pub(crate) enum ICmpPred {
     Ge,
 }
 
+/// 高层单参列表原语（由 `expand_primitives` pass 展开）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ListPrim1 {
+    Nreverse,
+}
+
+/// 高层双参列表原语（由 `expand_primitives` pass 展开）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ListPrim2 {
+    Nth,
+    Nthcdr,
+    Elt,
+    Setcar,
+    Setcdr,
+    Nconc,
+}
+
+/// 低层直调单参原语编号（传给 `mini_jit_prim1`）。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DirectUnaryKind {
+    Length = 0,
+    Nreverse = 1,
+}
+
+/// 低层直调双参原语编号（传给 `mini_jit_prim2`）。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DirectBinaryKind {
+    Nth = 0,
+    Nthcdr = 1,
+    Elt = 2,
+    Setcar = 3,
+    Setcdr = 4,
+    Nconc = 5,
+}
+
 /// 单条 SSA IR 指令。
 #[derive(Clone, Debug)]
 pub(crate) enum IrOp {
@@ -77,6 +114,10 @@ pub(crate) enum IrOp {
     ISubOvf { a: VReg, b: VReg, exit: ExitId },
     IMulOvf { a: VReg, b: VReg, exit: ExitId },
     INegOvf { x: VReg, exit: ExitId },
+    /// 62 位整数按位运算（不会溢出 62 位范围）。
+    IBitAnd { a: VReg, b: VReg },
+    IBitOr { a: VReg, b: VReg },
+    IBitXor { a: VReg, b: VReg },
     /// 比较两个 `I64`，返回 `I64`（0 或 1）。
     ICmp { pred: ICmpPred, a: VReg, b: VReg },
     /// 将 `I64` 布尔值（0/非0）转为 Lisp `nil`/`t`。
@@ -105,6 +146,10 @@ pub(crate) enum IrOp {
     PrimAref { arr: VReg, idx: VReg, exit: ExitId },
     /// 高层 `Op::Length`。
     PrimLength { seq: VReg, exit: ExitId },
+    /// 高层单参列表原语（`Nreverse` 等）。
+    PrimList1 { kind: ListPrim1, arg: VReg },
+    /// 高层双参列表原语（`Nth`/`Nthcdr`/`Elt`/`Setcar`/`Setcdr`/`Nconc`）。
+    PrimList2 { kind: ListPrim2, a: VReg, b: VReg },
 
     // --- 展开后的直调原语与自递归 ---
     /// 直调 `mini_jit_cons(ctx, car, cdr)`（零重入、零 signal）。
@@ -113,9 +158,17 @@ pub(crate) enum IrOp {
         cdr: VReg,
         live_roots: SmallVec<[VReg; 8]>,
     },
-    /// 直调 `mini_jit_length(ctx, seq)`（支持 vector/list/string，零重入）。
-    DirectLength {
-        seq: VReg,
+    /// 直调单参原语 `mini_jit_prim1(ctx, kind, arg, out)`（零重入）。
+    DirectUnary {
+        kind: DirectUnaryKind,
+        arg: VReg,
+        live_roots: SmallVec<[VReg; 8]>,
+    },
+    /// 直调双参原语 `mini_jit_prim2(ctx, kind, a, b, out)`（零重入，含 SATB 写屏障）。
+    DirectBinary {
+        kind: DirectBinaryKind,
+        a: VReg,
+        b: VReg,
         live_roots: SmallVec<[VReg; 8]>,
     },
     /// 直接机器码自递归调用本函数（跳过 `ctx.apply` 与 `obarray` 查找）。
@@ -362,25 +415,188 @@ pub(crate) fn value_as_fixnum(v: Value) -> Option<i64> {
 }
 
 /// 对 IR 执行极简优化流水线：
-/// 1. 常量折叠与 Box/Unbox/Guard 冗余消除；
+/// 1. Braun Trivial Block-Param Reduce + 常量折叠与 Box/Unbox/Guard 冗余消除；
 /// 2. `expand_primitives` pass：将高层原语展开为内联快路径或直调原语；
-/// 3. 循环头块参数自动拆箱（消除热循环内的 tag 检查与移位）+ 二次 peephole 清理；
+/// 3. 循环头块参数自动拆箱（消除热循环内的 tag 检查与移位）+ 二次 reduce 与 peephole 清理；
 /// 4. 反向死代码消除（DCE）+ 为所有 safepoint 计算精确的活跃 GC 根集合。
 pub(crate) fn optimize(func: &mut IrFunc) {
-    // 第一轮：常量传播 + Box/Unbox 对消 + 同块冗余 Guard 消除
+    // 第一轮：先消除非最小化 trivial block-params（Braun reduce）+ 常量传播
+    pass_remove_trivial_block_params(func);
     pass_const_and_peephole(func);
-    // 第二轮：高层原语展开 pass（PrimCons / PrimAref / PrimLength）
+    // 常量分支折叠可能使部分边消失，再跑一次 trivial phi reduce
+    if pass_remove_trivial_block_params(func) {
+        pass_const_and_peephole(func);
+    }
+    // 第二轮：高层原语展开 pass（PrimCons / PrimAref / PrimLength / ListOp）
     let expanded = super::expand_primitives::run(func);
     // 第三轮：循环头块参数拆箱（最关键的热循环优化）
     let unboxed = pass_unbox_loop_params(func);
     if expanded || unboxed {
-        // 再跑一遍局部对消，把新露出来的 Unbox(Box(x)) 与重复 Guard 消干净
+        // 再跑一遍局部对消与 reduce，把新露出来的 Unbox(Box(x)) 与重复 Guard 消干净
         pass_const_and_peephole(func);
+        if pass_remove_trivial_block_params(func) {
+            pass_const_and_peephole(func);
+        }
     }
     // 第四轮：反向死代码消除
     pass_dce(func);
     // 最后一遍：给每个 safepoint 填上精确的活跃 tagged 根
     compute_safepoint_live_roots(func);
+}
+
+/// Braun Trivial Block-Param（最小化 Phi）消除 pass（迭代至不动点）。
+///
+/// 对任意可达块 `B` 的第 `k` 个块参数 `p`：
+/// - 收集所有可达前驱边传给 `B` 槽 `k` 的实参；
+/// - 忽略等于 `p` 自身的自环边；
+/// - 若剩余实参全部指向同一个 `VReg` `u`（或全部等价于同一个常量），则 `p` 是 Trivial Phi：
+///   删除该块参数与所有入边上的对应实参，并将全函数对 `p` 的引用替换为 `u`。
+fn pass_remove_trivial_block_params(func: &mut IrFunc) -> bool {
+    let mut any_changed = false;
+
+    loop {
+        let rpo = func.reachable_rpo();
+        // 收集所有可达前驱边传向每个块的实参列表
+        let mut incoming: Vec<Vec<SmallVec<[VReg; 8]>>> = vec![Vec::new(); func.blocks.len()];
+        for &bi in &rpo {
+            match &func.blocks[bi].term {
+                Terminator::Jump { target, args } => {
+                    incoming[target.0 as usize].push(args.clone());
+                }
+                Terminator::BranchI64 {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                }
+                | Terminator::BranchTruthy {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    incoming[then_bb.0 as usize].push(then_args.clone());
+                    incoming[else_bb.0 as usize].push(else_args.clone());
+                }
+                Terminator::Return(_) | Terminator::OsrExit(_) => {}
+            }
+        }
+
+        // 记录每个 VReg 所在基本块（仅当 unique 定义在支配路径或常量时才安全替换；
+        // 在单入口 CFG 中，若 `unique` 所在块是入口块 0 或在 RPO 中严格位于目标块之前且非同一循环内，
+        // 进一步保守要求：所有入边传入同一 VReg `u` 即保证 `u` 支配所有前驱，从而严格支配 `bb`！）
+        let mut alias: FxHashMap<VReg, VReg> = FxHashMap::default();
+        let mut drop_slots: Vec<Vec<bool>> = func
+            .blocks
+            .iter()
+            .map(|b| vec![false; b.params.len()])
+            .collect();
+
+        let mut round_changed = false;
+        for &bi in &rpo {
+            if bi == 0 || func.blocks[bi].params.is_empty() {
+                continue;
+            }
+            let preds = &incoming[bi];
+            if preds.is_empty() {
+                continue;
+            }
+            for (p_idx, &(p_vreg, _)) in func.blocks[bi].params.iter().enumerate() {
+                let mut unique: Option<VReg> = None;
+                let mut is_trivial = true;
+                for edge_args in preds {
+                    let arg = edge_args[p_idx];
+                    if arg == p_vreg {
+                        continue;
+                    }
+                    match unique {
+                        None => unique = Some(arg),
+                        Some(prev) if prev == arg => {}
+                        Some(_) => {
+                            is_trivial = false;
+                            break;
+                        }
+                    }
+                }
+                if is_trivial && let Some(u) = unique {
+                    // 防止不可约循环中两个互为唯一前驱的块参数在同一轮互相替换成环
+                    let u_root = resolve_alias(&alias, u);
+                    if u_root != p_vreg {
+                        // 数学性质：若每条进入 `bi` 的前驱边要么传自身 `p_vreg`，要么传同一个 `u`，
+                        // 则 `u` 必支配所有非自环前驱，从而严格支配 `bi`（Braun 2013 Lemma 1）！
+                        alias.insert(p_vreg, u_root);
+                        drop_slots[bi][p_idx] = true;
+                        round_changed = true;
+                    }
+                }
+            }
+        }
+
+        if !round_changed {
+            break;
+        }
+        any_changed = true;
+
+        // 1. 删除被消除的块参数
+        for (bi, bb) in func.blocks.iter_mut().enumerate() {
+            if drop_slots[bi].iter().any(|&d| d) {
+                let mut kept = Vec::with_capacity(bb.params.len());
+                for (idx, param) in bb.params.iter().copied().enumerate() {
+                    if !drop_slots[bi][idx] {
+                        kept.push(param);
+                    }
+                }
+                bb.params = kept;
+            }
+        }
+
+        // 2. 删除所有跳转边上对应槽位的实参，并应用 alias 替换
+        let filter_args = |target: BlockId, args: &mut SmallVec<[VReg; 8]>| {
+            let drops = &drop_slots[target.0 as usize];
+            if drops.iter().any(|&d| d) {
+                let mut kept = SmallVec::with_capacity(args.len());
+                for (idx, &a) in args.iter().enumerate() {
+                    if !drops[idx] {
+                        kept.push(a);
+                    }
+                }
+                *args = kept;
+            }
+        };
+
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                remap_op_uses(&mut inst.op, &alias);
+            }
+            match &mut bb.term {
+                Terminator::Jump { target, args } => filter_args(*target, args),
+                Terminator::BranchI64 {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                }
+                | Terminator::BranchTruthy {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    filter_args(*then_bb, then_args);
+                    filter_args(*else_bb, else_args);
+                }
+                Terminator::Return(_) | Terminator::OsrExit(_) => {}
+            }
+            remap_term_uses(&mut bb.term, &alias);
+        }
+        remap_all_exits(&mut func.exits, &alias);
+    }
+
+    any_changed
 }
 
 /// 替换操作数映射表辅助函数。
@@ -413,15 +629,20 @@ fn remap_op_uses(op: &mut IrOp, alias: &FxHashMap<VReg, VReg>) {
         | IrOp::IsCons(val)
         | IrOp::Car(val)
         | IrOp::Cdr(val)
-        | IrOp::PrimLength { seq: val, .. } => r(val),
+        | IrOp::PrimLength { seq: val, .. }
+        | IrOp::PrimList1 { arg: val, .. } => r(val),
         IrOp::IAddOvf { a, b, .. }
         | IrOp::ISubOvf { a, b, .. }
         | IrOp::IMulOvf { a, b, .. }
+        | IrOp::IBitAnd { a, b }
+        | IrOp::IBitOr { a, b }
+        | IrOp::IBitXor { a, b }
         | IrOp::ICmp { a, b, .. }
         | IrOp::Eq { a, b }
         | IrOp::VecLoad { vec: a, idx: b, .. }
         | IrOp::PrimCons { car: a, cdr: b }
-        | IrOp::PrimAref { arr: a, idx: b, .. } => {
+        | IrOp::PrimAref { arr: a, idx: b, .. }
+        | IrOp::PrimList2 { a, b, .. } => {
             r(a);
             r(b);
         }
@@ -436,8 +657,19 @@ fn remap_op_uses(op: &mut IrOp, alias: &FxHashMap<VReg, VReg>) {
                 r(v);
             }
         }
-        IrOp::DirectLength { seq, live_roots } => {
-            r(seq);
+        IrOp::DirectUnary {
+            arg, live_roots, ..
+        } => {
+            r(arg);
+            for v in live_roots.iter_mut() {
+                r(v);
+            }
+        }
+        IrOp::DirectBinary {
+            a, b, live_roots, ..
+        } => {
+            r(a);
+            r(b);
             for v in live_roots.iter_mut() {
                 r(v);
             }
@@ -692,6 +924,24 @@ fn pass_const_and_peephole(func: &mut IrFunc) {
                         new_insts.push(IrInst {
                             dst: Some(d),
                             op: IrOp::ConstI64(prod),
+                        });
+                        continue;
+                    }
+                    new_insts.push(inst);
+                }
+                IrOp::IBitAnd { a, b } | IrOp::IBitOr { a, b } | IrOp::IBitXor { a, b } => {
+                    if let (Some(d), Some(&na), Some(&nb)) =
+                        (inst.dst, const_i64.get(&a), const_i64.get(&b))
+                    {
+                        let val = match inst.op {
+                            IrOp::IBitAnd { .. } => na & nb,
+                            IrOp::IBitOr { .. } => na | nb,
+                            _ => na ^ nb,
+                        };
+                        const_i64.insert(d, val);
+                        new_insts.push(IrInst {
+                            dst: Some(d),
+                            op: IrOp::ConstI64(val),
                         });
                         continue;
                     }
@@ -999,6 +1249,9 @@ fn is_pure_op(op: &IrOp) -> bool {
             | IrOp::ConstI64(_)
             | IrOp::UnboxFixnum(_)
             | IrOp::BoxFixnum(_)
+            | IrOp::IBitAnd { .. }
+            | IrOp::IBitOr { .. }
+            | IrOp::IBitXor { .. }
             | IrOp::ICmp { .. }
             | IrOp::BoolToLisp(_)
             | IrOp::Eq { .. }
@@ -1027,20 +1280,26 @@ fn collect_op_uses(op: &IrOp, out: &mut FxHashSet<VReg>) {
         | IrOp::Car(val)
         | IrOp::Cdr(val)
         | IrOp::PrimLength { seq: val, .. }
-        | IrOp::DirectLength { seq: val, .. } => {
+        | IrOp::PrimList1 { arg: val, .. }
+        | IrOp::DirectUnary { arg: val, .. } => {
             out.insert(*val);
         }
         IrOp::IAddOvf { a, b, .. }
         | IrOp::ISubOvf { a, b, .. }
         | IrOp::IMulOvf { a, b, .. }
+        | IrOp::IBitAnd { a, b }
+        | IrOp::IBitOr { a, b }
+        | IrOp::IBitXor { a, b }
         | IrOp::ICmp { a, b, .. }
         | IrOp::Eq { a, b }
         | IrOp::VecLoad { vec: a, idx: b, .. }
         | IrOp::PrimCons { car: a, cdr: b }
         | IrOp::PrimAref { arr: a, idx: b, .. }
+        | IrOp::PrimList2 { a, b, .. }
         | IrOp::DirectCons {
             car: a, cdr: b, ..
-        } => {
+        }
+        | IrOp::DirectBinary { a, b, .. } => {
             out.insert(*a);
             out.insert(*b);
         }
@@ -1222,7 +1481,8 @@ fn compute_safepoint_live_roots(func: &mut IrFunc) {
                     | IrOp::VarRef { .. }
                     | IrOp::VarSet { .. }
                     | IrOp::DirectCons { .. }
-                    | IrOp::DirectLength { .. }
+                    | IrOp::DirectUnary { .. }
+                    | IrOp::DirectBinary { .. }
                     | IrOp::CallSelf { .. }
             )
         })
@@ -1360,7 +1620,8 @@ fn compute_safepoint_live_roots(func: &mut IrFunc) {
                     | IrOp::VarRef { .. }
                     | IrOp::VarSet { .. }
                     | IrOp::DirectCons { .. }
-                    | IrOp::DirectLength { .. }
+                    | IrOp::DirectUnary { .. }
+                    | IrOp::DirectBinary { .. }
                     | IrOp::CallSelf { .. }
             );
             if is_sp {
@@ -1390,7 +1651,8 @@ fn compute_safepoint_live_roots(func: &mut IrFunc) {
                     | IrOp::VarRef { live_roots, .. }
                     | IrOp::VarSet { live_roots, .. }
                     | IrOp::DirectCons { live_roots, .. }
-                    | IrOp::DirectLength { live_roots, .. }
+                    | IrOp::DirectUnary { live_roots, .. }
+                    | IrOp::DirectBinary { live_roots, .. }
                     | IrOp::CallSelf { live_roots, .. } => {
                         *live_roots = roots;
                     }
