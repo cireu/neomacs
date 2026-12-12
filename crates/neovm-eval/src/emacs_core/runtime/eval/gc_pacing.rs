@@ -486,6 +486,8 @@ impl Context {
         }
         self.cconv_memo.trace_roots(visit);
         self.itu.trace_roots(visit);
+        #[cfg(feature = "jit")]
+        crate::emacs_core::mini_jit::trace_roots(visit);
         for entry in self.named_call_cache.values() {
             if let NamedCallTarget::Obarray(val) = &entry.target {
                 visit(*val);

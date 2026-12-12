@@ -38,6 +38,9 @@ pub mod gc_stats;
 pub mod hook_runtime;
 #[path = "runtime/jit/mod.rs"]
 pub mod jit;
+#[cfg(feature = "jit")]
+#[path = "runtime/mini_jit/mod.rs"]
+pub mod mini_jit;
 #[path = "lisp/load/mod.rs"]
 pub mod load;
 #[path = "lisp/lread/mod.rs"]

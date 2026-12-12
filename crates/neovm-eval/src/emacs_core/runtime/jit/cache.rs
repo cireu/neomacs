@@ -2194,6 +2194,7 @@ pub(crate) fn evict_released_symbol(sym: SymId) {
 }
 
 pub(crate) fn evict_inline_dependents(sym: SymId) {
+    crate::emacs_core::mini_jit::invalidate_symbol(sym);
     let Some(dependents) = INLINE_DEPS.with(|m| m.borrow_mut().remove(&sym)) else {
         return;
     };
