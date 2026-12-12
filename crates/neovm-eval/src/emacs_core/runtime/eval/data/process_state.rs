@@ -1404,14 +1404,321 @@ pub struct LiveProcessIo {
     serial_port: Option<PollRegistration<SerialPort>>,
 }
 
+/// Windows 异步子进程管道后台读取器（对齐 GNU Emacs w32 reader thread 机制）。
+///
+/// Windows 的 `polling`（wepoll）无法直接监听匿名管道句柄，若不做后台读取唤醒，
+/// 只能退化到 100ms 周期轮询。本类型在独立阻塞线程中执行 `ReadFile`，收到数据或
+/// EOF 时写入有界队列、置位无锁 `ready` 标志并立刻调用 `poller.notify()` 唤醒主循环。
+#[cfg(windows)]
+pub struct WindowsAsyncPipeReader {
+    shared: Arc<WindowsAsyncPipeShared>,
+    raw_handle: usize,
+}
+
+#[cfg(windows)]
+struct WindowsAsyncPipeShared {
+    state: std::sync::Mutex<WindowsAsyncPipeState>,
+    space_available: std::sync::Condvar,
+    data_available: std::sync::Condvar,
+    ready: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+struct WindowsAsyncPipeState {
+    bytes: std::collections::VecDeque<u8>,
+    eof: bool,
+    error: Option<std::io::ErrorKind>,
+    closed: bool,
+    /// 仅在后台线程持有管道句柄期间非 0；线程 drop 句柄前在锁内清零，确保 Drop 调 CancelIoEx 安全。
+    active_handle: usize,
+}
+
+#[cfg(windows)]
+impl WindowsAsyncPipeReader {
+    const HIGH_WATER_BYTES: usize = 256 * 1024;
+    const READ_CHUNK_BYTES: usize = 16 * 1024;
+
+    fn spawn<R>(
+        mut reader: R,
+        raw_handle: std::os::windows::io::RawHandle,
+        poller: Arc<polling::Poller>,
+    ) -> Self
+    where
+        R: std::io::Read + Send + 'static,
+    {
+        let raw_addr = raw_handle as usize;
+        let ready = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(WindowsAsyncPipeShared {
+            state: std::sync::Mutex::new(WindowsAsyncPipeState {
+                bytes: std::collections::VecDeque::new(),
+                eof: false,
+                error: None,
+                closed: false,
+                active_handle: raw_addr,
+            }),
+            space_available: std::sync::Condvar::new(),
+            data_available: std::sync::Condvar::new(),
+            ready,
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let spawn_result = std::thread::Builder::new()
+            .name("neovm-w32-pipe-reader".to_string())
+            .spawn(move || {
+                const WIN_ERROR_BROKEN_PIPE: i32 = 109;
+                const WIN_ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+                const WIN_ERROR_OPERATION_ABORTED: i32 = 995;
+
+                let mut chunk = [0u8; Self::READ_CHUNK_BYTES];
+                loop {
+                    {
+                        let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        while !guard.closed && guard.bytes.len() >= Self::HIGH_WATER_BYTES {
+                            guard = thread_shared.space_available.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.closed {
+                            break;
+                        }
+                    }
+
+                    match reader.read(&mut chunk) {
+                        Ok(0) => {
+                            let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.eof = true;
+                            thread_shared.ready.store(true, Ordering::Release);
+                            thread_shared.data_available.notify_all();
+                            drop(guard);
+                            let _ = poller.notify();
+                            break;
+                        }
+                        Ok(n) => {
+                            let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.closed {
+                                break;
+                            }
+                            guard.bytes.extend(&chunk[..n]);
+                            thread_shared.ready.store(true, Ordering::Release);
+                            thread_shared.data_available.notify_all();
+                            drop(guard);
+                            let _ = poller.notify();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err)
+                            if matches!(
+                                err.raw_os_error(),
+                                Some(WIN_ERROR_BROKEN_PIPE) | Some(WIN_ERROR_PIPE_NOT_CONNECTED)
+                            ) =>
+                        {
+                            let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.eof = true;
+                            thread_shared.ready.store(true, Ordering::Release);
+                            thread_shared.data_available.notify_all();
+                            drop(guard);
+                            let _ = poller.notify();
+                            break;
+                        }
+                        Err(err) => {
+                            let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.closed && err.raw_os_error() == Some(WIN_ERROR_OPERATION_ABORTED) {
+                                break;
+                            }
+                            guard.error = Some(err.kind());
+                            thread_shared.ready.store(true, Ordering::Release);
+                            thread_shared.data_available.notify_all();
+                            drop(guard);
+                            let _ = poller.notify();
+                            break;
+                        }
+                    }
+                }
+
+                let mut guard = thread_shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.active_handle = 0;
+                drop(guard);
+                drop(reader);
+            });
+
+        if let Err(err) = spawn_result {
+            let mut guard = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active_handle = 0;
+            guard.error = Some(err.kind());
+            shared.ready.store(true, Ordering::Release);
+        }
+
+        Self {
+            shared,
+            raw_handle: raw_addr,
+        }
+    }
+
+    pub fn ready_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.ready)
+    }
+
+    pub fn raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.raw_handle as std::os::windows::io::RawHandle
+    }
+
+    pub fn peek_available(&self) -> std::io::Result<Option<usize>> {
+        let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.bytes.is_empty() {
+            return Ok(Some(guard.bytes.len()));
+        }
+        if guard.eof {
+            return Ok(None);
+        }
+        if let Some(kind) = guard.error {
+            return Err(std::io::Error::from(kind));
+        }
+        Ok(Some(0))
+    }
+
+    pub fn wait_until_ready(&self, timeout: Duration) -> std::io::Result<Option<usize>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.bytes.is_empty() && !guard.eof && guard.error.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, _) = self
+                .shared
+                .data_available
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+        if !guard.bytes.is_empty() {
+            return Ok(Some(guard.bytes.len()));
+        }
+        if guard.eof {
+            return Ok(None);
+        }
+        if let Some(kind) = guard.error {
+            return Err(std::io::Error::from(kind));
+        }
+        Ok(Some(0))
+    }
+
+    pub fn read_nonblocking(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.bytes.is_empty() {
+            let was_full = guard.bytes.len() >= Self::HIGH_WATER_BYTES;
+            let count = dst.len().min(guard.bytes.len());
+            let (front, back) = guard.bytes.as_slices();
+            let from_front = count.min(front.len());
+            dst[..from_front].copy_from_slice(&front[..from_front]);
+            if count > from_front {
+                let from_back = count - from_front;
+                dst[from_front..count].copy_from_slice(&back[..from_back]);
+            }
+            guard.bytes.drain(..count);
+            let still_ready = !guard.bytes.is_empty() || guard.eof || guard.error.is_some();
+            self.shared.ready.store(still_ready, Ordering::Release);
+            if was_full && guard.bytes.len() < Self::HIGH_WATER_BYTES {
+                self.shared.space_available.notify_one();
+            }
+            return Ok(count);
+        }
+        if guard.eof {
+            self.shared.ready.store(false, Ordering::Release);
+            return Ok(0);
+        }
+        if let Some(kind) = guard.error.take() {
+            self.shared.ready.store(false, Ordering::Release);
+            return Err(std::io::Error::from(kind));
+        }
+        self.shared.ready.store(false, Ordering::Release);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsAsyncPipeReader {
+    fn drop(&mut self) {
+        unsafe extern "system" {
+            fn CancelIoEx(file: *mut std::ffi::c_void, overlapped: *const std::ffi::c_void) -> i32;
+        }
+        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        self.shared.space_available.notify_one();
+        if guard.active_handle != 0 {
+            let handle = guard.active_handle as *mut std::ffi::c_void;
+            unsafe {
+                let _ = CancelIoEx(handle, std::ptr::null());
+            }
+        }
+    }
+}
+
 pub enum ChildOutputReader {
     Stdout(std::fs::File),
     Shared(os_pipe::PipeReader),
+    #[cfg(windows)]
+    AsyncPipe(WindowsAsyncPipeReader),
     #[cfg(all(any(test, feature = "test-support"), unix))]
     Injected(pipe_exit_test_support::PipeReader),
 }
 
 impl ChildOutputReader {
+    /// 构造标准输出管道读取器；Windows 下在具备 poller 时自动启用事件驱动后台读取线程。
+    pub fn from_stdout_with_poller(
+        stdout: std::fs::File,
+        poller: Option<Arc<polling::Poller>>,
+    ) -> Self {
+        #[cfg(windows)]
+        if let Some(poller) = poller {
+            use std::os::windows::io::AsRawHandle;
+            let raw = stdout.as_raw_handle();
+            return Self::AsyncPipe(WindowsAsyncPipeReader::spawn(stdout, raw, poller));
+        }
+        #[cfg(not(windows))]
+        let _ = poller;
+        Self::Stdout(stdout)
+    }
+
+    /// 构造共享管道读取器；Windows 下在具备 poller 时自动启用事件驱动后台读取线程。
+    pub fn from_shared_with_poller(
+        pipe: os_pipe::PipeReader,
+        poller: Option<Arc<polling::Poller>>,
+    ) -> Self {
+        #[cfg(windows)]
+        if let Some(poller) = poller {
+            use std::os::windows::io::AsRawHandle;
+            let raw = pipe.as_raw_handle();
+            return Self::AsyncPipe(WindowsAsyncPipeReader::spawn(pipe, raw, poller));
+        }
+        #[cfg(not(windows))]
+        let _ = poller;
+        Self::Shared(pipe)
+    }
+
+    #[cfg(windows)]
+    pub fn windows_async_ready_flag(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::AsyncPipe(reader) => Some(reader.ready_flag()),
+            Self::Stdout(_) | Self::Shared(_) => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn windows_async_peek(&self) -> Option<std::io::Result<Option<usize>>> {
+        match self {
+            Self::AsyncPipe(reader) => Some(reader.peek_available()),
+            Self::Stdout(_) | Self::Shared(_) => None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn windows_async_wait_ready(
+        &self,
+        timeout: Duration,
+    ) -> Option<std::io::Result<Option<usize>>> {
+        match self {
+            Self::AsyncPipe(reader) => Some(reader.wait_until_ready(timeout)),
+            Self::Stdout(_) | Self::Shared(_) => None,
+        }
+    }
     /// Raw OS file descriptor when backed directly by an OS pipe/file rather
     /// than a test-injected `Read` wrapper.
     #[cfg(unix)]
@@ -1756,6 +2063,8 @@ pub struct ProcessIdState {
     /// scheduler can withhold ready level-triggered fds locked to an out-of-select
     /// thread without borrowing `World`.
     pub(crate) scheduler_withhold: Arc<SchedulerWithholdTable>,
+    /// 最近一次由异步进程输出触发的 redisplay 完成时刻，用于 16ms 合并节流。
+    pub(crate) last_process_redisplay: Option<Instant>,
 }
 
 /// GNU `fd_callback_info[fd].thread`: the one Lisp thread whose waits may
@@ -1965,6 +2274,8 @@ pub struct ProcessWaitInterestFlags {
 pub struct ProcessWaitInterestSnapshot {
     flags: FxHashMap<ProcessId, ProcessWaitInterestFlags>,
     async_dns_ready: Vec<(ProcessId, Arc<AtomicBool>)>,
+    #[cfg(windows)]
+    child_pipe_ready: Vec<(ProcessId, Arc<AtomicBool>)>,
 }
 
 enum ProcessWaitInterestSource<'a> {
@@ -2024,6 +2335,33 @@ impl ProcessWaitInterestSource<'_> {
             }
         }
     }
+
+    #[cfg(windows)]
+    fn extend_ready_child_pipes(&self, out: &mut Vec<ProcessId>) {
+        match self {
+            Self::Live(processes) => {
+                for (&id, process) in processes.iter() {
+                    if !process_has_readable_process_io(process) {
+                        continue;
+                    }
+                    if let Some(stdout) = process.live_io.child_stdout()
+                        && let Some(flag) = stdout.windows_async_ready_flag()
+                        && flag.load(Ordering::Acquire)
+                        && !out.contains(&id)
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+            Self::Snapshot(snapshot) => {
+                for (id, ready) in &snapshot.child_pipe_ready {
+                    if ready.load(Ordering::Acquire) && !out.contains(id) {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ProcessManager {
@@ -2034,9 +2372,12 @@ impl ProcessManager {
         let mut flags =
             FxHashMap::with_capacity_and_hasher(self.processes.len(), Default::default());
         let mut async_dns_ready = Vec::new();
+        #[cfg(windows)]
+        let mut child_pipe_ready = Vec::new();
         for (&id, process) in &self.processes {
             let child_status = process_has_observable_child_status(process);
-            let readable = process_has_readable_process_io(process)
+            let readable_io = process_has_readable_process_io(process);
+            let readable = readable_io
                 || process_has_pending_tls_handshake_io(process)
                 || child_status;
             let writable = process.live_io.pending_network_connect.is_some()
@@ -2055,10 +2396,19 @@ impl ProcessManager {
             {
                 async_dns_ready.push((id, Arc::clone(&request.ready)));
             }
+            #[cfg(windows)]
+            if readable_io
+                && let Some(stdout) = process.live_io.child_stdout()
+                && let Some(flag) = stdout.windows_async_ready_flag()
+            {
+                child_pipe_ready.push((id, flag));
+            }
         }
         ProcessWaitInterestSnapshot {
             flags,
             async_dns_ready,
+            #[cfg(windows)]
+            child_pipe_ready,
         }
     }
 }
@@ -3146,6 +3496,8 @@ impl std::io::Read for ChildOutputReader {
             let result = match self {
                 Self::Stdout(stdout) => stdout.read(buffer),
                 Self::Shared(pipe) => pipe.read(buffer),
+                #[cfg(windows)]
+                Self::AsyncPipe(reader) => reader.read_nonblocking(buffer),
                 #[cfg(all(any(test, feature = "test-support"), unix))]
                 Self::Injected(pipe) => pipe.read(buffer),
             };
@@ -3187,6 +3539,7 @@ impl std::os::windows::io::AsRawHandle for ChildOutputReader {
         match self {
             Self::Stdout(stdout) => stdout.as_raw_handle(),
             Self::Shared(pipe) => pipe.as_raw_handle(),
+            Self::AsyncPipe(reader) => reader.raw_handle(),
         }
     }
 }
@@ -3748,6 +4101,19 @@ impl ProcessWaitBackend {
             {
                 return Some(ProcessWaitEvents::notification_wakeup());
             }
+            #[cfg(windows)]
+            if interest.wants_processes() {
+                let mut pre_ready = Vec::new();
+                source.extend_ready_child_pipes(&mut pre_ready);
+                if !pre_ready.is_empty() {
+                    return Some(ProcessWaitEvents::from_sources_full(
+                        false,
+                        pre_ready,
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+            }
 
             // Serialize every direct `epoll_wait` / `Poller::wait` on the
             // shared OS poller against `ControlWake`'s `NativePollLease`
@@ -3949,6 +4315,21 @@ impl ProcessWaitBackend {
         // ready descriptors drain in a single syscall.
         let mut events = polling::Events::new();
         loop {
+            #[cfg(windows)]
+            if interest.wants_processes() {
+                let mut ready_processes = Vec::new();
+                source.extend_ready_child_pipes(&mut ready_processes);
+                if !ready_processes.is_empty() {
+                    let notification_wakeup = interest.wants_notifications()
+                        && self.notification_pending.swap(false, Ordering::AcqRel);
+                    return Some(ProcessWaitEvents::from_sources_full(
+                        notification_wakeup,
+                        ready_processes,
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+            }
             let now = Instant::now();
             let wait_time = deadline.remaining(now);
             events.clear();
@@ -3991,6 +4372,8 @@ impl ProcessWaitBackend {
                     // that semantic wake from an equally eventless timeout.
                     if interest.wants_processes() {
                         source.extend_ready_async_dns(&mut ready_processes);
+                        #[cfg(windows)]
+                        source.extend_ready_child_pipes(&mut ready_processes);
                     }
                     let backend = ProcessWaitEvents::from_sources_full(
                         notification_wakeup,
@@ -4549,6 +4932,7 @@ impl ProcessManager {
                 lock_withheld_reads: Vec::new(),
                 green_fd_wait_control: None,
                 scheduler_withhold: Arc::new(SchedulerWithholdTable::new()),
+                last_process_redisplay: None,
             }),
             process_tick: 0,
             default_read_config: ProcessReadConfig::default(),
@@ -4582,6 +4966,16 @@ impl ProcessManager {
     #[inline]
     pub fn mark_status_notify_walked(&mut self) {
         self.ids.update_tick = self.process_tick;
+    }
+
+    #[inline]
+    pub fn last_process_redisplay(&self) -> Option<Instant> {
+        self.ids.last_process_redisplay
+    }
+
+    #[inline]
+    pub fn note_process_redisplay(&mut self, now: Instant) {
+        self.ids.last_process_redisplay = Some(now);
     }
 
     /// Record that `id` just retired and still owes its deciding major.

@@ -31,6 +31,10 @@ use neovm_value::error::Flow;
 /// `read-process-output-max`, and still covers the 128-byte burst the
 /// one-byte-read regression test builds.
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
+/// 连续异步进程输出触发 redisplay 的最小合并间隔（约 60Hz），
+/// 避免高频突发回调（如 telega 同步 / compilation / LSP）1:1 驱动全帧重排。
+const PROCESS_REDISPLAY_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
+
 pub(crate) const MAX_MINIMUM_DRAIN_PASSES: usize = 4096;
 
 /// GNU's `status_notify` call *inside* `wait_reading_process_output`
@@ -1045,6 +1049,8 @@ struct WaitServiceOutcome {
     special_input_activity: WaitSpecialInputActivity,
     timers_fired: bool,
     command_input: WaitCommandInput,
+    /// 本次纯异步进程回调触发的 redisplay 落入 16ms 合并窗口而延后，需由外层 wait 循环在到期或退出前补刷。
+    deferred_process_redisplay: bool,
 }
 
 impl WaitServiceOutcome {
@@ -2459,7 +2465,28 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             return Ok(outcome);
         }
         if request.needs_redisplay_after_service(special_input, outcome) {
-            self.redisplay()?;
+            // 仅对连续纯进程输出回调启用 16ms (~60Hz) 合并节流：
+            // 首帧立即绘制，突发流期间合并中间全帧重排，窗口到期或退出前由外层循环强制补刷终帧；
+            // resize/focus/timer/定向进程等待/零超时轮询均保持即时重绘。
+            let pure_process_activity = outcome.ran_process_callbacks()
+                && !special_input.redisplay_needed()
+                && !outcome.has_timer_activity();
+            let coalescable_wait = !matches!(request.deadline, WaitDeadline::Poll)
+                && request.target_process().is_none();
+            let within_coalesce_window = pure_process_activity
+                && coalescable_wait
+                && self.processes().last_process_redisplay().is_some_and(|last| {
+                    Instant::now().saturating_duration_since(last)
+                        < PROCESS_REDISPLAY_COALESCE_INTERVAL
+                });
+            if within_coalesce_window {
+                outcome.deferred_process_redisplay = true;
+            } else {
+                self.redisplay()?;
+                if outcome.ran_process_callbacks() {
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
+            }
         }
         Ok(outcome)
     }
@@ -2683,6 +2710,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             Vec::new()
         };
         let mut outcome = self.service_wait_request_first_pass(&request)?;
+        let mut deferred_process_redisplay = outcome.deferred_process_redisplay;
         if !zero_poll_skips.is_empty() {
             self.processes_mut()
                 .clear_adaptive_read_skips(&zero_poll_skips);
@@ -2690,19 +2718,38 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         if let Some(completion) =
             self.complete_wait_after_required_minimum_drain(&request, &mut outcome)?
         {
-            return Ok(completion);
+            // 若本次仅因纯进程回调进入 16ms 合并窗口且是无界命令等待，留在循环内继续吸纳本窗口内的后续输出。
+            if !(deferred_process_redisplay && completion == WaitCompletion::DisplayActivity) {
+                if deferred_process_redisplay && completion != WaitCompletion::CommandInputPending {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
+                return Ok(completion);
+            }
         }
         if let (Some(pid), Some(prev)) = (request.target_pid(), prev_wait_proc_nbytes_read)
             && self.processes().nbytes_read(pid) != prev
         {
+            if deferred_process_redisplay {
+                self.redisplay()?;
+                self.processes_mut().note_process_redisplay(Instant::now());
+            }
             return Ok(WaitCompletion::ProcessActivity);
         }
         if outcome.target_drain == WaitTargetDrain::Finished
             || self.wait_request_target_terminated(&request)
         {
+            if deferred_process_redisplay {
+                self.redisplay()?;
+                self.processes_mut().note_process_redisplay(Instant::now());
+            }
             return Ok(WaitCompletion::TargetProcessTerminated);
         }
         if request.poll_or_deadline_elapsed(Instant::now()) {
+            if deferred_process_redisplay {
+                self.redisplay()?;
+                self.processes_mut().note_process_redisplay(Instant::now());
+            }
             return Ok(WaitCompletion::DeadlineElapsed);
         }
 
@@ -2735,10 +2782,42 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
 
             let now = Instant::now();
             if request.deadline_elapsed(now) {
+                if deferred_process_redisplay {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
                 return Ok(WaitCompletion::DeadlineElapsed);
             }
 
-            let wait_timeout = self.next_wait_request_timeout(&request, now);
+            // 若存在延迟的异步进程重绘，检查 16ms 合并窗口是否已到期；到期则立即补刷终帧。
+            let mut coalesce_cap: Option<Duration> = None;
+            if deferred_process_redisplay {
+                let remaining = self
+                    .processes()
+                    .last_process_redisplay()
+                    .map_or(Duration::ZERO, |last| {
+                        PROCESS_REDISPLAY_COALESCE_INTERVAL
+                            .saturating_sub(now.saturating_duration_since(last))
+                    });
+                if remaining.is_zero() {
+                    deferred_process_redisplay = false;
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                    if matches!(
+                        (request.keyboard, request.deadline),
+                        (KeyboardWaitPolicy::ReadCommandInput, WaitDeadline::Forever)
+                    ) {
+                        return Ok(WaitCompletion::DisplayActivity);
+                    }
+                } else {
+                    coalesce_cap = Some(remaining);
+                }
+            }
+
+            let mut wait_timeout = self.next_wait_request_timeout(&request, now);
+            if let Some(cap) = coalesce_cap {
+                wait_timeout.duration = wait_timeout.duration.min(cap);
+            }
             // A zero-time block does not enter the poller, and its following
             // service walks every live process. Leave the skip flags set
             // across that walk so the deferred channels are not read in the
@@ -2781,6 +2860,15 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             };
             outcome = self.service_wait_request_block_activity(&request, activity, run_timers)?;
             outcome.absorb_process_activity(notified);
+            if outcome.deferred_process_redisplay {
+                deferred_process_redisplay = true;
+            } else if request.redisplay
+                && (outcome.ran_process_callbacks()
+                    || outcome.has_timer_activity()
+                    || outcome.has_special_input_activity())
+            {
+                deferred_process_redisplay = false;
+            }
             if !zero_wait_skips.is_empty() {
                 self.processes_mut()
                     .clear_adaptive_read_skips(&zero_wait_skips);
@@ -2791,9 +2879,16 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             // GNU's ended-target arm breaks directly (process.c:5600).
             // The terminal drain may have run in a nested MINIMUM turn.
             if outcome.target_drain == WaitTargetDrain::Finished {
+                if deferred_process_redisplay {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
                 return Ok(completion.unwrap_or(WaitCompletion::TargetProcessTerminated));
             }
             if let Some(completion) = completion {
+                if deferred_process_redisplay && completion == WaitCompletion::DisplayActivity {
+                    continue;
+                }
                 let late = if matches!(request.quit, WaitQuitPolicy::PreserveForReadChar) {
                     self.run_main_lisp_in_read_char(|ctx| {
                         record_notify_and_redisplay_status_changes(
@@ -2810,11 +2905,19 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     )?
                 };
                 outcome.absorb_process_activity(late);
+                if deferred_process_redisplay && completion != WaitCompletion::CommandInputPending {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
                 return Ok(completion);
             }
             if let (Some(pid), Some(prev)) = (request.target_pid(), prev_wait_proc_nbytes_read)
                 && self.processes().nbytes_read(pid) != prev
             {
+                if deferred_process_redisplay {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
                 return Ok(WaitCompletion::ProcessActivity);
             }
             if self.wait_request_target_terminated(&request) {
@@ -2824,6 +2927,10 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     WaitStatusNotifySite::after_the_block(),
                 )?;
                 outcome.absorb_process_activity(late);
+                if deferred_process_redisplay {
+                    self.redisplay()?;
+                    self.processes_mut().note_process_redisplay(Instant::now());
+                }
                 return Ok(WaitCompletion::TargetProcessTerminated);
             }
         }
