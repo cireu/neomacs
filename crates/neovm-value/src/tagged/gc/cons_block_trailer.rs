@@ -14,12 +14,17 @@ pub(super) const fn cons_mark_words(cells: usize) -> usize {
 
 /// Each mark word covers 64 cells, which own a mark bit, an old bit and an
 /// age byte each; the age bytes are padded to whole words.
+/// 在 `gc-riptide` 模式下额外为每个 cell 分配 1 字节 `riptide_state` 侧表。
 const fn cell_count() -> usize {
+    #[cfg(feature = "gc-riptide")]
+    const PER_WORD_META: usize =
+        size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD * 2;
+    #[cfg(not(feature = "gc-riptide"))]
+    const PER_WORD_META: usize =
+        size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD;
+
     let mut cells = CONS_BLOCK_BYTES / size_of::<ConsCell>();
-    while cells * size_of::<ConsCell>()
-        + cons_mark_words(cells)
-            * (size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD)
-        > CONS_BLOCK_BYTES
+    while cells * size_of::<ConsCell>() + cons_mark_words(cells) * PER_WORD_META > CONS_BLOCK_BYTES
     {
         cells -= 1;
     }
@@ -86,6 +91,9 @@ pub(super) struct ConsBlockTrailer {
     mark: [AtomicUsize; CONS_MARK_WORDS],
     old: [AtomicU64; CONS_MARK_WORDS],
     age: [AtomicU8; CONS_AGE_BYTES],
+    /// Riptide 每 Cons cell 1 字节三态机侧表（与 `age` 隔离，零冲突）。
+    #[cfg(feature = "gc-riptide")]
+    riptide_state: [AtomicU8; CONS_AGE_BYTES],
 }
 
 // The generation methods land with the layout, ahead of their C2.4/C2.5 users.
@@ -278,6 +286,26 @@ impl ConsBlockTrailer {
         self.age(index).load(Ordering::Relaxed) != ConsAge::Young as u8
     }
 
+    /// 获取指定 Cons cell 的 Riptide 状态字节引用（O(1) 块尾侧表寻址）。
+    #[cfg(feature = "gc-riptide")]
+    #[inline(always)]
+    pub(super) fn riptide_state(&self, index: usize) -> &AtomicU8 {
+        Self::assert_cell_index(index);
+        &self.riptide_state[index]
+    }
+
+    /// Full GC 开始前清空本块所有 Cons 的 Riptide 状态为 `DEFINITELY_WHITE`。
+    #[cfg(feature = "gc-riptide")]
+    pub(super) fn clear_riptide_states(&self, len: usize) {
+        let bound = len.min(CONS_BLOCK_SIZE);
+        for i in 0..bound {
+            self.riptide_state[i].store(
+                crate::tagged::riptide::DEFINITELY_WHITE,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     /// Test setup only: production age changes are the two promotions,
     /// so no other writer can bypass the mirror. Writes both copies.
     #[cfg(any(test, feature = "test-support"))]
@@ -444,7 +472,10 @@ pub(super) mod mirror_fault {
 
 const _: () = {
     assert!(usize::BITS == u64::BITS);
+    #[cfg(not(feature = "gc-riptide"))]
     assert!(CONS_BLOCK_SIZE == 3796);
+    #[cfg(feature = "gc-riptide")]
+    assert!(CONS_BLOCK_SIZE >= 3500);
     assert!(CONS_CELLS_BYTES + size_of::<ConsBlockTrailer>() <= CONS_BLOCK_BYTES);
     assert!(CONS_OLD_OFFSET == CONS_CELLS_BYTES + std::mem::offset_of!(ConsBlockTrailer, old));
     assert!(CONS_AGE_OFFSET == CONS_CELLS_BYTES + std::mem::offset_of!(ConsBlockTrailer, age));

@@ -1151,6 +1151,9 @@ pub struct TaggedHeap {
     /// Trailing and feature-gated so default builds keep identical layout/cost.
     #[cfg(feature = "gc-memory-telemetry")]
     stopped_telemetry_overlay: Option<Vec<memory_inventory::BufferInventory>>,
+    /// WebKit Riptide 风格并发 GC 运行时状态（仅 `gc-riptide` 特性下启用，置于尾部零影响默认布局）。
+    #[cfg(feature = "gc-riptide")]
+    pub(crate) riptide: crate::tagged::riptide::RiptideState,
 }
 
 impl Default for TaggedHeap {
@@ -1440,6 +1443,8 @@ impl TaggedHeap {
             card_table_base_7: Cell::new(0),
             reclaim: qsbr_reclaim::ReclaimRegistry::new(),
             active_reclaim_mark_cycle: None,
+            #[cfg(feature = "gc-riptide")]
+            riptide: crate::tagged::riptide::RiptideState::new(),
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
@@ -2892,6 +2897,10 @@ mod cons_young_tracking_tests;
 
 #[path = "gc/young_registry.rs"]
 mod young_registry;
+
+#[cfg(feature = "gc-riptide")]
+#[path = "gc/riptide_bridge.rs"]
+mod riptide_bridge;
 
 #[cfg(test)]
 #[path = "gc/tests/canonical_young_registry_test.rs"]

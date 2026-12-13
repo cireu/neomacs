@@ -51,6 +51,8 @@ windows-sys.workspace = true
 default = ["jit", "sqlite"]
 # Diagnostic inventory walks and JSONL records; absent from ordinary builds.
 gc-memory-telemetry = ["dep:serde_json"]
+# WebKit Riptide 风格并发分代标记-清扫与 SpaceTime 调度器。
+gc-riptide = []
 jit = []
 perf-probes = []
 sqlite = []

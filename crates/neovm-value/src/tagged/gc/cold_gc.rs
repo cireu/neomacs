@@ -286,6 +286,16 @@ const _: () = {
                 )
                 + size_of::<std::cell::Cell<u8>>()
                 + (align_of::<TaggedHeap>() - size_of::<std::cell::Cell<u8>>())
+                + {
+                    #[cfg(feature = "gc-riptide")]
+                    {
+                        size_of::<crate::tagged::riptide::RiptideState>()
+                    }
+                    #[cfg(not(feature = "gc-riptide"))]
+                    {
+                        0
+                    }
+                }
     );
     assert!(align_of::<TaggedHeap>() == 8);
     assert!(offset_of!(TaggedHeap, mutator_gc) == 24);

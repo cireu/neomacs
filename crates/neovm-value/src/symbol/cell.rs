@@ -702,6 +702,8 @@ pub(crate) fn store_plist_head(symbol: &mut LispSymbol, plist: Value, kind: Plis
     match kind {
         PlistStore::Runtime => {
             crate::tagged::gc::note_root_overwrite(previous);
+            #[cfg(feature = "gc-riptide")]
+            crate::tagged::gc::note_riptide_root_write(plist);
         }
         PlistStore::Construction => {
             debug_assert!(previous.is_nil());
@@ -1280,6 +1282,18 @@ impl<'a> CellWrite<'a> {
             && let ValueCell::Plain(old) = self.sym.value_cell()
         {
             crate::tagged::gc::note_root_overwrite_while_marking(old);
+        }
+        #[cfg(feature = "gc-riptide")]
+        if self.seq.is_some() {
+            let is_plain = match tag {
+                NewTag::Keep => self.sym.flags.redirect() == SymbolRedirect::Plainval,
+                NewTag::Set(r) => r == SymbolRedirect::Plainval,
+            };
+            if is_plain {
+                // SAFETY: `Plainval` 槽位字存储合法 `TaggedValue` 位表示。
+                let new_val = unsafe { crate::tagged::value::TaggedValue::from_bits(word.load()) };
+                crate::tagged::gc::note_riptide_root_write(new_val);
+            }
         }
         self.sym.val.store_release(word.load());
         match tag {

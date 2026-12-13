@@ -94,7 +94,11 @@ pub struct GcHeader {
     /// byte of its own, so the mutator's store cannot race the GC thread's
     /// claim-time `tenured` read. Occupies padding too (byte 3).
     pub remembered: AtomicU8,
-    /// Byte 4, reserved for P3.2 L2's `type_tag` (P3.0 §3.1); always 0.
+    /// Byte 4：在 `gc-riptide` 下作为 Riptide 单字节三态机（White/Grey/Black/PermanentBlack）；
+    /// 默认构建下保持为保留零字节。
+    #[cfg(feature = "gc-riptide")]
+    pub riptide_state: AtomicU8,
+    #[cfg(not(feature = "gc-riptide"))]
     reserved_type_tag: u8,
     /// Byte 5: object flags ([`HeaderFlags`], P3.0 §3.1's `flags` byte;
     /// P3.2 L2 adds its layout flags here). Written only before the object
@@ -317,6 +321,9 @@ const _: () = assert!(std::mem::offset_of!(GcHeader, marked) == 0);
 const _: () = assert!(std::mem::offset_of!(GcHeader, kind) == 1);
 const _: () = assert!(std::mem::offset_of!(GcHeader, tenured) == 2);
 const _: () = assert!(std::mem::offset_of!(GcHeader, remembered) == 3);
+#[cfg(feature = "gc-riptide")]
+const _: () = assert!(std::mem::offset_of!(GcHeader, riptide_state) == 4);
+#[cfg(not(feature = "gc-riptide"))]
 const _: () = assert!(std::mem::offset_of!(GcHeader, reserved_type_tag) == 4);
 const _: () = assert!(std::mem::offset_of!(GcHeader, flags) == 5);
 const _: () = assert!(std::mem::offset_of!(GcHeader, generation) == 6);
@@ -360,6 +367,9 @@ impl GcHeader {
             kind,
             tenured: false,
             remembered: AtomicU8::new(RememberedState::Unlogged as u8),
+            #[cfg(feature = "gc-riptide")]
+            riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
+            #[cfg(not(feature = "gc-riptide"))]
             reserved_type_tag: 0,
             flags: HeaderFlags::NONE,
             generation: GenBits::NONE,
@@ -472,6 +482,9 @@ impl GcHeader {
     pub(crate) fn make_permanent(&mut self, _resident: &ImageResident) {
         self.tenured = true;
         self.generation = self.generation.with_permanent();
+        #[cfg(feature = "gc-riptide")]
+        self.riptide_state
+            .store(crate::tagged::riptide::PERMANENT_BLACK, Ordering::Release);
     }
 
     /// Promote a runtime survivor to the ordinary-old (tenured) generation
