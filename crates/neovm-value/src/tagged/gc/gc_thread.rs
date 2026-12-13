@@ -2613,13 +2613,25 @@ fn store_without_heap<R>(f: impl FnOnce(&super::super::collection_reads::StoreSt
 #[inline(always)]
 pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
     #[cfg(feature = "gc-riptide")]
-    if owner.is_heap_object() {
-        // Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer。
-        // SAFETY: 仅记录脏对象至本线程 RiptideMarkBuffer，不触发 GC 也不修改 Lisp 对象载荷。
-        unsafe {
-            with_tagged_heap(|heap| heap.riptide_note_bulk_write(owner));
+    {
+        if owner.is_heap_object() {
+            // 纯 Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer，
+            // 彻底旁路旧 SATB / GEN1 barrier_gate。
+            // SAFETY: 仅记录脏对象至本线程 RiptideMarkBuffer，不触发 GC 也不修改 Lisp 对象载荷。
+            unsafe {
+                with_tagged_heap(|heap| heap.riptide_note_bulk_write(owner));
+            }
         }
+        // 仅在并发 Hash 突变协议或测试观测模式开启时回落旧记录
+        if (kind == HeapWriteKind::HashTableData && concurrent_hash_mutation_active())
+            || TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get())
+                != WriteTrackingMode::Disabled
+        {
+            note_heap_write_slow(owner, kind, None, None);
+        }
+        return;
     }
+    #[cfg(not(feature = "gc-riptide"))]
     if barrier_gate(owner) {
         if owner.is_cons() {
             note_cons_write_slow(owner, kind, None, None);
@@ -2638,16 +2650,25 @@ pub(crate) fn note_heap_slot_write_in_store(
     value: TaggedValue,
 ) -> bool {
     #[cfg(feature = "gc-riptide")]
-    if owner.is_heap_object() && value.is_heap_object() {
-        let ptr = store.heap.get();
-        if !ptr.is_null() {
-            // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
-            unsafe {
-                (*ptr).riptide_note_slot_write(owner, value);
+    {
+        // 纯 Riptide 3 指令软件写屏障热路径：彻底旁路旧 SATB / GEN1 cons_window / region_book / card_table！
+        if owner.is_heap_object() && crate::tagged::riptide::needs_barrier_child(value) {
+            let ptr = store.heap.get();
+            if !ptr.is_null() {
+                // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
+                unsafe {
+                    (*ptr).riptide_note_slot_write(owner, value);
+                }
             }
         }
+        if TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get()) != WriteTrackingMode::Disabled {
+            note_heap_write_slow(owner, kind, Some(slot), Some(value));
+        }
+        return false;
     }
-    if owner.is_cons() {
+    #[cfg(not(feature = "gc-riptide"))]
+    {
+        if owner.is_cons() {
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
         // The precomputed mirror comes first: in GEN0 it equals the real
         // window, so a miss is exactly pre-b125's plain store and the hot
@@ -2715,6 +2736,7 @@ pub(crate) fn note_heap_slot_write_in_store(
         note_heap_write_slow(owner, kind, Some(slot), Some(value));
     }
     false
+    }
 }
 
 /// Old-owner tail of the generation-only cons store: prove ownership, read
@@ -3131,7 +3153,7 @@ pub(crate) fn note_root_overwrite_while_marking(pre_image: TaggedValue) {
 #[cfg(feature = "gc-riptide")]
 #[inline]
 pub(crate) fn note_riptide_root_write(new_value: TaggedValue) {
-    if !new_value.is_heap_object() {
+    if !crate::tagged::riptide::needs_barrier_child(new_value) {
         return;
     }
     if !TAGGED_HEAP_CONCURRENT_ACTIVE.with(|c| c.get()) {

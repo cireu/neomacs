@@ -11,7 +11,9 @@ pub mod cell_state;
 pub mod membarrier;
 pub mod scheduler;
 
-pub use barrier::{MARK_BUFFER_BATCH_CAP, RiptideBarrierState, RiptideMarkInbox};
+pub use barrier::{
+    MARK_BUFFER_BATCH_CAP, RiptideBarrierState, RiptideMarkInbox, needs_barrier_child,
+};
 pub use cell_state::{
     DEFAULT_BLACK_THRESHOLD, DEFINITELY_WHITE, GC_HEADER_RIPTIDE_STATE_OFFSET, PERMANENT_BLACK,
     POSSIBLY_BLACK, POSSIBLY_GREY, load_noncons_state, marker_blacken_before_scan,

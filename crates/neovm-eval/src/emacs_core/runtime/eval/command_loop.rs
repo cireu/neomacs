@@ -1780,6 +1780,7 @@ impl Context {
     #[inline(never)]
     #[doc(hidden)]
     pub fn gc_collect_from_current_roots_body(&mut self, force_complete: bool) -> Result<(), Flow> {
+        let _pause_log_guard = GcPauseLogGuard::enter();
         crate::emacs_core::jit::parallel::assert_not_in_nmjit_leaf_call(
             "gc_collect_from_current_roots_body",
         );
@@ -4723,6 +4724,74 @@ impl Context {
             );
         }
         self.maybe_quit()
+    }
+}
+
+/// 统一单次 GC 安全点停顿采集器（仅在 `NEOVM_GC_PAUSE_LOG=1` 时生效，关闭时零开销）。
+/// 新旧 GC 共用同一测量边界，用于公平 A/B 对比 P50 / P95 / P99 / Max 停顿微秒数。
+struct GcPauseLogGuard(Option<std::time::Instant>);
+
+static GC_PAUSE_LOG_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static GC_PAUSE_SAMPLES_US: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn dump_gc_pause_summary_at_exit() {
+    let mut samples = GC_PAUSE_SAMPLES_US
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if samples.is_empty() {
+        return;
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let total_us: u64 = samples.iter().copied().sum();
+    let pct = |p: usize| samples[(n.saturating_sub(1)) * p / 100];
+    let mode = if cfg!(feature = "gc-riptide") {
+        "riptide"
+    } else {
+        "legacy"
+    };
+    eprintln!(
+        "[gc-pause-summary] mode={mode} pauses={n} total_ms={:.3} p50_us={} p95_us={} p99_us={} max_us={}",
+        total_us as f64 / 1000.0,
+        pct(50),
+        pct(95),
+        pct(99),
+        samples[n - 1],
+    );
+}
+
+impl GcPauseLogGuard {
+    #[inline(always)]
+    fn enter() -> Self {
+        let enabled = *GC_PAUSE_LOG_ENABLED.get_or_init(|| {
+            let on = std::env::var("NEOVM_GC_PAUSE_LOG").as_deref() == Ok("1");
+            if on {
+                // SAFETY: `dump_gc_pause_summary_at_exit` 是标准无参 `extern "C" fn`，注册进程退出钩子。
+                unsafe {
+                    libc::atexit(dump_gc_pause_summary_at_exit);
+                }
+            }
+            on
+        });
+        if enabled {
+            Self(Some(std::time::Instant::now()))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for GcPauseLogGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(t0) = self.0 {
+            let us = t0.elapsed().as_micros() as u64;
+            GC_PAUSE_SAMPLES_US
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(us);
+        }
     }
 }
 

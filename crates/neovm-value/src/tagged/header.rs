@@ -555,6 +555,8 @@ impl GcHeader {
     /// correct born-at-parity value at the allocation link seams.
     #[inline]
     pub(crate) fn set_marked(&self, parity: MarkParity) {
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
         self.marked.store(parity.byte(), Ordering::Relaxed);
     }
 
@@ -575,7 +577,12 @@ impl GcHeader {
     /// a lost race is benign (the object ends up `== parity` either way).
     #[inline]
     pub(crate) fn mark_claim_at(&self, parity: MarkParity) -> bool {
-        self.marked.swap(parity.byte(), Ordering::Relaxed) != parity.byte()
+        let claimed = self.marked.swap(parity.byte(), Ordering::Relaxed) != parity.byte();
+        #[cfg(feature = "gc-riptide")]
+        if claimed {
+            crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
+        }
+        claimed
     }
 }
 

@@ -34,6 +34,8 @@ const MAX_CONCURRENT_RESCANS: u32 = 6;
 /// 黄区单次协助标记最小/最大对象预算。
 const ASSIST_MIN_OBJECTS: usize = 64;
 const ASSIST_MAX_OBJECTS: usize = 2048;
+/// 黄区 Allocation Tax 冷却步长：每新分配 256 KiB 才触发一次协助握手，避免每条回边空转进安全点。
+const ASSIST_STRIDE_BYTES: usize = 256 * 1024;
 /// Full GC 触发下限（避免小堆频繁做 Full GC）：16 MiB。
 const FULL_GC_LIVE_FLOOR_BYTES: usize = 16 * 1024 * 1024;
 
@@ -64,6 +66,8 @@ pub struct SpaceTimeScheduler {
     external_bytes_now: usize,
     /// 本轮并发标记已触发的 Handshake / Rescan 轮次。
     rescan_rounds: u32,
+    /// 黄区下一次允许触发 `AssistMark` 的 `bytes_since_gc` 门槛（Allocation Tax 冷却）。
+    next_assist_bytes: usize,
     /// 上次 Full GC 后的存活字节数（用于决定下一次是否升级为 Full GC）。
     last_full_live_bytes: usize,
     /// 连续 Eden 周期计数（防止极端长寿老垃圾无限堆积）。
@@ -87,6 +91,7 @@ impl SpaceTimeScheduler {
             external_bytes_at_start: 0,
             external_bytes_now: 0,
             rescan_rounds: 0,
+            next_assist_bytes: 0,
             last_full_live_bytes: 0,
             consecutive_eden_cycles: 0,
             cycle_start: None,
@@ -146,6 +151,7 @@ impl SpaceTimeScheduler {
         self.cycle_alloc_budget = gc_threshold.saturating_mul(3).max(4 * 1024 * 1024);
         self.external_bytes_at_start = self.external_bytes_now;
         self.rescan_rounds = 0;
+        self.next_assist_bytes = bytes_since_gc;
         self.cycle_start = Some(Instant::now());
         match kind {
             RiptideCycleKind::Eden => {
@@ -182,9 +188,10 @@ impl SpaceTimeScheduler {
         &mut self,
         bytes_since_gc: usize,
         mark_done: bool,
-        pending_dirty: usize,
+        _pending_dirty: usize,
     ) -> ScheduleDecision {
-        if mark_done && pending_dirty == 0 {
+        // 后台并发 Marker 已退出时，立刻进入 Final Mark STW 排空残余脏缓冲并收口，绝不空转 AssistMark。
+        if mark_done {
             self.stats.clean_concurrent_finishes += 1;
             return ScheduleDecision::FinishStw {
                 forced_by_pressure: false,
@@ -204,12 +211,13 @@ impl SpaceTimeScheduler {
             };
         }
 
-        // 如果后台已经做完主队列但写屏障又产生了大量脏对象，也主动在黄区协助吸收。
-        if p >= 0.50 || (mark_done && pending_dirty > 0) {
+        if p >= 0.50 && bytes_since_gc >= self.next_assist_bytes {
             let frac = ((p - 0.50) / 0.40).clamp(0.0, 1.0);
             // 二次曲线：压力越靠近 0.90，单次协助标记预算增长越快，保证平滑收敛。
             let span = (ASSIST_MAX_OBJECTS - ASSIST_MIN_OBJECTS) as f64;
             let budget = ASSIST_MIN_OBJECTS + (span * frac * frac) as usize;
+            // 按 Allocation Tax 步长冷却，防止高频回边连续触发空转。
+            self.next_assist_bytes = bytes_since_gc.saturating_add(ASSIST_STRIDE_BYTES);
             self.stats.assist_steps += 1;
             return ScheduleDecision::AssistMark {
                 budget_objects: budget,
@@ -220,18 +228,25 @@ impl SpaceTimeScheduler {
     }
 
     /// 供安全点热路径快速判断是否需要停下来进入调度逻辑。
-    /// 返回 `true` 表示当前处于绿区且后台还在标，Mutator 可直接跳过安全点。
+    /// 返回 `true` 表示当前处于绿区或黄区冷却期且后台仍在标，Mutator 可直接跳过安全点。
     #[inline]
     pub fn mutator_can_skip_safepoint(
         &self,
         bytes_since_gc: usize,
         mark_done: bool,
-        pending_dirty: usize,
+        _pending_dirty: usize,
     ) -> bool {
-        if mark_done || pending_dirty >= super::barrier::MARK_BUFFER_BATCH_CAP {
+        if mark_done {
             return false;
         }
-        self.compute_pressure(bytes_since_gc) < 0.50
+        let p = self.compute_pressure(bytes_since_gc);
+        if p >= 0.90 {
+            return false;
+        }
+        if p >= 0.50 {
+            return bytes_since_gc < self.next_assist_bytes;
+        }
+        true
     }
 
     /// 记录本次协助标记实际消化了多少对象。

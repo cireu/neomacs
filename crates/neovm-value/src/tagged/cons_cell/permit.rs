@@ -326,6 +326,7 @@ impl<'a> ConsWritePermit<'a> {
             ConsSlot::Car => (HeapWriteKind::ConsCar, 0usize),
             ConsSlot::Cdr => (HeapWriteKind::ConsCdr, 1usize),
         };
+        #[cfg(not(feature = "gc-riptide"))]
         let hit_real_window =
             note_heap_slot_write_in_store(self.store, self.cell, kind, slot_idx, value);
         let owner = cell_addr as *const ConsCell;
@@ -336,6 +337,9 @@ impl<'a> ConsWritePermit<'a> {
                 ConsSlot::Cdr => (*owner).cdr_or_next.store_atomic_private(value),
             }
         }
+        #[cfg(feature = "gc-riptide")]
+        let hit_real_window =
+            note_heap_slot_write_in_store(self.store, self.cell, kind, slot_idx, value);
 
         // L-d: transition to `Stored` immediately after the Release store,
         // BEFORE `note_mapped_cons_write_post_store`.
@@ -451,6 +455,7 @@ pub fn store_cons_slot<'a>(
             ConsSlot::Car => (HeapWriteKind::ConsCar, 0usize),
             ConsSlot::Cdr => (HeapWriteKind::ConsCdr, 1usize),
         };
+        #[cfg(not(feature = "gc-riptide"))]
         let hit_real_window = note_heap_slot_write_in_store(store, cell, kind, slot_idx, value);
         let owner = (cell.bits() & !TAG_MASK) as *const ConsCell;
         // SAFETY: `cell.is_cons()` was verified above; `ENGAGED_ITU_HEAPS == 0`
@@ -461,6 +466,8 @@ pub fn store_cons_slot<'a>(
                 ConsSlot::Cdr => (*owner).cdr_or_next.store_atomic_private(value),
             }
         }
+        #[cfg(feature = "gc-riptide")]
+        let hit_real_window = note_heap_slot_write_in_store(store, cell, kind, slot_idx, value);
         if hit_real_window {
             note_mapped_cons_write_post_store(cell);
         }

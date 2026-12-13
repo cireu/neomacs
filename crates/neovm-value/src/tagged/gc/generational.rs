@@ -388,6 +388,13 @@ impl TaggedHeap {
         self.pace_mark_start = None;
         self.pace_mark_start_bytes = self.bytes_since_gc();
         self.begin_collection_with(stopped, false);
+        #[cfg(feature = "gc-riptide")]
+        {
+            // Eden Minor 回收直接由 Riptide Remembered Set（MarkBuffer）驱动，
+            // 仅走 Eden 周期记账（绝不清零老年代黑对象状态）。
+            self.riptide_begin_eden_cycle();
+            let _ = self.riptide_drain_dirty_into_gray_queue();
+        }
         self.mark_in_progress = true;
     }
 
@@ -470,6 +477,8 @@ impl TaggedHeap {
                 if !header.tenured {
                     debug_assert!(header.is_marked_at(self.mark_parity));
                     header.promote_to_old_generation();
+                    #[cfg(feature = "gc-riptide")]
+                    crate::tagged::riptide::marker_blacken_before_scan(&header.riptide_state);
                     let image_resident = header.flags.image_resident();
                     // SAFETY: `ptr` is a live surviving object visited during world-stopped promotion.
                     let bytes = unsafe { self.collector_object_bytes(ptr) };
