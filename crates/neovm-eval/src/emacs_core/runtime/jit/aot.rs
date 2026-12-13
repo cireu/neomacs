@@ -4763,6 +4763,10 @@ pub(crate) fn aot_enabled() -> bool {
     if let Some(forced) = test_support::forced_enabled() {
         return forced;
     }
+    // 启用 MiniJIT 时跳过旧 JIT 的 AOT 预加载。
+    if crate::emacs_core::mini_jit::enabled() {
+        return false;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         matches!(

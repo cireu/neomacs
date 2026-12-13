@@ -1390,6 +1390,10 @@ pub(crate) fn nmjit_enabled() -> bool {
     if DISABLE_NMJIT_FOR_TEST.load(Ordering::Acquire) {
         return false;
     }
+    // 启用 MiniJIT 时同步关闭 nmjit 并行循环编译路径，避免双 JIT 混跑。
+    if crate::emacs_core::mini_jit::enabled() {
+        return false;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("NEOVM_NMJIT").as_deref() != Some(std::ffi::OsStr::new("0"))
