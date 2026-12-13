@@ -392,6 +392,9 @@ impl TaggedHeap {
         {
             // STW Minor（Sticky Eden）由 Riptide 本地 Remembered Set 驱动，无后台 Marker，零 membarrier IPI。
             self.riptide_begin_eden_cycle();
+            if self.partition_dump && self.dump_blackened {
+                self.seed_mapped_remembered();
+            }
             let _ = self
                 .riptide_drain_dirty_into_gray_queue(riptide_bridge::RiptideDrainSync::StwNoFence);
         }
@@ -477,8 +480,6 @@ impl TaggedHeap {
                 if !header.tenured {
                     debug_assert!(header.is_marked_at(self.mark_parity));
                     header.promote_to_old_generation();
-                    #[cfg(feature = "gc-riptide")]
-                    crate::tagged::riptide::marker_blacken_before_scan(&header.riptide_state);
                     let image_resident = header.flags.image_resident();
                     // SAFETY: `ptr` is a live surviving object visited during world-stopped promotion.
                     let bytes = unsafe { self.collector_object_bytes(ptr) };
@@ -518,6 +519,11 @@ impl TaggedHeap {
                     }
                     old_count = total;
                 } else {
+                    // 真并发 Eden 期间 Mutator 在新块/旧块上新切出的黑 Cons 块一并吸收后统一晋升与清扫。
+                    #[cfg(feature = "gc-riptide")]
+                    stopped
+                        .absorb_concurrent_minor_pending(&mut logs)
+                        .expect("concurrent minor pending absorb uses this heap canonical registry");
                     // The cloned frozen bases cost O(young); unlike count_old,
                     // this does no mark/old-bitmap work in untouched old blocks.
                     let work = stopped.capture_work_snapshot();
@@ -563,6 +569,8 @@ impl TaggedHeap {
         );
         if !partition_first {
             self.clear_black_births_world_stopped(stopped);
+            #[cfg(feature = "gc-riptide")]
+            self.riptide.young_vectors.clear();
         }
     }
 

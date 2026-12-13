@@ -448,6 +448,8 @@ fn concurrent_claim_arm_defers_mid_cycle_bytecode_pages() {
     // before launching, so claim at the flipped value).
     let job = ConcurrentClaimJob {
         major: false,
+        #[cfg(feature = "gc-riptide")]
+        eden: false,
         parity: heap.mark_parity.flip(),
         pages: PageSnapshot::BaseSets {
             cons: rustc_hash::FxHashSet::default(),

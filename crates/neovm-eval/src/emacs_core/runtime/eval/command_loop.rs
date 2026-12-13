@@ -531,6 +531,8 @@ mod gc_generational;
 enum ConcurrentCycleKind {
     Threshold,
     FirstPartition,
+    #[cfg(feature = "gc-riptide")]
+    Eden,
 }
 
 static_assertions::assert_impl_all!(ConcurrentCycleKind: Send, Sync, Copy, Clone, std::fmt::Debug);
@@ -2134,6 +2136,39 @@ impl Context {
                             );
                             cycle_completed = true;
                         } else if minor {
+                            #[cfg(feature = "gc-riptide")]
+                            {
+                                // 真并发 Eden（Concurrent Minor）：后台并发追踪年轻代对象图，
+                                // 将全量 obarray 扫描与年轻代遍历移出 STW 停顿窗口；遇排斥锁时降级回 STW Minor。
+                                match self.start_concurrent_mark(heap_ptr, ConcurrentCycleKind::Eden) {
+                                    Ok(()) => {
+                                        self.reserve_gc_elapsed_float_if_needed(heap_ptr);
+                                        return Ok(self.bank_gc_cycle_time(start));
+                                    }
+                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
+                                        // 持有 facade 排斥锁时降级为下方同步 STW Minor。
+                                    }
+                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::ForeignHeap {
+                                        ..
+                                    }) => {
+                                        self.finish_automatic_retired_process_cycle(heap_ptr);
+                                        return Ok(self.bank_gc_cycle_time(start));
+                                    }
+                                    Err(
+                                        neovm_value::tagged::gc::ConcurrentMarkAdmissionError::CollectorBusy
+                                        | neovm_value::tagged::gc::ConcurrentMarkAdmissionError::NotStarted,
+                                    ) => {
+                                        if (*heap_ptr).mark_phase() == MarkPhase::StoppedMarking {
+                                            let _ = (*heap_ptr).drain_to_quiescent(|heap| {
+                                                self.seed_registered_mutator_roots_world_stopped(heap);
+                                            });
+                                            self.finish_automatic_retired_process_cycle(heap_ptr);
+                                            self.reserve_gc_elapsed_float_if_needed(heap_ptr);
+                                            return Ok(self.bank_gc_cycle_time(start));
+                                        }
+                                    }
+                                }
+                            }
                             // Minor marking stops every registered mutator and visits
                             // their roots. Promotion completes before mutating resumes;
                             // the existing sweep continuation records cycle completion.
@@ -2666,17 +2701,22 @@ impl Context {
         // runs during capture, seeding or publication of the marker job.
         unsafe {
             let mut permit = (*heap_ptr).permit_concurrent_mark()?;
-            match kind {
-                ConcurrentCycleKind::Threshold => {}
-                ConcurrentCycleKind::FirstPartition => permit.arm_first_cycle(),
-            }
-            let mut capture = permit.begin();
+            let mut capture = match kind {
+                ConcurrentCycleKind::Threshold => permit.begin(),
+                ConcurrentCycleKind::FirstPartition => {
+                    permit.arm_first_cycle();
+                    permit.begin()
+                }
+                #[cfg(feature = "gc-riptide")]
+                ConcurrentCycleKind::Eden => permit.begin_eden(),
+            };
             // Renew the designator from the exclusive capture loan, rather
             // than reusing the pointer that preceded that mutable reborrow.
             let heap_ptr = capture.heap_mut() as *mut neovm_value::tagged::gc::TaggedHeap;
             #[cfg(feature = "gc-riptide")]
-            {
-                let _ = (*heap_ptr).riptide_begin_cycle(false);
+            if !matches!(kind, ConcurrentCycleKind::Eden) {
+                // Major/Full 周期重置全堆非永久 Riptide 状态；Eden 已在 begin_eden 中登记并保留老年代黑态。
+                let _ = (*heap_ptr).riptide_begin_cycle(true);
             }
             // CONCURRENT OBARRAY SCAN (Stage 1b). Capture the obarray chunk snapshot
             // at THIS world-stopped point — the same instant the cons snapshot is

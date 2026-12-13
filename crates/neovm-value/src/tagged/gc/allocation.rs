@@ -219,6 +219,8 @@ impl TaggedHeap {
             registered,
             "page vector allocated twice (bitmap/registry out of sync)"
         );
+        #[cfg(feature = "gc-riptide")]
+        self.riptide.young_vectors.push(ptr as usize);
         // SAFETY: `ptr` was just allocated on this heap with an initialized `GcHeader`.
         unsafe { self.note_black_born(ptr.cast()) };
         // SAFETY: `ptr` points to the initialized `GcHeader` just allocated above.
