@@ -1054,7 +1054,7 @@ pub(crate) struct OtfCapabilityCache {
     entries: std::collections::HashMap<(String, u32), (OtfFileIdentity, Option<OtfCapability>)>,
 }
 
-const OTF_CAPABILITY_CACHE_CAP: usize = 64;
+const OTF_CAPABILITY_CACHE_CAP: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OtfFileIdentity {
@@ -1066,17 +1066,38 @@ struct OtfFileIdentity {
     inode: u64,
     #[cfg(unix)]
     changed: (i64, i64),
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(windows)]
+    last_write_ticks: u64,
+    #[cfg(windows)]
+    file_attributes: u32,
 }
 
 impl OtfFileIdentity {
     fn for_file(file: &str) -> Option<Self> {
-        // On Unix, inode/device distinguish replacement, and ctime catches
-        // in-place changes even if mtime is restored. Other platforms retain
-        // the uncached probe until an equally strong native identity is used.
-        #[cfg(not(unix))]
+        // Unix 使用 (dev, ino, ctime, mtime, len)；Windows 使用单次轻量
+        // GetFileAttributesExW 获取的 100ns 精度创建时间/修改时间、大小与属性，
+        // 避免缓存恒 miss 导致每次 font-info/font-at 都整文件重读十几 MB 的字体。
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = file;
             None
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let metadata = std::fs::metadata(file).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some(Self {
+                len: metadata.file_size(),
+                modified: metadata.modified().ok()?,
+                created: metadata.creation_time(),
+                last_write_ticks: metadata.last_write_time(),
+                file_attributes: metadata.file_attributes(),
+            })
         }
         #[cfg(unix)]
         {
@@ -1144,8 +1165,16 @@ impl OtfCapabilityCache {
 mod otf_cache_tests;
 
 pub fn otf_capability(file: &str, face_index: u32) -> Option<OtfCapability> {
-    let data = std::fs::read(file).ok()?;
-    otf_capability_from_bytes(&data, face_index)
+    // 独立调用入口同样走受文件身份校验保护的共享缓存，避免绕过缓存重复整文件读取。
+    static GLOBAL_OTF_CAPABILITY_CACHE: std::sync::OnceLock<std::sync::Mutex<OtfCapabilityCache>> =
+        std::sync::OnceLock::new();
+    let cache = GLOBAL_OTF_CAPABILITY_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(OtfCapabilityCache::default())
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(file, face_index)
 }
 
 pub fn otf_capability_from_bytes(data: &[u8], face_index: u32) -> Option<OtfCapability> {

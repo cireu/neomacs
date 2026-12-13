@@ -193,14 +193,16 @@ fn failed_read_is_retryable_and_cache_is_bounded() {
         old, current,
         "an asset changed during the read must not be cached"
     );
-    let fonts: Vec<_> = (0..65).map(|_| Fixture::new(&bytes)).collect();
+    let overflow_count = OTF_CAPABILITY_CACHE_CAP + 1;
+    let fonts: Vec<_> = (0..overflow_count).map(|_| Fixture::new(&bytes)).collect();
     let mut reads = 0;
     for font in &fonts {
         assert!(counted(&mut cache, font.path(), 0, &mut reads).is_some());
     }
     assert!(counted(&mut cache, fonts[0].path(), 0, &mut reads).is_some());
     assert_eq!(
-        reads, 66,
+        reads,
+        overflow_count + 1,
         "overflow must retire earlier entries instead of growing indefinitely"
     );
 }
