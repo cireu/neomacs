@@ -390,10 +390,10 @@ impl TaggedHeap {
         self.begin_collection_with(stopped, false);
         #[cfg(feature = "gc-riptide")]
         {
-            // Eden Minor 回收直接由 Riptide Remembered Set（MarkBuffer）驱动，
-            // 仅走 Eden 周期记账（绝不清零老年代黑对象状态）。
+            // STW Minor（Sticky Eden）由 Riptide 本地 Remembered Set 驱动，无后台 Marker，零 membarrier IPI。
             self.riptide_begin_eden_cycle();
-            let _ = self.riptide_drain_dirty_into_gray_queue();
+            let _ = self
+                .riptide_drain_dirty_into_gray_queue(riptide_bridge::RiptideDrainSync::StwNoFence);
         }
         self.mark_in_progress = true;
     }

@@ -4,9 +4,11 @@
 //! - `DEFINITELY_WHITE (0)`：新分配对象，或 Full GC 重置后的未访问对象；
 //! - `POSSIBLY_GREY (1)`：被写屏障标脏或待并发 Marker 扫描子字段的对象；
 //! - `POSSIBLY_BLACK (2)`：已被扫描完成的对象（Eden GC 期间保持此态，无需清零）；
-//! - `PERMANENT_BLACK (3)`：pdump 映射或常驻对象（不降态，但写入仍进入 Remembered Set）。
+//! - `PERMANENT_BLACK (3)`：pdump 镜像或常驻对象（不降态，但写入仍进入 Remembered Set）。
 //!
-//! 分代屏障与并发屏障共用同一比较：`cell_state >= black_threshold`。
+//! 明确区分「空闲/STW 单线程态」与「并发标记态」：
+//! - 空闲态降灰用普通 `store(Relaxed)`，零总线锁；
+//! - 仅并发标记态降灰用 `compare_exchange(Release)` 防与后台 Marker 竞态。
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -32,7 +34,7 @@ pub const GC_HEADER_RIPTIDE_STATE_OFFSET: usize = std::mem::offset_of!(GcHeader,
 
 const _: () = assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == 4);
 
-/// 热路径：读取非 Cons 对象的 Riptide 状态字节（Relaxed 即可，依赖握手 membarrier 保序）。
+/// 热路径：读取非 Cons 对象的 Riptide 状态字节（Relaxed 即可，并发期依赖握手 membarrier 保序）。
 #[inline(always)]
 pub unsafe fn load_noncons_state(header: *const GcHeader) -> u8 {
     // SAFETY: 调用方保证 `header` 指向存活的非 Cons 堆对象。
@@ -46,11 +48,12 @@ pub unsafe fn store_noncons_state(header: *const GcHeader, state: u8) {
     unsafe { (*header).riptide_state.store(state, Ordering::Release) };
 }
 
-/// 写屏障慢路径：若对象为 `POSSIBLY_BLACK` 则降回 `POSSIBLY_GREY` 并返回 `true`（需要入队）；
-/// 若为 `PERMANENT_BLACK` 则保持常驻态不变但返回 `true`（进入 Remembered Set）；
-/// 若已为 `POSSIBLY_GREY` 或 `DEFINITELY_WHITE` 则返回 `false`（去重，避免重复入队）。
+/// 写屏障慢路径降灰（区分单线程空闲态与并发标记态）：
+/// - 空闲期无后台 Marker 竞争：直接 `store(POSSIBLY_GREY, Relaxed)`，免去 `lock cmpxchg`；
+/// - 并发标记期：用 `compare_exchange(Release)` 防止与后台 Marker 刚置黑产生竞争丢失；
+/// - `PERMANENT_BLACK` 保持常驻态不变但返回 `true`（进入 Remembered Set）。
 #[inline(always)]
-pub fn try_re_grey_atomic(slot: &AtomicU8, threshold: u8) -> bool {
+pub fn try_re_grey_in_mode(slot: &AtomicU8, threshold: u8, concurrent: bool) -> bool {
     let cur = slot.load(Ordering::Relaxed);
     if cur < threshold {
         return false;
@@ -58,8 +61,10 @@ pub fn try_re_grey_atomic(slot: &AtomicU8, threshold: u8) -> bool {
     if cur == PERMANENT_BLACK {
         return true;
     }
-    // 单主线程 Mutator 写屏障下，只需将 POSSIBLY_BLACK 降回 POSSIBLY_GREY；
-    // 使用 compare_exchange 防止与后台 Marker 刚置黑产生竞争丢失。
+    if !concurrent {
+        slot.store(POSSIBLY_GREY, Ordering::Relaxed);
+        return true;
+    }
     slot.compare_exchange(
         POSSIBLY_BLACK,
         POSSIBLY_GREY,
@@ -69,7 +74,13 @@ pub fn try_re_grey_atomic(slot: &AtomicU8, threshold: u8) -> bool {
     .is_ok()
 }
 
-/// Marker 线程扫描前：遵循 Steele/Riptide 顺序，先将对象标黑（Release），再扫描其子字段。
+/// 兼容默认并发模式降灰接口（供单元测试直接调用）。
+#[inline(always)]
+pub fn try_re_grey_atomic(slot: &AtomicU8, threshold: u8) -> bool {
+    try_re_grey_in_mode(slot, threshold, true)
+}
+
+/// Marker 扫描前：遵循 Steele/Riptide 顺序，先将对象标黑（Release），再扫描其子字段。
 #[inline(always)]
 pub fn marker_blacken_before_scan(slot: &AtomicU8) {
     let cur = slot.load(Ordering::Relaxed);

@@ -274,6 +274,12 @@ impl ConsBlock {
             if self.trailer().is_live_generational(i) {
                 live += 1;
             } else {
+                // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
+                #[cfg(feature = "gc-riptide")]
+                self.trailer().riptide_state(i).store(
+                    crate::tagged::riptide::DEFINITELY_WHITE,
+                    Ordering::Relaxed,
+                );
                 // SAFETY: `cell` is unreachable and reclaimed during sweep.
                 let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
                 ConsCell::link_free_list(slot, *free_list);
@@ -347,6 +353,12 @@ impl ConsBlock {
             if self.trailer().is_marked(i) {
                 live += 1;
             } else {
+                // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
+                #[cfg(feature = "gc-riptide")]
+                self.trailer().riptide_state(i).store(
+                    crate::tagged::riptide::DEFINITELY_WHITE,
+                    Ordering::Relaxed,
+                );
                 // SAFETY: `cell` is unreachable and reclaimed during sweep.
                 let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
                 ConsCell::link_free_list(slot, *free_list);

@@ -9,8 +9,6 @@ fn trailer() -> Arc<ConsBlockTrailer> {
         mark: std::array::from_fn(|_| AtomicUsize::new(0)),
         old: std::array::from_fn(|_| AtomicU64::new(0)),
         age: std::array::from_fn(|_| AtomicU8::new(ConsAge::Young as u8)),
-        #[cfg(feature = "gc-riptide")]
-        riptide_state: std::array::from_fn(|_| AtomicU8::new(0)),
     })
 }
 

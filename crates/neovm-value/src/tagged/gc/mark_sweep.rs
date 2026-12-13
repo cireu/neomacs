@@ -2000,8 +2000,10 @@ impl TaggedHeap {
         let mark_t0 = std::time::Instant::now();
         #[cfg(feature = "gc-riptide")]
         {
+            // STW Full 周期：单线程无后台 Marker，零 membarrier IPI。
             let _ = self.riptide_begin_cycle(true);
-            let _ = self.riptide_drain_dirty_into_gray_queue();
+            let _ = self
+                .riptide_drain_dirty_into_gray_queue(riptide_bridge::RiptideDrainSync::StwNoFence);
         }
         self.mark_all_on_gc_thread();
         // Ephemeron fixpoint, doomed finalizers, weak sweep, and the three
