@@ -493,6 +493,8 @@ impl GcHeader {
     #[inline]
     pub(crate) fn promote_to_old_generation(&mut self) {
         self.tenured = true;
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
     }
 
     /// The `(tenured, remembered)` byte pair of a header whose owner still
@@ -553,10 +555,12 @@ impl GcHeader {
     /// Store the mark byte (relaxed). Call sites pass the owning heap's
     /// current parity to mark ("this cycle" black), which is also the
     /// correct born-at-parity value at the allocation link seams.
+    ///
+    /// 注意：空闲期分配也会通过此方法写入 born-at-parity，因此此处不得无条件染黑
+    /// `riptide_state`；老年代晋升由 `promote_to_old_generation` / `make_permanent`
+    /// 染黑，并发期标记由 `mark_claim_at` 与 `record_black_born_major` 染黑。
     #[inline]
     pub(crate) fn set_marked(&self, parity: MarkParity) {
-        #[cfg(feature = "gc-riptide")]
-        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
         self.marked.store(parity.byte(), Ordering::Relaxed);
     }
 

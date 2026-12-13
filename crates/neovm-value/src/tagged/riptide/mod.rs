@@ -26,6 +26,8 @@ pub use scheduler::{RiptideCycleKind, ScheduleDecision, SchedulerStats, SpaceTim
 pub struct RiptideState {
     pub barrier: RiptideBarrierState,
     pub scheduler: SpaceTimeScheduler,
+    /// 本轮年轻代新分配的 `VectorObj` 地址列表（供真并发 Eden 以 O(年轻 Vector) 构造 Tier-B 快照）。
+    pub young_vectors: Vec<usize>,
 }
 
 impl RiptideState {
@@ -34,6 +36,7 @@ impl RiptideState {
         Self {
             barrier: RiptideBarrierState::new(),
             scheduler: SpaceTimeScheduler::new(),
+            young_vectors: Vec::new(),
         }
     }
 

@@ -802,6 +802,8 @@ impl AtomicValue {
     fn store(&self, value: Value) {
         crate::tagged::gc::note_root_overwrite(self.load());
         self.0.store(value.bits(), Ordering::Release);
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::gc::note_riptide_root_write(value);
     }
 }
 

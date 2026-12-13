@@ -4559,6 +4559,8 @@ impl Obarray {
         // SATB: retain the function cell's pre-image during a concurrent mark.
         crate::tagged::gc::note_root_overwrite(sym.function.get());
         sym.function.store_atomic(function);
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::gc::note_riptide_root_write(function);
         sym.function_unbound = false;
         if !unchanged {
             self.note_function_redefined(id, FunctionEpochBump::InternalCellWrite, previous);
@@ -4688,6 +4690,8 @@ impl Obarray {
         // SATB: retain the function cell's pre-image during a concurrent mark.
         crate::tagged::gc::note_root_overwrite(sym.function.get());
         sym.function.store_atomic(function);
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::gc::note_riptide_root_write(function);
         sym.function_unbound = false;
         if !unchanged {
             self.note_function_redefined(id, why, previous);

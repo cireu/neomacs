@@ -149,7 +149,7 @@ impl TaggedHeap {
         // double hand-out). Also I1: `sweep_in_progress` flips below.
         self.close_alloc_regions();
         self.trace_black_born_children_world_stopped(stopped);
-        if self.generational.major_in_progress {
+        if self.generational.major_in_progress || cfg!(feature = "gc-riptide") {
             self.incremental_drain_all();
         }
         // Same post-mark adapters as `complete_collection`: doomed finalizers,
@@ -178,15 +178,16 @@ impl TaggedHeap {
         // The generation census reads the final marks before the sweep
         // detaches the young list (no-op unless `NEOVM_GC_CENSUS`).
         if self.census.is_some() {
-            let (kind, mark_window_alloc) = if self.is_minor_collection() {
-                (CensusCycleKind::StopTheWorld, 0)
-            } else {
-                (
-                    CensusCycleKind::Concurrent,
-                    self.bytes_since_gc()
-                        .saturating_sub(self.pace_mark_start_bytes),
-                )
-            };
+            let (kind, mark_window_alloc) =
+                if self.is_minor_collection() && self.pace_mark_start.is_none() {
+                    (CensusCycleKind::StopTheWorld, 0)
+                } else {
+                    (
+                        CensusCycleKind::Concurrent,
+                        self.bytes_since_gc()
+                            .saturating_sub(self.pace_mark_start_bytes),
+                    )
+                };
             self.census_at_termination(kind, mark_window_alloc);
         }
 

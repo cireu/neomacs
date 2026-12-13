@@ -597,6 +597,8 @@ impl TaggedHeap {
         //    page walk inside `scan_permanents_for_young_children`.
         self.scan_permanents_for_young_children();
         self.clear_black_births_world_stopped(stopped);
+        #[cfg(feature = "gc-riptide")]
+        self.riptide.young_vectors.clear();
     }
 
     /// Stage-3 promotion page walk (see the call site in

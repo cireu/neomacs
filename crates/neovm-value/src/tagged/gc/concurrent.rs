@@ -284,6 +284,68 @@ impl TaggedHeap {
         self.incremental_mark_us = 0;
     }
 
+    /// 真并发 Eden（Concurrent Minor）启动握手：
+    /// 冻结当前年轻 Cons 块（`capture_minor`），只清零年轻块 mark bitmap 并翻转非 Cons parity，
+    /// 绝不重置老年代 Riptide 黑状态；排空空闲期累积的 Riptide Remembered Set（零 `membarrier`）
+    /// 与 `mapped_remembered` 作为起始根，随后交由后台线程在 `CollectionScope::Young` 下并发追踪。
+    #[cfg(feature = "gc-riptide")]
+    pub(super) fn raw_concurrent_begin_eden(
+        &mut self,
+        proof: &facade_mark::ConcurrentMarkStageProof,
+    ) {
+        self.assert_no_owner_cons_reserves();
+        debug_assert!(proof.matches(self));
+        if tagged_heap_is_current(self) {
+            TAGGED_HEAP_CONCURRENT_HASH_ACTIVE.with(|active| active.set(false));
+        }
+        self.last_remembered_seed_us = 0;
+        self.last_remembered_seed_roots = 0;
+        self.close_alloc_regions();
+        // SAFETY: 此时已完成独占准入且后台并发 Marker 未启动，属于单线程 STW 启动握手。
+        unsafe {
+            StoppedWorldProof::with_stopped_world(self, |heap, stopped| {
+                scan_contract::SingleMutatorWorld::from_heap(heap)
+                    .with_stopped_heap(|heap, proof| {
+                        let mut logs = super::young_registry::StoppedYoungLogs::new(
+                            &mut heap._satb_layout_reserve,
+                            proof,
+                        )
+                        .expect("concurrent eden admission returned every young-only loan");
+                        let mut stopped_alloc = heap.cons_allocator.stopped_world();
+                        if heap.generational.verify {
+                            stopped_alloc
+                                .verify_young_at_begin(&heap.cons_blocks, &mut logs)
+                                .expect("concurrent eden verifier uses this heap canonical registry");
+                        }
+                        let _ = stopped_alloc
+                            .capture_minor(&mut logs)
+                            .expect("concurrent eden capture uses this heap canonical registry");
+                    })
+                    .expect("concurrent eden admission returned every young-only loan");
+                heap.generational.cycle = generational::GenerationCycle::Minor;
+                heap.begin_collection_with(stopped, false);
+                heap.riptide_begin_eden_cycle();
+                if heap.partition_dump && heap.dump_blackened {
+                    heap.seed_mapped_remembered();
+                }
+                let _ = heap.riptide_drain_dirty_into_gray_queue(
+                    riptide_bridge::RiptideDrainSync::StwNoFence,
+                );
+            })
+        };
+        self.handshake.start_count += 1;
+        self.handshake.last_start_clear_us = self.last_clear_us;
+        self.handshake.last_start_clear_cons_us = self.last_clear_cons_us;
+        self.handshake.last_start_clear_noncons_us = self.last_clear_noncons_us;
+        self.handshake.last_start_clear_mapped_us = self.last_clear_mapped_us;
+        self.handshake.last_start_runtime_us = self.last_runtime_seed_us;
+        self.handshake.last_start_runtime_roots = self.last_runtime_seed_roots;
+        self.handshake.last_start_remembered_us = self.last_remembered_seed_us;
+        self.handshake.last_start_remembered_roots = self.last_remembered_seed_roots;
+        self.mark_in_progress = true;
+        self.incremental_mark_us = 0;
+    }
+
     /// Direct unit-test starts release the loan between seeding statements.
     /// The matching launch adapter validates this heap's begun phase again.
     #[cfg(any(test, feature = "test-support"))]
@@ -451,21 +513,57 @@ impl TaggedHeap {
             // retirement and explicit finish/abandonment retain its storage.
             let world = unsafe { scan_contract::SingleMutatorWorld::from_heap(self) };
             let heap = world.heap();
-            let mut snap = crate::tagged::header::VectorScanSnapshot::with_capacity(
-                heap.vector_object_addrs.len(),
-                &world,
-            );
-            for &addr in &heap.vector_object_addrs {
-                // SAFETY: `addr` is a live owned Vector's `GcHeader` addr (the
-                // registry invariant above); a VecLike header begins with its
-                // `GcHeader`, so casting to `*const VectorObj` and reading its
-                // backing is valid.
-                let obj = unsafe { &*(addr as *const VectorObj) };
-                // SAFETY: the registry proves this backing belongs to the
-                // admitted heap; retirement/abandonment retain it until the
-                // marker finishes, and slots follow atomic publication.
-                unsafe { snap.push(obj.data.scan_entry()) };
-            }
+            #[cfg(feature = "gc-riptide")]
+            let minor_only = heap.is_minor_collection();
+            #[cfg(feature = "gc-riptide")]
+            let snap = if minor_only {
+                // 真并发 Eden 仅遍历本轮新建年轻 Vector（O(young) 而非 O(全堆)）；
+                // 老年代 Vector 由 Riptide 写屏障/Remembered Set 覆盖。
+                let mut snap = crate::tagged::header::VectorScanSnapshot::with_capacity(
+                    heap.riptide.young_vectors.len(),
+                    &world,
+                );
+                for &addr in &heap.riptide.young_vectors {
+                    if !heap.vector_object_addrs.contains(&addr) {
+                        continue;
+                    }
+                    let obj = unsafe { &*(addr as *const VectorObj) };
+                    if obj.header.gc.tenured {
+                        continue;
+                    }
+                    unsafe { snap.push(obj.data.scan_entry()) };
+                }
+                snap
+            } else {
+                let mut snap = crate::tagged::header::VectorScanSnapshot::with_capacity(
+                    heap.vector_object_addrs.len(),
+                    &world,
+                );
+                for &addr in &heap.vector_object_addrs {
+                    let obj = unsafe { &*(addr as *const VectorObj) };
+                    unsafe { snap.push(obj.data.scan_entry()) };
+                }
+                snap
+            };
+            #[cfg(not(feature = "gc-riptide"))]
+            let snap = {
+                let mut snap = crate::tagged::header::VectorScanSnapshot::with_capacity(
+                    heap.vector_object_addrs.len(),
+                    &world,
+                );
+                for &addr in &heap.vector_object_addrs {
+                    // SAFETY: `addr` is a live owned Vector's `GcHeader` addr (the
+                    // registry invariant above); a VecLike header begins with its
+                    // `GcHeader`, so casting to `*const VectorObj` and reading its
+                    // backing is valid.
+                    let obj = unsafe { &*(addr as *const VectorObj) };
+                    // SAFETY: the registry proves this backing belongs to the
+                    // admitted heap; retirement/abandonment retain it until the
+                    // marker finishes, and slots follow atomic publication.
+                    unsafe { snap.push(obj.data.scan_entry()) };
+                }
+                snap
+            };
             debug_assert_eq!(snap.heap_identity(), heap.tagged_heap_identity());
             Some(snap)
         };
@@ -500,32 +598,82 @@ impl TaggedHeap {
                 (*(addr as *const GcHeader)).kind == HeapObjectKind::VecLike
                     && (*(addr as *const VecLikeHeader)).type_tag == VecLikeType::HashTable
             };
-            let tables = heap
-                .non_cons_object_addrs
-                .iter()
-                .filter(|&&addr| is_hash(addr))
-                .count();
-            let mut snapshot =
-                concurrent_hash::HashTableScanSnapshot::with_policy(tables, policy, &world);
-            for &addr in &heap.non_cons_object_addrs {
-                if is_hash(addr) {
-                    // SAFETY: the authoritative live-Box inventory of the
-                    // admitted heap, not a borrowed or mapped header address.
-                    unsafe { snapshot.capture_owned(addr, scope) };
+            #[cfg(feature = "gc-riptide")]
+            let maybe_snapshot = if heap.is_minor_collection() {
+                // 真并发 Eden 仅扫年轻 Box 链表 `all_objects`（O(young)），避免遍历全堆老年代 Box。
+                let mut young_hashes = Vec::new();
+                let mut cur = heap.all_objects;
+                while !cur.is_null() {
+                    let addr = cur as usize;
+                    if is_hash(addr) {
+                        young_hashes.push(addr);
+                    }
+                    cur = unsafe { (*cur).next };
                 }
-            }
-            debug_assert_eq!(snapshot.heap_identity(), heap.tagged_heap_identity());
-            if std::env::var("NEOVM_GC_TRACE").as_deref() == Ok("1") {
-                eprintln!(
-                    "NEOVM_GC hash_snapshot capture={}us tables={} slots={} entries={} descriptor_bytes={}",
-                    t0.elapsed().as_micros(),
-                    snapshot.len(),
-                    snapshot.slot_count(),
-                    snapshot.initialized_entry_count(),
-                    snapshot.descriptor_bytes()
-                );
-            }
-            Some(std::sync::Arc::new(snapshot))
+                if young_hashes.is_empty() {
+                    None
+                } else {
+                    let mut snapshot = concurrent_hash::HashTableScanSnapshot::with_policy(
+                        young_hashes.len(),
+                        policy,
+                        &world,
+                    );
+                    for addr in young_hashes {
+                        unsafe { snapshot.capture_owned(addr, scope) };
+                    }
+                    if snapshot.len() == 0 {
+                        None
+                    } else {
+                        Some(snapshot)
+                    }
+                }
+            } else {
+                let tables = heap
+                    .non_cons_object_addrs
+                    .iter()
+                    .filter(|&&addr| is_hash(addr))
+                    .count();
+                let mut snapshot =
+                    concurrent_hash::HashTableScanSnapshot::with_policy(tables, policy, &world);
+                for &addr in &heap.non_cons_object_addrs {
+                    if is_hash(addr) {
+                        unsafe { snapshot.capture_owned(addr, scope) };
+                    }
+                }
+                Some(snapshot)
+            };
+            #[cfg(not(feature = "gc-riptide"))]
+            let maybe_snapshot = {
+                let tables = heap
+                    .non_cons_object_addrs
+                    .iter()
+                    .filter(|&&addr| is_hash(addr))
+                    .count();
+                let mut snapshot =
+                    concurrent_hash::HashTableScanSnapshot::with_policy(tables, policy, &world);
+                for &addr in &heap.non_cons_object_addrs {
+                    if is_hash(addr) {
+                        // SAFETY: the authoritative live-Box inventory of the
+                        // admitted heap, not a borrowed or mapped header address.
+                        unsafe { snapshot.capture_owned(addr, scope) };
+                    }
+                }
+                Some(snapshot)
+            };
+            maybe_snapshot.map(|snapshot| {
+                debug_assert_eq!(snapshot.heap_identity(), heap.tagged_heap_identity());
+                if std::env::var("NEOVM_GC_TRACE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "NEOVM_GC hash_snapshot capture={}us tables={} slots={} entries={} descriptor_bytes={}",
+                        t0.elapsed().as_micros(),
+                        snapshot.len(),
+                        snapshot.slot_count(),
+                        snapshot.initialized_entry_count(),
+                        snapshot.descriptor_bytes()
+                    );
+                }
+                std::sync::Arc::new(snapshot)
+            })
         } else {
             None
         };
@@ -583,11 +731,16 @@ impl TaggedHeap {
                 // Mandated carry: the GC thread claims at THIS cycle's parity.
                 parity: self.mark_parity,
                 major: self.generational.major_in_progress,
+                #[cfg(feature = "gc-riptide")]
+                eden: self.is_minor_collection(),
                 pages,
                 dump_lo: self.dump_addr_lo,
                 dump_hi: self.dump_addr_hi,
                 dump_spans: self.mapped_spans.concurrent_snapshot(),
-                drop_dump_children: self.first_cycle_concurrent,
+                // 分区完成后整个 pdump 映射镜像为永久黑（`mark_mapped_*` 必返 AlreadyMarked），
+                // 后台线程直接 O(1) 丢弃映射子对象，避免把数万条映射对象塞进 deferred 拖慢 Final STW。
+                drop_dump_children: self.first_cycle_concurrent
+                    || (cfg!(feature = "gc-riptide") && self.partition_dump && self.dump_blackened),
                 str_claimed: self.concurrent_str_claimed.clone(),
                 float_claimed: self.concurrent_float_claimed.clone(),
                 subr_dropped: self.concurrent_subr_dropped.clone(),
@@ -657,6 +810,12 @@ impl TaggedHeap {
                 knobs::VecScanMode::Defer => 0,
             };
             start_count[ChunkClass::ByteCode as usize] = self.bytecode_arena.pages.len();
+            #[cfg(feature = "gc-riptide")]
+            {
+                start_count[ChunkClass::Lambda as usize] = self.lambda_arena.pages.len();
+                start_count[ChunkClass::Macro as usize] = self.macro_arena.pages.len();
+                start_count[ChunkClass::Record as usize] = self.record_arena.pages.len();
+            }
             self.handshake.last_start_conssnap_us = 0;
             self.handshake.last_start_floatsnap_us = 0;
             self.handshake.last_start_vecbasesnap_us = 0;
@@ -1097,11 +1256,12 @@ impl TaggedHeap {
     /// Feed owner-local live roots, then publish the partial for prompt pickup.
     /// This is pacing only: termination still reseeds all external roots.
     pub(crate) fn feed_satb_roots(&mut self, values: &[TaggedValue]) {
-        let major = self.generational.major_in_progress;
+        let include_symbols = self.generational.major_in_progress || cfg!(feature = "gc-riptide");
         let (mutator, handoff) = self.satb_parts();
         for &value in values {
             if value.is_heap_object()
-                || (major && matches!(value.gc_kind(), crate::tagged::value::ValueKind::Symbol(_)))
+                || (include_symbols
+                    && matches!(value.gc_kind(), crate::tagged::value::ValueKind::Symbol(_)))
             {
                 // SAFETY: `value` is a live root on this heap and `handoff`
                 // belongs to this same heap's active mark cycle.

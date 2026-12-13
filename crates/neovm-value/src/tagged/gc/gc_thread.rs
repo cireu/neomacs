@@ -109,6 +109,12 @@ pub(super) struct ConcurrentClaimJob {
     /// First-partition jobs also carry true; their non-cons promo addresses
     /// are discarded by the coordinator before legacy permanent promotion.
     pub(super) major: bool,
+    /// 真并发 Eden（Concurrent Minor）标志：仅在 `gc-riptide` 模式下启用。
+    /// 为 `true` 时 `major` 必为 `false`（`scope() == CollectionScope::Young`），
+    /// 后台线程跳过老年代 Cons（`is_old`）与老年代非 Cons（`tenured`），
+    /// 同时将 claim 到的年轻非 Cons 存活对象记入 `promo` 交由 Final STW 晋升。
+    #[cfg(feature = "gc-riptide")]
+    pub(super) eden: bool,
     /// OWNERSHIP SNAPSHOT (`chunk_map::PageSnapshot`): the cons blocks and
     /// claimable STRING, FLOAT, VECTOR and BYTECODE arena pages that existed
     /// at the world-stopped start handshake (retired pages included — their tenured
@@ -301,8 +307,8 @@ impl<S: WorkerSymbolMarks> WorkerMarkLogs<S> {
     #[inline]
     /// # Safety
     /// `header` must point to a live, initialized GC object header.
-    unsafe fn note_promotion<const MAJOR: bool>(&mut self, header: *const GcHeader) {
-        if MAJOR && !unsafe { (*header).tenured } {
+    unsafe fn note_promotion<const PROMOTE: bool>(&mut self, header: *const GcHeader) {
+        if PROMOTE && !unsafe { (*header).tenured } {
             self.promo.push(header as usize);
         }
     }
@@ -341,7 +347,7 @@ trait ClaimExtension {
     /// # Safety
     /// `ptr` must point to a valid, live [`VecLikeHeader`] whose header and
     /// payload are readable under the concurrent claim protocol of `job`.
-    unsafe fn try_mark<const MAJOR: bool>(
+    unsafe fn try_mark<const PROMOTE: bool>(
         &self,
         ptr: *const VecLikeHeader,
         job: &ConcurrentClaimJob,
@@ -355,7 +361,7 @@ struct LegacyClaims;
 impl ClaimExtension for LegacyClaims {
     type Symbols = FxHashSet<SymId>;
     #[inline(always)]
-    unsafe fn try_mark<const MAJOR: bool>(
+    unsafe fn try_mark<const PROMOTE: bool>(
         &self,
         _ptr: *const VecLikeHeader,
         _job: &ConcurrentClaimJob,
@@ -687,10 +693,23 @@ impl RetiredCollector {
 /// would scribble a mark bit into the wrong region.
 #[inline]
 pub(super) unsafe fn atomic_mark_owned_cons_ptr(ptr: *const ConsCell) -> bool {
+    unsafe { atomic_mark_owned_cons_ptr_scoped::<false>(ptr) }
+}
+
+/// 分代作用域感知的 Owned Cons 并发标记：
+/// - `EDEN == false`（Major / Legacy）：直接原子置位 mark bit；
+/// - `EDEN == true`（真并发 Eden）：先查只读 `old` bitmap，老年代 Cons 立刻 O(1) 短路返回 `false`，
+///   绝不穿透进入老年代对象图。
+#[inline(always)]
+unsafe fn atomic_mark_owned_cons_ptr_scoped<const EDEN: bool>(ptr: *const ConsCell) -> bool {
     let addr = ptr as usize;
     let base = addr & !(CONS_BLOCK_ALIGN - 1);
     let index = (addr - base) / size_of::<ConsCell>();
-    unsafe { ConsBlockTrailer::from_block_base(base) }.try_mark(index)
+    let trailer = unsafe { ConsBlockTrailer::from_block_base(base) };
+    if EDEN && trailer.is_old(index) {
+        return false;
+    }
+    trailer.try_mark(index)
 }
 
 /// CONCURRENT STRING MARKING: try to mark one discovered string on the GC
@@ -879,7 +898,7 @@ fn concurrent_try_mark_owned_logged<const MAJOR: bool>(
     gray: &mut MarkStack,
     logs: &mut WorkerMarkLogs,
 ) -> bool {
-    concurrent_try_mark_owned_with_symbols::<MAJOR, MAJOR, LegacyClaims>(
+    concurrent_try_mark_owned_with_symbols::<MAJOR, false, MAJOR, LegacyClaims>(
         val,
         job,
         &LegacyClaims,
@@ -898,7 +917,7 @@ fn concurrent_try_mark_owned_enabled<const MAJOR: bool>(
     logs: &mut EnabledWorkerMarkLogs,
 ) -> bool {
     let mut stack = MarkStack::default();
-    let handled = concurrent_try_mark_owned_with_symbols::<MAJOR, true, EnabledClaims>(
+    let handled = concurrent_try_mark_owned_with_symbols::<MAJOR, false, true, EnabledClaims>(
         val, job, claims, &mut stack, logs,
     );
     // SAFETY: `stack` is function-local and never crossed a thread boundary;
@@ -910,6 +929,7 @@ fn concurrent_try_mark_owned_enabled<const MAJOR: bool>(
 #[inline]
 fn concurrent_try_mark_owned_with_symbols<
     const MAJOR: bool,
+    const EDEN: bool,
     const SYMBOLS: bool,
     E: ClaimExtension,
 >(
@@ -928,7 +948,7 @@ fn concurrent_try_mark_owned_with_symbols<
         return true;
     }
     if val.is_string() {
-        if MAJOR {
+        if MAJOR || EDEN {
             return concurrent_try_mark_string_major(val, job, logs);
         }
         return concurrent_try_mark_string(val, &job.pages, job.parity, &job.str_claimed);
@@ -966,7 +986,9 @@ fn concurrent_try_mark_owned_with_symbols<
         if unsafe { (*ptr).header.mark_claim_at(job.parity) } {
             job.float_claimed.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `ptr` is a live heap object just claimed by this collector worker.
-            unsafe { logs.note_promotion::<MAJOR>(ptr.cast()) };
+            if MAJOR || EDEN {
+                unsafe { logs.note_promotion::<true>(ptr.cast()) };
+            }
         }
         return true;
     }
@@ -1046,7 +1068,9 @@ fn concurrent_try_mark_owned_with_symbols<
             if unsafe { (*ptr).gc.mark_claim_at(job.parity) } {
                 job.vec_claimed.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: `ptr` is a live heap object just claimed by this collector worker.
-                unsafe { logs.note_promotion::<MAJOR>(ptr.cast()) };
+                if MAJOR || EDEN {
+                    unsafe { logs.note_promotion::<true>(ptr.cast()) };
+                }
             }
             return true;
         }
@@ -1129,7 +1153,9 @@ fn concurrent_try_mark_owned_with_symbols<
             if unsafe { (*ptr).gc.mark_claim_at(job.parity) } {
                 job.bc_claimed.fetch_add(1, Ordering::Relaxed);
                 // SAFETY: `ptr` is a live heap object just claimed by this collector worker.
-                unsafe { logs.note_promotion::<MAJOR>(ptr.cast()) };
+                if MAJOR || EDEN {
+                    unsafe { logs.note_promotion::<true>(ptr.cast()) };
+                }
                 // Fresh claim: gray-push the children (coverage leg (a)).
                 // Field reads are race-free per the immutability argument
                 // above (a fresh claim proves the object pre-dates the
@@ -1178,8 +1204,23 @@ fn concurrent_try_mark_owned_with_symbols<
             return true;
         }
         // SAFETY: `ptr` was validated as a live heap object owned by this job's heap.
-        if let Some(handled) = unsafe { extension.try_mark::<MAJOR>(ptr, job, gray, logs) } {
+        let ext_handled = if MAJOR || EDEN {
+            unsafe { extension.try_mark::<true>(ptr, job, gray, logs) }
+        } else {
+            unsafe { extension.try_mark::<false>(ptr, job, gray, logs) }
+        };
+        if let Some(handled) = ext_handled {
             return handled;
+        }
+        // 真并发 Eden 下对已晋升的老年代 Lambda / Macro / Record 页对象直接 O(1) 短路丢弃，
+        // 避免后台扫描 obarray 时把数千个老年代闭包/宏/记录塞进 deferred 拖慢 Final STW。
+        if EDEN
+            && (job.pages.contains(ChunkClass::Lambda, addr)
+                || job.pages.contains(ChunkClass::Macro, addr)
+                || job.pages.contains(ChunkClass::Record, addr))
+            && unsafe { (*ptr).gc.black_by_generation(CollectionScope::Young) }
+        {
+            return true;
         }
         // MAPPED (pdump) veclikes mark via the heap's side table
         // (`mapped_veclike_objects[..].marked`), which only the mutator may
@@ -1224,7 +1265,7 @@ impl ClaimExtension for EnabledClaims {
     type Symbols = SymbolMarkBits;
 
     #[inline]
-    unsafe fn try_mark<const MAJOR: bool>(
+    unsafe fn try_mark<const PROMOTE: bool>(
         &self,
         ptr: *const VecLikeHeader,
         job: &ConcurrentClaimJob,
@@ -1254,7 +1295,7 @@ impl ClaimExtension for EnabledClaims {
                         .expect("Tier-H snapshot requires a cycle counter")
                         .fetch_add(1, Ordering::Relaxed);
                     // SAFETY: `ptr` is a live heap object just claimed by this collector worker.
-                    unsafe { logs.note_promotion::<MAJOR>(ptr.cast()) };
+                    unsafe { logs.note_promotion::<PROMOTE>(ptr.cast()) };
                     // Complete this snapshot scan even if stop arrives now:
                     // a claimed header cannot be sent back for retracing.
                     #[cfg(any(test, feature = "test-support"))]
@@ -1295,7 +1336,7 @@ impl ClaimExtension for EnabledClaims {
                         .expect("enabled leaf claims require a cycle counter")
                         .fetch_add(1, Ordering::Relaxed);
                     // SAFETY: `ptr` is a live heap object just claimed by this collector worker.
-                    unsafe { logs.note_promotion::<MAJOR>(ptr.cast()) };
+                    unsafe { logs.note_promotion::<PROMOTE>(ptr.cast()) };
                     if class == ChunkClass::SymbolWithPos {
                         // These fields have no post-publication setter. A
                         // fresh claim excludes births at this cycle parity:
@@ -1331,7 +1372,12 @@ impl ClaimExtension for EnabledClaims {
 /// mapped object), symbols dedup into `deferred`, young heap values go
 /// through the claim dispatcher. Kinds with mutator-only side effects
 /// (hash tables) defer the whole OBJECT to the termination.
-fn concurrent_trace_mapped_veclike<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtension>(
+fn concurrent_trace_mapped_veclike<
+    const MAJOR: bool,
+    const EDEN: bool,
+    const SYMBOLS: bool,
+    E: ClaimExtension,
+>(
     snapshot: &MappedVeclikeScanSnapshot,
     job: &mut ConcurrentMarkJob,
     extension: &E,
@@ -1356,7 +1402,7 @@ fn concurrent_trace_mapped_veclike<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                 logs.deferred.push(unsafe { MarkWord::of(child) });
             }
         } else if child.is_heap_object()
-            && !concurrent_try_mark_owned_with_symbols::<MAJOR, SYMBOLS, E>(
+            && !concurrent_try_mark_owned_with_symbols::<MAJOR, EDEN, SYMBOLS, E>(
                 child,
                 &job.claims,
                 extension,
@@ -1402,15 +1448,30 @@ pub(super) unsafe fn run_concurrent_mark_with_reclaim(
     reclaim: Option<&std::sync::Arc<super::qsbr_reclaim::ReclaimRegistry>>,
     job: ConcurrentMarkJob,
 ) {
+    #[cfg(feature = "gc-riptide")]
+    if job.claims.eden {
+        // Minor GC 保活全部符号（`is_value_marked` 恒返 true），无需收集 `logs.symbols`（`SYMBOLS = false`）。
+        // SAFETY: upheld by caller contract.
+        unsafe {
+            run_concurrent_mark_impl::<false, true, false, LegacyClaims>(
+                heap, reclaim, job, LegacyClaims,
+            )
+        };
+        return;
+    }
     if job.claims.major {
         // SAFETY: upheld by caller contract.
         unsafe {
-            run_concurrent_mark_impl::<true, true, LegacyClaims>(heap, reclaim, job, LegacyClaims)
+            run_concurrent_mark_impl::<true, false, true, LegacyClaims>(
+                heap, reclaim, job, LegacyClaims,
+            )
         };
     } else {
         // SAFETY: upheld by caller contract.
         unsafe {
-            run_concurrent_mark_impl::<false, false, LegacyClaims>(heap, reclaim, job, LegacyClaims)
+            run_concurrent_mark_impl::<false, false, false, LegacyClaims>(
+                heap, reclaim, job, LegacyClaims,
+            )
         };
     }
 }
@@ -1436,17 +1497,28 @@ pub(super) unsafe fn run_concurrent_mark_enabled_with_reclaim(
 ) {
     // ON requires transitive bare-symbol handoff even in GEN0. This election
     // happens once, outside every classification and child-routing loop.
+    #[cfg(feature = "gc-riptide")]
+    if job.job.claims.eden {
+        // Minor GC 保活全部符号，传 `SYMBOLS = false` 避免后台收集与 Final STW 插入数万条 SymId。
+        // SAFETY: upheld by caller contract.
+        unsafe {
+            run_concurrent_mark_impl::<false, true, false, EnabledClaims>(
+                heap, reclaim, job.job, job.claims,
+            )
+        };
+        return;
+    }
     if job.job.claims.major {
         // SAFETY: upheld by caller contract.
         unsafe {
-            run_concurrent_mark_impl::<true, true, EnabledClaims>(
+            run_concurrent_mark_impl::<true, false, true, EnabledClaims>(
                 heap, reclaim, job.job, job.claims,
             )
         };
     } else {
         // SAFETY: upheld by caller contract.
         unsafe {
-            run_concurrent_mark_impl::<false, true, EnabledClaims>(
+            run_concurrent_mark_impl::<false, false, true, EnabledClaims>(
                 heap, reclaim, job.job, job.claims,
             )
         };
@@ -1454,7 +1526,12 @@ pub(super) unsafe fn run_concurrent_mark_enabled_with_reclaim(
 }
 
 #[inline(always)]
-fn route_snapshot_child<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtension>(
+fn route_snapshot_child<
+    const MAJOR: bool,
+    const EDEN: bool,
+    const SYMBOLS: bool,
+    E: ClaimExtension,
+>(
     child: TaggedValue,
     job: &mut ConcurrentMarkJob,
     extension: &E,
@@ -1465,7 +1542,7 @@ fn route_snapshot_child<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtensio
             // SAFETY: `child` was scanned from this active cycle's live snapshot.
             unsafe { job.gray.push(child) };
         } else if child.is_heap_object() {
-            if !concurrent_try_mark_owned_with_symbols::<MAJOR, SYMBOLS, E>(
+            if !concurrent_try_mark_owned_with_symbols::<MAJOR, EDEN, SYMBOLS, E>(
                 child,
                 &job.claims,
                 extension,
@@ -1483,10 +1560,13 @@ fn route_snapshot_child<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtensio
         if SYMBOLS && logs.note_symbol(child) {
             return;
         }
+        if !child.is_heap_object() {
+            return;
+        }
         if child.is_cons() {
             // SAFETY: `child` was scanned from this active cycle's live snapshot.
             unsafe { job.gray.push(child) };
-        } else if !concurrent_try_mark_owned_with_symbols::<MAJOR, SYMBOLS, E>(
+        } else if !concurrent_try_mark_owned_with_symbols::<MAJOR, EDEN, SYMBOLS, E>(
             child,
             &job.claims,
             extension,
@@ -1499,7 +1579,12 @@ fn route_snapshot_child<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtensio
     }
 }
 
-unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: ClaimExtension>(
+unsafe fn run_concurrent_mark_impl<
+    const MAJOR: bool,
+    const EDEN: bool,
+    const SYMBOLS: bool,
+    E: ClaimExtension,
+>(
     heap: HeapIdentity,
     reclaim: Option<&std::sync::Arc<super::qsbr_reclaim::ReclaimRegistry>>,
     mut job: ConcurrentMarkJob,
@@ -1549,13 +1634,13 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                 // This API only widens the child filter to include Symbols;
                 // promotion still uses the independent MAJOR policy.
                 snap.scan_for_major(|child| {
-                    route_snapshot_child::<MAJOR, SYMBOLS, E>(
+                    route_snapshot_child::<MAJOR, EDEN, SYMBOLS, E>(
                         child, &mut job, &extension, &mut logs,
                     )
                 });
             } else {
                 snap.scan(|child| {
-                    route_snapshot_child::<MAJOR, SYMBOLS, E>(
+                    route_snapshot_child::<MAJOR, EDEN, SYMBOLS, E>(
                         child, &mut job, &extension, &mut logs,
                     )
                 });
@@ -1572,13 +1657,13 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
         unsafe {
             if SYMBOLS {
                 snap.scan_for_major(|child| {
-                    route_snapshot_child::<MAJOR, SYMBOLS, E>(
+                    route_snapshot_child::<MAJOR, EDEN, SYMBOLS, E>(
                         child, &mut job, &extension, &mut logs,
                     )
                 });
             } else {
                 snap.scan(|child| {
-                    route_snapshot_child::<MAJOR, SYMBOLS, E>(
+                    route_snapshot_child::<MAJOR, EDEN, SYMBOLS, E>(
                         child, &mut job, &extension, &mut logs,
                     )
                 });
@@ -1589,7 +1674,7 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
     // (see the job-field safety envelope; unsafe mutable backings defer).
     if let Some(snapshot) = job.mapped_veclikes.take() {
         let mut seen_symbols: FxHashSet<usize> = FxHashSet::default();
-        concurrent_trace_mapped_veclike::<MAJOR, SYMBOLS, E>(
+        concurrent_trace_mapped_veclike::<MAJOR, EDEN, SYMBOLS, E>(
             &snapshot,
             &mut job,
             &extension,
@@ -1642,7 +1727,7 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                         // (fixnums, chars) carry nothing to mark — routing
                         // them into `deferred` flooded the first termination
                         // with ~118K no-op entries.
-                        if !concurrent_try_mark_owned_with_symbols::<MAJOR, SYMBOLS, E>(
+                        if !concurrent_try_mark_owned_with_symbols::<MAJOR, EDEN, SYMBOLS, E>(
                             child,
                             &job.claims,
                             &extension,
@@ -1712,7 +1797,7 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                     logs.deferred.push(unsafe { MarkWord::of(val) });
                     continue;
                 }
-                if unsafe { atomic_mark_owned_cons_ptr(ptr) } {
+                if unsafe { atomic_mark_owned_cons_ptr_scoped::<EDEN>(ptr) } {
                     // cdr-chasing loop (GNU `mark_object`): mark a list spine
                     // inline instead of round-tripping every cell through the
                     // gray worklist. Each chased cell counts toward the stop
@@ -1743,8 +1828,8 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                             logs.deferred.push(unsafe { MarkWord::of(cdr) });
                             break;
                         }
-                        if !unsafe { atomic_mark_owned_cons_ptr(cptr) } {
-                            break; // already marked (shared tail)
+                        if !unsafe { atomic_mark_owned_cons_ptr_scoped::<EDEN>(cptr) } {
+                            break; // already marked (shared tail) or old in Eden
                         }
                         ptr = cptr;
                     }
@@ -1758,7 +1843,7 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
                 // mutator may reallocate, and interval-bearing or mapped
                 // strings, which need the mutator's `mark_value` — is
                 // deferred to the STW termination.
-                if concurrent_try_mark_owned_with_symbols::<MAJOR, SYMBOLS, E>(
+                if concurrent_try_mark_owned_with_symbols::<MAJOR, EDEN, SYMBOLS, E>(
                     val,
                     &job.claims,
                     &extension,
@@ -1779,7 +1864,9 @@ unsafe fn run_concurrent_mark_impl<const MAJOR: bool, const SYMBOLS: bool, E: Cl
         // descriptor's trace lease.
         let drained_descriptors = reclaim.map_or(0, |reg| {
             reg.drain_trace_descriptors(|child| {
-                route_snapshot_child::<MAJOR, SYMBOLS, E>(child, &mut job, &extension, &mut logs);
+                route_snapshot_child::<MAJOR, EDEN, SYMBOLS, E>(
+                    child, &mut job, &extension, &mut logs,
+                );
             })
         });
         // Fold the mutator's SATB log (overwritten children) into gray.

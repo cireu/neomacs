@@ -87,6 +87,8 @@ fn set_age(value: TaggedValue, age: Age) {
 fn claim_job(heap: &TestHeap, major: bool) -> ConcurrentClaimJob {
     ConcurrentClaimJob {
         major,
+        #[cfg(feature = "gc-riptide")]
+        eden: false,
         parity: heap.mark_parity.flip(),
         pages: PageSnapshot::BaseSets {
             cons: heap.cons_blocks.iter().map(ConsBlock::base_addr).collect(),
