@@ -76,8 +76,11 @@ pub fn membarrier_expedited() -> bool {
         return true;
     }
 
-    std::sync::atomic::fence(Ordering::SeqCst);
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        false
+    }
 }
 
 /// 查询累计执行的 membarrier 握手次数（用于可观测性与回归测试）。

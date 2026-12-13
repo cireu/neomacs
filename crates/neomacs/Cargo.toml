@@ -47,6 +47,8 @@ jemalloc-profiling = [
 # dispatch cut ~60%), so it ships on by default. Build `--no-default-features`
 # (plus the features you want) to get the interpreter-only binary.
 jit = ["neovm-core/jit"]
+# Riptide 风格并发分代 GC（含真并发 Eden）
+gc-riptide = ["neovm-core/gc-riptide"]
 # Opt-in GC inventory plus statistics from an already-selected jemalloc.
 # Enabling this feature changes allocator bookkeeping; use ordinary builds
 # for performance gates and this build for same-binary memory attribution.

@@ -766,7 +766,7 @@ impl TaggedHeap {
                 {
                     return;
                 }
-                (*ptr).header.set_marked(self.mark_parity);
+                (*ptr).header.mark_for_gc(self.mark_parity);
                 self.note_minor_survivor(ptr.cast());
             };
         } else if val.is_veclike() {
@@ -804,7 +804,7 @@ impl TaggedHeap {
                 if (*ptr).gc.is_marked_at(self.mark_parity) {
                     return;
                 }
-                (*ptr).gc.set_marked(self.mark_parity);
+                (*ptr).gc.mark_for_gc(self.mark_parity);
                 self.note_minor_survivor(ptr.cast());
                 self.trace_veclike(ptr);
             }
@@ -860,7 +860,7 @@ impl TaggedHeap {
             if (*ptr).header.is_marked_at(self.mark_parity) {
                 return false;
             }
-            (*ptr).header.set_marked(self.mark_parity);
+            (*ptr).header.mark_for_gc(self.mark_parity);
             self.note_minor_survivor(ptr.cast());
             let intervals = (*ptr).data.intervals();
             if !intervals.is_empty() {

@@ -557,10 +557,21 @@ impl GcHeader {
     /// correct born-at-parity value at the allocation link seams.
     ///
     /// 注意：空闲期分配也会通过此方法写入 born-at-parity，因此此处不得无条件染黑
-    /// `riptide_state`；老年代晋升由 `promote_to_old_generation` / `make_permanent`
-    /// 染黑，并发期标记由 `mark_claim_at` 与 `record_black_born_major` 染黑。
+    /// `riptide_state`；STW 标记路径请使用 [`Self::mark_for_gc`]，老年代晋升由
+    /// `promote_to_old_generation` / `make_permanent` 染黑，并发期标记由
+    /// `mark_claim_at` 与 `record_black_born_major` 染黑。
     #[inline]
     pub(crate) fn set_marked(&self, parity: MarkParity) {
+        self.marked.store(parity.byte(), Ordering::Relaxed);
+    }
+
+    /// STW 标记路径专用：写入当前周期 mark parity，并在 `gc-riptide` 下将对象
+    /// `riptide_state` 置为 `POSSIBLY_BLACK`（确保 Full/Major GC 标记已晋升老年代
+    /// 对象后写屏障立即可用，不遗留白态）。
+    #[inline]
+    pub(crate) fn mark_for_gc(&self, parity: MarkParity) {
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
         self.marked.store(parity.byte(), Ordering::Relaxed);
     }
 
