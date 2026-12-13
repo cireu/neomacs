@@ -7,7 +7,7 @@
 use super::*;
 use crate::tagged::riptide::{
     PERMANENT_BLACK, RiptideCycleKind, RiptideStatsSummary, ScheduleDecision, handshake_count,
-    marker_blacken_before_scan, membarrier_expedited,
+    marker_blacken_before_scan, membarrier_expedited, needs_barrier_child,
 };
 
 impl TaggedHeap {
@@ -28,41 +28,98 @@ impl TaggedHeap {
         self.riptide.scheduler.report_external_free(bytes);
     }
 
-    /// Riptide 统一软件写屏障：槽位写入（支持在写前或写后调用）。
+    /// Riptide 统一软件写屏障：槽位写入（零哈希表查询热路径，在写入完成后调用）。
     ///
-    /// - 立即数直接跳过；
-    /// - Cons 走 64 KiB 块对齐 O(1) 侧表 `riptide_state`；
-    /// - 非 Cons 直接读 `GcHeader::riptide_state`（offset 4）；
-    /// - 命中黑对象（`state >= black_threshold`）时：降灰父对象并将父对象 + 新子对象入队
-    ///   `RiptideMarkBuffer`（既充当 Eden Remembered Set，又保证预写路径下无 Store-Load 漏标）。
+    /// - 立即数与 `nil`/`t` 直接跳过（保留未驻留符号 `SymId`）；
+    /// - 运行时 Cons 通过 `addr & !(65536 - 1)` O(1) 访问块尾 `riptide_state` 侧表；
+    /// - 运行时非 Cons 直接读 `GcHeader::riptide_state`（offset 4）；
+    /// - 命中 pdump 映射或永久对象时，同步持久登记到 `mapped_remembered`（防止后续 Full GC 漏标）。
     #[inline(always)]
     pub(crate) fn riptide_note_slot_write(&mut self, owner: TaggedValue, child: TaggedValue) {
-        if !owner.is_heap_object() || !child.is_heap_object() {
+        if !owner.is_heap_object() || !needs_barrier_child(child) {
             return;
         }
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
         if owner.is_cons() {
-            let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
-            if self.cons_block_index_by_base.contains_key(&block_base) {
+            if addr < self.dump_addr_lo || addr >= self.dump_addr_hi {
+                let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
                 let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
-                // SAFETY: `cons_block_index_by_base` 证明 `block_base` 属于本堆存活 ConsBlock。
+                // SAFETY: 非映射区且本堆管理的 Cons 位于 64 KiB 对齐的 ConsBlock 内。
                 let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
                 let slot = trailer.riptide_state(idx);
                 if self.riptide.barrier.barrier_cons_slot(owner, slot, child) {
-                    // Dijkstra 插入保护：把新写入的堆子对象一并入队，消除写前调用窗口竞态。
                     self.riptide.barrier.record_dirty_bits(child.bits());
                 }
-            } else if self.owner_is_mapped(owner) {
-                // pdump 映射 Cons 视作 PERMANENT_BLACK，写入堆子对象直接入 Remembered Set。
-                self.riptide.barrier.record_dirty_bits(owner.bits());
-                self.riptide.barrier.record_dirty_bits(child.bits());
+                return;
             }
+            self.riptide_note_mapped_or_fallback_cons_slot(owner, addr, child);
+            return;
+        }
+
+        // 非 Cons 同样先做 O(1) 区间检查：pdump 映射对象字节 4 为 0，不可直接按普通白对象处理
+        if addr >= self.dump_addr_lo && addr < self.dump_addr_hi {
+            self.riptide_note_mapped_or_fallback_noncons_slot(owner, addr, child);
             return;
         }
 
         let header = addr as *const GcHeader;
-        // SAFETY: 非 Cons 堆对象指针均指向存活的 `GcHeader` 起始地址。
+        // SAFETY: 非映射区非 Cons 堆对象指针均指向存活的 `GcHeader` 起始地址。
         if unsafe { self.riptide.barrier.barrier_noncons_slot(owner, header, child) } {
+            // 若该对象是 loader 重建的永久对象（permanent），同样需持久登记 mapped_remembered
+            if unsafe { (*header).generation.permanent() } {
+                self.mapped_remembered.insert(owner.bits());
+            }
+            self.riptide.barrier.record_dirty_bits(child.bits());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn riptide_note_mapped_or_fallback_cons_slot(
+        &mut self,
+        owner: TaggedValue,
+        addr: usize,
+        child: TaggedValue,
+    ) {
+        let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
+        if self.cons_block_index_by_base.contains_key(&block_base) {
+            let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
+            // SAFETY: `cons_block_index_by_base` 证明 `block_base` 属于本堆存活 ConsBlock。
+            let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
+            if self
+                .riptide
+                .barrier
+                .barrier_cons_slot(owner, trailer.riptide_state(idx), child)
+            {
+                self.riptide.barrier.record_dirty_bits(child.bits());
+            }
+        } else if self.owner_is_mapped(owner) {
+            self.mapped_remembered.insert(owner.bits());
+            self.riptide.barrier.record_dirty_bits(owner.bits());
+            self.riptide.barrier.record_dirty_bits(child.bits());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn riptide_note_mapped_or_fallback_noncons_slot(
+        &mut self,
+        owner: TaggedValue,
+        addr: usize,
+        child: TaggedValue,
+    ) {
+        if self.owner_is_mapped(owner) {
+            self.mapped_remembered.insert(owner.bits());
+            self.riptide.barrier.record_dirty_bits(owner.bits());
+            self.riptide.barrier.record_dirty_bits(child.bits());
+            return;
+        }
+        let header = addr as *const GcHeader;
+        // SAFETY: 落入映射包围盒间隙里的自有堆对象，头有效。
+        if unsafe { self.riptide.barrier.barrier_noncons_slot(owner, header, child) } {
+            if unsafe { (*header).generation.permanent() } {
+                self.mapped_remembered.insert(owner.bits());
+            }
             self.riptide.barrier.record_dirty_bits(child.bits());
         }
     }
@@ -74,6 +131,15 @@ impl TaggedHeap {
             return;
         }
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
+        if addr >= self.dump_addr_lo && addr < self.dump_addr_hi && self.owner_is_mapped(owner) {
+            self.mapped_remembered.insert(owner.bits());
+            self.riptide.barrier.record_dirty_bits(owner.bits());
+            return;
+        }
+        // 批量写多为写前调用，在并发标记期间直接记入脏缓冲防止与并发 Marker 写前竞态。
+        if self.concurrent_mark_running() {
+            self.riptide.barrier.record_dirty_bits(owner.bits());
+        }
         if owner.is_cons() {
             let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
             if self.cons_block_index_by_base.contains_key(&block_base) {
@@ -84,15 +150,17 @@ impl TaggedHeap {
                     .riptide
                     .barrier
                     .barrier_cons_bulk(owner, trailer.riptide_state(idx));
-            } else if self.owner_is_mapped(owner) {
-                self.riptide.barrier.record_dirty_bits(owner.bits());
             }
             return;
         }
 
         let header = addr as *const GcHeader;
-        // SAFETY: 非 Cons 堆对象指针均指向存活 `GcHeader`。
-        let _ = unsafe { self.riptide.barrier.barrier_noncons_bulk(owner, header) };
+        // SAFETY: 非映射区非 Cons 堆对象指针均指向存活 `GcHeader`。
+        if unsafe { self.riptide.barrier.barrier_noncons_bulk(owner, header) }
+            && unsafe { (*header).generation.permanent() }
+        {
+            self.mapped_remembered.insert(owner.bits());
+        }
     }
 
     /// 根槽位（symbol value / function / plist）在并发标记期间写入新值时的 Dijkstra 根屏障。
@@ -119,7 +187,7 @@ impl TaggedHeap {
         // SAFETY: `cell_ptr` 刚由本堆 ConsBlock 分配器切出，必然合法。
         let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
         let concurrent = self.concurrent_mark_running();
-        let has_heap_children = car.is_heap_object() || cdr.is_heap_object();
+        let has_heap_children = needs_barrier_child(car) || needs_barrier_child(cdr);
         self.riptide.barrier.stamp_newborn(
             owner,
             trailer.riptide_state(idx),
@@ -213,7 +281,7 @@ impl TaggedHeap {
         reset_arena!(self.bool_vector_arena);
     }
 
-    /// 在一轮并发或 STW 回收启动时通知 `SpaceTimeMutatorScheduler`。
+    /// 在一轮并发或 STW Full 回收启动时通知 `SpaceTimeMutatorScheduler`。
     pub fn riptide_begin_cycle(&mut self, force_full: bool) -> RiptideCycleKind {
         let kind = self.riptide.scheduler.choose_cycle_kind(
             force_full,
@@ -227,6 +295,15 @@ impl TaggedHeap {
             self.riptide_reset_states_for_full_gc();
         }
         kind
+    }
+
+    /// Minor（Sticky Eden）回收专用入口：绝不重置老年代黑对象状态，仅更新调度器基线。
+    pub fn riptide_begin_eden_cycle(&mut self) {
+        self.riptide.scheduler.begin_cycle(
+            RiptideCycleKind::Eden,
+            self.bytes_since_gc(),
+            self.gc_threshold,
+        );
     }
 
     /// 在并发标记安全点热路径判断 Mutator 是否可以直接跳过安全点（绿区快速返回）。
@@ -283,14 +360,52 @@ impl TaggedHeap {
         decision
     }
 
-    /// Final Mark STW（或 STW 开始时）把 `RiptideBarrierState` 中残余的脏对象全部倒入 `gray_queue`。
+    /// Final Mark STW / Eden Minor 开始时：把 `RiptideBarrierState` 中所有脏对象排空，
+    /// 先遵循 Steele 顺序恢复为 `POSSIBLY_BLACK`，再**无条件**扫描其直接子引用并送入 `gray_queue`
+    /// （绕过 `black_by_generation` 短路，确保老年代脏父对象指向的新生子对象 100% 被标活）。
     pub(crate) fn riptide_drain_dirty_into_gray_queue(&mut self) -> usize {
         let _ = membarrier_expedited();
         let mut drained = Vec::new();
         let n = self.riptide.barrier.drain_all_into(|v| drained.push(v));
         for val in drained {
-            // 确保重新扫该父对象或其新子对象
+            if !val.is_heap_object() {
+                if matches!(val.gc_kind(), crate::tagged::value::ValueKind::Symbol(_)) {
+                    self.gray_queue.push(val);
+                }
+                continue;
+            }
+            // 先置黑再扫描子引用（Steele 顺序）
+            self.riptide_blacken_before_scan(val);
+            // 也把对象自身推入队列（应对根写入新值或新生灰对象本身尚未打 mark bit 的情况）
             self.gray_queue.push(val);
+            // 无条件展开直接子引用（针对已被 tenured/marked 的脏父对象，突破老年代短路）
+            if val.is_cons() {
+                let ptr = val.gc_cons_ptr();
+                // SAFETY: 脏 Cons 尚未被清扫，读取其 car/cdr 合法。
+                let (car, cdr) = unsafe { ((*ptr).load_car(), (*ptr).load_cdr()) };
+                self.mark_or_push_child(car, "riptide-dirty-car");
+                self.mark_or_push_child(cdr, "riptide-dirty-cdr");
+            } else if val.is_string() {
+                if let Some(ptr) = val.gc_string_ptr() {
+                    let ptr = ptr as *const StringObj;
+                    // SAFETY: 脏 String 尚未被清扫，遍历其文本属性根合法。
+                    unsafe {
+                        let intervals = (*ptr).data.intervals();
+                        if !intervals.is_empty() {
+                            intervals.for_each_root(|root| {
+                                self.mark_or_push_child(root, "riptide-dirty-string-interval");
+                            });
+                        }
+                    }
+                }
+            } else if val.is_veclike() {
+                if let Some(ptr) = val.gc_veclike_ptr() {
+                    // SAFETY: 脏 VecLike 尚未被清扫，`trace_veclike` 覆盖全部 46 种类型。
+                    unsafe {
+                        self.trace_veclike(ptr as *mut VecLikeHeader);
+                    }
+                }
+            }
         }
         n
     }

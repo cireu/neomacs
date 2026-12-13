@@ -159,6 +159,8 @@ impl ConsBlockTrailer {
             return false;
         }
         word.fetch_or(bit.mask, Ordering::Relaxed);
+        #[cfg(feature = "gc-riptide")]
+        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state[index]);
         true
     }
 
@@ -167,11 +169,16 @@ impl ConsBlockTrailer {
     pub(super) fn try_mark(&self, index: usize) -> bool {
         Self::assert_cell_index(index);
         let bit = Self::mark_bit(index);
-        (self
+        let claimed = (self
             .mark_word(bit.word_index)
             .fetch_or(bit.mask, Ordering::Relaxed)
             & bit.mask)
-            == 0
+            == 0;
+        #[cfg(feature = "gc-riptide")]
+        if claimed {
+            crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state[index]);
+        }
+        claimed
     }
 
     pub(super) fn mark_run(&self, start: usize, n: usize, set: bool) {
@@ -381,6 +388,20 @@ impl ConsBlockTrailer {
                     self.store_age_lane(w, lane, old);
                 }
             }
+            #[cfg(feature = "gc-riptide")]
+            {
+                let mut bits = newly_old;
+                let base = w * CONS_MARK_BITS_PER_WORD;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let idx = base + b;
+                    if idx < CONS_BLOCK_SIZE {
+                        self.riptide_state[idx]
+                            .store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
+                    }
+                    bits &= bits - 1;
+                }
+            }
         }
         promoted
     }
@@ -414,6 +435,24 @@ impl ConsBlockTrailer {
             for lane in 0..AGE_LANES_PER_WORD {
                 if (changed >> (lane * AGE_LANE_CELLS)) as u8 != 0 {
                     self.store_age_lane(w, lane, marked);
+                }
+            }
+            #[cfg(feature = "gc-riptide")]
+            {
+                let mut bits = changed;
+                let base = w * CONS_MARK_BITS_PER_WORD;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    let idx = base + b;
+                    if idx < CONS_BLOCK_SIZE {
+                        let st = if (marked >> b) & 1 != 0 {
+                            crate::tagged::riptide::POSSIBLY_BLACK
+                        } else {
+                            crate::tagged::riptide::DEFINITELY_WHITE
+                        };
+                        self.riptide_state[idx].store(st, Ordering::Relaxed);
+                    }
+                    bits &= bits - 1;
                 }
             }
         }

@@ -83,6 +83,14 @@ impl RiptideMarkInbox {
     }
 }
 
+/// 判断被写入的子值是否需要走写屏障：
+/// 跳过立即数（fixnum/char）以及常驻规范符号 `nil` / `t`；
+/// 保留所有堆对象和普通符号（含 `make-symbol`/`gensym` 未驻留符号，它们由 GC 侧表回收）。
+#[inline(always)]
+pub fn needs_barrier_child(v: TaggedValue) -> bool {
+    !v.is_fixnum() && !v.is_nil() && v != TaggedValue::T
+}
+
 /// 单主线程 Mutator 私有脏对象缓冲与屏障状态。
 pub struct RiptideBarrierState {
     /// 写屏障阈值：热路径仅判断 `cell_state >= black_threshold`。
@@ -177,8 +185,8 @@ impl RiptideBarrierState {
         header: *const GcHeader,
         child: TaggedValue,
     ) -> bool {
-        // 立即数不可能产生跨代或黑白引用，零开销跳过。
-        if !child.is_heap_object() {
+        // 立即数与 nil/t 不可能产生需追踪的跨代或黑白引用，零开销跳过。
+        if !needs_barrier_child(child) {
             return false;
         }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -236,7 +244,7 @@ impl RiptideBarrierState {
         state_slot: &AtomicU8,
         child: TaggedValue,
     ) -> bool {
-        if !child.is_heap_object() {
+        if !needs_barrier_child(child) {
             return false;
         }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -278,7 +286,7 @@ impl RiptideBarrierState {
     /// Dijkstra 根屏障要求记录**新写入的堆引用**，防止已被扫过的根槽位漏标新白对象。
     #[inline]
     pub fn record_root_new_value(&mut self, new_value: TaggedValue) {
-        if !new_value.is_heap_object() {
+        if !needs_barrier_child(new_value) {
             return;
         }
         self.root_write_hits.fetch_add(1, Ordering::Relaxed);
