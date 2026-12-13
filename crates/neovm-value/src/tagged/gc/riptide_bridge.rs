@@ -216,10 +216,18 @@ impl TaggedHeap {
         }
         let mut old = self.tenured_objects;
         while !old.is_null() {
-            // SAFETY: `tenured_objects` 链表仅包含存活的老年代/常驻对象头。
+            // SAFETY: `tenured_objects` 链表仅包含存活的常驻对象头。
             unsafe {
                 crate::tagged::riptide::reset_for_full_gc(&(*old).riptide_state);
                 old = (*old).next;
+            }
+        }
+        let mut gen_old = self.generational.old_objects;
+        while !gen_old.is_null() {
+            // SAFETY: `generational.old_objects` 链表仅包含存活的普通老年代 Box 对象头。
+            unsafe {
+                crate::tagged::riptide::reset_for_full_gc(&(*gen_old).riptide_state);
+                gen_old = (*gen_old).next;
             }
         }
         macro_rules! reset_arena {

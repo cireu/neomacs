@@ -176,4 +176,25 @@ mod tests {
         let _ = membarrier_expedited();
         assert!(handshake_count() > before);
     }
+
+    #[test]
+    fn full_gc_mark_for_gc_restores_black_state_while_alloc_stays_white() {
+        use crate::tagged::header::MarkParity;
+
+        // 空闲期新分配（set_marked）应保持 DEFINITELY_WHITE，避免年轻容器写屏障误报
+        let mut hdr = GcHeader::new(HeapObjectKind::VecLike);
+        hdr.set_marked(MarkParity::One);
+        assert_eq!(hdr.riptide_state.load(Ordering::Relaxed), DEFINITELY_WHITE);
+
+        // 晋升老年代后变为 POSSIBLY_BLACK
+        hdr.promote_to_old_generation();
+        assert_eq!(hdr.riptide_state.load(Ordering::Relaxed), POSSIBLY_BLACK);
+
+        // Full GC 重置为白态后，STW 标记（mark_for_gc）必须为已晋升老年代恢复 POSSIBLY_BLACK
+        reset_for_full_gc(&hdr.riptide_state);
+        assert_eq!(hdr.riptide_state.load(Ordering::Relaxed), DEFINITELY_WHITE);
+        hdr.mark_for_gc(MarkParity::Two);
+        assert_eq!(hdr.riptide_state.load(Ordering::Relaxed), POSSIBLY_BLACK);
+        assert!(hdr.is_marked_at(MarkParity::Two));
+    }
 }
