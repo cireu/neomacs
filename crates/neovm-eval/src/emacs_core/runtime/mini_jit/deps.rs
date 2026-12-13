@@ -42,6 +42,8 @@ pub(crate) struct RuntimeLogicalFrame {
 pub(crate) struct OsrExitDesc {
     pub(crate) frames: SmallVec<[RuntimeLogicalFrame; 4]>,
     pub(crate) buf_len: u16,
+    /// 是否由循环回边 `PollQuit` 触发（恢复前需先执行一次 `ctx.maybe_quit()`）。
+    pub(crate) poll_quit: bool,
 }
 
 /// MiniJIT 统一机器码入口签名：

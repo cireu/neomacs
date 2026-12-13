@@ -104,6 +104,8 @@ pub(crate) enum IrOp {
         expected: Value,
         exit: ExitId,
     },
+    /// 循环回边 `C-g` / 异步中断轮询点（步长归零且检测到退出标志时触发 OSR-Exit）。
+    PollQuit { exit: ExitId },
     /// 无检查拆箱 `val >> 2`（要求前置已由 `GuardFixnum` 或常量证明）。
     UnboxFixnum(VReg),
     /// 装箱 `(x << 2) | 2`（输入 `x` 已在 62 位 fixnum 范围内，零溢出检查）。
@@ -279,6 +281,8 @@ pub(crate) struct LogicalFrameSnapshot {
 #[derive(Clone, Debug)]
 pub(crate) struct IrExitSnapshot {
     pub(crate) frames: SmallVec<[LogicalFrameSnapshot; 4]>,
+    /// 是否由循环回边 `PollQuit` 生成。
+    pub(crate) poll_quit: bool,
 }
 
 /// 完整的 MiniJIT IR 函数（可能融合了多层跨函数字节码）。
@@ -615,7 +619,7 @@ fn resolve_alias(map: &FxHashMap<VReg, VReg>, mut v: VReg) -> VReg {
 fn remap_op_uses(op: &mut IrOp, alias: &FxHashMap<VReg, VReg>) {
     let r = |v: &mut VReg| *v = resolve_alias(alias, *v);
     match op {
-        IrOp::Param(_) | IrOp::ConstVal(_) | IrOp::ConstI64(_) => {}
+        IrOp::Param(_) | IrOp::ConstVal(_) | IrOp::ConstI64(_) | IrOp::PollQuit { .. } => {}
         IrOp::GuardFixnum { val, .. }
         | IrOp::GuardCons { val, .. }
         | IrOp::GuardPlainVector { val, .. }
@@ -1265,7 +1269,7 @@ fn is_pure_op(op: &IrOp) -> bool {
 
 fn collect_op_uses(op: &IrOp, out: &mut FxHashSet<VReg>) {
     match op {
-        IrOp::Param(_) | IrOp::ConstVal(_) | IrOp::ConstI64(_) => {}
+        IrOp::Param(_) | IrOp::ConstVal(_) | IrOp::ConstI64(_) | IrOp::PollQuit { .. } => {}
         IrOp::GuardFixnum { val, .. }
         | IrOp::GuardCons { val, .. }
         | IrOp::GuardPlainVector { val, .. }
@@ -1347,6 +1351,7 @@ fn op_exit_ids(op: &IrOp) -> SmallVec<[ExitId; 2]> {
         | IrOp::GuardCons { exit, .. }
         | IrOp::GuardPlainVector { exit, .. }
         | IrOp::GuardEq { exit, .. }
+        | IrOp::PollQuit { exit }
         | IrOp::IAddOvf { exit, .. }
         | IrOp::ISubOvf { exit, .. }
         | IrOp::IMulOvf { exit, .. }

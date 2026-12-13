@@ -16,6 +16,9 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use crate::emacs_core::eval::AttentionMask;
+use crate::emacs_core::eval::runtime_projection::CONTEXT_ATTENTION_OFFSET;
+use neovm_value::quit::ASYNC_ATTENTION;
 use neovm_value::tagged::header::{ConsCell, LispValueVec, VecLikeHeader, VecLikeType, VectorObj};
 use neovm_value::tagged::value::{
     FIXNUM_CHECK_MASK, FIXNUM_CHECK_VALUE, FIXNUM_SHIFT, TAG_CONS, TAG_MASK, TAG_VECLIKE,
@@ -215,7 +218,14 @@ fn lower_exit_snapshot(snap: &IrExitSnapshot) -> (OsrExitDesc, Vec<VReg>) {
         });
     }
     let buf_len = ordered_vregs.len() as u16;
-    (OsrExitDesc { frames, buf_len }, ordered_vregs)
+    (
+        OsrExitDesc {
+            frames,
+            buf_len,
+            poll_quit: snap.poll_quit,
+        },
+        ordered_vregs,
+    )
 }
 
 /// 将单个 `IrFunc` 降级编译为原生机器码。
@@ -261,6 +271,7 @@ pub(crate) fn compile_ir(
     let mut max_root_slots = 0usize;
     let mut max_host_args = 8usize;
     let mut ir_may_alloc_gc = false;
+    let mut has_poll_quit = false;
     let mut used_exits: FxHashSet<ExitId> = FxHashSet::default();
     for &bi in &rpo {
         let bb = &ir.blocks[bi];
@@ -275,6 +286,10 @@ pub(crate) fn compile_ir(
                 | IrOp::IMulOvf { exit, .. }
                 | IrOp::INegOvf { exit, .. }
                 | IrOp::VecLoad { exit, .. } => {
+                    used_exits.insert(*exit);
+                }
+                IrOp::PollQuit { exit } => {
+                    has_poll_quit = true;
                     used_exits.insert(*exit);
                 }
                 IrOp::CallHost {
@@ -395,6 +410,16 @@ pub(crate) fn compile_ir(
     // 延迟记录需要生成的 OSR-Exit 冷块（因为跳转发生时所有活 VReg 已在支配路径上定义完毕）
     let mut pending_exit_blocks: Vec<(Block, ExitId)> = Vec::new();
     let invalidated_addr = std::ptr::from_ref(invalidated_flag) as usize as i64;
+    let async_attn_addr = ASYNC_ATTENTION.addr() as i64;
+    let ctx_attn_off = CONTEXT_ATTENTION_OFFSET as i32;
+    let quit_attn_mask = i64::from(AttentionMask::QUIT.bits());
+    /// 循环回边中断轮询步长（与 GNU Emacs 256 次向后跳转轮询周期一致）。
+    const POLL_QUIT_STRIDE: i64 = 256;
+    let poll_ctr_var = if has_poll_quit {
+        Some(b.declare_var(types::I32))
+    } else {
+        None
+    };
 
     let mut spawn_exit_block = |b: &mut FunctionBuilder, exit_id: ExitId| -> Block {
         let ebb = b.create_block();
@@ -425,6 +450,12 @@ pub(crate) fn compile_ir(
     for &bi in &rpo {
         let ir_bb = &ir.blocks[bi];
         b.switch_to_block(cl_blocks[bi]);
+        if bi == 0
+            && let Some(ctr_var) = poll_ctr_var
+        {
+            let init_ctr = b.ins().iconst(types::I32, POLL_QUIT_STRIDE);
+            b.def_var(ctr_var, init_ctr);
+        }
 
         for inst in &ir_bb.insts {
             let res: Option<ClVal> = match &inst.op {
@@ -449,6 +480,40 @@ pub(crate) fn compile_ir(
                     let exit_bb = spawn_exit_block(&mut b, *exit);
                     let cont_bb = b.create_block();
                     b.ins().brif(ok, cont_bb, &[], exit_bb, &[]);
+                    b.switch_to_block(cont_bb);
+                    None
+                }
+                IrOp::PollQuit { exit } => {
+                    // 热路径仅 1 次寄存器自减 + 冷分支；每 256 次回边进入冷块检查 C-g / 异步中断
+                    let ctr_var = poll_ctr_var.expect("poll_ctr_var must exist for PollQuit");
+                    let ctr = b.use_var(ctr_var);
+                    let next = b.ins().iadd_imm(ctr, -1);
+                    b.def_var(ctr_var, next);
+                    let hit_zero = b.ins().icmp_imm(IntCC::Equal, next, 0);
+                    let check_bb = b.create_block();
+                    b.set_cold_block(check_bb);
+                    let cont_bb = b.create_block();
+                    b.ins().brif(hit_zero, check_bb, &[], cont_bb, &[]);
+
+                    b.switch_to_block(check_bb);
+                    let reload = b.ins().iconst(types::I32, POLL_QUIT_STRIDE);
+                    b.def_var(ctr_var, reload);
+                    let attn = b.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        p_ctx,
+                        ctx_attn_off,
+                    );
+                    let quit_attn = b.ins().band_imm(attn, quit_attn_mask);
+                    let async_ptr = b.ins().iconst(ptr_ty, async_attn_addr);
+                    let async_word = b
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), async_ptr, 0);
+                    let pending = b.ins().bor(quit_attn, async_word);
+                    let need_quit = b.ins().icmp_imm(IntCC::NotEqual, pending, 0);
+                    let exit_bb = spawn_exit_block(&mut b, *exit);
+                    b.ins().brif(need_quit, exit_bb, &[], cont_bb, &[]);
+
                     b.switch_to_block(cont_bb);
                     None
                 }
@@ -762,11 +827,25 @@ pub(crate) fn compile_ir(
                     live_roots,
                 } => {
                     if !ir_may_alloc_gc || live_roots.is_empty() {
-                        // 纯数值/无 GC 分配自递归快路径：原生 CPU `call self` 零开销！
+                        // 纯数值/无 GC 分配自递归快路径：原生 CPU `call self`，同时检查递归深度与 C-g 中断
                         let pre_exit_bb = spawn_exit_block(&mut b, *exit_pre);
                         let has_depth = b.ins().icmp_imm(IntCC::SignedGreaterThan, p_depth, 0);
+                        let attn = b.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            p_ctx,
+                            ctx_attn_off,
+                        );
+                        let quit_attn = b.ins().band_imm(attn, quit_attn_mask);
+                        let async_ptr = b.ins().iconst(ptr_ty, async_attn_addr);
+                        let async_word =
+                            b.ins()
+                                .load(types::I32, MemFlagsData::trusted(), async_ptr, 0);
+                        let pending = b.ins().bor(quit_attn, async_word);
+                        let no_quit = b.ins().icmp_imm(IntCC::Equal, pending, 0);
+                        let can_call = b.ins().band(has_depth, no_quit);
                         let call_bb = b.create_block();
-                        b.ins().brif(has_depth, call_bb, &[], pre_exit_bb, &[]);
+                        b.ins().brif(can_call, call_bb, &[], pre_exit_bb, &[]);
                         b.switch_to_block(call_bb);
 
                         for (i, &av) in args.iter().enumerate() {
