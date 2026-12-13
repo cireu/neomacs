@@ -4034,9 +4034,19 @@ impl Context {
     ) -> EvalResult {
         #[cfg(feature = "jit")]
         {
-            if crate::emacs_core::mini_jit::enabled() {
-                if let Some(res) =
-                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &args, func_value)
+            if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled()
+            {
+                if crate::emacs_core::mini_jit::enabled()
+                    && let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
+                        self, bc_data, &args, func_value,
+                    )
+                {
+                    return res;
+                }
+                if crate::emacs_core::baseline_jit::enabled()
+                    && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
+                        self, bc_data, &args, func_value,
+                    )
                 {
                     return res;
                 }
@@ -4588,10 +4598,18 @@ impl Context {
         mut arg0: Value,
         mut func_value: Value,
     ) -> EvalResult {
-        if crate::emacs_core::mini_jit::enabled() {
+        if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
             let one = [arg0];
-            if let Some(res) =
-                crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &one, func_value)
+            if crate::emacs_core::mini_jit::enabled()
+                && let Some(res) =
+                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &one, func_value)
+            {
+                return res;
+            }
+            if crate::emacs_core::baseline_jit::enabled()
+                && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
+                    self, bc_data, &one, func_value,
+                )
             {
                 return res;
             }
@@ -4793,9 +4811,17 @@ impl Context {
         args: &[Value; 2],
         mut function: Value,
     ) -> EvalResult {
-        if crate::emacs_core::mini_jit::enabled() {
-            if let Some(res) =
-                crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, args, function)
+        if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
+            if crate::emacs_core::mini_jit::enabled()
+                && let Some(res) =
+                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, args, function)
+            {
+                return res;
+            }
+            if crate::emacs_core::baseline_jit::enabled()
+                && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
+                    self, bc_data, args, function,
+                )
             {
                 return res;
             }
@@ -4916,13 +4942,23 @@ impl Context {
     ) -> BytecodeStackCallDispatch {
         #[cfg(feature = "jit")]
         {
-            if crate::emacs_core::mini_jit::enabled() {
+            if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled()
+            {
                 let fval = *func_value;
-                // 先把实参拷出 bc_buf，防止编译或重入扩容 bc_buf 导致切片失效
-                let copied: smallvec::SmallVec<[Value; 8]> =
-                    self.bc_buf[args_start..args_start + nargs].into();
-                if let Some(res) =
-                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, &copied, fval)
+                if crate::emacs_core::mini_jit::enabled() {
+                    // 先把实参拷出 bc_buf，防止编译或重入扩容 bc_buf 导致切片失效
+                    let copied: smallvec::SmallVec<[Value; 8]> =
+                        self.bc_buf[args_start..args_start + nargs].into();
+                    if let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
+                        self, bc_data, &copied, fval,
+                    ) {
+                        return BytecodeStackCallDispatch::Complete(res);
+                    }
+                }
+                if crate::emacs_core::baseline_jit::enabled()
+                    && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode_from_stack(
+                        self, bc_data, args_start, nargs, fval,
+                    )
                 {
                     return BytecodeStackCallDispatch::Complete(res);
                 }

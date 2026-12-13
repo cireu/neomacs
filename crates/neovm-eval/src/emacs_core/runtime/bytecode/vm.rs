@@ -15,8 +15,8 @@ use crate::emacs_core::jit::feedback::RuntimeFeedbackExt;
 use smallvec::SmallVec;
 
 #[path = "frame_bindings.rs"]
-mod frame_bindings;
-use frame_bindings::BindStack;
+pub(crate) mod frame_bindings;
+pub(crate) use frame_bindings::BindStack;
 
 use super::arith_kind::ArithGenericKind;
 use super::chunk::ByteCodeFunction;
@@ -477,13 +477,13 @@ pub(crate) mod vm_profile {
 /// Local marker for catch/condition-case frames mirrored into the shared
 /// condition runtime.
 #[derive(Clone, Debug)]
-enum Handler {
+pub(crate) enum Handler {
     /// Local marker corresponding to a catch/condition-case frame already
     /// stored in `Context.condition_stack`.
     Condition,
 }
 
-type HandlerStack = SmallVec<[Handler; 4]>;
+pub(crate) type HandlerStack = SmallVec<[Handler; 4]>;
 #[cfg(test)]
 thread_local! {
     static RUN_LOOP_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -605,7 +605,7 @@ pub(crate) fn invalid_bytecode_flow() -> Flow {
 /// represent is invalid byte-code.
 #[cold]
 #[inline(never)]
-fn stack_call_shape_flow(
+pub(crate) fn stack_call_shape_flow(
     template: super::ArgTemplate,
     nargs: usize,
     error: super::function_slots::CallShapeError,
@@ -2881,7 +2881,7 @@ fn frame_argument_copy_counts() -> (usize, usize) {
 }
 
 #[inline(always)]
-fn copy_frame_arguments(buffer: &mut Vec<Value>, args_start: usize, copied: usize) {
+pub(crate) fn copy_frame_arguments(buffer: &mut Vec<Value>, args_start: usize, copied: usize) {
     let strategy = FrameArgumentCopy::for_count(copied);
     #[cfg(test)]
     FRAME_ARGUMENT_COPY_COUNTS.with(|counts| {
@@ -3115,7 +3115,7 @@ pub(crate) fn release_bytecode_frame(
 /// every audited-pure primitive's path.
 #[cold]
 #[inline(never)]
-fn publish_primitive_position(ctx: &mut crate::emacs_core::eval::Context, position: usize) {
+pub(crate) fn publish_primitive_position(ctx: &mut crate::emacs_core::eval::Context, position: usize) {
     release_bytecode_frame(ctx, position);
 }
 
@@ -4062,7 +4062,7 @@ impl<'a> Vm<'a> {
     /// unwinding the caller's bindings.
     #[inline(always)]
     #[doc(hidden)]
-    fn unbind_frame_target(
+    pub(crate) fn unbind_frame_target(
         &mut self,
         target: Result<Option<frame_bindings::FrameUnbindTarget>, frame_bindings::FrameUnbindError>,
     ) -> EvalResult {
@@ -12825,7 +12825,7 @@ impl<'a> Vm<'a> {
     }
 
     #[doc(hidden)]
-    fn resume_nonlocal(
+    pub(crate) fn resume_nonlocal(
         &mut self,
         _func: &ByteCodeFunction,
         pc: &mut usize,
@@ -13470,12 +13470,12 @@ fn unwind_handlers_to_selected_resume(
 /// compiled). Out of line so `run_loop` keeps one call here instead of the
 /// inlined plan and lookup paths.
 #[inline(never)]
-fn vm_switch_target(ht: &LispHashTable, dispatch: Value, swp: bool) -> Option<Value> {
+pub(crate) fn vm_switch_target(ht: &LispHashTable, dispatch: Value, swp: bool) -> Option<Value> {
     ht.switch_target(dispatch, swp)
 }
 
 #[inline(never)]
-fn resolve_switch_target(
+pub(crate) fn resolve_switch_target(
     func: &ByteCodeFunction,
     fallthrough_pc: usize,
     raw_addr: i64,
@@ -13534,7 +13534,7 @@ fn resolve_switch_target(
 ///
 /// When `read-positioning-symbols` wraps constants as symbol-with-pos,
 /// we transparently unwrap to the bare symbol SymId.
-fn sym_id_at(constants: &[Value], idx: u16) -> SymId {
+pub(crate) fn sym_id_at(constants: &[Value], idx: u16) -> SymId {
     constants
         .get(idx as usize)
         .and_then(|v| {
