@@ -22,10 +22,11 @@ use dwrote::{
 use neomacs_display_protocol::font::{FontBackendKind, FontVariationCoord, ResolvedFontIdentity};
 use neovm_core::face::{FontSlant, FontWidth};
 use std::borrow::Cow;
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use winapi::Interface;
 use winapi::shared::winerror::{ERROR_INSUFFICIENT_BUFFER, HRESULT_FROM_WIN32, S_OK};
 use winapi::um::dwrite::IDWriteLocalizedStrings;
@@ -45,6 +46,306 @@ pub struct DirectWriteBackend {
     /// once per opened font via `IDWriteFontFace1::GetUnicodeRanges`, cleared
     /// on every catalog generation bump.
     opened_charsets: Mutex<HashMap<DirectWriteCoverageKey, Option<Arc<FontCoveragePages>>>>,
+}
+
+/// 单个 DirectWrite 字体面的一次性索引条目：
+/// 首次枚举时仅调一次 `create_font_face()`，同时提取候选元数据、精确 Unicode 覆盖位图与 design metrics，
+/// 彻底消除字符回退与家族查询时的反复 COM / `CreateFileW` 开销。
+#[derive(Debug)]
+struct CachedDirectWriteCandidate {
+    candidate: FontCandidate,
+    coverage: Option<Arc<FontCoveragePages>>,
+    design_metrics: Option<PlatformFontDesignMetrics>,
+}
+
+#[derive(Debug)]
+struct CachedDirectWriteFamily {
+    entries: Vec<CachedDirectWriteCandidate>,
+    prefers_monospace: bool,
+}
+
+#[derive(Debug)]
+struct CachedDirectWriteAllCatalog {
+    entries: Vec<CachedDirectWriteCandidate>,
+    /// 全部系统字体 Unicode 覆盖位图的并集；当 `complete == true` 时可用于 O(1) 短路未覆盖字符。
+    union_coverage: FontCoveragePages,
+    complete: bool,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct NativeFallbackCacheKey {
+    base_family: String,
+    text: String,
+    locale: Option<String>,
+    weight: u16,
+    slant: u16,
+    width: u16,
+    direction: u8,
+}
+
+const NATIVE_FALLBACK_CACHE_CAP: usize = 2048;
+
+#[derive(Debug, Default)]
+struct ProcessDirectWriteCatalogCache {
+    generation: u64,
+    families: FxHashMap<String, Option<Arc<CachedDirectWriteFamily>>>,
+    all_catalog: Option<Arc<CachedDirectWriteAllCatalog>>,
+    generic_families: FxHashMap<String, Option<String>>,
+    design_metrics: FxHashMap<DirectWriteCoverageKey, Option<PlatformFontDesignMetrics>>,
+    coverage_by_key: FxHashMap<DirectWriteCoverageKey, Option<Arc<FontCoveragePages>>>,
+    native_fallbacks: FxHashMap<NativeFallbackCacheKey, Option<FontCandidate>>,
+}
+
+impl ProcessDirectWriteCatalogCache {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.clear();
+            self.generation = generation;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.families.clear();
+        self.all_catalog = None;
+        self.generic_families.clear();
+        self.design_metrics.clear();
+        self.coverage_by_key.clear();
+        self.native_fallbacks.clear();
+    }
+
+    fn record_entry_metadata(&mut self, entry: &CachedDirectWriteCandidate) {
+        let id = &entry.candidate.matched.identity;
+        let key: DirectWriteCoverageKey = (
+            id.file_path.clone(),
+            id.file_face_index(),
+            id.postscript_name.clone(),
+        );
+        self.design_metrics
+            .entry(key.clone())
+            .or_insert(entry.design_metrics);
+        self.coverage_by_key
+            .entry(key)
+            .or_insert_with(|| entry.coverage.clone());
+    }
+}
+
+fn shared_dw_cache() -> &'static Mutex<ProcessDirectWriteCatalogCache> {
+    static CACHE: OnceLock<Mutex<ProcessDirectWriteCatalogCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProcessDirectWriteCatalogCache::default()))
+}
+
+fn face_coverage_pages(face: &dwrote::FontFace) -> Option<FontCoveragePages> {
+    let mut face1_ptr = ptr::null_mut();
+    // SAFETY: `face.as_ptr()` 为有效的 COM `IDWriteFontFace`；成功时转移所有权到 `ComPtr`。
+    let qi_hr =
+        unsafe { (*face.as_ptr()).QueryInterface(&IDWriteFontFace1::uuidof(), &mut face1_ptr) };
+    if qi_hr != S_OK || face1_ptr.is_null() {
+        return None;
+    }
+    let face1 = unsafe { ComPtr::from_raw(face1_ptr as *mut IDWriteFontFace1) };
+    let mut actual_count: u32 = 0;
+    let size_hr = unsafe { face1.GetUnicodeRanges(0, ptr::null_mut(), &mut actual_count) };
+    if size_hr != S_OK && size_hr != HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) {
+        return None;
+    }
+    let mut pages = FontCoveragePages::default();
+    if actual_count == 0 {
+        return Some(pages);
+    }
+    let mut ranges = vec![DWRITE_UNICODE_RANGE { first: 0, last: 0 }; actual_count as usize];
+    let mut filled_count: u32 = 0;
+    let read_hr =
+        unsafe { face1.GetUnicodeRanges(actual_count, ranges.as_mut_ptr(), &mut filled_count) };
+    if read_hr != S_OK {
+        return None;
+    }
+    let filled = (filled_count as usize).min(ranges.len());
+    for range in &ranges[..filled] {
+        pages.insert_range(range.first, range.last);
+    }
+    Some(pages)
+}
+
+fn cached_entry_from_font(font: Font) -> Option<CachedDirectWriteCandidate> {
+    let face = font.create_font_face();
+    let files = face.files().ok()?;
+    let [file] = files.as_slice() else {
+        return None;
+    };
+    let face_type = face.get_type();
+    let Some(replay) = DirectWriteReplaySource::classify(file.font_file_path().ok(), face_type)
+    else {
+        tracing::warn!(
+            target: "font_boundary",
+            family = %font.family_name(),
+            ?face_type,
+            "URL-less DirectWrite stream format cannot be replayed by the shared font materializer"
+        );
+        return None;
+    };
+    let variations = font_variations(&face)?;
+    let postscript_name = font.informational_string(InformationalStringId::PostscriptName);
+    let spacing = if font.is_monospace().unwrap_or_default() {
+        100
+    } else {
+        0
+    };
+    let width = from_directwrite_stretch(font.stretch());
+    let metadata = PlatformFontMetadata {
+        foundry: None,
+        family: font.family_name(),
+        weight: Some(font.weight().to_u32().clamp(1, u32::from(u16::MAX)) as u16),
+        slant: match font.style() {
+            FontStyle::Italic => FontSlant::Italic,
+            FontStyle::Oblique => FontSlant::Oblique,
+            FontStyle::Normal => FontSlant::Normal,
+        },
+        width: Some(width),
+        spacing: Some(spacing),
+        design_metrics: None,
+        size: replay.size(),
+    };
+    let matched = match replay {
+        DirectWriteReplaySource::File(path) => PlatformFontCandidate::from_platform_file(
+            FontBackendKind::DirectWrite,
+            &path,
+            face.get_index(),
+            postscript_name,
+            variations,
+            metadata,
+        )?,
+        DirectWriteReplaySource::NativeOutline => PlatformFontCandidate {
+            identity: directwrite_native_identity(
+                &font,
+                face.get_index(),
+                postscript_name,
+                variations,
+            ),
+            locator: PlatformFontCandidateLocator::Native,
+            metadata,
+        },
+    };
+    let coverage = face_coverage_pages(&face).map(Arc::new);
+    let design_metrics = font_design_metrics(&face);
+    Some(CachedDirectWriteCandidate {
+        candidate: FontCandidate { matched },
+        coverage,
+        design_metrics,
+    })
+}
+
+fn entry_supports_required(
+    entry: &CachedDirectWriteCandidate,
+    required: &RequiredFontCoverage,
+) -> bool {
+    let mut chars = required.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if let Some(pages) = entry.coverage.as_ref() {
+        if !pages.has_char(first) {
+            return false;
+        }
+        return chars.all(|ch| pages.has_char(ch));
+    }
+    // 极少数不支持 IDWriteFontFace1::GetUnicodeRanges 的字体回落到精确查询。
+    find_font(
+        entry.candidate.matched.family(),
+        &entry.candidate.matched.identity,
+    )
+    .is_some_and(|font| font_supports_required(&font, required))
+}
+
+impl DirectWriteBackend {
+    fn cached_family(&self, family_name: &str) -> Option<Arc<CachedDirectWriteFamily>> {
+        let catalog_gen = self.published_catalog_generation();
+        let key = family_name.to_ascii_lowercase();
+        {
+            let mut cache = shared_dw_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.sync_generation(catalog_gen);
+            if let Some(hit) = cache.families.get(&key) {
+                return hit.clone();
+            }
+        }
+        // 在锁外执行 DirectWrite 查询，避免阻塞并发线程。
+        let built = FontCollection::system()
+            .font_family_by_name(family_name)
+            .ok()
+            .flatten()
+            .map(|family| {
+                let prefers_monospace = family
+                    .font(0)
+                    .ok()
+                    .and_then(|font| font.is_monospace())
+                    .unwrap_or_default();
+                let entries: Vec<CachedDirectWriteCandidate> = (0..family.get_font_count())
+                    .filter_map(|index| family.font(index).ok())
+                    .filter_map(cached_entry_from_font)
+                    .collect();
+                Arc::new(CachedDirectWriteFamily {
+                    entries,
+                    prefers_monospace,
+                })
+            });
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        if let Some(ref fam) = built {
+            for entry in &fam.entries {
+                cache.record_entry_metadata(entry);
+            }
+        }
+        cache.families.insert(key, built.clone());
+        built
+    }
+
+    fn cached_all_catalog(&self) -> Arc<CachedDirectWriteAllCatalog> {
+        let catalog_gen = self.published_catalog_generation();
+        {
+            let mut cache = shared_dw_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.sync_generation(catalog_gen);
+            if let Some(all) = cache.all_catalog.as_ref() {
+                return Arc::clone(all);
+            }
+        }
+        let mut entries = Vec::new();
+        let mut union_coverage = FontCoveragePages::default();
+        let mut complete = true;
+        for family in FontCollection::system().families_iter() {
+            for index in 0..family.get_font_count() {
+                let Ok(font) = family.font(index) else {
+                    continue;
+                };
+                if let Some(entry) = cached_entry_from_font(font) {
+                    if let Some(pages) = entry.coverage.as_ref() {
+                        union_coverage.merge_from(pages);
+                    } else {
+                        complete = false;
+                    }
+                    entries.push(entry);
+                }
+            }
+        }
+        let built = Arc::new(CachedDirectWriteAllCatalog {
+            entries,
+            union_coverage,
+            complete,
+        });
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        for entry in &built.entries {
+            cache.record_entry_metadata(entry);
+        }
+        cache.all_catalog = Some(Arc::clone(&built));
+        built
+    }
 }
 
 impl FontBackend for DirectWriteBackend {
@@ -67,45 +368,126 @@ impl FontBackend for DirectWriteBackend {
     }
 
     fn resolve_family(&self, family: &str) -> String {
-        resolve_generic_family(family).unwrap_or_else(|| family.to_string())
+        let lowered = family.trim().to_ascii_lowercase();
+        let is_generic = matches!(
+            lowered.as_str(),
+            "fixed" | "mono" | "monospace" | "sans" | "sans-serif" | "sans serif" | "serif"
+        );
+        if !is_generic {
+            return family.to_string();
+        }
+        let catalog_gen = self.published_catalog_generation();
+        {
+            let mut cache = shared_dw_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.sync_generation(catalog_gen);
+            if let Some(hit) = cache.generic_families.get(&lowered) {
+                return hit.clone().unwrap_or_else(|| family.to_string());
+            }
+        }
+        let resolved = resolve_generic_family(family);
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        cache.generic_families.insert(lowered, resolved.clone());
+        resolved.unwrap_or_else(|| family.to_string())
     }
 
     fn family_prefers_monospace(&self, family: &str) -> bool {
-        FontCollection::system()
-            .font_family_by_name(&self.resolve_family(family))
-            .ok()
-            .flatten()
-            .and_then(|family| family.font(0).ok())
-            .and_then(|font| font.is_monospace())
-            .unwrap_or_default()
+        let resolved = self.resolve_family(family);
+        self.cached_family(&resolved)
+            .is_some_and(|fam| fam.prefers_monospace)
+    }
+
+    fn catalog_known_uncovered_char(&self, ch: char) -> bool {
+        let catalog_gen = self.published_catalog_generation();
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        cache
+            .all_catalog
+            .as_ref()
+            .is_some_and(|all| all.complete && !all.union_coverage.has_char(ch))
     }
 
     fn list_candidates(&self, query: &FontCandidateQuery) -> Vec<FontCandidate> {
         match &query.scope {
             FontCandidateScope::Family(family) => {
-                let Some(family) = FontCollection::system()
-                    .font_family_by_name(family.as_str())
-                    .ok()
-                    .flatten()
-                else {
+                let Some(cached) = self.cached_family(family.as_str()) else {
                     return Vec::new();
                 };
-                (0..family.get_font_count())
-                    .filter_map(|index| family.font(index).ok())
-                    .filter(|font| font_supports_required(font, &query.required))
-                    .filter_map(font_candidate_from_font)
+                cached
+                    .entries
+                    .iter()
+                    .filter(|entry| entry_supports_required(entry, &query.required))
+                    .map(|entry| entry.candidate.clone())
                     .collect()
             }
-            FontCandidateScope::All => FontCollection::system()
-                .families_iter()
-                .flat_map(|family| {
-                    (0..family.get_font_count()).filter_map(move |index| family.font(index).ok())
-                })
-                .filter(|font| font_supports_required(font, &query.required))
-                .filter_map(font_candidate_from_font)
-                .collect(),
-            FontCandidateScope::NativeFallback { .. } => {
-                native_fallback_candidate(query).into_iter().collect()
+            FontCandidateScope::All => {
+                let all = self.cached_all_catalog();
+                if all.complete
+                    && !query
+                        .required
+                        .chars()
+                        .all(|ch| all.union_coverage.has_char(ch))
+                {
+                    return Vec::new();
+                }
+                all.entries
+                    .iter()
+                    .filter(|entry| entry_supports_required(entry, &query.required))
+                    .map(|entry| entry.candidate.clone())
+                    .collect()
+            }
+            FontCandidateScope::NativeFallback { base_family } => {
+                let text: String = query.required.chars().collect();
+                if text.is_empty() {
+                    return Vec::new();
+                }
+                let catalog_gen = self.published_catalog_generation();
+                let fb_key = NativeFallbackCacheKey {
+                    base_family: base_family.as_str().to_ascii_lowercase(),
+                    text,
+                    locale: query.languages.first().cloned(),
+                    weight: query.requested_weight,
+                    slant: query.requested_slant.gnu_numeric(),
+                    width: query.requested_width.gnu_numeric(),
+                    direction: match query.direction {
+                        TextDirection::LeftToRight => 0,
+                        TextDirection::RightToLeft => 1,
+                    },
+                };
+                {
+                    let mut cache = shared_dw_cache()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.sync_generation(catalog_gen);
+                    if let Some(all) = cache.all_catalog.as_ref()
+                        && all.complete
+                        && !query
+                            .required
+                            .chars()
+                            .all(|ch| all.union_coverage.has_char(ch))
+                    {
+                        return Vec::new();
+                    }
+                    if let Some(hit) = cache.native_fallbacks.get(&fb_key) {
+                        return hit.clone().into_iter().collect();
+                    }
+                }
+                let result = native_fallback_candidate(query);
+                let mut cache = shared_dw_cache()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.sync_generation(catalog_gen);
+                if cache.native_fallbacks.len() >= NATIVE_FALLBACK_CACHE_CAP {
+                    cache.native_fallbacks.clear();
+                }
+                cache.native_fallbacks.insert(fb_key, result.clone());
+                result.into_iter().collect()
             }
         }
     }
@@ -130,6 +512,27 @@ impl FontBackend for DirectWriteBackend {
                 font_supports_required(&font, &RequiredFontCoverage::Character(ch))
             });
         }
+        // 先查进程级共享索引，避免重复 open DirectWrite face。
+        let catalog_gen = self.published_catalog_generation();
+        if let Some(shared_pages) = {
+            let mut cache = shared_dw_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.sync_generation(catalog_gen);
+            cache.coverage_by_key.get(&key).cloned()
+        } {
+            let covered = match shared_pages.as_ref() {
+                Some(pages) => pages.has_char(ch),
+                None => find_font(matched.family(), &matched.identity).is_some_and(|font| {
+                    font_supports_required(&font, &RequiredFontCoverage::Character(ch))
+                }),
+            };
+            self.opened_charsets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, shared_pages);
+            return covered;
+        }
         let Some(font) = find_font(matched.family(), &matched.identity) else {
             return false;
         };
@@ -141,7 +544,12 @@ impl FontBackend for DirectWriteBackend {
         self.opened_charsets
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, pages);
+            .insert(key.clone(), pages.clone());
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        cache.coverage_by_key.insert(key, pages);
         covered
     }
 
@@ -166,14 +574,39 @@ impl FontBackend for DirectWriteBackend {
     }
 
     fn design_metrics(&self, matched: &PlatformFontMatch) -> Option<PlatformFontDesignMetrics> {
-        find_font(matched.family(), &matched.identity)
-            .and_then(|font| font_design_metrics(&font.create_font_face()))
+        let key: DirectWriteCoverageKey = (
+            matched.identity.file_path.clone(),
+            matched.identity.file_face_index(),
+            matched.identity.postscript_name.clone(),
+        );
+        let catalog_gen = self.published_catalog_generation();
+        {
+            let mut cache = shared_dw_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.sync_generation(catalog_gen);
+            if let Some(&hit) = cache.design_metrics.get(&key) {
+                return hit;
+            }
+        }
+        let metrics = find_font(matched.family(), &matched.identity)
+            .and_then(|font| font_design_metrics(&font.create_font_face()));
+        let mut cache = shared_dw_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.sync_generation(catalog_gen);
+        cache.design_metrics.insert(key, metrics);
+        metrics
     }
 
     fn advance_catalog_generation(&mut self) {
         self.native_assets.clear();
         self.opened_charsets
             .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        shared_dw_cache()
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }

@@ -13,7 +13,7 @@ use crate::font::catalog::{
 use dwrote::FontCollection;
 use std::time::Duration;
 
-const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 static CATALOG_CHANGES: FontCatalogChangeCounter = FontCatalogChangeCounter::new();
 
 #[derive(Debug)]
