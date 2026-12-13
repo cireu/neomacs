@@ -264,7 +264,23 @@ impl<'a> Parser<'a> {
             resume_pc,
             stack,
         });
-        self.ir.add_exit(IrExitSnapshot { frames })
+        self.ir.add_exit(IrExitSnapshot {
+            frames,
+            poll_quit: false,
+        })
+    }
+
+    /// 冻结循环回边 `PollQuit` 处的逻辑帧快照，标记退回后立即执行 `maybe_quit()`。
+    fn make_poll_exit(
+        &mut self,
+        bb: BlockId,
+        func_val: Value,
+        resume_pc: usize,
+        cur_stack: &[AbsVal],
+    ) -> ExitId {
+        let eid = self.make_exit(bb, func_val, resume_pc, cur_stack);
+        self.ir.exits[eid.0 as usize].poll_quit = true;
+        eid
     }
 
     /// 将任意 `AbsVal` 物化为一个 `ValType::Tagged` 的 `VReg`（`VirtualRest` 逃逸时构造真实链表）。
@@ -505,11 +521,15 @@ impl<'a> Parser<'a> {
         Some(init)
     }
 
-    /// 静态 BFS 计算每条字节码指令入口处的栈深度，并收集所有跳转目标 PC（基本块汇聚点）。
-    fn analyze_cfg(ops: &[Op], init_depth: usize) -> Result<(Vec<Option<usize>>, FxHashSet<usize>), ()> {
+    /// 静态 BFS 计算每条字节码指令入口处的栈深度，收集跳转目标 `join_pcs` 以及存在向后边（`target <= pc`）的循环头 `loop_headers`。
+    fn analyze_cfg(
+        ops: &[Op],
+        init_depth: usize,
+    ) -> Result<(Vec<Option<usize>>, FxHashSet<usize>, FxHashSet<usize>), ()> {
         let len = ops.len();
         let mut depths: Vec<Option<usize>> = vec![None; len];
         let mut join_pcs: FxHashSet<usize> = FxHashSet::default();
+        let mut loop_headers: FxHashSet<usize> = FxHashSet::default();
         let mut q: VecDeque<(usize, usize)> = VecDeque::new();
 
         depths[0] = Some(init_depth);
@@ -622,11 +642,19 @@ impl<'a> Parser<'a> {
                     push_edge(pc + 1, nd, false, &mut depths, &mut join_pcs, &mut q)?;
                 }
                 Op::Goto(t) => {
-                    push_edge(t as usize, d, true, &mut depths, &mut join_pcs, &mut q)?;
+                    let target = t as usize;
+                    if target <= pc {
+                        loop_headers.insert(target);
+                    }
+                    push_edge(target, d, true, &mut depths, &mut join_pcs, &mut q)?;
                 }
                 Op::GotoIfNil(t) | Op::GotoIfNotNil(t) => {
                     let nd = d.checked_sub(1).ok_or(())?;
-                    push_edge(t as usize, nd, true, &mut depths, &mut join_pcs, &mut q)?;
+                    let target = t as usize;
+                    if target <= pc {
+                        loop_headers.insert(target);
+                    }
+                    push_edge(target, nd, true, &mut depths, &mut join_pcs, &mut q)?;
                     push_edge(pc + 1, nd, false, &mut depths, &mut join_pcs, &mut q)?;
                 }
                 Op::GotoIfNilElsePop(t) | Op::GotoIfNotNilElsePop(t) => {
@@ -634,7 +662,11 @@ impl<'a> Parser<'a> {
                         return Err(());
                     }
                     // 跳走时保留栈顶，顺序落下时弹出栈顶
-                    push_edge(t as usize, d, true, &mut depths, &mut join_pcs, &mut q)?;
+                    let target = t as usize;
+                    if target <= pc {
+                        loop_headers.insert(target);
+                    }
+                    push_edge(target, d, true, &mut depths, &mut join_pcs, &mut q)?;
                     push_edge(pc + 1, d - 1, false, &mut depths, &mut join_pcs, &mut q)?;
                 }
                 Op::Return => {
@@ -645,7 +677,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(()),
             }
         }
-        Ok((depths, join_pcs))
+        Ok((depths, join_pcs, loop_headers))
     }
 
     /// 将单个字节码函数体（入口或被穿透的子函数）解析进当前 `self.ir`。
@@ -665,7 +697,7 @@ impl<'a> Parser<'a> {
         is_entry: bool,
     ) -> Result<Option<(BlockId, AbsVal)>, ()> {
         let ops = func.executable_ops();
-        let (depths, join_pcs) = Self::analyze_cfg(ops, init_stack.len())?;
+        let (depths, join_pcs, loop_headers) = Self::analyze_cfg(ops, init_stack.len())?;
 
         self.pin_value(func_val);
         self.active_funcs.push(func_val.bits());
@@ -675,7 +707,16 @@ impl<'a> Parser<'a> {
             // 全程留在当前基本块原地解析，零额外块且保留全部抽象栈信息！
             self.parse_linear_callee(func, func_val, start_bb, init_stack)
         } else {
-            self.parse_cfg_body(func, func_val, start_bb, init_stack, &depths, &join_pcs, is_entry)
+            self.parse_cfg_body(
+                func,
+                func_val,
+                start_bb,
+                init_stack,
+                &depths,
+                &join_pcs,
+                &loop_headers,
+                is_entry,
+            )
         };
 
         self.active_funcs.pop();
@@ -731,6 +772,7 @@ impl<'a> Parser<'a> {
         init_stack: Vec<AbsVal>,
         depths: &[Option<usize>],
         join_pcs: &FxHashSet<usize>,
+        loop_headers: &FxHashSet<usize>,
         is_entry: bool,
     ) -> Result<Option<(BlockId, AbsVal)>, ()> {
         let ops = func.executable_ops();
@@ -808,6 +850,11 @@ impl<'a> Parser<'a> {
 
         while let Some((mut pc, mut cur_bb, mut stack)) = worklist.pop_front() {
             let mut first_in_block = true;
+            // 在循环头块首部插入低开销 C-g / 异步中断轮询点（步长 256，命中直接 OSR-Exit）
+            if loop_headers.contains(&pc) && join_blocks.get(&pc) == Some(&cur_bb) {
+                let exit = self.make_poll_exit(cur_bb, func_val, pc, &stack);
+                self.ir.push_inst(cur_bb, None, IrOp::PollQuit { exit });
+            }
             loop {
                 if self.ir.total_insts() > MAX_IR_INSTS {
                     return Err(());
@@ -1854,6 +1901,7 @@ impl<'a> Parser<'a> {
             }
             let exit_after = self.ir.add_exit(IrExitSnapshot {
                 frames: SmallVec::new(),
+                poll_quit: false,
             });
             let ret = self
                 .ir
@@ -1884,7 +1932,10 @@ impl<'a> Parser<'a> {
                 resume_pc: call_pc + 1,
                 stack: post_stack,
             });
-            self.ir.exits[exit_after.0 as usize] = IrExitSnapshot { frames };
+            self.ir.exits[exit_after.0 as usize] = IrExitSnapshot {
+                frames,
+                poll_quit: false,
+            };
             return Ok(cur_bb);
         }
 
@@ -1986,6 +2037,7 @@ impl<'a> Parser<'a> {
         let exit_after = if may_reenter {
             self.ir.add_exit(IrExitSnapshot {
                 frames: SmallVec::new(),
+                poll_quit: false,
             })
         } else {
             ExitId(0)
@@ -2022,7 +2074,10 @@ impl<'a> Parser<'a> {
                 resume_pc: call_pc + 1,
                 stack: post_stack,
             });
-            self.ir.exits[exit_after.0 as usize] = IrExitSnapshot { frames };
+            self.ir.exits[exit_after.0 as usize] = IrExitSnapshot {
+                frames,
+                poll_quit: false,
+            };
         }
         cur_bb
     }

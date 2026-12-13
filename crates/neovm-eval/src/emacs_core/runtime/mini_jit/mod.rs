@@ -322,6 +322,16 @@ fn osr_exit_resume(ctx: &mut Context, desc: &OsrExitDesc, exit_buf: &[usize]) ->
         ctx.bc_buf.extend_from_slice(stk);
     }
 
+    // 若由循环回边 `PollQuit` 触发退回，先在此合法轮询点执行一次 `maybe_quit()`：
+    // - 真有 C-g / 未屏蔽异步中断时直接返回 `Err(quit)`；
+    // - 若 `inhibit-quit` 为 t 或仅消费了异步 tick，则继续由 Tier-0 VM 续跑剩余迭代。
+    if desc.poll_quit
+        && let Err(flow) = ctx.maybe_quit()
+    {
+        ctx.bc_buf.truncate(root_base);
+        return Err(flow);
+    }
+
     let mut last_res: Option<EvalResult> = None;
 
     // 从最内层逻辑帧逐层向外续跑，每层返回结果压回外层栈顶后从 `call_pc + 1` 继续执行
