@@ -13,18 +13,13 @@ pub(super) const fn cons_mark_words(cells: usize) -> usize {
 }
 
 /// Each mark word covers 64 cells, which own a mark bit, an old bit and an
-/// age byte each; the age bytes are padded to whole words.
-/// 在 `gc-riptide` 模式下额外为每个 cell 分配 1 字节 `riptide_state` 侧表。
+/// age/riptide-state byte each; the byte table is padded to whole words.
 const fn cell_count() -> usize {
-    #[cfg(feature = "gc-riptide")]
-    const PER_WORD_META: usize =
-        size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD * 2;
-    #[cfg(not(feature = "gc-riptide"))]
-    const PER_WORD_META: usize =
-        size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD;
-
     let mut cells = CONS_BLOCK_BYTES / size_of::<ConsCell>();
-    while cells * size_of::<ConsCell>() + cons_mark_words(cells) * PER_WORD_META > CONS_BLOCK_BYTES
+    while cells * size_of::<ConsCell>()
+        + cons_mark_words(cells)
+            * (size_of::<AtomicUsize>() + size_of::<AtomicU64>() + CONS_MARK_BITS_PER_WORD)
+        > CONS_BLOCK_BYTES
     {
         cells -= 1;
     }
@@ -58,16 +53,22 @@ pub enum ConsAge {
     Old = 1,
 }
 
-/// `SPREAD_AGES[b]` has byte i set to `ConsAge::Old` exactly where bit i of
-/// `b` is set: eight cells' old bits as eight age bytes.
+/// `SPREAD_AGES[b]` has byte i set to old/black state where bit i of `b` is set:
+/// - 默认模式：`ConsAge::Old (1)`；
+/// - `gc-riptide` 模式：直接展开为 `POSSIBLY_BLACK (2)`，复用 `age` 数组零额外内存且一次写 8 格。
 const SPREAD_AGES: [u64; 256] = {
+    #[cfg(feature = "gc-riptide")]
+    const PROMOTED_BYTE: u64 = crate::tagged::riptide::POSSIBLY_BLACK as u64;
+    #[cfg(not(feature = "gc-riptide"))]
+    const PROMOTED_BYTE: u64 = ConsAge::Old as u64;
+
     let mut table = [0u64; 256];
     let mut bits = 0;
     while bits < 256 {
         let mut cell = 0;
         while cell < AGE_LANE_CELLS {
             if bits >> cell & 1 != 0 {
-                table[bits] |= (ConsAge::Old as u64) << (cell * 8);
+                table[bits] |= PROMOTED_BYTE << (cell * 8);
             }
             cell += 1;
         }
@@ -90,10 +91,8 @@ pub(super) struct ConsMarkBit {
 pub(super) struct ConsBlockTrailer {
     mark: [AtomicUsize; CONS_MARK_WORDS],
     old: [AtomicU64; CONS_MARK_WORDS],
+    /// 默认模式下存 GEN1 `ConsAge`；在 `gc-riptide` 模式下直接复用为每 cell 1 字节 Riptide 状态表。
     age: [AtomicU8; CONS_AGE_BYTES],
-    /// Riptide 每 Cons cell 1 字节三态机侧表（与 `age` 隔离，零冲突）。
-    #[cfg(feature = "gc-riptide")]
-    riptide_state: [AtomicU8; CONS_AGE_BYTES],
 }
 
 // The generation methods land with the layout, ahead of their C2.4/C2.5 users.
@@ -160,7 +159,7 @@ impl ConsBlockTrailer {
         }
         word.fetch_or(bit.mask, Ordering::Relaxed);
         #[cfg(feature = "gc-riptide")]
-        crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state[index]);
+        crate::tagged::riptide::marker_blacken_before_scan(&self.age[index]);
         true
     }
 
@@ -176,7 +175,7 @@ impl ConsBlockTrailer {
             == 0;
         #[cfg(feature = "gc-riptide")]
         if claimed {
-            crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state[index]);
+            crate::tagged::riptide::marker_blacken_before_scan(&self.age[index]);
         }
         claimed
     }
@@ -203,6 +202,20 @@ impl ConsBlockTrailer {
                 word.fetch_and(!mask, Ordering::Relaxed);
             }
             i += span;
+        }
+        // 在 gc-riptide 模式下同步维护整段分配 Region 的三态：
+        // - set=true（并发标记/延迟清扫期切出黑 Region）：批量置 POSSIBLY_BLACK（含 JIT 内联 bump 分配）；
+        // - set=false（close_cons_region 退回未用尾部）：批量归零 DEFINITELY_WHITE，守住空闲槽位全 0 不变量。
+        #[cfg(feature = "gc-riptide")]
+        {
+            let st = if set {
+                crate::tagged::riptide::POSSIBLY_BLACK
+            } else {
+                crate::tagged::riptide::DEFINITELY_WHITE
+            };
+            for idx in start..end {
+                self.age[idx].store(st, Ordering::Relaxed);
+            }
         }
     }
 
@@ -293,12 +306,12 @@ impl ConsBlockTrailer {
         self.age(index).load(Ordering::Relaxed) != ConsAge::Young as u8
     }
 
-    /// 获取指定 Cons cell 的 Riptide 状态字节引用（O(1) 块尾侧表寻址）。
+    /// 获取指定 Cons cell 的 Riptide 状态字节引用（复用 `age` 侧表，O(1) 零额外内存）。
     #[cfg(feature = "gc-riptide")]
     #[inline(always)]
     pub(super) fn riptide_state(&self, index: usize) -> &AtomicU8 {
         Self::assert_cell_index(index);
-        &self.riptide_state[index]
+        &self.age[index]
     }
 
     /// Full GC 开始前清空本块所有 Cons 的 Riptide 状态为 `DEFINITELY_WHITE`。
@@ -306,7 +319,7 @@ impl ConsBlockTrailer {
     pub(super) fn clear_riptide_states(&self, len: usize) {
         let bound = len.min(CONS_BLOCK_SIZE);
         for i in 0..bound {
-            self.riptide_state[i].store(
+            self.age[i].store(
                 crate::tagged::riptide::DEFINITELY_WHITE,
                 Ordering::Relaxed,
             );
@@ -388,20 +401,6 @@ impl ConsBlockTrailer {
                     self.store_age_lane(w, lane, old);
                 }
             }
-            #[cfg(feature = "gc-riptide")]
-            {
-                let mut bits = newly_old;
-                let base = w * CONS_MARK_BITS_PER_WORD;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    let idx = base + b;
-                    if idx < CONS_BLOCK_SIZE {
-                        self.riptide_state[idx]
-                            .store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
-                    }
-                    bits &= bits - 1;
-                }
-            }
         }
         promoted
     }
@@ -435,24 +434,6 @@ impl ConsBlockTrailer {
             for lane in 0..AGE_LANES_PER_WORD {
                 if (changed >> (lane * AGE_LANE_CELLS)) as u8 != 0 {
                     self.store_age_lane(w, lane, marked);
-                }
-            }
-            #[cfg(feature = "gc-riptide")]
-            {
-                let mut bits = changed;
-                let base = w * CONS_MARK_BITS_PER_WORD;
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    let idx = base + b;
-                    if idx < CONS_BLOCK_SIZE {
-                        let st = if (marked >> b) & 1 != 0 {
-                            crate::tagged::riptide::POSSIBLY_BLACK
-                        } else {
-                            crate::tagged::riptide::DEFINITELY_WHITE
-                        };
-                        self.riptide_state[idx].store(st, Ordering::Relaxed);
-                    }
-                    bits &= bits - 1;
                 }
             }
         }
@@ -511,10 +492,7 @@ pub(super) mod mirror_fault {
 
 const _: () = {
     assert!(usize::BITS == u64::BITS);
-    #[cfg(not(feature = "gc-riptide"))]
     assert!(CONS_BLOCK_SIZE == 3796);
-    #[cfg(feature = "gc-riptide")]
-    assert!(CONS_BLOCK_SIZE >= 3500);
     assert!(CONS_CELLS_BYTES + size_of::<ConsBlockTrailer>() <= CONS_BLOCK_BYTES);
     assert!(CONS_OLD_OFFSET == CONS_CELLS_BYTES + std::mem::offset_of!(ConsBlockTrailer, old));
     assert!(CONS_AGE_OFFSET == CONS_CELLS_BYTES + std::mem::offset_of!(ConsBlockTrailer, age));

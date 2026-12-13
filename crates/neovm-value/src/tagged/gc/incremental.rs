@@ -92,8 +92,10 @@ impl TaggedHeap {
         }
         #[cfg(feature = "gc-riptide")]
         {
-            // Riptide Final Mark 收口前先执行 membarrier 冲刷并排空所有脏对象至 gray_queue。
-            let _ = self.riptide_drain_dirty_into_gray_queue();
+            // [Concurrent-Only] Final Mark 收口：执行 membarrier 握手并排空所有脏对象至 gray_queue。
+            let _ = self.riptide_drain_dirty_into_gray_queue(
+                riptide_bridge::RiptideDrainSync::ConcurrentHandshake,
+            );
         }
         // Route this handshake's reseed costs to the TERMINATION slots (this
         // entry point is exclusively the concurrent termination).
@@ -723,8 +725,6 @@ impl TaggedHeap {
 
     /// Mark a single tagged value and push its children onto the gray queue.
     pub(super) fn mark_value<const MINOR: bool>(&mut self, val: TaggedValue) {
-        #[cfg(feature = "gc-riptide")]
-        self.riptide_blacken_before_scan(val);
         if let crate::tagged::value::ValueKind::Symbol(id) = val.gc_kind() {
             self.mark_symbol(id);
         } else if val.is_cons() {
