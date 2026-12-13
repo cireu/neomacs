@@ -765,6 +765,14 @@ impl FontCoveragePages {
         }
     }
 
+    /// 将另一份覆盖位图合并到当前集合（用于构造全系统字体覆盖并集）。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        for (&base, &map) in &other.pages {
+            self.merge_page(base, map);
+        }
+    }
+
     pub(crate) fn insert_codepoint(&mut self, cp: u32) {
         let base = cp & !0xff;
         let offset = (cp & 0xff) as usize;
