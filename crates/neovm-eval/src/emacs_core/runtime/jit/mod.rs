@@ -782,6 +782,11 @@ pub(crate) fn jit_runtime_enabled() -> bool {
     if jit_forced_off_for_test() {
         return false;
     }
+    // 启用 MiniJIT 时自动关闭旧 JIT（含 OSR、Bcall 缓存与反馈采集），避免双 JIT 混跑。
+    #[cfg(feature = "jit")]
+    if crate::emacs_core::mini_jit::enabled() {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         !matches!(
