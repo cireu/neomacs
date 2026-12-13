@@ -136,6 +136,9 @@ cranelift-jit = "0.134.3"
 cranelift-module = "0.134.3"
 cranelift-object = "0.134.3"
 cranelift-native = "0.134.3"
+# 模板式 Baseline JIT 汇编发射器（dynasm-rs）
+dynasm = "5.1.0"
+dynasmrt = "5.1.0"
 
 # Logging / tracing
 tracing = { version = "0.1", features = ["attributes"] }
