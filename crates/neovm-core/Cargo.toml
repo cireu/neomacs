@@ -127,6 +127,8 @@ dbus = { version = "0.9", default-features = false }
 default = ["jit", "sqlite"]
 # Diagnostic inventory walks and JSONL records; absent from ordinary builds.
 gc-memory-telemetry = ["dep:serde_json", "neovm-value/gc-memory-telemetry", "neovm-eval/gc-memory-telemetry", "neovm-display/gc-memory-telemetry"]
+# 转发 WebKit Riptide 风格并发 GC 开关。
+gc-riptide = ["neovm-value/gc-riptide", "neovm-eval/gc-riptide"]
 sqlite = ["dep:rusqlite", "neovm-value/sqlite", "neovm-eval/sqlite", "neovm-system/sqlite", "neovm-display/sqlite"]
 xwidgets = ["neovm-eval/xwidgets", "neovm-display/xwidgets", "neovm-value/xwidgets"]
 # Static-link the crate's bundled libdbus instead of pkg-config `dbus-1`.

@@ -90,6 +90,11 @@ impl TaggedHeap {
         if self.partition_dump && self.dump_blackened {
             self.seed_mapped_remembered();
         }
+        #[cfg(feature = "gc-riptide")]
+        {
+            // Riptide Final Mark 收口前先执行 membarrier 冲刷并排空所有脏对象至 gray_queue。
+            let _ = self.riptide_drain_dirty_into_gray_queue();
+        }
         // Route this handshake's reseed costs to the TERMINATION slots (this
         // entry point is exclusively the concurrent termination).
         self.handshake.term_count += 1;
@@ -188,6 +193,8 @@ impl TaggedHeap {
         let unchain_t0 = std::time::Instant::now();
         #[cfg(feature = "gc-memory-telemetry")]
         memory_telemetry::observe(self, memory_telemetry::Phase::FinalMark);
+        #[cfg(feature = "gc-riptide")]
+        self.riptide_finish_cycle();
         self.promote_survivors_world_stopped(stopped);
         self.unchain_dead_markers();
         self.reset_generational_remembered_world_stopped(stopped);
@@ -716,6 +723,8 @@ impl TaggedHeap {
 
     /// Mark a single tagged value and push its children onto the gray queue.
     pub(super) fn mark_value<const MINOR: bool>(&mut self, val: TaggedValue) {
+        #[cfg(feature = "gc-riptide")]
+        self.riptide_blacken_before_scan(val);
         if let crate::tagged::value::ValueKind::Symbol(id) = val.gc_kind() {
             self.mark_symbol(id);
         } else if val.is_cons() {

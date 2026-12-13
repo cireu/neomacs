@@ -2612,6 +2612,14 @@ fn store_without_heap<R>(f: impl FnOnce(&super::super::collection_reads::StoreSt
 /// gate.
 #[inline(always)]
 pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
+    #[cfg(feature = "gc-riptide")]
+    if owner.is_heap_object() {
+        // Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer。
+        // SAFETY: 仅记录脏对象至本线程 RiptideMarkBuffer，不触发 GC 也不修改 Lisp 对象载荷。
+        unsafe {
+            with_tagged_heap(|heap| heap.riptide_note_bulk_write(owner));
+        }
+    }
     if barrier_gate(owner) {
         if owner.is_cons() {
             note_cons_write_slow(owner, kind, None, None);
@@ -2629,6 +2637,16 @@ pub(crate) fn note_heap_slot_write_in_store(
     slot: usize,
     value: TaggedValue,
 ) -> bool {
+    #[cfg(feature = "gc-riptide")]
+    if owner.is_heap_object() && value.is_heap_object() {
+        let ptr = store.heap.get();
+        if !ptr.is_null() {
+            // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
+            unsafe {
+                (*ptr).riptide_note_slot_write(owner, value);
+            }
+        }
+    }
     if owner.is_cons() {
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
         // The precomputed mirror comes first: in GEN0 it equals the real
@@ -3107,6 +3125,20 @@ pub(crate) fn note_root_overwrite_while_marking(pre_image: TaggedValue) {
     // re-enters `with_tagged_heap`, mints capability tokens, or mutates
     // Lisp object payloads.
     unsafe { with_tagged_heap(|heap| heap.note_root_overwrite_value(pre_image)) };
+}
+
+/// Riptide 并发标记期间根槽位新值写入屏障（Dijkstra 根屏障）。
+#[cfg(feature = "gc-riptide")]
+#[inline]
+pub(crate) fn note_riptide_root_write(new_value: TaggedValue) {
+    if !new_value.is_heap_object() {
+        return;
+    }
+    if !TAGGED_HEAP_CONCURRENT_ACTIVE.with(|c| c.get()) {
+        return;
+    }
+    // SAFETY: 仅把新写入的根对象位记入本线程 RiptideMarkBuffer，不触发分配或回收。
+    unsafe { with_tagged_heap(|heap| heap.riptide_note_root_write(new_value)) };
 }
 
 /// Whether a concurrent mark is active on this (mutator) thread — the gate the

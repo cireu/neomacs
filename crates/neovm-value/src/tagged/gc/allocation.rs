@@ -22,7 +22,10 @@ impl TaggedHeap {
         // SAFETY: `cell` is a live, cell-aligned, unpublished slot of a block
         // this heap owns, reserved for this allocation by the open region.
         let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
-        ConsCell::init_fresh_release(slot, car, cdr)
+        let val = ConsCell::init_fresh_release(slot, car, cdr);
+        #[cfg(feature = "gc-riptide")]
+        self.riptide_stamp_newborn_cons(cell, val, car, cdr);
+        val
     }
 
     /// Whether a new object must be born marked: a cons born while a block
@@ -51,7 +54,10 @@ impl TaggedHeap {
             // SAFETY: as in `alloc_cons`: an owned unpublished cell the region
             // reserved, fully initialized before it is published.
             let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
-            acc = ConsCell::init_fresh_release(slot, value, acc);
+            let next = ConsCell::init_fresh_release(slot, value, acc);
+            #[cfg(feature = "gc-riptide")]
+            self.riptide_stamp_newborn_cons(cell, next, value, acc);
+            acc = next;
         }
         acc
     }

@@ -1998,6 +1998,11 @@ impl TaggedHeap {
         //    garbage-collect); the mutator blocks until the GC thread finishes,
         //    so heap access is exclusive (no concurrency hazard here). --
         let mark_t0 = std::time::Instant::now();
+        #[cfg(feature = "gc-riptide")]
+        {
+            let _ = self.riptide_begin_cycle(true);
+            let _ = self.riptide_drain_dirty_into_gray_queue();
+        }
         self.mark_all_on_gc_thread();
         // Ephemeron fixpoint, doomed finalizers, weak sweep, and the three
         // explicit reclaims. The order lives in one method so the incremental
@@ -2018,6 +2023,8 @@ impl TaggedHeap {
         }
 
         self.finalize_collection(stopped, mark_us, bytes_before, t0);
+        #[cfg(feature = "gc-riptide")]
+        self.riptide_finish_cycle();
     }
 
     /// Same as [`Self::is_value_marked`], consulting `reclaim_lock` for

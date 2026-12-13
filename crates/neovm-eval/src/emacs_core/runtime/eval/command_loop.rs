@@ -2011,29 +2011,46 @@ impl Context {
                         }
                     }
                     MarkPhase::ConcurrentRunning => {
-                        // Phase 5: the background GC thread is marking while we run. If it
-                        // has drained, run the (short) stop-the-world termination; else
-                        // return immediately and keep mutating — this is the pause win.
-                        // A hard cap forces termination if allocation outruns marking.
-                        let cap = (*heap_ptr).gc_threshold().saturating_mul(4);
-                        let must_finish = (*heap_ptr).bytes_since_gc() > cap;
-                        let mark_done = (*heap_ptr).concurrent_mark_done();
-                        // A tentative done flag is sufficient to stop now. The
-                        // stopped-world admission folds every owner's bounded partial;
-                        // publishing it and waiting another poll only grows the window.
-                        if mark_done || must_finish {
-                            if must_finish && !mark_done {
-                                // Cap-forced: the GC thread had NOT drained — the
-                                // residual mark now runs synchronously in the
-                                // termination below. Record it so the pacing
-                                // instrumentation escalates its lead and the trace
-                                // attributes the pause.
-                                (*heap_ptr).note_must_finish();
+                        #[cfg(feature = "gc-riptide")]
+                        {
+                            // Riptide SpaceTimeMutatorScheduler 三段式节流（绿区放行 / 黄区握手助标 / 红区强制收口）
+                            match (*heap_ptr).riptide_step_concurrent_safepoint() {
+                                neovm_value::tagged::riptide::ScheduleDecision::Continue
+                                | neovm_value::tagged::riptide::ScheduleDecision::AssistMark { .. } => {
+                                    return Ok(self.bank_gc_cycle_time(start));
+                                }
+                                neovm_value::tagged::riptide::ScheduleDecision::FinishStw { .. } => {
+                                    self.terminate_concurrent_mark(heap_ptr);
+                                    return Ok(self.bank_gc_cycle_time(start));
+                                }
                             }
-                            self.terminate_concurrent_mark(heap_ptr);
-                            return Ok(self.bank_gc_cycle_time(start)); // sweep deferred; cycle not done yet
                         }
-                        return Ok(self.bank_gc_cycle_time(start)); // GC thread still marking; mutator continues
+                        #[cfg(not(feature = "gc-riptide"))]
+                        {
+                            // Phase 5: the background GC thread is marking while we run. If it
+                            // has drained, run the (short) stop-the-world termination; else
+                            // return immediately and keep mutating — this is the pause win.
+                            // A hard cap forces termination if allocation outruns marking.
+                            let cap = (*heap_ptr).gc_threshold().saturating_mul(4);
+                            let must_finish = (*heap_ptr).bytes_since_gc() > cap;
+                            let mark_done = (*heap_ptr).concurrent_mark_done();
+                            // A tentative done flag is sufficient to stop now. The
+                            // stopped-world admission folds every owner's bounded partial;
+                            // publishing it and waiting another poll only grows the window.
+                            if mark_done || must_finish {
+                                if must_finish && !mark_done {
+                                    // Cap-forced: the GC thread had NOT drained — the
+                                    // residual mark now runs synchronously in the
+                                    // termination below. Record it so the pacing
+                                    // instrumentation escalates its lead and the trace
+                                    // attributes the pause.
+                                    (*heap_ptr).note_must_finish();
+                                }
+                                self.terminate_concurrent_mark(heap_ptr);
+                                return Ok(self.bank_gc_cycle_time(start)); // sweep deferred; cycle not done yet
+                            }
+                            return Ok(self.bank_gc_cycle_time(start)); // GC thread still marking; mutator continues
+                        }
                     }
                     MarkPhase::StoppedMarking => {
                         // A joined worker or dropped unpublished capture can leave a
@@ -2656,6 +2673,10 @@ impl Context {
             // Renew the designator from the exclusive capture loan, rather
             // than reusing the pointer that preceded that mutable reborrow.
             let heap_ptr = capture.heap_mut() as *mut neovm_value::tagged::gc::TaggedHeap;
+            #[cfg(feature = "gc-riptide")]
+            {
+                let _ = (*heap_ptr).riptide_begin_cycle(false);
+            }
             // CONCURRENT OBARRAY SCAN (Stage 1b). Capture the obarray chunk snapshot
             // at THIS world-stopped point — the same instant the cons snapshot is
             // taken (inside `launch_concurrent_mark`) and the roots are seeded — so
@@ -3198,11 +3219,18 @@ impl Context {
     #[doc(hidden)]
     pub fn concurrent_mark_is_still_the_gc_thread_s(&self) -> bool {
         debug_assert_eq!(self.tagged_heap.mark_phase(), MarkPhase::ConcurrentRunning);
-        if self.tagged_heap.concurrent_mark_done() {
-            return false;
+        #[cfg(feature = "gc-riptide")]
+        {
+            return self.tagged_heap.riptide_mutator_can_skip_safepoint();
         }
-        let cap = self.tagged_heap.gc_threshold().saturating_mul(4);
-        self.tagged_heap.bytes_since_gc() <= cap
+        #[cfg(not(feature = "gc-riptide"))]
+        {
+            if self.tagged_heap.concurrent_mark_done() {
+                return false;
+            }
+            let cap = self.tagged_heap.gc_threshold().saturating_mul(4);
+            self.tagged_heap.bytes_since_gc() <= cap
+        }
     }
 
     #[inline(always)]
