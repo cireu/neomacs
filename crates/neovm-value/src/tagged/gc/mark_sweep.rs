@@ -2002,10 +2002,9 @@ impl TaggedHeap {
         let mark_t0 = std::time::Instant::now();
         #[cfg(feature = "gc-riptide")]
         {
-            // STW Full 周期：单线程无后台 Marker，零 membarrier IPI。
+            // STW Full 周期：全堆从根重扫，重置非永久对象状态并清空空闲期老年代脏缓冲（不把历史脏对象当根推入 gray_queue；
+            // 永久/pdump 映射对象记住集已由 `begin_collection_with -> seed_mapped_remembered` 完整覆盖）。
             let _ = self.riptide_begin_cycle(true);
-            let _ = self
-                .riptide_drain_dirty_into_gray_queue(riptide_bridge::RiptideDrainSync::StwNoFence);
         }
         self.mark_all_on_gc_thread();
         // Ephemeron fixpoint, doomed finalizers, weak sweep, and the three
@@ -2231,6 +2230,18 @@ impl TaggedHeap {
         // scanning it cannot change the result.
         if !self.is_minor_collection() {
             for &tptr in &self.always_swept_weak_tables {
+                #[cfg(feature = "gc-riptide")]
+                {
+                    // `always_swept_weak_tables` 同时登记了永久/映射弱表与首次分区晋升的普通可回收老年代弱表。
+                    // Full/Major GC 下，仅当该弱表自身存活（永久/映射对象或已被主标记标活）时才参与弱表不动点；
+                    // 跳过已死亡的普通老年代弱表，避免死表强行保活独占 Value 或因自引用 `(live_key -> dead_table)` 永生复活。
+                    // （若某老年代弱表通过另一张存活弱表嵌套可达，不动点内 `mark_all -> trace_veclike` 会将其正常加入 `weak_hash_tables`。）
+                    let table_val =
+                        unsafe { TaggedValue::from_veclike_ptr(tptr as *const VecLikeHeader) };
+                    if !self.is_value_marked(table_val) {
+                        continue;
+                    }
+                }
                 if self.weak_hash_tables_set.insert(tptr) {
                     self.weak_hash_tables.push(tptr);
                 }

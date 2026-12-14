@@ -264,6 +264,10 @@ impl TaggedHeap {
             .scheduler
             .begin_cycle(kind, self.bytes_since_gc(), self.gc_threshold);
         if kind == RiptideCycleKind::Full {
+            // Full GC 将从全量根集重扫所有普通老年代对象，空闲期为 Minor/Eden 累积的脏缓冲必须清空，
+            // 否则已丢弃但曾写过的老年代对象（含弱表）会在 STW Full 或 Concurrent Major 收口时被误当根保活。
+            // 永久/pdump 映射对象的记住集仍由 `mapped_remembered` 独立持久维护。
+            self.riptide.barrier.clear_dirty_buffers();
             self.riptide_reset_states_for_full_gc();
         }
         kind
