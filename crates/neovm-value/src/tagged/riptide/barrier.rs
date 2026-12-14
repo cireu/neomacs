@@ -167,6 +167,14 @@ impl RiptideBarrierState {
         self.record_dirty_bits_in_mode(bits, concurrent);
     }
 
+    /// 清空本地缓冲与共享 Inbox 中的历史脏对象（用于 Full GC 启动时丢弃空闲期老年代 Remembered Set，
+    /// 避免全堆重扫误把已丢弃的历史脏老年代对象当作根保活；永久/pdump 映射对象另由 `mapped_remembered` 持久维护）。
+    pub fn clear_dirty_buffers(&mut self) {
+        self.last_bulk_bits = 0;
+        self.local_buffer.clear();
+        let _ = self.inbox.drain_all();
+    }
+
     /// 排空本地缓冲与共享 Inbox 中的所有脏对象并送入回调 `visit`。
     pub fn drain_all_into(&mut self, mut visit: impl FnMut(TaggedValue)) -> usize {
         self.last_bulk_bits = 0;
