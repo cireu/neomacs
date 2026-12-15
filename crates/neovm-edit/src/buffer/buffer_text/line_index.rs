@@ -275,6 +275,13 @@ impl BufferText {
         build: LineIndexBuild,
     ) -> Option<usize> {
         let config = text_line_index_config();
+        // 非 Verify 模式下，自带 B+ 树换行摘要的 Rope 直接以 O(log N) 作答，免建外挂 TextLineIndex
+        if line_end == LineEnd::Newline && !config.verifies() {
+            let storage = self.storage.borrow();
+            if let Some(count) = storage.backend.native_count_newlines(from, limit) {
+                return Some(count);
+            }
+        }
         if limit.get() - from.get() < config.min_query_bytes || !config.enabled() {
             return None;
         }
@@ -343,6 +350,12 @@ impl BufferText {
         n: usize,
     ) -> Option<(EmacsBytePos, usize)> {
         let config = text_line_index_config();
+        if !config.verifies() {
+            let storage = self.storage.borrow();
+            if let Some(found) = storage.backend.native_nth_newline(from, limit, n) {
+                return Some(found);
+            }
+        }
         if n <= config.min_query_lines || !config.enabled() {
             return None;
         }
@@ -403,6 +416,15 @@ impl BufferText {
         n: usize,
     ) -> Option<(EmacsBytePos, usize)> {
         let config = text_line_index_config();
+        if n > 0 && !config.verifies() {
+            let total = self.emacs_byte_end_pos();
+            let from = from.min(total);
+            let floor = floor.min(from);
+            let storage = self.storage.borrow();
+            if let Some(found) = storage.backend.native_lines_backward(from, floor, n) {
+                return Some(found);
+            }
+        }
         if n <= config.min_query_lines || !config.enabled() {
             return None;
         }
