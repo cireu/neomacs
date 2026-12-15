@@ -18,6 +18,8 @@ sqlite = ["neomacs-layout-engine/sqlite"]
 video = ["dep:neomacs-video"]
 video-dmabuf = ["video"]
 webview = []
+# 行级持久化 Scene IR + Instanced GPU 渲染后端
+renderer-scene-ir = []
 
 [dependencies]
 enum_dispatch.workspace = true

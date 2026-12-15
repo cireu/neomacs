@@ -9,8 +9,10 @@
 //! thumbs), Image, Video, WebKit.
 
 use super::super::glyph_atlas::{
-    AnyAtlasEntry, ComposedGlyphKey, GlyphKey, SubpixelRequest, WgpuGlyphAtlas,
+    AnyAtlasEntry, CachedFaceFontIdentity, ComposedGlyphKey, GlyphAtlasHandle, GlyphKey,
+    SubpixelRequest, WgpuGlyphAtlas,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use super::super::vertex::{CoverageGlyphVertex, GlyphVertex, RectVertex, RoundedRectVertex};
 use super::GlyphRenderStats;
 use super::WgpuRenderer;
@@ -36,7 +38,6 @@ use neomacs_display_protocol::frame_glyphs::{
 use neomacs_display_protocol::types::FaceId;
 use neomacs_display_protocol::types::Rect;
 use neomacs_display_protocol::types::{AnimatedCursor, Color};
-use std::collections::HashSet;
 
 /// Snap a glyph origin's physical-pixel position to the nearest whole pixel with
 /// no subpixel bin, matching GNU Emacs's whole-pixel glyph placement.
@@ -51,7 +52,7 @@ use std::collections::HashSet;
 /// the key to `(char, face, size, font)` so each glyph rasterizes once and later
 /// frames are pure cache hits. The vertex is placed at the returned integer
 /// origin, so bitmap and placement stay consistent.
-pub(super) fn snap_glyph_origin(phys_x: f32, phys_y: f32) -> (i32, i32, SubpixelBin, SubpixelBin) {
+pub(crate) fn snap_glyph_origin(phys_x: f32, phys_y: f32) -> (i32, i32, SubpixelBin, SubpixelBin) {
     (
         phys_x.round() as i32,
         phys_y.round() as i32,
@@ -213,8 +214,9 @@ impl WgpuRenderer {
 
         let mut stats = GlyphRenderStats::new();
         stats.total_frame_glyphs = frame.glyphs.len();
-        let mut seen_single_keys: HashSet<GlyphKey> = HashSet::new();
-        let mut seen_composed_keys: HashSet<ComposedGlyphKey> = HashSet::new();
+        let record_key_stats = super::stats::stats_enabled();
+        let mut seen_single_keys: FxHashSet<GlyphKey> = FxHashSet::default();
+        let mut seen_composed_keys: FxHashSet<ComposedGlyphKey> = FxHashSet::default();
         let faces = &frame.faces;
         let device_scale = DeviceScale::new(self.scale_factor)
             .expect("renderer scale factor is validated by its native-surface adapter");
@@ -671,12 +673,31 @@ impl WgpuRenderer {
         }
 
         // --- Step 2: Collect text glyphs (with overstrike and composed) ---
+        enum ContentGlyphHandles {
+            Empty,
+            Single(GlyphAtlasHandle),
+            Many(Vec<GlyphAtlasHandle>),
+        }
+        impl ContentGlyphHandles {
+            #[inline]
+            fn as_slice(&self) -> &[GlyphAtlasHandle] {
+                match self {
+                    Self::Empty => &[],
+                    Self::Single(h) => std::slice::from_ref(h),
+                    Self::Many(v) => v.as_slice(),
+                }
+            }
+        }
+
         let mut mask_data: Vec<(AnyAtlasEntry, [CoverageGlyphVertex; 6])> = Vec::new();
         let mut subpixel_data: Vec<(AnyAtlasEntry, [CoverageGlyphVertex; 6])> = Vec::new();
         let mut color_data: Vec<(AnyAtlasEntry, [GlyphVertex; 6])> = Vec::new();
         let enable_subpixel = glyph_atlas.subpixel_enabled() && frame.background_alpha == 1.0;
 
         let mut text_face_cache: Option<(FaceId, MaterializedFaceData)> = None;
+        let mut face_identity_cache: FxHashMap<FaceId, CachedFaceFontIdentity> =
+            FxHashMap::default();
+        glyph_atlas.begin_upload_batch();
         for (glyph_index, glyph) in frame.glyphs.iter().enumerate() {
             if let FrameGlyph::Char {
                 char: ch,
@@ -726,7 +747,14 @@ impl WgpuRenderer {
                     let baseline_y = *baseline + offset_y;
                     let phys_y = baseline_y * sf;
                     let (x_int, y_int, x_bin, y_bin) = snap_glyph_origin(phys_x, phys_y);
-                    let font_identity = glyph_atlas.glyph_font_identity_for_char(face, *ch);
+                    let cached_face_identity = *face_identity_cache
+                        .entry(face_id)
+                        .or_insert_with(|| glyph_atlas.cached_face_font_identity(face));
+                    let font_identity = glyph_atlas.glyph_font_identity_for_char_cached(
+                        face,
+                        cached_face_identity,
+                        *ch,
+                    );
 
                     let subpixel_request = if enable_subpixel {
                         SubpixelRequest::Enabled
@@ -736,29 +764,32 @@ impl WgpuRenderer {
                     let handles = if let Some(text) = composed {
                         stats.text_glyphs += 1;
                         stats.composed_glyphs += 1;
-                        seen_composed_keys.insert(ComposedGlyphKey {
-                            text: text.clone(),
-                            face_id,
-                            font_size_bits: font_size.to_bits(),
-                            font_identity,
-                            glyph_stream_identity: glyph_atlas
-                                .glyph_stream_identity_for_composed(face, text),
-                            x_bin,
-                            y_bin,
-                        });
-                        glyph_atlas
-                            .get_or_create_composed_atlas(
-                                &self.device,
-                                &self.queue,
-                                text,
+                        if record_key_stats {
+                            seen_composed_keys.insert(ComposedGlyphKey {
+                                text: text.clone(),
                                 face_id,
-                                font_size.to_bits(),
-                                face,
+                                font_size_bits: font_size.to_bits(),
+                                font_identity,
+                                glyph_stream_identity: glyph_atlas
+                                    .glyph_stream_identity_for_composed(face, text),
                                 x_bin,
                                 y_bin,
-                                subpixel_request,
-                            )
-                            .unwrap_or_default()
+                            });
+                        }
+                        match glyph_atlas.get_or_create_composed_atlas(
+                            &self.device,
+                            &self.queue,
+                            text,
+                            face_id,
+                            font_size.to_bits(),
+                            face,
+                            x_bin,
+                            y_bin,
+                            subpixel_request,
+                        ) {
+                            Some(vec) if !vec.is_empty() => ContentGlyphHandles::Many(vec),
+                            _ => ContentGlyphHandles::Empty,
+                        }
                     } else {
                         stats.text_glyphs += 1;
                         let key = GlyphKey {
@@ -769,20 +800,22 @@ impl WgpuRenderer {
                             x_bin,
                             y_bin,
                         };
-                        seen_single_keys.insert(key.clone());
-                        glyph_atlas
-                            .get_or_create_atlas(
-                                &self.device,
-                                &self.queue,
-                                &key,
-                                face,
-                                subpixel_request,
-                            )
-                            .into_iter()
-                            .collect()
+                        if record_key_stats {
+                            seen_single_keys.insert(key.clone());
+                        }
+                        match glyph_atlas.get_or_create_atlas_with_identity(
+                            &self.device,
+                            &self.queue,
+                            &key,
+                            face,
+                            subpixel_request,
+                        ) {
+                            Some(handle) => ContentGlyphHandles::Single(handle),
+                            None => ContentGlyphHandles::Empty,
+                        }
                     };
 
-                    for handle in handles {
+                    for handle in handles.as_slice() {
                         let entry = handle.entry;
                         let metrics = entry.metrics();
                         let uv = entry.uv();
@@ -832,154 +865,154 @@ impl WgpuRenderer {
                         }
 
                         let is_color = matches!(entry, AnyAtlasEntry::Color(_));
-                        let color = if is_color {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            [
-                                effective_fg.r,
-                                effective_fg.g,
-                                effective_fg.b,
-                                effective_fg.a,
-                            ]
-                        };
-                        let subpixel_fg = coverage_foreground_color(effective_fg, effective_fg.a);
-                        let subpixel_bg = coverage_background_color(effective_bg);
-
-                        let vertices = [
-                            GlyphVertex {
-                                position: [glyph_x, glyph_y],
-                                tex_coords: [tex_u_min, tex_v_min],
-                                color,
-                            },
-                            GlyphVertex {
-                                position: [glyph_x + glyph_w, glyph_y],
-                                tex_coords: [tex_u_max, tex_v_min],
-                                color,
-                            },
-                            GlyphVertex {
-                                position: [glyph_x + glyph_w, glyph_y + glyph_h],
-                                tex_coords: [tex_u_max, tex_v_max],
-                                color,
-                            },
-                            GlyphVertex {
-                                position: [glyph_x, glyph_y],
-                                tex_coords: [tex_u_min, tex_v_min],
-                                color,
-                            },
-                            GlyphVertex {
-                                position: [glyph_x + glyph_w, glyph_y + glyph_h],
-                                tex_coords: [tex_u_max, tex_v_max],
-                                color,
-                            },
-                            GlyphVertex {
-                                position: [glyph_x, glyph_y + glyph_h],
-                                tex_coords: [tex_u_min, tex_v_max],
-                                color,
-                            },
-                        ];
-
-                        let overstrike_vertices = if overstrike {
-                            let ox = 1.0 / sf;
-                            super::pointer_override::clip_glyph_quad(
-                                [
-                                    GlyphVertex {
-                                        position: [glyph_x + ox, glyph_y],
-                                        tex_coords: [tex_u_min, tex_v_min],
-                                        color,
-                                    },
-                                    GlyphVertex {
-                                        position: [glyph_x + ox + glyph_w, glyph_y],
-                                        tex_coords: [tex_u_max, tex_v_min],
-                                        color,
-                                    },
-                                    GlyphVertex {
-                                        position: [glyph_x + ox + glyph_w, glyph_y + glyph_h],
-                                        tex_coords: [tex_u_max, tex_v_max],
-                                        color,
-                                    },
-                                    GlyphVertex {
-                                        position: [glyph_x + ox, glyph_y],
-                                        tex_coords: [tex_u_min, tex_v_min],
-                                        color,
-                                    },
-                                    GlyphVertex {
-                                        position: [glyph_x + ox + glyph_w, glyph_y + glyph_h],
-                                        tex_coords: [tex_u_max, tex_v_max],
-                                        color,
-                                    },
-                                    GlyphVertex {
-                                        position: [glyph_x + ox, glyph_y + glyph_h],
-                                        tex_coords: [tex_u_min, tex_v_max],
-                                        color,
-                                    },
-                                ],
-                                effective_clip.as_ref(),
-                            )
-                        } else {
-                            None
-                        };
-
-                        let blend_params = entry.blend().to_shader_params();
-                        let Some(subpixel_vertices) = super::pointer_override::clip_subpixel_quad(
-                            build_coverage_vertices(
-                                glyph_x,
-                                glyph_y,
-                                glyph_w,
-                                glyph_h,
-                                tex_u_min,
-                                tex_u_max,
-                                tex_v_min,
-                                tex_v_max,
-                                subpixel_fg,
-                                subpixel_bg,
-                                blend_params,
-                            ),
-                            effective_clip.as_ref(),
-                        ) else {
-                            continue;
-                        };
-
-                        let overstrike_subpixel_vertices = if overstrike {
-                            let ox = 1.0 / sf;
-                            super::pointer_override::clip_subpixel_quad(
-                                build_coverage_vertices(
-                                    glyph_x + ox,
-                                    glyph_y,
-                                    glyph_w,
-                                    glyph_h,
-                                    tex_u_min,
-                                    tex_u_max,
-                                    tex_v_min,
-                                    tex_v_max,
-                                    subpixel_fg,
-                                    subpixel_bg,
-                                    blend_params,
-                                ),
-                                effective_clip.as_ref(),
-                            )
-                        } else {
-                            None
-                        };
-
                         if is_color {
+                            let color = [1.0, 1.0, 1.0, 1.0];
+                            let vertices = [
+                                GlyphVertex {
+                                    position: [glyph_x, glyph_y],
+                                    tex_coords: [tex_u_min, tex_v_min],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    position: [glyph_x + glyph_w, glyph_y],
+                                    tex_coords: [tex_u_max, tex_v_min],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    position: [glyph_x + glyph_w, glyph_y + glyph_h],
+                                    tex_coords: [tex_u_max, tex_v_max],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    position: [glyph_x, glyph_y],
+                                    tex_coords: [tex_u_min, tex_v_min],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    position: [glyph_x + glyph_w, glyph_y + glyph_h],
+                                    tex_coords: [tex_u_max, tex_v_max],
+                                    color,
+                                },
+                                GlyphVertex {
+                                    position: [glyph_x, glyph_y + glyph_h],
+                                    tex_coords: [tex_u_min, tex_v_max],
+                                    color,
+                                },
+                            ];
                             color_data.push((entry, vertices));
-                            if let Some(ov) = overstrike_vertices {
-                                color_data.push((entry, ov));
-                            }
-                        } else if matches!(entry, AnyAtlasEntry::Subpixel(_)) {
-                            subpixel_data.push((entry, subpixel_vertices));
-                            if let Some(ov) = overstrike_subpixel_vertices {
-                                subpixel_data.push((entry, ov));
+                            if overstrike {
+                                let ox = 1.0 / sf;
+                                if let Some(ov) = super::pointer_override::clip_glyph_quad(
+                                    [
+                                        GlyphVertex {
+                                            position: [glyph_x + ox, glyph_y],
+                                            tex_coords: [tex_u_min, tex_v_min],
+                                            color,
+                                        },
+                                        GlyphVertex {
+                                            position: [glyph_x + ox + glyph_w, glyph_y],
+                                            tex_coords: [tex_u_max, tex_v_min],
+                                            color,
+                                        },
+                                        GlyphVertex {
+                                            position: [glyph_x + ox + glyph_w, glyph_y + glyph_h],
+                                            tex_coords: [tex_u_max, tex_v_max],
+                                            color,
+                                        },
+                                        GlyphVertex {
+                                            position: [glyph_x + ox, glyph_y],
+                                            tex_coords: [tex_u_min, tex_v_min],
+                                            color,
+                                        },
+                                        GlyphVertex {
+                                            position: [glyph_x + ox + glyph_w, glyph_y + glyph_h],
+                                            tex_coords: [tex_u_max, tex_v_max],
+                                            color,
+                                        },
+                                        GlyphVertex {
+                                            position: [glyph_x + ox, glyph_y + glyph_h],
+                                            tex_coords: [tex_u_min, tex_v_max],
+                                            color,
+                                        },
+                                    ],
+                                    effective_clip.as_ref(),
+                                ) {
+                                    color_data.push((entry, ov));
+                                }
                             }
                         } else {
-                            mask_data.push((entry, subpixel_vertices));
-                            if let Some(ov) = overstrike_subpixel_vertices {
-                                mask_data.push((entry, ov));
+                            let subpixel_fg =
+                                coverage_foreground_color(effective_fg, effective_fg.a);
+                            let subpixel_bg = coverage_background_color(effective_bg);
+                            let blend_params = entry.blend().to_shader_params();
+                            let Some(subpixel_vertices) =
+                                super::pointer_override::clip_subpixel_quad(
+                                    build_coverage_vertices(
+                                        glyph_x,
+                                        glyph_y,
+                                        glyph_w,
+                                        glyph_h,
+                                        tex_u_min,
+                                        tex_u_max,
+                                        tex_v_min,
+                                        tex_v_max,
+                                        subpixel_fg,
+                                        subpixel_bg,
+                                        blend_params,
+                                    ),
+                                    effective_clip.as_ref(),
+                                )
+                            else {
+                                continue;
+                            };
+
+                            let overstrike_subpixel_vertices = if overstrike {
+                                let ox = 1.0 / sf;
+                                super::pointer_override::clip_subpixel_quad(
+                                    build_coverage_vertices(
+                                        glyph_x + ox,
+                                        glyph_y,
+                                        glyph_w,
+                                        glyph_h,
+                                        tex_u_min,
+                                        tex_u_max,
+                                        tex_v_min,
+                                        tex_v_max,
+                                        subpixel_fg,
+                                        subpixel_bg,
+                                        blend_params,
+                                    ),
+                                    effective_clip.as_ref(),
+                                )
+                            } else {
+                                None
+                            };
+
+                            if matches!(entry, AnyAtlasEntry::Subpixel(_)) {
+                                subpixel_data.push((entry, subpixel_vertices));
+                                if let Some(ov) = overstrike_subpixel_vertices {
+                                    subpixel_data.push((entry, ov));
+                                }
+                            } else {
+                                mask_data.push((entry, subpixel_vertices));
+                                if let Some(ov) = overstrike_subpixel_vertices {
+                                    mask_data.push((entry, ov));
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+        glyph_atlas.flush_upload_batch(&self.queue);
+        if mask_data.len() > 1 {
+            mask_data.sort_by_key(|(e, _)| e.binding_id_value());
+        }
+        if subpixel_data.len() > 1 {
+            subpixel_data.sort_by_key(|(e, _)| e.binding_id_value());
+        }
+        if color_data.len() > 1 {
+            color_data.sort_by_key(|(e, _)| e.binding_id_value());
         }
 
         // --- Step 3: Collect decorations (underline, overline, strikethrough) ---

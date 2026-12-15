@@ -48,6 +48,14 @@ struct CachedDWriteFace {
     // `IDWriteFontFace`.
     face: FontFace,
     _font_file: FontFile,
+    /// 缓存字体族是否为 DirectWrite 细字体（避免每字重复遍历 families）。
+    is_thin_font: bool,
+}
+
+enum CachedFaceEntry {
+    Supported(CachedDWriteFace),
+    Unsupported,
+    OpenFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +71,7 @@ pub(super) enum DWriteRasterError {
 }
 
 pub(super) struct NativeRasterizer {
-    faces: FxHashMap<fontdb::ID, Option<CachedDWriteFace>>,
+    faces: FxHashMap<fontdb::ID, CachedFaceEntry>,
     rendering_params: DirectWriteRenderingParams,
 }
 
@@ -106,24 +114,9 @@ impl NativeRasterizer {
         key: CacheKey,
         mode: GlyphRenderMode,
     ) -> Result<RasterGlyphImage, DWriteRasterError> {
-        let swash_face = source.as_swash();
-        // Require a scalable outline table (`glyf`, `CFF `, or `CFF2`), and keep
-        // variable instances, unhinted requests (`IDWriteFactory::
-        // CreateGlyphRunAnalysis` cannot disable TrueType grid-fitting),
-        // synthetic styles, pixel fonts, and color artwork on their existing
-        // replay paths. Do not reject outline fonts merely because they also
-        // carry legacy `EBDT` bitmap strikes (classic Windows TrueType fonts).
-        let has_outline = [*b"glyf", *b"CFF ", *b"CFF2"]
-            .iter()
-            .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some());
-        if !has_outline
-            || swash_face.variations().next().is_some()
-            || key.flags.contains(CacheKeyFlags::DISABLE_HINTING)
+        if key.flags.contains(CacheKeyFlags::DISABLE_HINTING)
             || key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
             || key.flags.contains(CacheKeyFlags::PIXEL_FONT)
-            || [*b"sbix", *b"CBDT", *b"COLR", *b"SVG "]
-                .iter()
-                .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
         {
             return Err(DWriteRasterError::UnsupportedFont);
         }
@@ -131,26 +124,44 @@ impl NativeRasterizer {
         if !size.is_finite() || size <= 0.0 || size > 8192.0 {
             return Err(DWriteRasterError::InvalidSize);
         }
-        let cached = self
-            .faces
-            .entry(key.font_id)
-            .or_insert_with(|| {
-                let font_file =
-                    FontFile::new_from_buffer(Arc::new(FontBacking(Arc::clone(source))))?;
-                let face = font_file
-                    .create_face(info.index, DWRITE_FONT_SIMULATIONS_NONE)
-                    .ok()?;
-                Some(CachedDWriteFace {
-                    face,
-                    _font_file: font_file,
-                })
+        // 按 fontdb::ID 缓存表检查结果、is_thin_font 与 IDWriteFontFace，
+        // 避免每个冷字形都重复扫描 7 个 OpenType 表和 variations()。
+        let cached = match self.faces.entry(key.font_id).or_insert_with(|| {
+            let swash_face = source.as_swash();
+            let has_outline = [*b"glyf", *b"CFF ", *b"CFF2"]
+                .iter()
+                .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some());
+            if !has_outline
+                || swash_face.variations().next().is_some()
+                || [*b"sbix", *b"CBDT", *b"COLR", *b"SVG "]
+                    .iter()
+                    .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
+            {
+                return CachedFaceEntry::Unsupported;
+            }
+            let Some(font_file) =
+                FontFile::new_from_buffer(Arc::new(FontBacking(Arc::clone(source))))
+            else {
+                return CachedFaceEntry::OpenFailed;
+            };
+            let Ok(face) = font_file.create_face(info.index, DWRITE_FONT_SIMULATIONS_NONE) else {
+                return CachedFaceEntry::OpenFailed;
+            };
+            let is_thin_font = info
+                .families
+                .iter()
+                .any(|(name, _)| is_thin_font_family(name));
+            CachedFaceEntry::Supported(CachedDWriteFace {
+                face,
+                _font_file: font_file,
+                is_thin_font,
             })
-            .as_ref()
-            .ok_or(DWriteRasterError::FaceOpenFailed)?;
-        let is_thin_font = info
-            .families
-            .iter()
-            .any(|(name, _)| is_thin_font_family(name));
+        }) {
+            CachedFaceEntry::Supported(face) => face,
+            CachedFaceEntry::Unsupported => return Err(DWriteRasterError::UnsupportedFont),
+            CachedFaceEntry::OpenFailed => return Err(DWriteRasterError::FaceOpenFailed),
+        };
+        let is_thin_font = cached.is_thin_font;
 
         let glyph_id = key.glyph_id;
         let advance = 0.0f32;

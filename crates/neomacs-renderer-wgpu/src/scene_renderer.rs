@@ -1,0 +1,1432 @@
+//! Neomacs Scene IR Instanced GPU 渲染引擎（`renderer-scene-ir` 核心实现）。
+//!
+//! 核心架构特征：
+//! 1. **行级内容寻址缓存 `CompiledRowCache`**：
+//!    以 `(RowSceneId, content_hash, atlas_eviction_gen, scale_bits, subpixel)` 为缓存契约，
+//!    无论发生多少次跳帧，未变化的行 0 编译开销直接复用，彻底消除 `invalidate_row_reuse()` 雪崩；
+//! 2. **1 字 = 1 Instance + 按 Atlas Page 分桶**：
+//!    彻底消灭 CPU 展开 6 顶点与中英混排每字切换 `BindGroup` 的 Draw Call 爆炸，
+//!    整屏中英混排稳定压缩到每个活跃 Atlas Page 仅 1 个 Instanced Draw Call；
+//! 3. **Atlas 按页 shelf 合批上传**：
+//!    本帧所有脏行缺失字形在 Pre-Pass/编译阶段开启 `begin_upload_batch()`，
+//!    进入 RenderPass 前 `flush_upload_batch()` 一次性合批提交 GPU；
+//! 4. **统一 6 层严格 Z-Order + 富内容一等支持**：
+//!    `Bg Quads → Borders → Inline Media (Image / Video / WPE WebKit / ShaderSurface)
+//!     → Text & Fringe (按 PageId 分桶) → Decorations (含 SDF 波浪线) → Cursors & ScrollBars`。
+
+use crate::glyph_atlas::{
+    AnyAtlasEntry, CachedFaceFontIdentity, GlyphAtlasHandle, GlyphKey, SubpixelRequest,
+    WgpuGlyphAtlas, types::GlyphMaterialKind,
+};
+use crate::renderer::WgpuRenderer;
+use crate::renderer::content::snap_glyph_origin;
+use crate::renderer::fringe_paint::{fringe_bitmap_rects, fringe_ink_color, fringe_place};
+use crate::renderer::glyphs::{coverage_background_color, coverage_foreground_color};
+use crate::renderer::layer_media::{
+    clipped_media_rect, inline_image_rect, textured_quad_vertices_uv,
+};
+use crate::vertex::GlyphVertex;
+use neomacs_display_protocol::face::Face;
+use neomacs_display_protocol::frame_glyphs::{CursorStyle, DisplaySlotId};
+use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+use neomacs_display_protocol::scene_ir::{
+    ExternalTexturePrimitive, FrameScene, ImagePrimitive, QuadKind, QuadPrimitive,
+    ResolvedNativeViewPlacement, RowSceneId, RowSceneNode, resolve_native_view_placements,
+};
+use neomacs_display_protocol::types::{AnimatedCursor, Color, FaceId, ImageId, Rect};
+use neomacs_display_protocol::{DeviceScale, ImageGlyphPresentation, PresentMapping};
+use rustc_hash::FxHashMap;
+use std::ops::Range;
+
+/// 统一 SDF 矩形 GPU 实例（96 字节，16 字节对齐），匹配 `scene_quad_instanced.wgsl`。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct QuadInstance {
+    pub bounds: [f32; 4],
+    pub fill_color: [f32; 4],
+    pub border_color: [f32; 4],
+    pub border_widths: [f32; 4],
+    pub corner_radii: [f32; 4],
+    pub kind_params: [f32; 4],
+}
+
+impl QuadInstance {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 64,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 80,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+
+    #[inline]
+    pub fn from_primitive(q: &QuadPrimitive, offset_x: f32, offset_y: f32) -> Option<Self> {
+        let mut x = q.bounds.x + offset_x;
+        let mut y = q.bounds.y + offset_y;
+        let mut w = q.bounds.width;
+        let mut h = q.bounds.height;
+        if let Some(clip) = q.clip_rect {
+            let x0 = x.max(clip.x);
+            let y0 = y.max(clip.y);
+            let x1 = (x + w).min(clip.x + clip.width);
+            let y1 = (y + h).min(clip.y + clip.height);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            x = x0;
+            y = y0;
+            w = x1 - x0;
+            h = y1 - y0;
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            bounds: [x, y, w, h],
+            fill_color: [q.fill_color.r, q.fill_color.g, q.fill_color.b, q.fill_color.a],
+            border_color: [
+                q.border_color.r,
+                q.border_color.g,
+                q.border_color.b,
+                q.border_color.a,
+            ],
+            border_widths: q.border_widths,
+            corner_radii: q.corner_radii,
+            kind_params: [
+                q.kind as u8 as f32,
+                q.wave_params[0],
+                q.wave_params[1],
+                q.wave_params[2],
+            ],
+        })
+    }
+
+    #[inline]
+    pub fn solid(x: f32, y: f32, w: f32, h: f32, color: Color) -> Self {
+        Self {
+            bounds: [x, y, w, h],
+            fill_color: [color.r, color.g, color.b, color.a],
+            border_color: [0.0; 4],
+            border_widths: [0.0; 4],
+            corner_radii: [0.0; 4],
+            kind_params: [QuadKind::Solid as u8 as f32, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// 统一文字/Sprite GPU 实例（80 字节，16 字节对齐），匹配 `scene_glyph_instanced.wgsl`。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlyphInstance {
+    pub dst_rect: [f32; 4],
+    pub atlas_uv: [f32; 4],
+    pub fg_color: [f32; 4],
+    pub bg_color: [f32; 4],
+    pub blend_params: [f32; 4],
+}
+
+impl GlyphInstance {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 64,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    };
+}
+
+/// Atlas 绑定分桶键：由 `(材质种类, 页编号, 采样模式)` 唯一确定一次 BindGroup 绑定。
+pub type AtlasBindingKey = (GlyphMaterialKind, u32, crate::glyph_atlas::GlyphSampling);
+
+/// 按 `(material, page, sampling)` 归桶的单行字形实例切片。
+#[derive(Clone, Debug)]
+pub struct RowGlyphBucket {
+    pub sample_entry: AnyAtlasEntry,
+    pub material: GlyphMaterialKind,
+    pub binding_id: AtlasBindingKey,
+    pub instances: Vec<GlyphInstance>,
+    /// 与 `instances` 一一对应的逻辑槽位 ID，用于 `FilledBox` 光标精确反色重绘。
+    pub slot_ids: Vec<DisplaySlotId>,
+}
+
+/// 单行持久化编译结果（内容寻址缓存于 `CompiledRowCache`）。
+#[derive(Clone, Debug, Default)]
+pub struct CompiledRowChunk {
+    pub bg_quads: Vec<QuadInstance>,
+    pub border_quads: Vec<QuadInstance>,
+    pub deco_quads: Vec<QuadInstance>,
+    pub glyph_buckets: Vec<RowGlyphBucket>,
+    pub images: Vec<ImagePrimitive>,
+    pub external_textures: Vec<ExternalTexturePrimitive>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompiledRowKey {
+    content_hash: u64,
+    atlas_eviction_gen: u64,
+    scale_bits: u32,
+    subpixel: bool,
+}
+
+struct CachedCompiledRow {
+    key: CompiledRowKey,
+    chunk: CompiledRowChunk,
+}
+
+/// 跨帧行级编译缓存（内容寻址，完全免疫跳帧雪崩）。
+#[derive(Default)]
+pub struct CompiledRowCache {
+    entries: FxHashMap<RowSceneId, CachedCompiledRow>,
+}
+
+impl CompiledRowCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 单帧 Scene IR 编译与提交统计（用于慢帧打点、调试屏 HUD 与 Benchmark 量化对比）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneRenderStats {
+    pub total_rows: u32,
+    pub cached_rows: u32,
+    pub compiled_rows: u32,
+    pub quad_instances: u32,
+    pub glyph_instances: u32,
+    pub draw_calls: u32,
+    pub bind_group_changes: u32,
+    pub native_views_synced: u32,
+    /// Stage 1 脏行编译 + Atlas 光栅化与合批上传耗时（微秒，仅耗时打点开启时填充）。
+    pub compile_us: u64,
+    /// Stage 2+3 全帧实例打包 + GPU 缓冲上传耗时（微秒，仅耗时打点开启时填充）。
+    pub pack_upload_us: u64,
+    /// Stage 4 RenderPass 录制 + `queue.submit` 耗时（微秒，仅耗时打点开启时填充）。
+    pub encode_submit_us: u64,
+}
+
+/// 可复用 GPU Instance Buffer（按 2 的幂扩容，避免每帧重新 `create_buffer`）。
+struct GrowableInstanceBuffer {
+    buffer: Option<wgpu::Buffer>,
+    capacity_bytes: usize,
+    label: &'static str,
+}
+
+impl GrowableInstanceBuffer {
+    fn new(label: &'static str) -> Self {
+        Self {
+            buffer: None,
+            capacity_bytes: 0,
+            label,
+        }
+    }
+
+    fn upload<T: bytemuck::Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T]) -> bool {
+        if data.is_empty() {
+            return false;
+        }
+        let bytes = bytemuck::cast_slice(data);
+        let needed = bytes.len();
+        if needed > self.capacity_bytes || self.buffer.is_none() {
+            let cap = needed.next_power_of_two().max(4096);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.capacity_bytes = cap;
+        }
+        if let Some(buf) = self.buffer.as_ref() {
+            queue.write_buffer(buf, 0, bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn slice(&self, count_bytes: usize) -> Option<wgpu::BufferSlice<'_>> {
+        self.buffer
+            .as_ref()
+            .map(|b| b.slice(0..count_bytes as u64))
+    }
+}
+
+struct ScenePipelines {
+    quad: wgpu::RenderPipeline,
+    glyph_subpixel: wgpu::RenderPipeline,
+    glyph_grayscale: wgpu::RenderPipeline,
+    glyph_transparent: wgpu::RenderPipeline,
+    glyph_color: wgpu::RenderPipeline,
+}
+
+impl ScenePipelines {
+    fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        uniform_layout: &wgpu::BindGroupLayout,
+        glyph_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Scene Quad Instanced Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/scene_quad_instanced.wgsl").into(),
+            ),
+        });
+        let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene Quad Instanced Pipeline Layout"),
+            bind_group_layouts: &[Some(uniform_layout)],
+            immediate_size: 0,
+        });
+        let quad = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Scene Quad Instanced Pipeline"),
+            layout: Some(&quad_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(QuadInstance::LAYOUT)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let glyph_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Scene Glyph Instanced Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/scene_glyph_instanced.wgsl").into(),
+            ),
+        });
+        let glyph_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene Glyph Instanced Pipeline Layout"),
+            bind_group_layouts: &[Some(uniform_layout), Some(glyph_layout)],
+            immediate_size: 0,
+        });
+
+        let make_glyph_pl = |label: &'static str, fs_entry: &'static str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&glyph_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &glyph_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(GlyphInstance::LAYOUT)],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &glyph_shader,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        Self {
+            quad,
+            glyph_subpixel: make_glyph_pl("Scene Glyph Subpixel Instanced", "fs_subpixel"),
+            glyph_grayscale: make_glyph_pl("Scene Glyph Grayscale Instanced", "fs_grayscale"),
+            glyph_transparent: make_glyph_pl("Scene Glyph Transparent Instanced", "fs_transparent"),
+            glyph_color: make_glyph_pl("Scene Glyph Color Instanced", "fs_color"),
+        }
+    }
+}
+
+/// 窗口提交计划（一次大上传后，按严格 6 层 Z-Order 切片发射极少量 Draw Call）。
+struct WindowDrawPlan {
+    scissor: Option<[u32; 4]>,
+    bg_range: Range<u32>,
+    border_range: Range<u32>,
+    deco_range: Range<u32>,
+    images: Vec<ImagePrimitive>,
+    /// 全帧单次上传 `arenas.image` 后的本窗图片绘制项 `(ImageId, 顶点范围)`。
+    image_draws: Vec<(ImageId, Range<u32>)>,
+    external_textures: Vec<ExternalTexturePrimitive>,
+    /// 按 `(MaterialKind, binding_id)` 聚合后的本窗文字 Draw 批次。
+    glyph_batches: Vec<(GlyphMaterialKind, AnyAtlasEntry, Range<u32>)>,
+}
+
+/// `WgpuRenderer` 上惰性挂载的 Scene IR 渲染状态总成。
+pub struct SceneRendererState {
+    pipelines: ScenePipelines,
+    pub row_cache: CompiledRowCache,
+    quad_buf: GrowableInstanceBuffer,
+    glyph_buf: GrowableInstanceBuffer,
+    /// 调试屏专用的惰性 GPU 实例缓冲（未开启调试屏时不分配显存）。
+    debug_quad_buf: GrowableInstanceBuffer,
+    /// 跨帧复用的 CPU 暂存容器（每帧 `.clear()`，稳态 0 堆分配）
+    quad_scratch: Vec<QuadInstance>,
+    glyph_scratch: Vec<GlyphInstance>,
+    glyph_slot_scratch: Vec<DisplaySlotId>,
+    bucket_scratch:
+        FxHashMap<AtlasBindingKey, (AnyAtlasEntry, Vec<GlyphInstance>, Vec<DisplaySlotId>)>,
+    pub last_stats: SceneRenderStats,
+    /// 最近一帧实际未命中 `CompiledRowCache` 而重新编译的行 ID（仅调试屏开启时填充）。
+    pub last_compiled_rows: Vec<RowSceneId>,
+    pub last_native_placements: Vec<ResolvedNativeViewPlacement>,
+}
+
+impl SceneRendererState {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        surface_format: wgpu::TextureFormat,
+        uniform_layout: &wgpu::BindGroupLayout,
+        glyph_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        Self {
+            pipelines: ScenePipelines::new(device, surface_format, uniform_layout, glyph_layout),
+            row_cache: CompiledRowCache::new(),
+            quad_buf: GrowableInstanceBuffer::new("Scene Quad Instance Buffer"),
+            glyph_buf: GrowableInstanceBuffer::new("Scene Glyph Instance Buffer"),
+            debug_quad_buf: GrowableInstanceBuffer::new("Scene Debug Quad Instance Buffer"),
+            quad_scratch: Vec::with_capacity(1024),
+            glyph_scratch: Vec::with_capacity(4096),
+            glyph_slot_scratch: Vec::with_capacity(4096),
+            bucket_scratch: FxHashMap::default(),
+            last_stats: SceneRenderStats::default(),
+            last_compiled_rows: Vec::new(),
+            last_native_placements: Vec::new(),
+        }
+    }
+
+    pub(crate) fn quad_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.pipelines.quad
+    }
+
+    pub(crate) fn upload_debug_quads(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &[QuadInstance],
+    ) -> bool {
+        self.debug_quad_buf.upload(device, queue, quads)
+    }
+
+    pub(crate) fn debug_quad_slice(&self, count_bytes: usize) -> Option<wgpu::BufferSlice<'_>> {
+        self.debug_quad_buf.slice(count_bytes)
+    }
+}
+
+/// 将单行 `RowSceneNode` 编译成 `CompiledRowChunk`（含按 Atlas Page 分桶的 `GlyphInstance`）。
+#[allow(clippy::too_many_arguments)]
+fn compile_row_node(
+    row: &RowSceneNode,
+    faces: &neomacs_display_protocol::face::FrameFaceMap,
+    fringe_bitmaps: &FringeBitmapTable,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    atlas: &mut WgpuGlyphAtlas,
+    scale_factor: f32,
+    enable_subpixel: bool,
+    face_id_cache: &mut FxHashMap<FaceId, CachedFaceFontIdentity>,
+) -> CompiledRowChunk {
+    let mut chunk = CompiledRowChunk {
+        bg_quads: Vec::with_capacity(row.primitives.bg_quads.len()),
+        border_quads: Vec::with_capacity(row.primitives.border_quads.len()),
+        deco_quads: Vec::with_capacity(row.primitives.decoration_quads.len()),
+        glyph_buckets: Vec::new(),
+        images: row.primitives.images.clone(),
+        external_textures: row.primitives.external_textures.clone(),
+    };
+
+    for q in &row.primitives.bg_quads {
+        if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
+            chunk.bg_quads.push(inst);
+        }
+    }
+    for q in &row.primitives.border_quads {
+        if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
+            chunk.border_quads.push(inst);
+        }
+    }
+    for q in &row.primitives.decoration_quads {
+        if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
+            chunk.deco_quads.push(inst);
+        }
+    }
+
+    // 编译左右边栏 Fringe 位图（续行/截断箭头、git-gutter、overlay arrow 等）为 Instanced Quad
+    for fr in &row.primitives.fringes {
+        let Some(bitmap) = fringe_bitmaps.get(&fr.bitmap_index) else {
+            continue;
+        };
+        let place = fringe_place(
+            fr.bounds.x,
+            fr.bounds.y,
+            fr.bounds.width,
+            fr.bounds.height,
+            fr.clip_rect,
+            (0.0, 0.0),
+            bitmap,
+            fr.side,
+            fr.kind,
+        );
+        for rect in fringe_bitmap_rects(place) {
+            if let Some(color) = fringe_ink_color(rect.ink, fr.fg, fr.bg) {
+                chunk.bg_quads.push(QuadInstance::solid(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    color,
+                ));
+            }
+        }
+    }
+
+    let subpixel_req = if enable_subpixel {
+        SubpixelRequest::Enabled
+    } else {
+        SubpixelRequest::Disabled
+    };
+    let sf = scale_factor;
+
+    enum Handles {
+        Empty,
+        Single(GlyphAtlasHandle),
+        Many(Vec<GlyphAtlasHandle>),
+    }
+    impl Handles {
+        fn as_slice(&self) -> &[GlyphAtlasHandle] {
+            match self {
+                Self::Empty => &[],
+                Self::Single(h) => std::slice::from_ref(h),
+                Self::Many(v) => v.as_slice(),
+            }
+        }
+    }
+
+    // 行内临时桶索引（通常 1~2 个桶，线性查找比 HashMap 更快更省内存）
+    for tg in &row.primitives.text_glyphs {
+        let face: Option<&Face> = faces.get(&tg.face_id);
+        let cached_face_id = *face_id_cache
+            .entry(tg.face_id)
+            .or_insert_with(|| atlas.cached_face_font_identity(face));
+        let font_identity = atlas.glyph_font_identity_for_char_cached(face, cached_face_id, tg.ch);
+        let (x_int, y_int, x_bin, y_bin) = snap_glyph_origin(tg.x * sf, tg.baseline * sf);
+
+        let handles = if let Some(ref text) = tg.composed {
+            match atlas.get_or_create_composed_atlas(
+                device,
+                queue,
+                text,
+                tg.face_id,
+                tg.font_size.to_bits(),
+                face,
+                x_bin,
+                y_bin,
+                subpixel_req,
+            ) {
+                Some(v) if !v.is_empty() => Handles::Many(v),
+                _ => Handles::Empty,
+            }
+        } else {
+            let key = GlyphKey {
+                charcode: tg.ch as u32,
+                face_id: tg.face_id,
+                font_size_bits: tg.font_size.to_bits(),
+                font_identity,
+                x_bin,
+                y_bin,
+            };
+            match atlas.get_or_create_atlas_with_identity(device, queue, &key, face, subpixel_req) {
+                Some(h) => Handles::Single(h),
+                None => Handles::Empty,
+            }
+        };
+
+        for handle in handles.as_slice() {
+            let entry = handle.entry;
+            let metrics = entry.metrics();
+            let uv = entry.uv();
+            let rect = entry.rect();
+            let base_x = (x_int as f32 + metrics.bearing_x) / sf;
+            let base_y = (y_int as f32 - metrics.bearing_y) / sf;
+            let base_w = rect.width() as f32 / sf;
+            let base_h = rect.height() as f32 / sf;
+
+            let Some(clipped) =
+                clipped_media_rect(base_x, base_y, base_w, base_h, tg.clip_rect.as_ref())
+            else {
+                continue;
+            };
+            let u0 = uv.min()[0];
+            let u1 = uv.max()[0];
+            let v0 = uv.min()[1];
+            let v1 = uv.max()[1];
+            let tex_u0 = u0 + (u1 - u0) * clipped.u_min;
+            let tex_u1 = u0 + (u1 - u0) * clipped.u_max;
+            let tex_v0 = v0 + (v1 - v0) * clipped.v_min;
+            let tex_v1 = v0 + (v1 - v0) * clipped.v_max;
+
+            let material = entry.material_kind();
+            let (fg_arr, bg_arr, blend_params) = if material == GlyphMaterialKind::ColorRgba {
+                ([1.0, 1.0, 1.0, 1.0], [0.0; 4], [0.0; 4])
+            } else {
+                (
+                    coverage_foreground_color(tg.fg, tg.fg.a),
+                    coverage_background_color(tg.bg),
+                    entry.blend().to_shader_params(),
+                )
+            };
+
+            let inst = GlyphInstance {
+                dst_rect: [
+                    clipped.draw_x,
+                    clipped.draw_y,
+                    clipped.draw_width,
+                    clipped.draw_height,
+                ],
+                atlas_uv: [tex_u0, tex_v0, tex_u1, tex_v1],
+                fg_color: fg_arr,
+                bg_color: bg_arr,
+                blend_params,
+            };
+
+            let binding_id = entry.binding_id_value();
+            if let Some(bucket) = chunk
+                .glyph_buckets
+                .iter_mut()
+                .find(|b| b.material == material && b.binding_id == binding_id)
+            {
+                bucket.instances.push(inst);
+                bucket.slot_ids.push(tg.slot_id);
+                if tg.overstrike {
+                    let mut ov = inst;
+                    ov.dst_rect[0] += 1.0 / sf;
+                    bucket.instances.push(ov);
+                    bucket.slot_ids.push(tg.slot_id);
+                }
+            } else {
+                let mut instances = Vec::with_capacity(8);
+                let mut slot_ids = Vec::with_capacity(8);
+                instances.push(inst);
+                slot_ids.push(tg.slot_id);
+                if tg.overstrike {
+                    let mut ov = inst;
+                    ov.dst_rect[0] += 1.0 / sf;
+                    instances.push(ov);
+                    slot_ids.push(tg.slot_id);
+                }
+                chunk.glyph_buckets.push(RowGlyphBucket {
+                    sample_entry: entry,
+                    material,
+                    binding_id,
+                    instances,
+                    slot_ids,
+                });
+            }
+        }
+    }
+
+    chunk
+}
+
+fn rect_to_scissor(rect: Rect, scale: f32, target_w: u32, target_h: u32) -> Option<[u32; 4]> {
+    let x0 = (rect.x * scale).floor().max(0.0) as u32;
+    let y0 = (rect.y * scale).floor().max(0.0) as u32;
+    let x1 = ((rect.x + rect.width) * scale).ceil().max(0.0) as u32;
+    let y1 = ((rect.y + rect.height) * scale).ceil().max(0.0) as u32;
+    let cx0 = x0.min(target_w);
+    let cy0 = y0.min(target_h);
+    let cx1 = x1.min(target_w);
+    let cy1 = y1.min(target_h);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    Some([cx0, cy0, cx1 - cx0, cy1 - cy0])
+}
+
+/// 全局运行时开关：检测是否启用 Scene IR 渲染路径。
+/// 当启用 Cargo feature `renderer-scene-ir` 时默认为 true，允许用 `NEOMACS_SCENE_IR=0` 随时回切 A/B 对比；
+/// 未启用该 feature 时，可通过 `NEOMACS_SCENE_IR=1` 动态体验开启。
+#[inline]
+pub fn scene_ir_runtime_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var("NEOMACS_SCENE_IR").ok().as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => cfg!(feature = "renderer-scene-ir"),
+    })
+}
+
+impl WgpuRenderer {
+    /// Scene IR 主渲染入口：零 `FrameGlyphBuffer` 摊平、行级内容寻址缓存、按 Atlas Page 分桶 Instanced Draw。
+    pub fn render_frame_scene(
+        &mut self,
+        surface_view: &wgpu::TextureView,
+        scene: &FrameScene,
+        glyph_atlas: &mut WgpuGlyphAtlas,
+        present_mapping: PresentMapping,
+        cursor_visible: bool,
+        animated_cursor: Option<AnimatedCursor>,
+    ) -> SceneRenderStats {
+        let surface_size = present_mapping.surface();
+        let target_w = surface_size.device_width().get().max(1);
+        let target_h = surface_size.device_height().get().max(1);
+        let sf = self.scale_factor;
+        let enable_subpixel = glyph_atlas.subpixel_enabled() && scene.background_alpha == 1.0;
+
+        // 惰性创建 SceneRendererState（共享现有 Uniform 与 Glyph BindGroupLayout）
+        if self.scene_renderer.is_none() {
+            let uniform_layout = self.draw_parameters_bind_group_layout();
+            self.scene_renderer = Some(SceneRendererState::new(
+                &self.device,
+                self.surface_format,
+                uniform_layout,
+                &self.glyph_bind_group_layout,
+            ));
+        }
+
+        // 推进本帧 Atlas 代数并重置单帧统计计数器（避免跨帧累加失真）
+        glyph_atlas.advance_generation();
+
+        // 安装当前帧字体绑定（与 FrameDisplayState 保持完全一致的桌面渲染选项）
+        let font_bindings = neomacs_display_protocol::font::FrameFontBindings {
+            catalog_generation: scene.font_catalog_generation,
+            desktop_font_render_options: scene.desktop_font_render_options,
+            faces: &scene.resources.faces,
+            fonts: &scene.resources.fonts,
+            char_fonts: &scene.resources.char_fonts,
+            shaped_clusters: &scene.resources.shaped_clusters,
+        };
+        glyph_atlas.set_current_frame_fonts(font_bindings);
+
+        // Stage 1: 编译脏行（开启 Atlas 按页合批上传窗口）
+        let timing_on = neomacs_display_protocol::slow_frame_trace::is_enabled();
+        let record_compiled = neomacs_display_protocol::render_debug::overlay_enabled();
+        let compile_t0 = timing_on.then(std::time::Instant::now);
+        let mut stats = SceneRenderStats::default();
+        let eviction_gen = glyph_atlas.eviction_generation();
+        let scale_bits = sf.to_bits();
+        let mut face_id_cache: FxHashMap<FaceId, CachedFaceFontIdentity> = FxHashMap::default();
+
+        glyph_atlas.begin_upload_batch();
+        {
+            let sr = self.scene_renderer.as_mut().unwrap();
+            sr.last_compiled_rows.clear();
+            let mut ensure_row_compiled = |row: &RowSceneNode| {
+                stats.total_rows += 1;
+                let expected = CompiledRowKey {
+                    content_hash: row.content_hash,
+                    atlas_eviction_gen: eviction_gen,
+                    scale_bits,
+                    subpixel: enable_subpixel,
+                };
+                if let Some(cached) = sr.row_cache.entries.get(&row.id)
+                    && cached.key == expected
+                {
+                    stats.cached_rows += 1;
+                    return;
+                }
+                stats.compiled_rows += 1;
+                if record_compiled {
+                    sr.last_compiled_rows.push(row.id);
+                }
+                let chunk = compile_row_node(
+                    row,
+                    &scene.resources.faces,
+                    &scene.resources.fringe_bitmaps,
+                    &self.device,
+                    &self.queue,
+                    glyph_atlas,
+                    sf,
+                    enable_subpixel,
+                    &mut face_id_cache,
+                );
+                // 若编译期间触发了 Atlas 页淘汰导致 eviction_gen 前进，更新记录的代数。
+                let final_gen = glyph_atlas.eviction_generation();
+                sr.row_cache.entries.insert(
+                    row.id,
+                    CachedCompiledRow {
+                        key: CompiledRowKey {
+                            atlas_eviction_gen: final_gen,
+                            ..expected
+                        },
+                        chunk,
+                    },
+                );
+            };
+
+            for row in &scene.frame_chrome {
+                ensure_row_compiled(row);
+            }
+            for win in &scene.windows {
+                for row in &win.body_rows {
+                    ensure_row_compiled(row);
+                }
+                for row in &win.chrome_rows {
+                    ensure_row_compiled(row);
+                }
+            }
+        }
+        // 将本帧所有新增字形按页连续 shelf 合批提交 GPU（每页极少 write_texture！）
+        glyph_atlas.flush_upload_batch(&self.queue);
+        if let Some(t0) = compile_t0 {
+            stats.compile_us = t0.elapsed().as_micros() as u64;
+        }
+
+        // Stage 2: 线性打包全帧 Instance，并按 (Window, Layer, Material, AtlasPageId) 归桶
+        let pack_t0 = timing_on.then(std::time::Instant::now);
+        let sr = self.scene_renderer.as_mut().unwrap();
+        sr.quad_scratch.clear();
+        sr.glyph_scratch.clear();
+        sr.glyph_slot_scratch.clear();
+        sr.last_native_placements = resolve_native_view_placements(scene, &[]);
+        stats.native_views_synced = sr.last_native_placements.len() as u32;
+
+        // 帧背景 Quads
+        let frame_bg_start = sr.quad_scratch.len() as u32;
+        for q in &scene.background_quads {
+            if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
+                sr.quad_scratch.push(inst);
+            }
+        }
+        let frame_bg_range = frame_bg_start..sr.quad_scratch.len() as u32;
+
+        let mut window_plans: Vec<WindowDrawPlan> = Vec::with_capacity(scene.windows.len() + 1);
+
+        // 公共打包函数：把一组行按 6 层归桶进 quad_scratch / glyph_scratch
+        let pack_rows_into_plan = |rows: &[std::sync::Arc<RowSceneNode>],
+                                   scissor: Option<[u32; 4]>,
+                                   scroll_y: f32,
+                                   sr: &mut SceneRendererState|
+         -> WindowDrawPlan {
+            let bg_start = sr.quad_scratch.len() as u32;
+            for row in rows {
+                if let Some(c) = sr.row_cache.entries.get(&row.id) {
+                    if scroll_y == 0.0 {
+                        sr.quad_scratch.extend_from_slice(&c.chunk.bg_quads);
+                    } else {
+                        for mut q in c.chunk.bg_quads.iter().copied() {
+                            q.bounds[1] += scroll_y;
+                            sr.quad_scratch.push(q);
+                        }
+                    }
+                }
+            }
+            let bg_range = bg_start..sr.quad_scratch.len() as u32;
+
+            let border_start = sr.quad_scratch.len() as u32;
+            for row in rows {
+                if let Some(c) = sr.row_cache.entries.get(&row.id) {
+                    if scroll_y == 0.0 {
+                        sr.quad_scratch.extend_from_slice(&c.chunk.border_quads);
+                    } else {
+                        for mut q in c.chunk.border_quads.iter().copied() {
+                            q.bounds[1] += scroll_y;
+                            sr.quad_scratch.push(q);
+                        }
+                    }
+                }
+            }
+            let border_range = border_start..sr.quad_scratch.len() as u32;
+
+            let deco_start = sr.quad_scratch.len() as u32;
+            for row in rows {
+                if let Some(c) = sr.row_cache.entries.get(&row.id) {
+                    if scroll_y == 0.0 {
+                        sr.quad_scratch.extend_from_slice(&c.chunk.deco_quads);
+                    } else {
+                        for mut q in c.chunk.deco_quads.iter().copied() {
+                            q.bounds[1] += scroll_y;
+                            sr.quad_scratch.push(q);
+                        }
+                    }
+                }
+            }
+            let deco_range = deco_start..sr.quad_scratch.len() as u32;
+
+            let mut images = Vec::new();
+            let mut external_textures = Vec::new();
+            sr.bucket_scratch.clear();
+            for row in rows {
+                if let Some(c) = sr.row_cache.entries.get(&row.id) {
+                    if scroll_y == 0.0 {
+                        images.extend_from_slice(&c.chunk.images);
+                    } else {
+                        for mut img in c.chunk.images.iter().copied() {
+                            img.dst_rect.y += scroll_y;
+                            images.push(img);
+                        }
+                    }
+                    external_textures.extend_from_slice(&c.chunk.external_textures);
+                    for bucket in &c.chunk.glyph_buckets {
+                        let (_, dst, dst_slots) = sr
+                            .bucket_scratch
+                            .entry(bucket.binding_id)
+                            .or_insert_with(|| (bucket.sample_entry, Vec::new(), Vec::new()));
+                        if scroll_y == 0.0 {
+                            dst.extend_from_slice(&bucket.instances);
+                        } else {
+                            for mut gi in bucket.instances.iter().copied() {
+                                gi.dst_rect[1] += scroll_y;
+                                dst.push(gi);
+                            }
+                        }
+                        dst_slots.extend_from_slice(&bucket.slot_ids);
+                    }
+                }
+            }
+
+            // 按 (MaterialKind, page_id, sampling) 确定性顺序把各桶连续排入 glyph_scratch
+            let mut keys: Vec<AtlasBindingKey> =
+                sr.bucket_scratch.keys().copied().collect();
+            keys.sort_unstable();
+            let mut glyph_batches = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some((entry, insts, slots)) = sr.bucket_scratch.remove(&key)
+                    && !insts.is_empty()
+                {
+                    let start = sr.glyph_scratch.len() as u32;
+                    sr.glyph_scratch.extend_from_slice(&insts);
+                    sr.glyph_slot_scratch.extend_from_slice(&slots);
+                    let end = sr.glyph_scratch.len() as u32;
+                    glyph_batches.push((key.0, entry, start..end));
+                }
+            }
+
+            WindowDrawPlan {
+                scissor,
+                bg_range,
+                border_range,
+                deco_range,
+                images,
+                image_draws: Vec::new(),
+                external_textures,
+                glyph_batches,
+            }
+        };
+
+        if !scene.frame_chrome.is_empty() {
+            window_plans.push(pack_rows_into_plan(&scene.frame_chrome, None, 0.0, sr));
+        }
+        for win in &scene.windows {
+            if !win.body_rows.is_empty() {
+                let sc = rect_to_scissor(win.body_clip, sf, target_w, target_h);
+                window_plans.push(pack_rows_into_plan(
+                    &win.body_rows,
+                    sc,
+                    win.scroll_offset_px.y,
+                    sr,
+                ));
+            }
+            if !win.chrome_rows.is_empty() {
+                let sc = rect_to_scissor(win.outer_bounds, sf, target_w, target_h);
+                window_plans.push(pack_rows_into_plan(&win.chrome_rows, sc, 0.0, sr));
+            }
+        }
+
+        // 帧级分割线、滚动条与光标 Quads
+        let overlay_quad_start = sr.quad_scratch.len() as u32;
+        // 统一在 RenderPass 前收集全帧内联图片（PNG/JPEG/SVG）顶点并单次上传，避免多窗反复 begin_frame 覆盖缓冲
+        let device_scale = DeviceScale::new(sf).unwrap_or(DeviceScale::ONE);
+        let mut all_image_verts: Vec<GlyphVertex> = Vec::new();
+        for plan in &mut window_plans {
+            for img in &plan.images {
+                if matches!(img.presentation, ImageGlyphPresentation::FailedPlaceholder) {
+                    let r = img.dst_rect;
+                    let col = Color::WHITE;
+                    for edge in [
+                        Rect::new(r.x, r.y, r.width, r.height.min(1.0)),
+                        Rect::new(r.x, r.y + r.height - 1.0, r.width, 1.0),
+                        Rect::new(r.x, r.y + 1.0, r.width.min(1.0), (r.height - 2.0).max(0.0)),
+                        Rect::new(
+                            r.x + r.width - 1.0,
+                            r.y + 1.0,
+                            1.0,
+                            (r.height - 2.0).max(0.0),
+                        ),
+                    ] {
+                        if let Some(inst) = QuadInstance::from_primitive(
+                            &QuadPrimitive::solid(edge, img.clip_rect, col),
+                            0.0,
+                            0.0,
+                        ) {
+                            sr.quad_scratch.push(inst);
+                        }
+                    }
+                    continue;
+                }
+                let Some(cached) = self.caches.image.get(img.image_id) else {
+                    continue;
+                };
+                let draw = inline_image_rect(
+                    img.dst_rect,
+                    img.source_rect,
+                    cached.metadata.as_ref().map(|m| m.layout),
+                    cached.raster,
+                    device_scale,
+                );
+                let Some(clipped) = clipped_media_rect(
+                    draw.x,
+                    draw.y,
+                    draw.width,
+                    draw.height,
+                    img.clip_rect.as_ref(),
+                ) else {
+                    continue;
+                };
+                if clipped.draw_width <= 0.0 || clipped.draw_height <= 0.0 {
+                    continue;
+                }
+                let (tex_u_min, tex_v_min) = img.source_rect.map_uv(clipped.u_min, clipped.v_min);
+                let (tex_u_max, tex_v_max) = img.source_rect.map_uv(clipped.u_max, clipped.v_max);
+                let Some((tex_v_max, draw_h)) =
+                    cached.filled.clip_span(tex_v_min, tex_v_max, clipped.draw_height)
+                else {
+                    continue;
+                };
+                self.media_budget
+                    .touch(crate::media_budget::MediaType::Image, img.image_id.get());
+                let vert_start = all_image_verts.len() as u32;
+                let verts = textured_quad_vertices_uv(
+                    clipped.draw_x,
+                    clipped.draw_y,
+                    clipped.draw_width,
+                    draw_h,
+                    tex_u_min,
+                    tex_u_max,
+                    tex_v_min,
+                    tex_v_max,
+                );
+                all_image_verts.extend_from_slice(&verts);
+                let vert_end = all_image_verts.len() as u32;
+                plan.image_draws.push((img.image_id, vert_start..vert_end));
+            }
+        }
+        self.arenas.image.begin_frame();
+        let image_upload = if all_image_verts.is_empty() {
+            None
+        } else {
+            self.arenas
+                .image
+                .upload(&self.device, &self.queue, &all_image_verts)
+        };
+
+        for b in &scene.frame_borders {
+            if let Some(inst) = QuadInstance::from_primitive(b, 0.0, 0.0) {
+                sr.quad_scratch.push(inst);
+            }
+        }
+        for sb in &scene.scroll_bars {
+            sr.quad_scratch.push(QuadInstance::solid(
+                sb.bounds.x,
+                sb.bounds.y,
+                sb.bounds.width,
+                sb.bounds.height,
+                sb.track_color,
+            ));
+            if sb.horizontal {
+                sr.quad_scratch.push(QuadInstance::solid(
+                    sb.bounds.x + sb.thumb_start,
+                    sb.bounds.y + 1.0,
+                    sb.thumb_size,
+                    (sb.bounds.height - 2.0).max(1.0),
+                    sb.thumb_color,
+                ));
+            } else {
+                sr.quad_scratch.push(QuadInstance::solid(
+                    sb.bounds.x + 1.0,
+                    sb.bounds.y + sb.thumb_start,
+                    (sb.bounds.width - 2.0).max(1.0),
+                    sb.thumb_size,
+                    sb.thumb_color,
+                ));
+            }
+        }
+        if cursor_visible {
+            for c in &scene.cursors {
+                let (cx, cy, cw, ch) = if c.active
+                    && let Some(anim) = animated_cursor.as_ref()
+                    && anim.window_id == c.window_id
+                {
+                    (anim.x, anim.y, anim.width.max(1.0), anim.height.max(1.0))
+                } else {
+                    (c.x, c.y, c.width, c.height)
+                };
+                match c.style {
+                    CursorStyle::FilledBox => {
+                        sr.quad_scratch
+                            .push(QuadInstance::solid(cx, cy, cw, ch, c.color));
+                    }
+                    CursorStyle::Bar(bw) => {
+                        let w = CursorStyle::bar_paint_width(bw, cw);
+                        sr.quad_scratch
+                            .push(QuadInstance::solid(cx, cy, w, ch, c.color));
+                    }
+                    CursorStyle::Hbar(hh) => {
+                        let w = CursorStyle::hbar_paint_width(cw);
+                        sr.quad_scratch.push(QuadInstance::solid(
+                            cx,
+                            cy + ch - hh,
+                            w,
+                            hh,
+                            c.color,
+                        ));
+                    }
+                    CursorStyle::Hollow => {
+                        sr.quad_scratch
+                            .push(QuadInstance::solid(cx, cy, cw, 1.0, c.color));
+                        sr.quad_scratch.push(QuadInstance::solid(
+                            cx,
+                            cy + ch - 1.0,
+                            cw,
+                            1.0,
+                            c.color,
+                        ));
+                        sr.quad_scratch
+                            .push(QuadInstance::solid(cx, cy, 1.0, ch, c.color));
+                        sr.quad_scratch.push(QuadInstance::solid(
+                            cx + cw - 1.0,
+                            cy,
+                            1.0,
+                            ch,
+                            c.color,
+                        ));
+                    }
+                }
+            }
+        }
+        let overlay_quad_range = overlay_quad_start..sr.quad_scratch.len() as u32;
+
+        // 按 slot_id 精确匹配 FilledBox 光标覆盖的字形进行反色重绘（匹配 GNU Emacs inverse video，绝不误伤左邻汉字）
+        let mut cursor_inverse_batches: Vec<(GlyphMaterialKind, AnyAtlasEntry, Range<u32>)> =
+            Vec::new();
+        if cursor_visible {
+            let filled_cursors: Vec<&neomacs_display_protocol::frame_glyphs::WindowCursor> = scene
+                .cursors
+                .iter()
+                .filter(|c| matches!(c.style, CursorStyle::FilledBox))
+                .collect();
+            if !filled_cursors.is_empty() {
+                for plan in &window_plans {
+                    for &(material, entry, ref range) in &plan.glyph_batches {
+                        let inv_start = sr.glyph_scratch.len() as u32;
+                        for idx in range.start as usize..range.end as usize {
+                            let slot = sr.glyph_slot_scratch[idx];
+                            if let Some(c) = filled_cursors.iter().find(|c| c.slot_id == slot) {
+                                let mut inv = sr.glyph_scratch[idx];
+                                if material != GlyphMaterialKind::ColorRgba {
+                                    let inv_fg = c.cursor_fg;
+                                    inv.fg_color = coverage_foreground_color(inv_fg, 1.0);
+                                    inv.bg_color = coverage_background_color(c.color);
+                                }
+                                sr.glyph_scratch.push(inv);
+                                sr.glyph_slot_scratch.push(slot);
+                            }
+                        }
+                        let inv_end = sr.glyph_scratch.len() as u32;
+                        if inv_end > inv_start {
+                            cursor_inverse_batches.push((material, entry, inv_start..inv_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        stats.quad_instances = sr.quad_scratch.len() as u32;
+        stats.glyph_instances = sr.glyph_scratch.len() as u32;
+
+        // Stage 3: 一次性上传全帧 QuadInstance 与 GlyphInstance
+        let has_quads = sr.quad_buf.upload(&self.device, &self.queue, &sr.quad_scratch);
+        let has_glyphs = sr
+            .glyph_buf
+            .upload(&self.device, &self.queue, &sr.glyph_scratch);
+        let quad_bytes = sr.quad_scratch.len() * std::mem::size_of::<QuadInstance>();
+        let glyph_bytes = sr.glyph_scratch.len() * std::mem::size_of::<GlyphInstance>();
+
+        // 准备 Uniform BindGroup（复用现有 DrawParameterCache）
+        let Ok(draw_params) = self.scene_uniform_bind_group(
+            scene.size_px.width.max(1.0),
+            scene.size_px.height.max(1.0),
+            1.0,
+        ) else {
+            return stats;
+        };
+        let uniform_binding = draw_params.binding();
+        if let Some(t0) = pack_t0 {
+            stats.pack_upload_us = t0.elapsed().as_micros() as u64;
+        }
+
+        // Stage 4: wgpu RenderPass 按 6 层严格 Z-Order 提交
+        let encode_t0 = timing_on.then(std::time::Instant::now);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Scene IR Render Encoder"),
+            });
+        let bg = scene.background;
+        {
+            let sr = self.scene_renderer.as_ref().unwrap();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Scene IR Main Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg.r as f64,
+                            g: bg.g as f64,
+                            b: bg.b as f64,
+                            a: scene.background_alpha as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            // 1. 帧级全局背景
+            if has_quads && !frame_bg_range.is_empty() {
+                pass.set_pipeline(&sr.pipelines.quad);
+                pass.set_bind_group(0, uniform_binding, &[]);
+                if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
+                    pass.set_vertex_buffer(0, slice);
+                    pass.draw(0..6, frame_bg_range);
+                    stats.draw_calls += 1;
+                }
+            }
+
+            // 2. 逐 Window 严格 6 层 Z-Order
+            for plan in &window_plans {
+                if let Some([sx, sy, sw, sh]) = plan.scissor {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                } else {
+                    pass.set_scissor_rect(0, 0, target_w, target_h);
+                }
+
+                // Layer 0 & 1: 背景与边框
+                if has_quads && (!plan.bg_range.is_empty() || !plan.border_range.is_empty()) {
+                    pass.set_pipeline(&sr.pipelines.quad);
+                    pass.set_bind_group(0, uniform_binding, &[]);
+                    if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
+                        pass.set_vertex_buffer(0, slice);
+                        if !plan.bg_range.is_empty() {
+                            pass.draw(0..6, plan.bg_range.clone());
+                            stats.draw_calls += 1;
+                        }
+                        if !plan.border_range.is_empty() {
+                            pass.draw(0..6, plan.border_range.clone());
+                            stats.draw_calls += 1;
+                        }
+                    }
+                }
+
+                // Layer 2: 行内图片 / SVG（单次全帧顶点上传 + ImageCache VRAM 纹理直绑，零覆盖）
+                if !plan.image_draws.is_empty()
+                    && let Some(ref img_up) = image_upload
+                {
+                    pass.set_pipeline(&self.pipelines.image);
+                    pass.set_bind_group(0, uniform_binding, &[]);
+                    pass.set_vertex_buffer(0, self.arenas.image.slice(img_up));
+                    for (image_id, vert_range) in &plan.image_draws {
+                        if let Some(cached) = self.caches.image.get(*image_id) {
+                            pass.set_bind_group(1, &cached.bind_group, &[]);
+                            pass.draw(vert_range.clone(), 0..1);
+                            stats.draw_calls += 1;
+                            stats.bind_group_changes += 1;
+                        }
+                    }
+                }
+
+                // Layer 3: 文字字形（按 (MaterialKind, AtlasPageId) 分桶：整屏 2~3 个 Draw Call！）
+                if has_glyphs && !plan.glyph_batches.is_empty() {
+                    if let Some(slice) = sr.glyph_buf.slice(glyph_bytes) {
+                        pass.set_vertex_buffer(0, slice);
+                        for (material, entry, range) in &plan.glyph_batches {
+                            let Ok(bg_tex) = glyph_atlas.atlas_bind_group(*entry) else {
+                                continue;
+                            };
+                            let pl = match material {
+                                GlyphMaterialKind::SubpixelMask => &sr.pipelines.glyph_subpixel,
+                                GlyphMaterialKind::AlphaMask => {
+                                    if scene.background_alpha == 1.0 {
+                                        &sr.pipelines.glyph_grayscale
+                                    } else {
+                                        &sr.pipelines.glyph_transparent
+                                    }
+                                }
+                                GlyphMaterialKind::ColorRgba => &sr.pipelines.glyph_color,
+                            };
+                            pass.set_pipeline(pl);
+                            pass.set_bind_group(0, uniform_binding, &[]);
+                            pass.set_bind_group(1, bg_tex, &[]);
+                            pass.draw(0..6, range.clone());
+                            stats.draw_calls += 1;
+                            stats.bind_group_changes += 1;
+                        }
+                    }
+                }
+
+                // Layer 4: 装饰线（含 SDF 波浪下划线）
+                if has_quads && !plan.deco_range.is_empty() {
+                    pass.set_pipeline(&sr.pipelines.quad);
+                    pass.set_bind_group(0, uniform_binding, &[]);
+                    if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
+                        pass.set_vertex_buffer(0, slice);
+                        pass.draw(0..6, plan.deco_range.clone());
+                        stats.draw_calls += 1;
+                    }
+                }
+            }
+
+            // 3. 帧级分割线、滚动条与光标
+            pass.set_scissor_rect(0, 0, target_w, target_h);
+            if has_quads && !overlay_quad_range.is_empty() {
+                pass.set_pipeline(&sr.pipelines.quad);
+                pass.set_bind_group(0, uniform_binding, &[]);
+                if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
+                    pass.set_vertex_buffer(0, slice);
+                    pass.draw(0..6, overlay_quad_range);
+                    stats.draw_calls += 1;
+                }
+            }
+
+            // 4. FilledBox 光标反色字形（确保光标下方文字清晰可读）
+            if has_glyphs && !cursor_inverse_batches.is_empty() {
+                if let Some(slice) = sr.glyph_buf.slice(glyph_bytes) {
+                    pass.set_vertex_buffer(0, slice);
+                    for (material, entry, range) in &cursor_inverse_batches {
+                        let Ok(bg_tex) = glyph_atlas.atlas_bind_group(*entry) else {
+                            continue;
+                        };
+                        let pl = match material {
+                            GlyphMaterialKind::SubpixelMask => &sr.pipelines.glyph_subpixel,
+                            GlyphMaterialKind::AlphaMask => {
+                                if scene.background_alpha == 1.0 {
+                                    &sr.pipelines.glyph_grayscale
+                                } else {
+                                    &sr.pipelines.glyph_transparent
+                                }
+                            }
+                            GlyphMaterialKind::ColorRgba => &sr.pipelines.glyph_color,
+                        };
+                        pass.set_pipeline(pl);
+                        pass.set_bind_group(0, uniform_binding, &[]);
+                        pass.set_bind_group(1, bg_tex, &[]);
+                        pass.draw(0..6, range.clone());
+                        stats.draw_calls += 1;
+                        stats.bind_group_changes += 1;
+                    }
+                }
+            }
+        }
+
+        self.submit_command_buffers([encoder.finish()]);
+        if let Some(t0) = encode_t0 {
+            stats.encode_submit_us = t0.elapsed().as_micros() as u64;
+        }
+        self.glyph_stats.glyph_draw_calls = stats.draw_calls as usize;
+        self.glyph_stats.glyph_bind_group_changes = stats.bind_group_changes as usize;
+        self.glyph_stats.cache_hits = glyph_atlas.cache_hits_this_frame;
+        self.glyph_stats.cache_misses = glyph_atlas.cache_misses_this_frame;
+        if let Some(sr) = self.scene_renderer.as_mut() {
+            sr.last_stats = stats;
+        }
+        stats
+    }
+
+    /// 返回最近一帧 Scene IR 渲染统计（供调试屏 HUD 与分段耗时日志读取）。
+    pub fn last_scene_stats(&self) -> Option<SceneRenderStats> {
+        self.scene_renderer.as_ref().map(|sr| sr.last_stats)
+    }
+
+    /// 返回最近一帧 Scene IR 未命中 `CompiledRowCache` 而重新编译的行 ID 切片。
+    pub fn last_scene_compiled_rows(&self) -> &[RowSceneId] {
+        self.scene_renderer
+            .as_ref()
+            .map(|sr| sr.last_compiled_rows.as_slice())
+            .unwrap_or(&[])
+    }
+}

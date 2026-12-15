@@ -21,6 +21,8 @@ pub mod media_budget;
 #[cfg(target_os = "linux")]
 pub mod native_presentation;
 pub mod renderer;
+pub mod scene_debug;
+pub mod scene_renderer;
 pub mod shader_surface;
 pub mod shader_surface_cache;
 mod svg;

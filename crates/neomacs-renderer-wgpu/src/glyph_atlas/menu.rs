@@ -129,11 +129,12 @@ impl WgpuGlyphAtlas {
             if result.width == 0 || result.height == 0 {
                 continue;
             }
-            let entry = self.rasterize_result_to_atlas_entry(device, queue, &result)?;
+            let advance_width = result.advance_width;
+            let entry = self.rasterize_result_to_atlas_entry(device, queue, result)?;
             self.pin_entry_page(entry)?;
             handles.push(GlyphAtlasHandle {
                 entry,
-                advance_width: result.advance_width,
+                advance_width,
             });
         }
         self.atlas_composed_cache.insert(

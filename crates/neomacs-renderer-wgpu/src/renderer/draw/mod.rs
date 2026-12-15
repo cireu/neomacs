@@ -2,7 +2,8 @@
 
 mod parameters;
 pub use parameters::DeviceLost;
-pub(super) use parameters::{DrawParameterCache, DrawParameters, create_initialized_buffer};
+pub(crate) use parameters::DrawParameters;
+pub(super) use parameters::{DrawParameterCache, create_initialized_buffer};
 
 use super::{WgpuRenderer, target::RenderTarget};
 

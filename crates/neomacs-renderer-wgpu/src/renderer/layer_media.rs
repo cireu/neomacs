@@ -137,18 +137,18 @@ impl PreparedInlineVideos<'_> {
     }
 }
 
-pub(super) struct ClippedMediaRect {
-    pub(super) draw_x: f32,
-    pub(super) draw_y: f32,
-    pub(super) draw_width: f32,
-    pub(super) draw_height: f32,
-    pub(super) u_min: f32,
-    pub(super) u_max: f32,
-    pub(super) v_min: f32,
-    pub(super) v_max: f32,
+pub(crate) struct ClippedMediaRect {
+    pub(crate) draw_x: f32,
+    pub(crate) draw_y: f32,
+    pub(crate) draw_width: f32,
+    pub(crate) draw_height: f32,
+    pub(crate) u_min: f32,
+    pub(crate) u_max: f32,
+    pub(crate) v_min: f32,
+    pub(crate) v_max: f32,
 }
 
-pub(super) fn clipped_media_rect(
+pub(crate) fn clipped_media_rect(
     x: f32,
     y: f32,
     width: f32,
@@ -191,7 +191,7 @@ pub(super) fn clipped_media_rect(
 /// Place an image that was realized for this destination on the device grid.
 /// A source slice, a scaled destination, or a fallback texture from another
 /// scale still uses the requested logical rectangle and normal filtering.
-pub(super) fn inline_image_rect(
+pub(crate) fn inline_image_rect(
     rect: Rect,
     source: ImageSourceRect,
     layout: Option<ImageLayoutExtent>,
@@ -242,7 +242,7 @@ pub(super) fn textured_quad_vertices(
     textured_quad_vertices_uv(x, y, width, height, 0.0, 1.0, tex_v_min, tex_v_max)
 }
 
-pub(super) fn textured_quad_vertices_uv(
+pub(crate) fn textured_quad_vertices_uv(
     x: f32,
     y: f32,
     width: f32,
