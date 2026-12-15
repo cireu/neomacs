@@ -21,6 +21,8 @@ fn mapped_veclike_tags_decode_the_full_runtime_domain() {
         VecLikeType::XwidgetView,
         VecLikeType::SurfaceHandle,
         VecLikeType::VideoHandle,
+        VecLikeType::PromptTag,
+        VecLikeType::Continuation,
         VecLikeType::Bignum,
         VecLikeType::SymbolWithPos,
         VecLikeType::Finalizer,

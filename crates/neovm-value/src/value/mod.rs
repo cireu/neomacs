@@ -3721,7 +3721,9 @@ impl TaggedValue {
                 | VecLikeType::ByteCode
                 | VecLikeType::Timer
                 | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => None,
+                | VecLikeType::VideoHandle
+                | VecLikeType::PromptTag
+                | VecLikeType::Continuation => None,
             }
         }
     }
@@ -3820,6 +3822,74 @@ impl TaggedValue {
     #[inline]
     pub fn is_video_handle(self) -> bool {
         self.veclike_type() == Some(VecLikeType::VideoHandle)
+    }
+
+    /// 在当前线程受管堆上分配一个不可变 Prompt Tag 对象。
+    pub fn make_prompt_tag(name: Self) -> Self {
+        // SAFETY: 纯 arena 分配 (`alloc_prompt_tag`)，不触发回收、重入或修改已有载荷。
+        unsafe { with_tagged_heap(|h| h.alloc_prompt_tag(name)) }
+    }
+
+    /// 在当前线程受管堆上分配一个处于 `Suspended` 态的 1-shot Delimited Continuation 对象。
+    pub fn make_continuation(
+        prompt_tag: Self,
+        captured: Box<dyn crate::heap_types::continuation::ContinuationTraceable>,
+    ) -> Self {
+        // SAFETY: 纯 arena 分配 (`alloc_continuation`)，不触发回收、重入或修改已有载荷。
+        unsafe { with_tagged_heap(|h| h.alloc_continuation(prompt_tag, captured)) }
+    }
+
+    /// 线性消费 1-shot Continuation（内部自动触发 SATB pre-write 屏障）。
+    pub fn consume_continuation(
+        self,
+    ) -> Result<
+        Box<dyn crate::heap_types::continuation::ContinuationTraceable>,
+        crate::heap_types::continuation::ContinuationConsumeError,
+    > {
+        // SAFETY: 仅线性替换当前 Continuation 对象的 state 字段并触发写屏障，不重入 `with_tagged_heap` 或触发 GC。
+        unsafe { with_tagged_heap(|h| h.consume_continuation(self)) }
+    }
+
+    /// 检查是否为 1-shot 定界续体 Prompt Tag 对象。
+    #[inline]
+    pub fn is_prompt_tag(self) -> bool {
+        self.veclike_type() == Some(VecLikeType::PromptTag)
+    }
+
+    /// 检查是否为 1-shot 定界续体对象。
+    #[inline]
+    pub fn is_continuation(self) -> bool {
+        self.veclike_type() == Some(VecLikeType::Continuation)
+    }
+
+    /// 读取 Prompt Tag 的唯一编号与可选可读名 `(id, name)`。
+    pub fn as_prompt_tag_info(self) -> Option<(u64, Self)> {
+        use crate::tagged::header::PromptTagObj;
+        if self.is_prompt_tag() {
+            let ptr = self.as_veclike_ptr()? as *const PromptTagObj;
+            // SAFETY: 已校验 VecLikeType::PromptTag，且 PromptTagObj 分配后完全不可变。
+            unsafe {
+                let p = &(*ptr).payload;
+                Some((p.id().get(), p.name()))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// 读取 1-shot Continuation 的打印元数据 `(id, is_suspended, prompt_tag)`。
+    pub fn as_continuation_info(self) -> Option<(u64, bool, Self)> {
+        use crate::tagged::header::ContinuationObj;
+        if self.is_continuation() {
+            let ptr = self.as_veclike_ptr()? as *const ContinuationObj;
+            // SAFETY: 已校验 VecLikeType::Continuation，仅在串行求值线程读取不可变 ID/tag 与状态布尔位。
+            unsafe {
+                let p = &(*ptr).payload;
+                Some((p.id().get(), p.is_suspended(), p.prompt_tag()))
+            }
+        } else {
+            None
+        }
     }
 
     // -- Data accessors for heap types --

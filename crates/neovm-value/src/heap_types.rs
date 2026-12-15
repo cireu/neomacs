@@ -7,6 +7,8 @@
 #[doc(hidden)]
 pub mod byte_positions;
 #[doc(hidden)]
+pub mod continuation;
+#[doc(hidden)]
 pub mod overlay_storage;
 #[doc(hidden)]
 pub mod threading;

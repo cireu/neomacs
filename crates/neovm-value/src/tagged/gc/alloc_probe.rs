@@ -57,6 +57,8 @@ allocation_kinds! {
     Thread => ("Thread", super::ThreadObj),
     Mutex => ("Mutex", super::MutexObj),
     CondVar => ("CondVar", super::CondVarObj),
+    PromptTag => ("PromptTag", super::PromptTagObj),
+    Continuation => ("Continuation", super::ContinuationObj),
 }
 /// Histogram bucket upper bounds (bytes).
 pub(crate) const BUCKET_LABELS: [&str; N_BUCKETS] = [
@@ -113,6 +115,8 @@ unsafe fn kind_index(header: *const GcHeader) -> usize {
             VecLikeType::SurfaceHandle => AllocKind::SurfaceHandle,
             VecLikeType::VideoHandle => AllocKind::VideoHandle,
             VecLikeType::BoolVector => AllocKind::BoolVector,
+            VecLikeType::PromptTag => AllocKind::PromptTag,
+            VecLikeType::Continuation => AllocKind::Continuation,
         },
     };
     kind as usize

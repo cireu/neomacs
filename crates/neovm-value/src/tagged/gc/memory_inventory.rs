@@ -539,6 +539,8 @@ unsafe fn object_struct_bytes(header: *const GcHeader) -> usize {
                 VecLikeType::CondVar => size_of::<CondVarObj>(),
                 VecLikeType::UserPtr => size_of::<UserPtrObj>(),
                 VecLikeType::ModuleFunction => size_of::<ModuleFunctionObj>(),
+                VecLikeType::PromptTag => size_of::<PromptTagObj>(),
+                VecLikeType::Continuation => size_of::<ContinuationObj>(),
             },
         }
     }
