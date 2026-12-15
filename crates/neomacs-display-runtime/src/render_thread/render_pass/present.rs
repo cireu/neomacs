@@ -14,7 +14,7 @@
 //! projection without waiting for optional compositor confirmation.
 
 use super::{RenderApp, RenderedFrameSurface};
-use crate::render_thread::frame_sched::SubmissionResult;
+use crate::render_thread::frame_sched::{DemandReasonSet, SubmissionResult};
 use crate::render_thread::{frame_stats, surface_readback};
 
 impl RenderApp {
@@ -29,16 +29,19 @@ impl RenderApp {
         &mut self,
         emacs_frame_id: u64,
         compositor_only_hint: bool,
+        frame_reasons: DemandReasonSet,
     ) -> SubmissionResult {
-        self.render_frame_window_impl(emacs_frame_id, compositor_only_hint)
+        self.render_frame_window_impl(emacs_frame_id, compositor_only_hint, frame_reasons)
     }
 
     fn render_frame_window_impl(
         &mut self,
         emacs_frame_id: u64,
         compositor_only_hint: bool,
+        frame_reasons: DemandReasonSet,
     ) -> SubmissionResult {
         if self.lifecycle_flags.is_shutting_down() {
+            neomacs_display_protocol::slow_frame_trace::flush_summary();
             return SubmissionResult::Skipped;
         }
         self.prepare_frame_state_for_render();
@@ -82,6 +85,8 @@ impl RenderApp {
             .transitions
             .apply_policy(self.transition_policy);
 
+        let slow_trace_on = neomacs_display_protocol::slow_frame_trace::is_enabled();
+        let render_t0 = slow_trace_on.then(std::time::Instant::now);
         let rendered = super::render_frame_window_contents_to_surface(
             renderer,
             window_state,
@@ -92,9 +97,11 @@ impl RenderApp {
             self.extra_line_spacing,
             self.extra_letter_spacing,
             compositor_only_hint,
+            frame_reasons,
             &self.render_policy,
             &mut self.device_lost,
         );
+        let render_wall_us = render_t0.map_or(0, |t0| t0.elapsed().as_micros() as u64);
         // A lost device abandons this frame. The same event-loop turn's
         // about_to_wait observes the latch and rebuilds the GPU stack.
         if renderer.take_frame_device_lost() {
@@ -108,6 +115,7 @@ impl RenderApp {
             frame,
             projection,
             last_presented_frame,
+            pass_timing,
         } = match rendered {
             Ok(rendered) => rendered,
             Err(failure) => {
@@ -198,7 +206,57 @@ impl RenderApp {
             );
             window.pre_present_notify();
         }
+        let present_t0 = slow_trace_on.then(std::time::Instant::now);
         renderer.queue().present(output);
+        let present_finished = present_t0.map(|_| std::time::Instant::now());
+        let present_us = match (present_t0, present_finished) {
+            (Some(t0), Some(t1)) => t1.saturating_duration_since(t0).as_micros() as u64,
+            _ => 0,
+        };
+        let suppress_log = super::scene_debug::is_debug_decay_only(frame_reasons);
+        if slow_trace_on {
+            if !suppress_log
+                && let Some(window_state) = self.frame_windows.get_mut(emacs_frame_id)
+            {
+                window_state
+                    .render
+                    .overlays
+                    .scene_debug
+                    .set_last_present_us(present_us);
+            }
+            let mode = match last_presented_frame.render_path {
+                neomacs_display_protocol::PresentedRenderPath::RetainedStatic => "retained-static",
+                neomacs_display_protocol::PresentedRenderPath::RetainedScroll => "retained-scroll",
+                _ if pass_timing.used_scene_ir => "scene-ir",
+                _ => "legacy",
+            };
+            let render_us = render_wall_us.saturating_sub(pass_timing.debug_overlay_us);
+            neomacs_display_protocol::slow_frame_trace::record_render(
+                frame.presentation_id,
+                neomacs_display_protocol::slow_frame_trace::RenderFrameTiming {
+                    mode,
+                    render_us,
+                    acquire_us: pass_timing.acquire_us,
+                    compile_us: pass_timing.compile_us,
+                    pack_upload_us: pass_timing.pack_upload_us,
+                    encode_submit_us: pass_timing.encode_submit_us,
+                    chrome_us: pass_timing.chrome_us,
+                    debug_overlay_us: pass_timing.debug_overlay_us,
+                    atlas_misses: pass_timing.atlas_misses,
+                    atlas_raster_us: pass_timing.atlas_raster_us,
+                    atlas_upload_us: pass_timing.atlas_upload_us,
+                    atlas_upload_calls: pass_timing.atlas_upload_calls,
+                    draw_calls: pass_timing.draw_calls,
+                    scene_compiled_rows: pass_timing.scene_compiled_rows,
+                    scene_cached_rows: pass_timing.scene_cached_rows,
+                    present_us,
+                    reasons: super::scene_debug::format_reasons(frame_reasons),
+                    render_started_at: render_t0,
+                    present_finished_at: present_finished,
+                    suppress_log,
+                },
+            );
+        }
         // This projection describes the frame just handed to the compositor.
         // Keep input publication at submission; native confirmation is separate.
         if let Some(window_state) = self.frame_windows.get_mut(emacs_frame_id) {

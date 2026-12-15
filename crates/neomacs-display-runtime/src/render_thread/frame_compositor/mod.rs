@@ -76,6 +76,8 @@ pub(crate) struct FrameCompositor {
     /// together with the frame via `set_current_frame` so a summary can
     /// never describe a different frame than the glyphs it accompanies.
     pub current_row_damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
+    /// 当前帧对应的不可变 `FrameScene`（仅 `renderer-scene-ir` 路径启用时填充）。
+    pub current_scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
     pub child_frames: ChildFrameManager,
     hidden_child_frames: HashSet<u64>,
     pub(super) pending_child_frame_removals_to_present: Vec<u64>,
@@ -221,6 +223,7 @@ impl FrameCompositor {
             #[cfg(feature = "neo-term")]
             terminal_expansion: TerminalExpansion::default(),
             current_row_damage: None,
+            current_scene: None,
             child_frames: ChildFrameManager::new(),
             hidden_child_frames: HashSet::new(),
             pending_child_frame_removals_to_present: Vec::new(),

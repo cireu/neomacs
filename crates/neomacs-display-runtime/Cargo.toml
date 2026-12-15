@@ -112,6 +112,8 @@ webview = [
     "neomacs-webview/webview",
     "neomacs-renderer-wgpu/webview",
 ]
+# 行级持久化 Scene IR + Instanced GPU 渲染后端
+renderer-scene-ir = ["neomacs-renderer-wgpu/renderer-scene-ir"]
 # GPU-accelerated terminal emulator
 neo-term = [
     "dep:rio-vt",

@@ -46,6 +46,21 @@ pub(super) fn render_frame_root_glyphs(
     retain_scroll_body: bool,
 ) {
     frame_stats::count(&frame_stats::ROOT_GLYPH_PASSES);
+    if neomacs_renderer_wgpu::scene_renderer::scene_ir_runtime_enabled()
+        && bg_gradient.is_none()
+        && let Some(scene) = render.compositor.current_scene.clone()
+        && let Some(atlas) = render.compositor.glyph_atlas.as_mut()
+    {
+        renderer.render_frame_scene(
+            surface_view,
+            &scene,
+            atlas,
+            present_mapping,
+            cursor_visible,
+            root_animated_cursor,
+        );
+        return;
+    }
     let raster = super::retained_scroll::prepare(
         renderer,
         render,

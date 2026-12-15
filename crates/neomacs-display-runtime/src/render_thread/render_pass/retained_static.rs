@@ -49,7 +49,8 @@ pub(super) fn is_scene_eligible(
     pane_placements: &[neomacs_renderer_wgpu::PaneBlit],
     render: &GuiFrameRenderState,
 ) -> bool {
-    !render.compositor.input_scroll.active()
+    !neomacs_renderer_wgpu::scene_renderer::scene_ir_runtime_enabled()
+        && !render.compositor.input_scroll.active()
         && pane_placements.is_empty()
         && !render.compositor.transitions.has_active()
         // Children are painted above root glyphs and the root cursor in a

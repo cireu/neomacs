@@ -49,11 +49,13 @@ mod retained_scroll;
 mod retained_static;
 pub(super) use retained_scroll::RetainedScroll;
 mod scene;
+pub(super) mod scene_debug;
+pub(in crate::render_thread) use scene_debug::SceneDebugOverlayState;
 pub(in crate::render_thread) mod surface;
 
 use self::surface::FrameRenderFailure;
 use super::RenderApp;
-use super::frame_sched::{Damage, LayerMask, RenderWork};
+use super::frame_sched::{Damage, DemandReasonSet, LayerMask, RenderWork};
 use super::frame_windows::{
     FrameLifecycle, GuiFrameNativeWindowState, GuiFrameRenderState, GuiFrameWindowState,
 };
@@ -70,11 +72,31 @@ use neomacs_renderer_wgpu::{SnapshotSize, WgpuRenderer};
 /// instead would leave it describing a frame that a later `?` abandoned, and a
 /// pointer event arriving before the next successful render would resolve
 /// against pixels nobody saw.
+/// 单次渲染 pass 内部各子阶段耗时与统计快照（供 `present.rs` 写入分段耗时日志）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RenderPassTiming {
+    pub used_scene_ir: bool,
+    pub acquire_us: u64,
+    pub compile_us: u64,
+    pub pack_upload_us: u64,
+    pub encode_submit_us: u64,
+    pub chrome_us: u64,
+    pub debug_overlay_us: u64,
+    pub atlas_misses: u32,
+    pub atlas_raster_us: u64,
+    pub atlas_upload_us: u64,
+    pub atlas_upload_calls: u32,
+    pub scene_compiled_rows: u32,
+    pub scene_cached_rows: u32,
+    pub draw_calls: u32,
+}
+
 struct RenderedFrameSurface {
     output: wgpu::SurfaceTexture,
     frame: crate::core::frame_glyphs::FrameGlyphBuffer,
     projection: Option<neomacs_display_protocol::InteractionProjection>,
     last_presented_frame: neomacs_display_protocol::LastPresentedFrameSummary,
+    pass_timing: RenderPassTiming,
 }
 
 /// Build the inline `Copy` summary of the last-presented render-thread state
@@ -263,6 +285,7 @@ fn render_frame_window_contents_to_surface(
     extra_line_spacing: f32,
     extra_letter_spacing: f32,
     compositor_only_hint: bool,
+    frame_reasons: DemandReasonSet,
     render_policy: &crate::render_thread::render_quality::RenderQualityPolicy,
     device_lost: &mut crate::render_thread::device_loss::DeviceLossDetector,
 ) -> Result<RenderedFrameSurface, FrameRenderFailure> {
@@ -298,6 +321,7 @@ fn render_frame_window_contents_to_surface(
         extra_line_spacing,
         extra_letter_spacing,
         compositor_only_hint,
+        frame_reasons,
         feature_plan,
         device_lost,
         targets.native,
@@ -318,11 +342,15 @@ fn render_frame_window_contents_reserved(
     extra_line_spacing: f32,
     extra_letter_spacing: f32,
     compositor_only_hint: bool,
+    frame_reasons: DemandReasonSet,
     feature_plan: crate::render_thread::render_quality::RenderFeaturePlan,
     device_lost: &mut crate::render_thread::device_loss::DeviceLossDetector,
     native_content: Option<neomacs_renderer_wgpu::SnapshotLease>,
 ) -> Result<RenderedFrameSurface, FrameRenderFailure> {
+    let timing_on = neomacs_display_protocol::slow_frame_trace::is_enabled();
+    let render_pass_t0 = timing_on.then(std::time::Instant::now);
     let render = &mut window_state.render;
+    render.overlays.scene_debug.begin_frame();
     let native = match &mut window_state.lifecycle {
         FrameLifecycle::Active { native, .. } => native,
         _ => return Err(FrameRenderFailure::WindowNotReady),
@@ -365,8 +393,10 @@ fn render_frame_window_contents_reserved(
             native_mapping.content_logical_size(),
         ),
     );
+    let acquire_t0 = timing_on.then(std::time::Instant::now);
     let surface::AcquiredSurface { output, acquired } =
         surface::acquire_current_texture(&native.surface, device_lost, render.emacs_frame_id)?;
+    let acquire_us = acquire_t0.map_or(0, |t0| t0.elapsed().as_micros() as u64);
 
     // Placed here, after the surface is in hand: `sample_pane_layout`
     // advances the motion and republishes the projection, and every path
@@ -524,6 +554,7 @@ fn render_frame_window_contents_reserved(
             return Err(error);
         }
         if frame_post_active {
+            let post_t0 = timing_on.then(std::time::Instant::now);
             renderer.frame_post_to_view(
                 &composition_view,
                 &surface_view,
@@ -531,7 +562,34 @@ fn render_frame_window_contents_reserved(
                 native.content_size().1,
                 mouse_pos,
             );
+            if let Some(t0) = post_t0 {
+                render
+                    .overlays
+                    .scene_debug
+                    .add_chrome_us(t0.elapsed().as_micros() as u64);
+            }
         }
+        let (atlas_misses, atlas_raster_us, atlas_upload_us, atlas_upload_calls) = if timing_on {
+            render
+                .compositor
+                .glyph_atlas
+                .as_ref()
+                .map(|atlas| atlas.frame_timing_stats())
+                .unwrap_or((0, 0, 0, 0))
+        } else {
+            (0, 0, 0, 0)
+        };
+        let pass_timing = RenderPassTiming {
+            used_scene_ir: false,
+            acquire_us,
+            chrome_us: render.overlays.scene_debug.current_frame_chrome_us,
+            atlas_misses,
+            atlas_raster_us,
+            atlas_upload_us,
+            atlas_upload_calls,
+            draw_calls: renderer.glyph_stats.glyph_draw_calls as u32,
+            ..Default::default()
+        };
         render.finish_pointer_paint_render();
         if let Some(placement) = native_placement {
             renderer.place_native_content_with_opacity(
@@ -565,6 +623,7 @@ fn render_frame_window_contents_reserved(
             frame,
             projection: pane_projection,
             last_presented_frame,
+            pass_timing,
         });
     }
 
@@ -614,6 +673,7 @@ fn render_frame_window_contents_reserved(
     }
 
     if frame_post_active {
+        let post_t0 = timing_on.then(std::time::Instant::now);
         renderer.frame_post_to_view(
             &composition_view,
             &surface_view,
@@ -621,7 +681,120 @@ fn render_frame_window_contents_reserved(
             native.content_size().1,
             mouse_pos,
         );
+        if let Some(t0) = post_t0 {
+            render
+                .overlays
+                .scene_debug
+                .add_chrome_us(t0.elapsed().as_micros() as u64);
+        }
     }
+
+    let used_scene_ir = neomacs_renderer_wgpu::scene_renderer::scene_ir_runtime_enabled()
+        && bg_gradient.is_none()
+        && render.compositor.current_scene.is_some();
+
+    // 在绘制调试屏覆盖层之前先采样本帧真实渲染指标，避免调试屏自身字形或计时污染主路径统计。
+    let (atlas_misses, atlas_raster_us, atlas_upload_us, atlas_upload_calls) = if timing_on {
+        render
+            .compositor
+            .glyph_atlas
+            .as_ref()
+            .map(|atlas| atlas.frame_timing_stats())
+            .unwrap_or((0, 0, 0, 0))
+    } else {
+        (0, 0, 0, 0)
+    };
+    let scene_stats = if used_scene_ir {
+        renderer.last_scene_stats().unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let chrome_us = render.overlays.scene_debug.current_frame_chrome_us;
+    let render_cpu_us = render_pass_t0
+        .map_or(0, |t0| t0.elapsed().as_micros() as u64)
+        .saturating_sub(acquire_us);
+
+    let mut debug_overlay_us: u64 = 0;
+    let dbg_cfg = neomacs_display_protocol::render_debug::config();
+    if used_scene_ir
+        && dbg_cfg.overlay_enabled()
+        && let Some(scene) = render.compositor.current_scene.clone()
+    {
+        let debug_t0 = std::time::Instant::now();
+        let pre = neomacs_display_protocol::slow_frame_trace::peek_pre_render(frame.presentation_id);
+        let child_rects: Vec<neomacs_display_protocol::types::Rect> = render
+            .compositor
+            .child_frames
+            .frames
+            .values()
+            .map(|entry| {
+                neomacs_display_protocol::types::Rect::new(
+                    entry.abs_x,
+                    entry.abs_y,
+                    entry.frame.width,
+                    entry.frame.height,
+                )
+            })
+            .collect();
+        let now = renderer.frame_sample().frame_time();
+        render.overlays.scene_debug.record_scene_frame(
+            dbg_cfg,
+            now,
+            render.compositor.current_scene_generation,
+            frame_reasons,
+            &scene,
+            render.compositor.current_row_damage.as_ref(),
+            renderer.last_scene_compiled_rows(),
+            scene_stats,
+            inputs.root_animated_cursor,
+            &child_rects,
+            scene_debug::SceneDebugTimingInputs {
+                layout_us: pre.layout.map_or(0, |l| l.layout_us),
+                prep_us: pre.prepare.map_or(0, |p| p.prep_us),
+                acquire_us,
+                render_cpu_us,
+                chrome_us,
+            },
+        );
+        let (debug_rects, hud_lines) =
+            render
+                .overlays
+                .scene_debug
+                .collect_draw_list(dbg_cfg, now, &scene);
+        let hud_top_offset = if render.overlays.fps.enabled { 48.0 } else { 6.0 };
+        renderer.render_scene_debug_overlay(
+            &surface_view,
+            &debug_rects,
+            &hud_lines,
+            hud_top_offset,
+            render.compositor.glyph_atlas.as_mut(),
+            native.content_size().0,
+            native.content_size().1,
+        );
+        debug_overlay_us = debug_t0.elapsed().as_micros() as u64;
+    }
+
+    let pass_timing = RenderPassTiming {
+        used_scene_ir,
+        acquire_us,
+        compile_us: scene_stats.compile_us,
+        pack_upload_us: scene_stats.pack_upload_us,
+        encode_submit_us: scene_stats.encode_submit_us,
+        chrome_us,
+        debug_overlay_us,
+        atlas_misses,
+        atlas_raster_us,
+        atlas_upload_us,
+        atlas_upload_calls,
+        scene_compiled_rows: scene_stats.compiled_rows,
+        scene_cached_rows: scene_stats.cached_rows,
+        draw_calls: if used_scene_ir {
+            scene_stats.draw_calls
+        } else {
+            renderer.glyph_stats.glyph_draw_calls as u32
+        },
+    };
+
     render.finish_pointer_paint_render();
     if let Some(placement) = native_placement {
         renderer.place_native_content_with_opacity(
@@ -652,6 +825,7 @@ fn render_frame_window_contents_reserved(
         frame,
         projection: pane_projection,
         last_presented_frame,
+        pass_timing,
     })
 }
 
