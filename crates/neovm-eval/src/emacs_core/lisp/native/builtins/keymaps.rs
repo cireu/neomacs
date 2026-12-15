@@ -1187,8 +1187,13 @@ pub fn builtin_text_char_description(args: Vec<Value>) -> EvalResult {
 /// [?a]))` is `t` on GNU 31.0.90. That matters beyond the flag: only a
 /// multibyte string can carry the eight-bit raw-byte character
 /// `push_key_description` emits for a raw byte.
-fn key_description_string(bytes: Vec<u8>) -> Value {
-    Value::heap_string(neovm_value::heap_types::LispString::from_emacs_bytes(bytes))
+fn key_description_lisp_string(bytes: Vec<u8>, multibyte: bool) -> Value {
+    let ls = if multibyte {
+        neovm_value::heap_types::LispString::from_emacs_bytes(bytes)
+    } else {
+        neovm_value::heap_types::LispString::from_unibyte(bytes)
+    };
+    Value::heap_string(ls)
 }
 
 /// `(single-key-description KEY &optional NO-ANGLES)` -> string
@@ -1196,11 +1201,9 @@ fn key_description_string(bytes: Vec<u8>) -> Value {
 pub fn builtin_single_key_description(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
     expect_args_range("single-key-description", &args, 1, 2)?;
     let no_angles = args.get(1).is_some_and(|v| v.is_truthy());
-    Ok(key_description_string(describe_single_key_value(
-        &args[0],
-        no_angles,
-        symbol_mode,
-    )?))
+    let (bytes, multibyte) =
+        neovm_value::keyboard_pure::describe_single_key_text(&args[0], no_angles, symbol_mode)?;
+    Ok(key_description_lisp_string(bytes, multibyte))
 }
 
 /// `(key-description KEYS &optional PREFIX)` -> string
@@ -1214,12 +1217,8 @@ pub fn builtin_key_description(args: Vec<Value>, symbol_mode: SymbolMode) -> Eva
     };
     events.extend(key_sequence_values(&args[0], symbol_mode)?);
 
-    // Mirror GNU `Fkey_description`: a lone `meta_prefix_char` (ESC, 27) folds
-    // the meta bit onto the FOLLOWING event, so e.g. [27 97] -> "M-a".  When the
-    // following event cannot absorb the meta bit (a non-fixnum, another ESC, or
-    // an already-meta key), the ESC is rendered literally instead.
     const META_PREFIX_CHAR: i64 = 27;
-    let mut rendered: Vec<Vec<u8>> = Vec::with_capacity(events.len());
+    let mut rendered: Vec<(Vec<u8>, bool)> = Vec::with_capacity(events.len());
     let mut add_meta = false;
     for event in &events {
         let event_fixnum = event.as_fixnum();
@@ -1230,7 +1229,7 @@ pub fn builtin_key_description(args: Vec<Value>, symbol_mode: SymbolMode) -> Eva
             };
             match absorbs_meta {
                 Some(code) => {
-                    rendered.push(describe_single_key_value(
+                    rendered.push(neovm_value::keyboard_pure::describe_single_key_text(
                         &Value::fixnum(code | KEY_CHAR_META),
                         false,
                         symbol_mode,
@@ -1239,13 +1238,12 @@ pub fn builtin_key_description(args: Vec<Value>, symbol_mode: SymbolMode) -> Eva
                     continue;
                 }
                 None => {
-                    rendered.push(describe_single_key_value(
+                    rendered.push(neovm_value::keyboard_pure::describe_single_key_text(
                         &Value::fixnum(META_PREFIX_CHAR),
                         false,
                         symbol_mode,
                     )?);
                     if event_fixnum == Some(META_PREFIX_CHAR) {
-                        // Leave `add_meta` set: the next event still folds.
                         continue;
                     }
                     add_meta = false;
@@ -1255,16 +1253,45 @@ pub fn builtin_key_description(args: Vec<Value>, symbol_mode: SymbolMode) -> Eva
             add_meta = true;
             continue;
         }
-        rendered.push(describe_single_key_value(event, false, symbol_mode)?);
+        rendered.push(neovm_value::keyboard_pure::describe_single_key_text(
+            event,
+            false,
+            symbol_mode,
+        )?);
     }
     if add_meta {
-        rendered.push(describe_single_key_value(
+        rendered.push(neovm_value::keyboard_pure::describe_single_key_text(
             &Value::fixnum(META_PREFIX_CHAR),
             false,
             symbol_mode,
         )?);
     }
-    Ok(key_description_string(rendered.join(&b' ')))
+    if rendered.is_empty() {
+        return Ok(key_description_lisp_string(Vec::new(), false));
+    }
+    let any_multibyte = rendered.iter().any(|(_, mb)| *mb);
+    let total_cap: usize = rendered.iter().map(|(b, _)| b.len() + 1).sum();
+    let mut joined = Vec::with_capacity(total_cap);
+    for (idx, (part, part_mb)) in rendered.into_iter().enumerate() {
+        if idx > 0 {
+            joined.push(b' ');
+        }
+        if any_multibyte && !part_mb && !part.is_ascii() {
+            for byte in part {
+                if byte < 0x80 {
+                    joined.push(byte);
+                } else {
+                    joined.extend_from_slice(
+                        &neovm_value::emacs_char::EmacsChar::from_unibyte_byte(byte)
+                            .to_emacs_bytes(),
+                    );
+                }
+            }
+        } else {
+            joined.extend_from_slice(&part);
+        }
+    }
+    Ok(key_description_lisp_string(joined, any_multibyte))
 }
 
 /// `(recent-keys &optional INCLUDE-CMDS)` -> vector of recent input events.
