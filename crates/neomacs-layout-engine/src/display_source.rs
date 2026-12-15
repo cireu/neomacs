@@ -817,6 +817,30 @@ impl DisplaySourceTextPosition {
         }
     }
 
+    pub(crate) fn consume_until_line_break_with_encoding(
+        &mut self,
+        text: &[u8],
+        multibyte: bool,
+    ) -> bool {
+        if !multibyte {
+            // Unibyte 缓冲区严格 1 字节 = 1 字符（GNU `INC_TEXT_POS`），绝不可调用 UTF-8 解码。
+            let rest = text.get(self.byte_idx..).unwrap_or_default();
+            if let Some(nl) = memchr::memchr(b'\n', rest) {
+                let advance = nl + 1;
+                self.byte_idx = self.byte_idx.saturating_add(advance);
+                self.charpos = self.charpos.saturating_add(advance as i64);
+                self.dpvec_index = 0;
+                return true;
+            }
+            let advance = rest.len();
+            self.byte_idx = self.byte_idx.saturating_add(advance);
+            self.charpos = self.charpos.saturating_add(advance as i64);
+            self.dpvec_index = 0;
+            return false;
+        }
+        self.consume_until_line_break(text)
+    }
+
     pub(crate) fn consume_until_line_break(&mut self, text: &[u8]) -> bool {
         // GNU skips to the next line with `find_newline` (src/search.c). Up to
         // the first newline or non-ASCII byte each byte is one character, so

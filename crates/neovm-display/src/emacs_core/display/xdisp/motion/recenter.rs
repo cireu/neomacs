@@ -126,6 +126,7 @@ fn measure(
         RecenterPlacement::FromTop(_) => return Ok(None),
     };
     let mut count = rows_below.unwrap_or(0).saturating_add(4);
+    let mut prev_progress = None;
     loop {
         let Some(snapshot) = measurement::query(
             eval,
@@ -148,6 +149,16 @@ fn measure(
         if rows.is_empty() {
             return Err(failure("Recenter measurement has no source rows"));
         }
+        let cur_progress = (
+            start,
+            rows.len(),
+            rows.last().and_then(|row| row.end_buffer_pos),
+        );
+        if prev_progress == Some(cur_progress) {
+            // 防止异常截断/编码停滞导致 `count` 指数翻倍至 OOM，保守保留当前视口。
+            return Ok(Some(RecenterTarget::Keep));
+        }
+        prev_progress = Some(cur_progress);
         if let Some(anchor) = rows
             .iter()
             .position(|row| row.start_buffer_pos == Some(origin))
