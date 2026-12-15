@@ -793,7 +793,7 @@ impl FrameFaceArena {
             owner: Arc::clone(&self.owner),
             snapshot: Arc::new(FrameFaceSnapshot),
             generation: self.generation.next(),
-            faces: Arc::new(HashMap::default()),
+            faces: Arc::new(Default::default()),
             realized: Arc::new(HashMap::default()),
             resolved_memo: Arc::new(HashMap::default()),
             gui_distant_cache: Arc::new(HashMap::default()),

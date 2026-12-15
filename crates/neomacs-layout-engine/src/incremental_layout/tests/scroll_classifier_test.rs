@@ -1171,3 +1171,419 @@ fn changed_cursor_follow_glyph_rejects_unchanged_window_reuse() {
         &previous, &current
     ));
 }
+
+/// 阶段 1 回归测试（光标外观分层 Damage）：
+/// 光标闪烁（FilledBox <-> NoCursor）、Evil 模式切换（FilledBox <-> Bar）、
+/// 光标粗细与跟随字形属性改变时，不能走 GnuNoRedisplaySkip 完全跳过重绘，
+/// 但必须走 CursorOnly 复用正文行，且在 point 未移动时丢弃旧 `retained_cursor`
+/// 快照以强制按新参数重新装饰物理光标。
+#[test]
+fn cursor_appearance_changes_take_cursor_only_and_drop_stale_retained_cursor() {
+    use neomacs_display_protocol::cursor::CursorBarWidth;
+    use neomacs_display_protocol::frame_glyphs::{CursorKind, CursorStyle, DisplaySlotId, PhysCursor};
+    use neomacs_display_protocol::types::{Color, DisplayWindowId};
+    use neovm_core::window::{WindowCursorKind, WindowCursorSnapshot};
+
+    let mut retained = synthetic_matrix(0, 5);
+    retained.key.point = 3;
+    let slot_id = DisplaySlotId {
+        window_id: DisplayWindowId::new(1),
+        row: 0,
+        col: 3,
+    };
+    retained.presented_cursor = Some(PhysCursor {
+        window_id: DisplayWindowId::new(1),
+        charpos: 3,
+        row: 0,
+        col: 3,
+        slot_id,
+        x: 24.0,
+        y: 0.0,
+        width: 8.0,
+        height: 16.0,
+        ascent: 12.0,
+        style: CursorStyle::FilledBox,
+        color: Color::from_pixel(0x00ff_ffff),
+        cursor_fg: Color::from_pixel(0x0000_0000),
+    });
+    std::sync::Arc::make_mut(&mut retained.display_snapshot).phys_cursor =
+        Some(WindowCursorSnapshot {
+            kind: WindowCursorKind::FilledBox,
+            x: 24,
+            y: 0,
+            width: 8,
+            height: 16,
+            ascent: 12,
+            row: 0,
+            col: 3,
+        });
+
+    // 基线：完全未变时 point 未动，保留旧的精确 `retained_cursor`。
+    let baseline = retained
+        .cursor_only_replay(&retained.key)
+        .expect("未变窗口应命中 cursor_only_replay");
+    assert!(
+        baseline.retained_cursor.is_some(),
+        "光标外观与 point 均未变时应保留精确 retained_cursor"
+    );
+
+    let appearance_mutations: &[(&str, fn(&mut RetainedWindowKey))] = &[
+        ("blink_off", |k| k.cursor_kind = CursorKind::NoCursor),
+        ("evil_insert_bar", |k| k.cursor_kind = CursorKind::Bar),
+        ("bar_width", |k| k.cursor_bar_width = CursorBarWidth::new(4)),
+        ("cursor_follow_glyph", |k| k.cursor_follow_glyph = true),
+        ("cursor_role_inactive", |k| {
+            k.cursor_role = crate::types::WindowCursorRole::Inactive
+        }),
+    ];
+
+    for (name, mutate) in appearance_mutations {
+        let mut curr = retained.key.clone();
+        mutate(&mut curr);
+        assert!(
+            !RetainedWindowKey::gnu_no_redisplay_eligible(&retained.key, &curr),
+            "{name} 变化必须拒绝 gnu_no_redisplay 完全跳过"
+        );
+        let replay = retained
+            .cursor_only_replay(&curr)
+            .unwrap_or_else(|err| panic!("{name} 仅改变光标外观应命中 CursorOnly，实际失败: {err:?}"));
+        assert!(
+            replay.retained_cursor.is_none(),
+            "{name} 改变光标外观后即使 point 未变也必须丢弃陈旧 retained_cursor"
+        );
+    }
+}
+
+/// 阶段 1 回归测试（媒体解码按窗精准失效）：
+/// 全局 `media_generation` 递增时，不含任何媒体字形的纯文本窗口在
+/// CursorOnly / Scroll / Edit 三条增量路径上均不应被连坐作废；
+/// 而包含 `GlyphType::Image`（包括 1x1 异步 Pending 占位符）的窗口必须立即失效重排。
+#[test]
+fn media_generation_bump_reuses_pure_text_window_but_invalidates_media_window() {
+    use neomacs_display_protocol::glyph_matrix::{Glyph, GlyphProvenance, GlyphType};
+    use neomacs_display_protocol::image::{
+        ImageGlyphPresentation, ImageMargins, ImageOpaqueBackground, ImageSourceRect,
+    };
+
+    let mut text_win = synthetic_matrix(0, 5);
+    for c in 0..10 {
+        let mut g = Glyph::char('x', FaceId::new(0), (20 + c) as usize);
+        g.pixel_width = 8.0;
+        MatrixRow::make_mut(&mut text_win.matrix.rows[2]).glyphs[GlyphArea::Text.index()].push(g);
+    }
+
+    // 1. 纯文本窗口：media_generation 递增不连坐任何增量快路径
+    let mut cursor_curr = text_win.key.clone();
+    cursor_curr.media_generation += 1;
+    assert!(
+        text_win.cursor_only_replay(&cursor_curr).is_ok(),
+        "纯文本窗口不应因后台图片解码完成而退出 CursorOnly"
+    );
+
+    let mut scroll_curr = synthetic_key(20, 25);
+    scroll_curr.media_generation += 1;
+    assert!(
+        text_win.scroll_replay(&scroll_curr).is_some(),
+        "纯文本窗口不应因后台图片解码完成而退出 ScrollReplay"
+    );
+
+    let mut edit_curr = synthetic_key(0, 25);
+    edit_curr.chars_modified_tick += 1;
+    edit_curr.buffer_size += 1;
+    edit_curr.media_generation += 1;
+    assert!(
+        text_win
+            .edit_replay(&edit_curr, EditDamage::new(25, 26, 1, 0), true)
+            .is_some(),
+        "纯文本窗口不应因后台图片解码完成而退出 EditReplay"
+    );
+
+    // 2. 含 1x1 Pending 图像占位字形的窗口：media_generation 递增必须强制失效重排
+    let mut media_win = text_win;
+    let margins = MatrixRow::make_mut(&mut media_win.matrix.rows[1])
+        .intern_image_margins(ImageMargins::new(0.0, 0.0))
+        .unwrap();
+    let mut img_glyph = Glyph::char(' ', FaceId::new(0), 10);
+    img_glyph.glyph_type = GlyphType::Image {
+        image_id: 42,
+        width_cols: 1,
+        source_rect: ImageSourceRect::FULL,
+        margins,
+        opaque_background: ImageOpaqueBackground::new(None),
+        presentation: ImageGlyphPresentation::Texture,
+    };
+    img_glyph.pixel_width = 1.0;
+    img_glyph.pixel_height = 1.0;
+    img_glyph.provenance = GlyphProvenance::buffer(10);
+    MatrixRow::make_mut(&mut media_win.matrix.rows[1]).glyphs[GlyphArea::Text.index()]
+        .push(img_glyph);
+
+    assert!(
+        media_win.cursor_only_replay(&cursor_curr).is_err(),
+        "含图像字形的窗口在 media_generation 变化时必须拒绝 CursorOnly"
+    );
+    assert!(
+        media_win.scroll_replay(&scroll_curr).is_none(),
+        "含图像字形的窗口在 media_generation 变化时必须拒绝 ScrollReplay"
+    );
+    assert!(
+        media_win
+            .edit_replay(&edit_curr, EditDamage::new(25, 26, 1, 0), true)
+            .is_none(),
+        "含图像字形的窗口在 media_generation 变化时必须拒绝 EditReplay"
+    );
+}
+
+/// 阶段 1 回归测试（折行与截断/折行 Fringe 箭头按逻辑行边界对齐局部编辑）：
+/// 窗口中存在折行（`continued`）及左右 fringe 箭头时不应整窗否决 EditReplay；
+/// 若编辑落在续行内部，复用前缀必须回退到该物理行首行，同步后缀也必须对齐到下一完整物理行首。
+#[test]
+fn edit_replay_aligns_to_logical_line_boundaries_around_wrapped_and_fringed_rows() {
+    use neomacs_display_protocol::glyph_matrix::{FringeBitmapInfo, Glyph};
+
+    // 构造 7 行正文：
+    // row 0: [0..9]   普通截断行（带右截断箭头）
+    // row 1: [10..20] 物理行 L1 首行（continued=true，带右折行弯箭头）
+    // row 2: [20..29] 物理行 L1 续行（continued=false，带左折行弯箭头）
+    // row 3: [30..39] 普通单行 L2
+    // row 4: [40..50] 物理行 L3 首行（continued=true，带右折行弯箭头）
+    // row 5: [50..59] 物理行 L3 续行（continued=false，带左折行弯箭头）
+    // row 6: [60..69] 普通单行 L4
+    let mut m = synthetic_matrix(0, 7);
+    let fringe = |bitmap_index| {
+        Some(FringeBitmapInfo {
+            bitmap_index,
+            face_id: FaceId::new(2),
+        })
+    };
+    {
+        let r0 = MatrixRow::make_mut(&mut m.matrix.rows[0]);
+        r0.right_fringe_bitmap = fringe(4);
+    }
+    {
+        let r1 = MatrixRow::make_mut(&mut m.matrix.rows[1]);
+        r1.end_charpos = 20;
+        r1.continued = true;
+        r1.right_fringe_bitmap = fringe(6);
+    }
+    {
+        let r2 = MatrixRow::make_mut(&mut m.matrix.rows[2]);
+        r2.start_charpos = 20;
+        r2.end_charpos = 29;
+        r2.left_fringe_bitmap = fringe(5);
+    }
+    for c in 0..10 {
+        let mut g = Glyph::char('a', FaceId::new(0), 30 + c);
+        g.pixel_width = 8.0;
+        MatrixRow::make_mut(&mut m.matrix.rows[3]).glyphs[GlyphArea::Text.index()].push(g);
+    }
+    {
+        let r4 = MatrixRow::make_mut(&mut m.matrix.rows[4]);
+        r4.end_charpos = 50;
+        r4.continued = true;
+        r4.right_fringe_bitmap = fringe(6);
+    }
+    {
+        let r5 = MatrixRow::make_mut(&mut m.matrix.rows[5]);
+        r5.start_charpos = 50;
+        r5.end_charpos = 59;
+        r5.left_fringe_bitmap = fringe(5);
+    }
+
+    // Case A：编辑发生在普通行 row 3（charpos=35 插入 1 字符）
+    // 前缀 [0, 1, 2]（含截断箭头行与完整闭合折行组 L1）原样复用，后缀从物理行 L3 起点 row 4 (40+1=41) 同步。
+    let mut curr_a = synthetic_key(0, 36);
+    curr_a.chars_modified_tick += 1;
+    curr_a.buffer_size += 1;
+    let replay_a = m
+        .edit_replay_with(
+            &curr_a,
+            EditDamage::new(35, 36, 1, 0),
+            edit_sync::BelowReuse::Sync {
+                prove_fallback: false,
+            },
+        )
+        .expect("普通行编辑不应被其他行的折行或 fringe 箭头整窗否决");
+    assert_eq!(replay_a.exposed_row_base, 3);
+    assert_eq!(replay_a.walk_start.get(), 30);
+    assert_eq!(
+        replay_a
+            .reused_rows
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert!(
+        replay_a
+            .sync
+            .as_ref()
+            .expect("应生成 Sync 后缀计划")
+            .conservative_stop()
+            .reached_at(crate::types::LayoutCharPos0::new(41), 100.0, 4)
+            .is_some(),
+        "Sync 后缀同步点应为物理行 L3 起点 41"
+    );
+
+    // Case B：编辑发生在折行续行 row 2 内部（charpos=24 插入 1 字符）
+    // 前缀必须回退到该物理行 L1 起点 row 1（仅复用 row 0，walk_start=10），后缀在 row 3 (30+1=31) 同步。
+    let mut curr_b = synthetic_key(0, 25);
+    curr_b.chars_modified_tick += 1;
+    curr_b.buffer_size += 1;
+    let replay_b = m
+        .edit_replay_with(
+            &curr_b,
+            EditDamage::new(24, 25, 1, 0),
+            edit_sync::BelowReuse::Sync {
+                prove_fallback: false,
+            },
+        )
+        .expect("续行内部编辑应回退到物理行起点进行局部重排");
+    assert_eq!(replay_b.exposed_row_base, 1, "必须回退到物理行 L1 的首行 row 1");
+    assert_eq!(replay_b.walk_start.get(), 10, "重排起点必须是物理行 L1 起始 charpos=10");
+    assert_eq!(
+        replay_b
+            .reused_rows
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect::<Vec<_>>(),
+        vec![0],
+        "半截折行首行 row 1 绝不能被保留在复用前缀中"
+    );
+    assert!(
+        replay_b
+            .sync
+            .as_ref()
+            .expect("续行编辑后应在下一物理行同步")
+            .conservative_stop()
+            .reached_at(crate::types::LayoutCharPos0::new(31), 100.0, 3)
+            .is_some(),
+        "续行编辑后同步点应为物理行 L2 起点 31"
+    );
+
+    // Case C：编辑发生在折行首行 row 4（charpos=43 插入 1 字符）
+    // 同步后缀必须跨过同物理行的续行 row 5，对齐到下一完整物理行 row 6 (60+1=61)。
+    let mut curr_c = synthetic_key(0, 44);
+    curr_c.chars_modified_tick += 1;
+    curr_c.buffer_size += 1;
+    let replay_c = m
+        .edit_replay_with(
+            &curr_c,
+            EditDamage::new(43, 44, 1, 0),
+            edit_sync::BelowReuse::Sync {
+                prove_fallback: false,
+            },
+        )
+        .expect("折行首行编辑应跳过其续行并在下一物理行同步");
+    assert_eq!(replay_c.exposed_row_base, 4);
+    assert!(
+        replay_c
+            .sync
+            .as_ref()
+            .expect("应在 row 6 同步")
+            .conservative_stop()
+            .reached_at(crate::types::LayoutCharPos0::new(61), 200.0, 6)
+            .is_some(),
+        "折行首行编辑后同步点应跨过续行对齐到 row 6 起点 61"
+    );
+}
+
+/// 阶段 1 回归测试（滚屏在含截断/折行 Fringe 箭头的窗口中按物理行起点复用）：
+/// 1. `window_start` 落在续行半截时必须拒绝 ScrollReplay（防止带左弯箭头的续行直接成为首行）；
+/// 2. `window_start` 落在完整物理行起点时允许 ScrollReplay，且尾部未闭合的半截折行会自动退回给底部补排。
+#[test]
+fn scroll_replay_reuses_fringed_and_wrapped_lines_only_at_logical_line_starts() {
+    use neomacs_display_protocol::glyph_matrix::FringeBitmapInfo;
+
+    let mut m = synthetic_matrix(0, 5);
+    let fringe = |bitmap_index| {
+        Some(FringeBitmapInfo {
+            bitmap_index,
+            face_id: FaceId::new(2),
+        })
+    };
+    // row 0 [0..10, continued=true] + row 1 [10..19, continued=false] 构成一条两行物理行
+    {
+        let r0 = MatrixRow::make_mut(&mut m.matrix.rows[0]);
+        r0.end_charpos = 10;
+        r0.continued = true;
+        r0.right_fringe_bitmap = fringe(6);
+    }
+    {
+        let r1 = MatrixRow::make_mut(&mut m.matrix.rows[1]);
+        r1.start_charpos = 10;
+        r1.end_charpos = 19;
+        r1.left_fringe_bitmap = fringe(5);
+    }
+    // row 2 [20..29] 为带右截断箭头的普通完整物理行
+    MatrixRow::make_mut(&mut m.matrix.rows[2]).right_fringe_bitmap = fringe(4);
+    // row 3 [30..40] 为完整物理行，row 4 [40..50, continued=true] 为底部被视口截断未闭合的折行首行
+    MatrixRow::make_mut(&mut m.matrix.rows[3]).end_charpos = 39;
+    {
+        let r4 = MatrixRow::make_mut(&mut m.matrix.rows[4]);
+        r4.end_charpos = 50;
+        r4.continued = true;
+        r4.right_fringe_bitmap = fringe(6);
+    }
+
+    // 1. 滚到续行 row 1（charpos=10）：前一行 row 0 continued=true，必须拒绝！
+    assert!(
+        m.scroll_replay(&synthetic_key(10, 15)).is_none(),
+        "新 window_start 落在折行续行半截时必须拒绝 ScrollReplay"
+    );
+
+    // 2. 滚到完整物理行 row 2（charpos=20）：允许复用闭合物理行 [2, 3]，并剥离底部未闭合折行 row 4 交由补排！
+    let replay = m
+        .scroll_replay(&synthetic_key(20, 25))
+        .expect("滚到完整物理行起点时应允许复用含 fringe 箭头的保留行");
+    assert_eq!(
+        replay
+            .reused_rows
+            .iter()
+            .map(|(new_idx, _)| *new_idx)
+            .collect::<Vec<_>>(),
+        vec![0, 1],
+        "应复用 row 2, 3（映射为 0, 1），并剥离底部未闭合的 continued 行 row 4"
+    );
+    assert_eq!(replay.walk_start.get(), 40, "底部补排应从被剥离的物理行起点 charpos=40 开始");
+}
+
+/// 阶段 1 回归测试（`bidi-paragraph-direction = nil` 下无 RTL 字符缓冲区的 EditSync 快判）：
+/// 默认配置下（自动段落方向开启），纯 ASCII + CJK 中文缓冲区恒为 LTR，应放行 `edit_sync::sync_allowed`；
+/// 一旦缓冲区出现强 RTL 字符或显式 RTL Bidi 控制符，必须拒绝以保护段落方向翻转重排。
+#[test]
+fn edit_sync_allows_auto_bidi_paragraph_buffer_without_rtl_and_refuses_with_rtl() {
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    eval.eval_str(
+        "(progn (setq bidi-display-reordering t) (setq bidi-paragraph-direction nil))",
+    )
+    .unwrap();
+    eval.eval_str(
+        "(insert \"fn main() {\\n    // 中文注释与全角标点，无任何 RTL 字符\\n    let x = 42;\\n}\\n\")",
+    )
+    .unwrap();
+    let buf_id = eval.buffer_manager().current_buffer_id().unwrap();
+    let key = synthetic_key(0, 10);
+
+    {
+        let buf = eval.buffer_manager().get(buf_id).unwrap();
+        assert!(
+            mode_line_gate::bidi_auto_paragraph(buf),
+            "默认配置下 bidi_auto_paragraph 应为 true"
+        );
+        assert!(
+            edit_sync::sync_allowed(&key, ScrollMargin::default(), buf),
+            "不含任何 RTL 码点的 ASCII+CJK 缓冲区应安全放行 edit_sync"
+        );
+    }
+
+    // 插入一个希伯来文强 RTL 字符 U+05E9 ('ש') 后，编辑可能翻转段落方向，必须拒绝！
+    eval.eval_str("(insert \"שלום\")").unwrap();
+    {
+        let buf = eval.buffer_manager().get(buf_id).unwrap();
+        assert!(
+            !edit_sync::sync_allowed(&key, ScrollMargin::default(), buf),
+            "包含强 RTL 字符的自动段落方向缓冲区必须拒绝 edit_sync"
+        );
+    }
+}

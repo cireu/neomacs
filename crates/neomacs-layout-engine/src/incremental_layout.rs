@@ -108,6 +108,10 @@ pub enum MatrixValidity {
 pub struct WindowDelta {
     /// Point moved. NOT on its own a reason to relay anything.
     pub point_moved: bool,
+    /// 物理光标外观变化（形状、bar 粗细、跟随字形、活跃/非活跃角色），不影响正文行排版。
+    pub cursor_appearance_changed: bool,
+    /// 异步解码媒体代数变化；仅对实际含有媒体字形的窗口构成失效。
+    pub media_changed: bool,
     /// Buffer text changed -- the chars tick, or the size that follows it.
     pub text_changed: bool,
     /// Text properties changed (font-lock refontifying the edited region).
@@ -129,6 +133,11 @@ impl WindowDelta {
     pub fn between(prev: &RetainedWindowKey, curr: &RetainedWindowKey) -> Self {
         let mut aligned = prev.clone();
         aligned.point = curr.point;
+        aligned.cursor_role = curr.cursor_role;
+        aligned.cursor_kind = curr.cursor_kind;
+        aligned.cursor_bar_width = curr.cursor_bar_width;
+        aligned.cursor_follow_glyph = curr.cursor_follow_glyph;
+        aligned.media_generation = curr.media_generation;
         aligned.chars_modified_tick = curr.chars_modified_tick;
         aligned.buffer_size = curr.buffer_size;
         aligned.props_modified_tick = curr.props_modified_tick;
@@ -148,6 +157,11 @@ impl WindowDelta {
         aligned.symbol_property_revision = curr.symbol_property_revision;
         Self {
             point_moved: prev.point != curr.point,
+            cursor_appearance_changed: prev.cursor_role != curr.cursor_role
+                || prev.cursor_kind != curr.cursor_kind
+                || prev.cursor_bar_width != curr.cursor_bar_width
+                || prev.cursor_follow_glyph != curr.cursor_follow_glyph,
+            media_changed: prev.media_generation != curr.media_generation,
             text_changed: prev.chars_modified_tick != curr.chars_modified_tick
                 || prev.buffer_size != curr.buffer_size,
             properties_changed: prev.props_modified_tick != curr.props_modified_tick,
@@ -157,19 +171,33 @@ impl WindowDelta {
         }
     }
 
-    /// Nothing about this window changed at all -- not even point.
+    /// Nothing about this window changed at all -- not even point or cursor style.
     pub fn is_still(self) -> bool {
-        !self.point_moved && self.only_point_moved_at_most()
+        !self.point_moved
+            && !self.cursor_appearance_changed
+            && !self.media_changed
+            && self.only_point_moved_at_most()
     }
 
-    /// Nothing changed except possibly point: the retained body is verbatim
-    /// reusable.
+    /// Nothing changed except possibly point or physical cursor appearance
+    /// (conservatively rejecting media changes when matrix contents are unknown).
     pub fn only_point_moved_at_most(self) -> bool {
+        self.only_point_or_cursor_moved_for_media(true)
+    }
+
+    /// 按窗口是否实际包含媒体字形判定是否仅发生光标位置/外观变化。
+    pub(crate) fn only_point_or_cursor_moved_for_media(self, window_has_media: bool) -> bool {
         !self.text_changed
             && !self.properties_changed
             && !self.overlays_changed
             && !self.window_start_moved
-            && !self.other_changed
+            && !self.structural_or_media_changed(window_has_media)
+    }
+
+    /// 判定是否存在会影响正文行复用的结构性变化或与当前窗口相关的媒体变化。
+    #[inline]
+    pub(crate) fn structural_or_media_changed(self, window_has_media: bool) -> bool {
+        self.other_changed || (window_has_media && self.media_changed)
     }
 }
 
@@ -410,6 +438,14 @@ impl RetainedWindowKey {
     /// Row contents are independent of their viewport start and pixel offset.
     /// Keep every source, font, window-policy and geometry invalidator intact.
     pub(crate) fn row_content_eligible(previous: &Self, current: &Self) -> bool {
+        Self::row_content_eligible_for_media(previous, current, true)
+    }
+
+    pub(crate) fn row_content_eligible_for_media(
+        previous: &Self,
+        current: &Self,
+        window_has_media: bool,
+    ) -> bool {
         let mut placed = current.clone();
         placed.window_start = previous.window_start;
         placed.vscroll = previous.vscroll;
@@ -417,7 +453,7 @@ impl RetainedWindowKey {
         // foreground scroll margins, but does not change intrinsic row content.
         // Keep its comparison in the ordinary cursor-only/whole-matrix gate.
         placed.viewport_rows = previous.viewport_rows;
-        Self::cursor_only_eligible(previous, &placed)
+        Self::cursor_only_eligible_for_media(previous, &placed, window_has_media)
     }
 
     /// Structural equality for debug assertions, treating two
@@ -597,19 +633,18 @@ impl RetainedWindowKey {
     /// properties, overlays, faces, or the viewport changed, so the retained body
     /// rows are no longer trustworthy).
     pub fn cursor_only_eligible(prev: &Self, curr: &Self) -> bool {
+        Self::cursor_only_eligible_for_media(prev, curr, true)
+    }
+
+    pub(crate) fn cursor_only_eligible_for_media(
+        prev: &Self,
+        curr: &Self,
+        window_has_media: bool,
+    ) -> bool {
         if !Self::trailing_whitespace_unchanged_by_point_motion(prev, curr) {
             return false;
         }
-        // Nothing moved except possibly point.
-        //
-        // Note what this now tolerates that it did not before: an overlay set
-        // rebuilt identically. This predicate compared the raw
-        // `overlay_modified_tick`, while `edit_eligible` compared the digest,
-        // so the same identical rebuild was a change to one path and a
-        // non-change to the other. That inconsistency was invisible while the
-        // two predicates were written as separate field-alignment recipes;
-        // saying "the overlay SET changed" once makes it impossible.
-        WindowDelta::between(prev, curr).only_point_moved_at_most()
+        WindowDelta::between(prev, curr).only_point_or_cursor_moved_for_media(window_has_media)
     }
 
     /// Highlighting suppresses the whitespace run ending at point. A moved
@@ -667,16 +702,24 @@ impl RetainedWindowKey {
     /// escalates to a full rebuild. Whether the scroll is by WHOLE rows is decided
     /// separately against the retained matrix ([`RetainedWindowMatrix::scroll_replay`]).
     pub fn scroll_eligible(prev: &Self, curr: &Self) -> bool {
+        Self::scroll_eligible_for_media(prev, curr, true)
+    }
+
+    pub(crate) fn scroll_eligible_for_media(
+        prev: &Self,
+        curr: &Self,
+        window_has_media: bool,
+    ) -> bool {
         if !Self::trailing_whitespace_unchanged_by_point_motion(prev, curr) {
             return false;
         }
         let delta = WindowDelta::between(prev, curr);
-        // The visible region moved and nothing else did.
+        // The visible region moved and nothing structural did.
         delta.window_start_moved
             && !delta.text_changed
             && !delta.properties_changed
             && !delta.overlays_changed
-            && !delta.other_changed
+            && !delta.structural_or_media_changed(window_has_media)
     }
 
     /// Whether a window may take the localized-edit fast path: the CHARS tick
@@ -690,6 +733,14 @@ impl RetainedWindowKey {
     /// modiff (xdisp.c GIVE_UP 200). An overlay/face move still escalates to
     /// a full rebuild. `point` may also move with the edit.
     pub fn edit_eligible(prev: &Self, curr: &Self) -> bool {
+        Self::edit_eligible_for_media(prev, curr, true)
+    }
+
+    pub(crate) fn edit_eligible_for_media(
+        prev: &Self,
+        curr: &Self,
+        window_has_media: bool,
+    ) -> bool {
         // Even an unchanged numeric point can change which source endpoint it
         // suppresses when an edit above shifts a reused row. GNU try_window_id
         // refuses this shortcut outright with trailing whitespace (xdisp:22653).
@@ -697,21 +748,10 @@ impl RetainedWindowKey {
             return false;
         }
         let delta = WindowDelta::between(prev, curr);
-        // Something about the TEXT changed -- characters or properties -- and
-        // nothing else did. An unchanged buffer is the cursor-only path's
-        // business, not this one's.
-        //
-        // The buffer SIZE follows a char edit, so it counts as text rather
-        // than as an escalation; `buffer_begv` does not, so a narrowing change
-        // still lands in `other_changed`. The overlay TICK may move freely
-        // because `overlays_changed` is keyed on the content digest: GNU has
-        // to give up on any overlay modification (xdisp.c:22598 GIVE_UP (200))
-        // because `OVERLAY_MODIFF` is its only signal and it has no per-window
-        // retained key to hang a digest on.
         (delta.text_changed || delta.properties_changed)
             && !delta.overlays_changed
             && !delta.window_start_moved
-            && !delta.other_changed
+            && !delta.structural_or_media_changed(window_has_media)
     }
 
     /// The names of every field that differs between two keys — the
@@ -1448,12 +1488,38 @@ impl RetainedWindowMatrix {
     /// realizations. Admitting them would claim those IDs for content the
     /// fresh walk then contradicts. No continuation can use these rows, so
     /// none of their faces may be admitted.
+    /// 检查当前保留矩阵（含正文与 chrome 行）是否包含任何图像/视频/xwidget/surface 媒体字形。
+    /// 冷异步图片（`ImageLookup::Pending`）在矩阵中同样记录为 1x1 `GlyphType::Image`，
+    /// 因此只有返回 `true` 的窗口才需要在全局 `media_generation` 递增时失效重排。
+    pub(crate) fn has_media_content(&self) -> bool {
+        use neomacs_display_protocol::glyph_matrix::GlyphType;
+        self.matrix
+            .rows
+            .iter()
+            .filter(|row| row.enabled)
+            .flat_map(|row| row.glyphs.iter().flatten())
+            .any(|glyph| {
+                matches!(
+                    glyph.glyph_type,
+                    GlyphType::Image { .. }
+                        | GlyphType::Video { .. }
+                        | GlyphType::Xwidget { .. }
+                        | GlyphType::Surface { .. }
+                )
+            })
+    }
+
+    pub(crate) fn is_scroll_eligible(&self, curr: &RetainedWindowKey) -> bool {
+        RetainedWindowKey::scroll_eligible_for_media(&self.key, curr, self.has_media_content())
+    }
+
     pub(crate) fn continuation_candidate_rows(
         &self,
         curr: &RetainedWindowKey,
     ) -> Option<Vec<MatrixRow>> {
         if self.validity != MatrixValidity::Valid
-            || WindowDelta::between(&self.key, curr).other_changed
+            || WindowDelta::between(&self.key, curr)
+                .structural_or_media_changed(self.has_media_content())
         {
             return None;
         }
@@ -1805,7 +1871,8 @@ impl RetainedWindowMatrix {
             && !curr.show_trailing_whitespace
             && curr.display_line_numbers.point_motion_body_dependency()
                 != PointMotionBodyDependency::EntireWindow
-            && WindowDelta::between(&self.key, curr).only_point_moved_at_most()
+            && WindowDelta::between(&self.key, curr)
+                .only_point_or_cursor_moved_for_media(self.has_media_content())
     }
 
     /// An explicit scroll fixes the viewport start even when point lands on
@@ -1820,10 +1887,13 @@ impl RetainedWindowMatrix {
         if self.validity != MatrixValidity::Valid {
             return Err(CursorOnlyDecline::MatrixNotValid);
         }
-        if !RetainedWindowKey::cursor_only_eligible(&self.key, curr) {
+        let window_has_media = self.has_media_content();
+        if !RetainedWindowKey::cursor_only_eligible_for_media(&self.key, curr, window_has_media) {
             return Err(CursorOnlyDecline::KeyMoved);
         }
-        let point_moved = self.key.point != curr.point;
+        let delta = WindowDelta::between(&self.key, curr);
+        let point_moved = delta.point_moved;
+        let cursor_appearance_changed = delta.cursor_appearance_changed;
         let point_dependency = curr.display_line_numbers.point_motion_body_dependency();
         if point_moved && point_dependency == PointMotionBodyDependency::EntireWindow {
             // GNU xdisp.c refuses cursor-only redisplay for relative and visual
@@ -1853,7 +1923,9 @@ impl RetainedWindowMatrix {
         if body_rows.is_empty() {
             return Err(CursorOnlyDecline::NoBodyRows);
         }
-        let retained_cursor = (self.key.point == curr.point)
+        // 光标外观（形状、bar 宽度、跟随字形、角色）改变时不能沿用旧的 `PhysCursor` 快照，
+        // 置为 `None` 以强制 `render_plan` 按新 `WindowParams` 重建物理光标。
+        let retained_cursor = (!point_moved && !cursor_appearance_changed)
             .then(|| {
                 self.presented_cursor
                     .clone()
@@ -2145,7 +2217,7 @@ impl RetainedWindowMatrix {
             || !delta.window_start_moved
             || delta.text_changed
             || delta.properties_changed
-            || delta.other_changed
+            || delta.structural_or_media_changed(self.has_media_content())
         {
             return None;
         }
@@ -2175,41 +2247,45 @@ impl RetainedWindowMatrix {
         if self.validity != MatrixValidity::Valid {
             return None;
         }
+        let window_has_media = self.has_media_content();
         let eligible = if projected_y.is_some() {
-            RetainedWindowKey::row_content_eligible(&self.key, curr)
+            RetainedWindowKey::row_content_eligible_for_media(&self.key, curr, window_has_media)
         } else {
             // A damage bound is supplied only by the checked face-overlay
             // entry point above; ordinary and prepared scrolling keep their
             // existing eligibility rules.
-            (face_damage.is_some() || RetainedWindowKey::scroll_eligible(&self.key, curr))
+            (face_damage.is_some()
+                || RetainedWindowKey::scroll_eligible_for_media(&self.key, curr, window_has_media))
                 && curr.vscroll == 0
         };
         if !eligible {
             return None;
         }
+        // `ScrollReplay` 路径不重跑 `draw_overlay_arrows`，若存在 overlay-arrow 则保守回退全量。
+        if !curr.overlay_arrows.is_empty() && projected_y.is_none() {
+            return None;
+        }
         // A complete prepared join at the same source origin can translate
-        // wrapped rows and their fringes without restarting line layout. Other
-        // shifts still require the ordinary conservative decoration guards.
+        // wrapped rows and their fringes without restarting line layout.
+        // 普通 `scroll_replay`（`projected_y.is_none()`）则按物理行边界复用折行与截断/折行 fringe 箭头。
         let same_origin_projection =
             projected_y.is_some() && curr.window_start == self.key.window_start;
+        let strict_projection = projected_y.is_some() && !same_origin_projection;
         let mut body: Vec<(usize, &MatrixRow)> = Vec::new();
         for (idx, row) in self.matrix.rows.iter().enumerate() {
             if !row.enabled || Self::is_chrome_role(row.role) {
                 continue;
             }
             if !row.glyphs[GlyphArea::LeftMargin.index()].is_empty()
-                || (row.continued && !same_origin_projection)
                 || row.truncated_left
+                || row.overlay_arrow_bitmap.is_some()
+                || (row.continued && strict_projection)
             {
                 return None;
             }
-            // Fringe bitmaps on TEXT rows are buffer-dependent decorations the
-            // replay cannot re-derive. The indicate-empty-lines fillers past
-            // EOB (!displays_text, left OR right side) are position-independent
-            // and carry real ZV bounds, so they reuse like the placeholder.
-            if (row.left_fringe_bitmap.is_some() || row.right_fringe_bitmap.is_some())
+            if strict_projection
+                && (row.left_fringe_bitmap.is_some() || row.right_fringe_bitmap.is_some())
                 && row.displays_text
-                && !same_origin_projection
             {
                 return None;
             }
@@ -2218,20 +2294,26 @@ impl RetainedWindowMatrix {
         if body.len() < 2 {
             return None;
         }
+        // 校验保留矩阵内折行拓扑连续性：真实缓冲区折行的 `continued` 行必然满足
+        // `row.end_charpos == next_row.start_charpos`；若断在 replacement/overlay 字符串内部则拒绝拆分。
+        if !same_origin_projection
+            && body.windows(2).any(|pair| {
+                pair[0].1.continued
+                    && (!pair[1].1.displays_text || pair[0].1.end_charpos != pair[1].1.start_charpos)
+            })
+        {
+            return None;
+        }
         if projected_y.is_some() && curr.window_start < body[0].1.start_charpos as i64 {
             return None;
         }
-        // Whole-row scroll distance: the body row whose start matches the new
-        // window_start. `None` (no match) → partial-row scroll or scroll-up → bail.
-        // Match only rows that DISPLAY buffer text: an empty line or the EOB
-        // placeholder now also carries a real buffer position, but window_start
-        // is always the position of a line that shows text, so gating on
-        // `displays_text` keeps a positionless-but-real empty row from being
-        // taken as the new top (GNU only starts a window at a text row).
         // P3.5 G3: the start moved BACK. Walk the newly exposed rows from the
         // new start and synchronize with the old first row below them.
         if curr.window_start < body[0].1.start_charpos as i64 && edit_sync::scroll_back_enabled() {
-            let clean_start = if let Some((_, end)) = face_damage {
+            if !self.start_at_line_beg {
+                return None;
+            }
+            let mut clean_start = if let Some((_, end)) = face_damage {
                 // A suffix row and its preceding source character must both
                 // be outside the old and new overlay spans (box boundaries).
                 body.iter()
@@ -2239,6 +2321,12 @@ impl RetainedWindowMatrix {
             } else {
                 0
             };
+            while clean_start > 0 && clean_start < body.len() && body[clean_start - 1].1.continued {
+                clean_start += 1;
+            }
+            if clean_start >= body.len() {
+                return None;
+            }
             let plan = edit_sync::backward_scroll_plan(self, &body[clean_start..])?;
             let (first_index, first_row) = body[0];
             return Some(ScrollReplay {
@@ -2276,7 +2364,12 @@ impl RetainedWindowMatrix {
         if s == 0 && projected_y.is_none() {
             return None;
         }
-        let reuse_end = if let Some((start, _)) = face_damage {
+        // 新 `window_start` 必须落在完整物理行首（前一行不能是 `continued`），
+        // 避免将带左 `continuation` 弯箭头的半截续行直接平移到窗口第 0 行。
+        if s > 0 && body[s - 1].1.continued {
+            return None;
+        }
+        let mut reuse_end = if let Some((start, _)) = face_damage {
             // The next row's source start bounds even a row ending in a
             // display replacement. Include the predecessor for box-run end
             // ownership, which depends on the following character's face.
@@ -2293,6 +2386,12 @@ impl RetainedWindowMatrix {
         } else {
             body.len()
         };
+        // 剥离尾部未闭合的半截折行，交由底部 `walk_start` 从该物理行首完整补排。
+        if projected_y.is_none() {
+            while reuse_end > s && body[reuse_end - 1].1.continued {
+                reuse_end -= 1;
+            }
+        }
         if reuse_end <= s {
             return None;
         }
@@ -2459,7 +2558,7 @@ impl RetainedWindowMatrix {
         below: edit_sync::BelowReuse,
         source_proof: impl FnOnce() -> EditReplaySourceProof,
     ) -> Option<ScrollReplay> {
-        if !RetainedWindowKey::edit_eligible(&self.key, curr) {
+        if !RetainedWindowKey::edit_eligible_for_media(&self.key, curr, self.has_media_content()) {
             return None;
         }
         self.localized_replay_with_source_proof(curr, damage, below, source_proof)
@@ -2474,7 +2573,7 @@ impl RetainedWindowMatrix {
             || delta.text_changed
             || delta.properties_changed
             || delta.window_start_moved
-            || delta.other_changed
+            || delta.structural_or_media_changed(self.has_media_content())
         {
             return None;
         }
@@ -2508,18 +2607,10 @@ impl RetainedWindowMatrix {
         }
         if curr.vscroll != 0
             || !curr.scroll_margin.is_zero()
+            || !curr.overlay_arrows.is_empty()
             || curr.display_line_numbers.point_motion_body_dependency()
                 == PointMotionBodyDependency::EntireWindow
         {
-            // Relative/visual prefixes live in GlyphArea::Text and depend on
-            // point across the whole window. An edit can change point's line
-            // even at the same charpos; neither above nor below row cloning
-            // can preserve these numbers (GNU's try_window_id also declines).
-            // A non-zero `scroll-margin` declines for the same reason as
-            // `edit_sync::sync_layout_conditions` (GNU `try_window_id` aborts
-            // when cursor enters either margin, src/xdisp.c:23091-23115):
-            // appending or editing lines can push point into the bottom margin
-            // where full layout must scroll, which localized replay never does.
             return None;
         }
         let mut body: Vec<(usize, &MatrixRow)> = Vec::new();
@@ -2528,23 +2619,21 @@ impl RetainedWindowMatrix {
                 continue;
             }
             if !row.glyphs[GlyphArea::LeftMargin.index()].is_empty()
-                || row.continued
                 || row.truncated_left
-            {
-                return None;
-            }
-            // Fringe bitmaps on TEXT rows are buffer-dependent decorations the
-            // replay cannot re-derive. The indicate-empty-lines fillers past
-            // EOB (!displays_text, left OR right side) are position-independent
-            // and carry real ZV bounds, so they reuse like the placeholder.
-            if (row.left_fringe_bitmap.is_some() || row.right_fringe_bitmap.is_some())
-                && row.displays_text
+                || row.overlay_arrow_bitmap.is_some()
             {
                 return None;
             }
             body.push((idx, row));
         }
         if body.is_empty() {
+            return None;
+        }
+        // 校验折行拓扑连续性：真实缓冲区折行的 `continued` 行必然满足 `end_charpos == next.start_charpos`。
+        if body.windows(2).any(|pair| {
+            pair[0].1.continued
+                && (!pair[1].1.displays_text || pair[0].1.end_charpos != pair[1].1.start_charpos)
+        }) {
             return None;
         }
         // Box-run end ownership on a row's final glyph depends on the first
@@ -2618,8 +2707,17 @@ impl RetainedWindowMatrix {
             .iter()
             .take_while(|(_, row)| row_pointers_stable(row))
             .count();
-        let first_dirty = first_dirty_by_charpos.min(stable_prefix);
+        let mut first_dirty = first_dirty_by_charpos.min(stable_prefix);
         let pointer_shrunk_prefix = first_dirty < first_dirty_by_charpos;
+        // 若脏行位于某条物理折行的续行内部，必须将 `first_dirty` 回退到该物理行起点，
+        // 保证复用前缀全部由完整闭合的物理行组成且局部 walk 从物理行首启动。
+        let continued_shrunk_prefix = first_dirty > 0 && body[first_dirty - 1].1.continued;
+        while first_dirty > 0 && body[first_dirty - 1].1.continued {
+            first_dirty -= 1;
+        }
+        if first_dirty == 0 && !self.start_at_line_beg {
+            return None;
+        }
         let mut reused_rows = Vec::with_capacity(first_dirty);
         let mut above_indices: rustc_hash::FxHashSet<i64> =
             rustc_hash::FxHashSet::with_capacity_and_hasher(first_dirty, Default::default());
@@ -2674,12 +2772,16 @@ impl RetainedWindowMatrix {
         // span are untouched content whose positions shift by the edit delta.
         // A pure insert has an empty old span (`dirty_end_old == dirty_start`),
         // which keeps the span at exactly the edited row.
-        let damage_span_last = (damage_first_by_charpos..body.len())
+        let mut damage_span_last = (damage_first_by_charpos..body.len())
             .take_while(|&i| {
                 i == damage_first_by_charpos || (body[i].1.start_charpos as i64) < dirty_end_old
             })
             .last()
             .unwrap_or(damage_first_by_charpos);
+        // 若脏跨度末尾处于折行半截，向后扩展完同一物理行的全部续行。
+        while damage_span_last + 1 < body.len() && body[damage_span_last].1.continued {
+            damage_span_last += 1;
+        }
         // The physical retry also includes any predecessor row pulled in by
         // box-topology lookbehind. Keep that extra row OUT of the edit's
         // line-structure proof: its contents did not change, only its final
@@ -2816,6 +2918,11 @@ impl RetainedWindowMatrix {
                 .filter(|&index| row_extent_end(index) < dirty_end_old)
                 .count();
             if !pointer_shrunk_prefix
+                && !continued_shrunk_prefix
+                && !walk_rows().any(|row| row.continued)
+                && !body.iter().skip(span_last + 1).any(|(_, row)| {
+                    row.continued || row.left_fringe_bitmap.is_some() || row.right_fringe_bitmap.is_some()
+                })
                 && span_last + 1 < body.len()
                 && monospace
                 && stays_one_row

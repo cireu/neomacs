@@ -1074,8 +1074,12 @@ impl BufferSourceOutputSetup {
         // shaping / measurement for the body.
         if let Some(mut replay) = cursor_only {
             // Row coverage cannot establish an explicit selection, regardless
-            // of paint visibility. Moved authority needs a fresh source walk.
-            if replay.retained_logical_cursor.is_none() && !canonical_buffer_cursor {
+            // of paint visibility. Moved authority (or dropped retained cursor
+            // after a cursor-appearance change on a non-canonical display-string
+            // cursor source) needs a fresh source walk.
+            if (replay.retained_logical_cursor.is_none() || replay.retained_cursor.is_none())
+                && !canonical_buffer_cursor
+            {
                 output.restore_retry_checkpoint(retry_checkpoint);
                 return BufferSourceRenderAttemptOutcome::ReplayMispredicted;
             }

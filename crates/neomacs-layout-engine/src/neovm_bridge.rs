@@ -6020,6 +6020,10 @@ struct ComposedSourceCache {
     /// identity of the `face-remapping-alist` object they ran against; see
     /// [`NamedSpecEntry`].
     named_specs: rustc_hash::FxHashMap<Box<str>, NamedSpecEntry>,
+    /// 单一有效裸符号命名 Face 在无 `face-remapping-alist`、无窗口参数、无 overlay 叠加时的
+    /// 完整 `ResolvedFace` 缓存（等价 GNU `f->face_cache` 对单源命名 face 的命中快路径）。
+    /// Key = `(face_sym_bits, default_face_arc_ptr, near_same_color_threshold, distant_cache_len)`。
+    simple_named_resolved: rustc_hash::FxHashMap<(u64, usize, i64, usize), ResolvedFace>,
     len: usize,
     /// Routed-row speculation depth: insert methods journal their undo
     /// records while this is non-zero (see [`FaceCacheRewind`]). The route
@@ -6076,6 +6080,7 @@ impl ComposedSourceCache {
         self.compositions.clear();
         self.identity_compositions.clear();
         self.named_specs.clear();
+        self.simple_named_resolved.clear();
         self.len = 0;
         // The wholesale reset only runs at speculation depth 0 (see the
         // insert methods), where the journal is already empty; clearing it
@@ -8391,7 +8396,6 @@ impl FaceResolver {
     ) -> ResolvedFace {
         let bytepos = buffer_charpos_to_emacs_byte_pos(buffer, CharPos0::new(charpos));
         let mut min_next = buffer.layout_point_max_char_pos().get();
-        let base = self.resolve_buffer_default_face(buffer);
 
         // GNU redisplay asks `Fget_text_property' for the effective `face':
         // direct value, category fallback, configured aliases such as
@@ -8402,7 +8406,9 @@ impl FaceResolver {
 
         // Update next_check from the next raw text-property interval boundary
         // (single `find_id`, zero plist/cons reads).
-        if let Some(nc) = buffer.layout_next_text_prop_boundary_after_emacs_byte_pos(bytepos) {
+        if !buffer.layout_text_props_is_empty()
+            && let Some(nc) = buffer.layout_next_text_prop_boundary_after_emacs_byte_pos(bytepos)
+        {
             min_next = min_next.min(buffer_emacs_byte_pos_to_charpos(buffer, nc));
         }
 
@@ -8410,10 +8416,6 @@ impl FaceResolver {
         //    priority, windowed overlays filtered to this window). Merge each in
         //    order; higher priority wins by being applied last.
         let overlays = face_lookup.overlay_faces_at(buffer, bytepos, self.current_window_id.get());
-        let sources = overlays.into_sources(face_prop);
-        let resolved = self
-            .resolve_buffer_face_sources_over(buffer, &base, &sources)
-            .unwrap_or(base);
 
         // Also consider overlay boundaries so next_check doesn't skip past
         // positions where an overlay starts or ends.
@@ -8423,9 +8425,63 @@ impl FaceResolver {
         {
             min_next = min_next.min(buffer_emacs_byte_pos_to_charpos(buffer, nb));
         }
-
         *next_check = min_next;
-        resolved
+
+        let no_overlays =
+            overlays.faces.is_empty() && overlays.presence == OverlayPresence::Absent;
+
+        // 快路径 1：无 overlay 且无 text face 属性，直接返回缓冲默认 face。
+        if no_overlays && face_prop.is_none_or(|v| v.is_nil()) {
+            return self.resolve_buffer_default_face(buffer);
+        }
+
+        // 快路径 2：无 overlay、单一有效裸符号命名 face（95% 语法高亮 / font-lock 场景），
+        // 在无 `face-remapping-alist` 且无窗口参数时直接命中 `simple_named_resolved` 缓存，
+        // 跳过 `default_face.clone`、`NeoFace::clone`、`apply_specified_face_over` 与色彩重算。
+        let remapping = BufferFaceRemapping::capture(buffer);
+        if no_overlays
+            && remapping.alist().is_none_or(|a| a.is_nil())
+            && self.current_window_parameters.borrow().is_empty()
+            && let Some(val) = face_prop
+            && let Some(name) = Self::face_name_from_value(&val)
+            && name != "default"
+            && self.face_table.get(name).is_some()
+        {
+            let cache_key = (
+                val.bits() as u64,
+                std::sync::Arc::as_ptr(&self.default_face) as usize,
+                self.near_same_color_threshold,
+                self.committed_gui_distant_cache.len(),
+            );
+            if let Some(hit) = self
+                .composed_sources
+                .borrow()
+                .simple_named_resolved
+                .get(&cache_key)
+                .cloned()
+            {
+                return hit;
+            }
+            let sources = overlays.into_sources(face_prop);
+            let resolved = self
+                .resolve_remapped_face_sources_over(remapping, &self.default_face, &sources)
+                .unwrap_or_else(|| (*self.default_face).clone());
+            let mut cache = self.composed_sources.borrow_mut();
+            if cache.speculation_depth == 0 {
+                if cache.simple_named_resolved.len() >= 1024 {
+                    cache.simple_named_resolved.clear();
+                }
+                cache
+                    .simple_named_resolved
+                    .insert(cache_key, resolved.clone());
+            }
+            return resolved;
+        }
+
+        let base = self.resolve_remapped_default_face(remapping);
+        let sources = overlays.into_sources(face_prop);
+        self.resolve_remapped_face_sources_over(remapping, &base, &sources)
+            .unwrap_or(base)
     }
 
     /// Resolve the base face for an overlay `before-string' or
