@@ -2713,8 +2713,14 @@ impl Context {
     where
         A: Into<LispArgVec>,
     {
-        self.with_redisplay_lisp_reentry(|ctx| {
-            ctx.safe_call_with_policy(SafeCallPolicy::DisplaySafe { inhibit_quit }, function, args)
+        self.with_continuation_barrier(super::meta_stack::BarrierReason::DisplaySafe, |ctx| {
+            ctx.with_redisplay_lisp_reentry(|ctx| {
+                ctx.safe_call_with_policy(
+                    SafeCallPolicy::DisplaySafe { inhibit_quit },
+                    function,
+                    args,
+                )
+            })
         })
     }
 
@@ -5492,6 +5498,14 @@ impl Context {
             SubrFn::ManyNoContext(func) => {
                 func(self.bc_buf[args_start..args_start + nargs].to_vec())
             }
+            SubrFn::StackProtocol(func) => {
+                self.invoke_stack_protocol_from_bc_span(func, args_start, nargs)
+            }
+            SubrFn::Bytecode(get_bc) => {
+                let bc = get_bc();
+                crate::emacs_core::bytecode::Vm::from_context(self)
+                    .execute_from_stack_args(bc, args_start, nargs, Value::NIL)
+            }
             fixed => self
                 .dispatch_fixed_subr_fn_from_bc_stack(fixed, args_start, nargs)
                 .expect("a fixed-arity subr function"),
@@ -5629,7 +5643,11 @@ impl Context {
                 );
                 Some(func(self, a0, a1, a2, a3, a4, a5, a6, a7))
             }
-            SubrFn::Many(_) | SubrFn::ManyNoContext(_) | SubrFn::ManySlice(_) => None,
+            SubrFn::Many(_)
+            | SubrFn::ManyNoContext(_)
+            | SubrFn::ManySlice(_)
+            | SubrFn::StackProtocol(_)
+            | SubrFn::Bytecode(_) => None,
         }
     }
 
@@ -5717,7 +5735,131 @@ impl Context {
                 args.get(6).copied().unwrap_or(Value::NIL),
                 args.get(7).copied().unwrap_or(Value::NIL),
             ),
+            crate::emacs_core::eval::subr_abi::SubrFn::StackProtocol(func) => {
+                self.invoke_stack_protocol_boundary(func, Value::NIL, args)
+            }
+            crate::emacs_core::eval::subr_abi::SubrFn::Bytecode(get_bc) => {
+                let bc = get_bc();
+                let start = self.bc_buf.len();
+                self.bc_buf.extend_from_slice(args);
+                let res = crate::emacs_core::bytecode::Vm::from_context(self)
+                    .execute_from_stack_args(bc, start, args.len(), Value::NIL);
+                self.bc_buf.truncate(start);
+                res
+            }
         }
+    }
+
+    /// 外部 Rust/解释器边界调用 `SubrFn::StackProtocol`：自动在 `bc_buf` 尾部构造 `[callee | args...]` 并在退出时恢复 `bc_buf`。
+    #[doc(hidden)]
+    pub fn invoke_stack_protocol_boundary(
+        &mut self,
+        func: crate::emacs_core::eval::subr_abi::SubrFnStack,
+        callee_slot_val: Value,
+        args: &[Value],
+    ) -> EvalResult {
+        use crate::emacs_core::eval::meta_stack::StepControl;
+        let result_slot = self.bc_buf.len();
+        self.bc_buf.reserve(1 + args.len());
+        self.bc_buf.push(callee_slot_val);
+        self.bc_buf.extend_from_slice(args);
+        let ctrl = func(self, result_slot, args.len());
+        match ctrl {
+            StepControl::Returned => {
+                let val = self.bc_buf.get(result_slot).copied().unwrap_or(Value::NIL);
+                self.bc_buf.truncate(result_slot);
+                Ok(val)
+            }
+            StepControl::Flow(flow) => {
+                self.bc_buf.truncate(result_slot);
+                Err(flow)
+            }
+            StepControl::PushedFrame => {
+                self.bc_buf.truncate(result_slot);
+                Err(signal(
+                    "error",
+                    vec![Value::string(
+                        "StackProtocol PushedFrame requires an active iterative VM loop",
+                    )],
+                ))
+            }
+            StepControl::Perform(_) => {
+                self.bc_buf.truncate(result_slot);
+                Err(signal(
+                    "continuation-barrier-violation",
+                    vec![Value::string("native StackProtocol boundary")],
+                ))
+            }
+        }
+    }
+
+    /// 从已有 `bc_buf[args_start..args_start + nargs]` 切片调用 `SubrFn::StackProtocol`，不破坏原切片布局。
+    pub(crate) fn invoke_stack_protocol_from_bc_span(
+        &mut self,
+        func: crate::emacs_core::eval::subr_abi::SubrFnStack,
+        args_start: usize,
+        nargs: usize,
+    ) -> EvalResult {
+        use crate::emacs_core::eval::meta_stack::StepControl;
+        let result_slot = self.bc_buf.len();
+        self.bc_buf.reserve(1 + nargs);
+        self.bc_buf.push(Value::NIL);
+        for i in 0..nargs {
+            let v = self.bc_buf[args_start + i];
+            self.bc_buf.push(v);
+        }
+        let ctrl = func(self, result_slot, nargs);
+        match ctrl {
+            StepControl::Returned => {
+                let val = self.bc_buf.get(result_slot).copied().unwrap_or(Value::NIL);
+                self.bc_buf.truncate(result_slot);
+                Ok(val)
+            }
+            StepControl::Flow(flow) => {
+                self.bc_buf.truncate(result_slot);
+                Err(flow)
+            }
+            StepControl::PushedFrame => {
+                self.bc_buf.truncate(result_slot);
+                Err(signal(
+                    "error",
+                    vec![Value::string(
+                        "StackProtocol PushedFrame requires an active iterative VM loop",
+                    )],
+                ))
+            }
+            StepControl::Perform(_) => {
+                self.bc_buf.truncate(result_slot);
+                Err(signal(
+                    "continuation-barrier-violation",
+                    vec![Value::string("native StackProtocol boundary")],
+                ))
+            }
+        }
+    }
+
+    /// 白盒穿透查询：若 `func_val` 是挂载了 `SubrFn::Bytecode` 的内置 Subr（或符号最终指向该 Subr），
+    /// 返回其底层静态 [`ByteCodeFunction`] 供 VM 迭代压帧与 `mini_jit` 跨函数内联使用。
+    #[inline]
+    pub fn get_transparent_bytecode(
+        &self,
+        func_val: Value,
+    ) -> Option<&'static crate::emacs_core::bytecode::ByteCodeFunction> {
+        let mut cur = func_val;
+        for _ in 0..8 {
+            if let Some((_, entry)) = subr_entry_from_value(cur) {
+                if let Some(SubrFn::Bytecode(get_bc)) = entry.function {
+                    return Some(get_bc());
+                }
+                return None;
+            }
+            if let neovm_value::value::ValueKind::Symbol(sym) = cur.kind() {
+                cur = self.obarray.symbol_function_id(sym)?;
+            } else {
+                return None;
+            }
+        }
+        None
     }
 
     #[inline(never)]
@@ -5768,7 +5910,10 @@ impl Context {
     #[inline(never)]
     #[doc(hidden)]
     pub fn apply_module_function(&mut self, function: Value, args: LispArgVec) -> EvalResult {
-        super::lifecycle::dynamic_module_apply_module_function(self, function, args.to_vec())
+        let arg_vec = args.to_vec();
+        self.with_continuation_barrier(super::meta_stack::BarrierReason::DynamicModule, |ctx| {
+            super::lifecycle::dynamic_module_apply_module_function(ctx, function, arg_vec)
+        })
     }
 
     #[inline]

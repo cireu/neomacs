@@ -258,6 +258,35 @@ Sessions that never call `neomacs-make-parallel-thread' keep zero keeper\n\
 threads and retain the legacy JIT unchanged.\n\
 \n\
 (fn FUNCTION &optional NAME BUFFER-DISPOSITION)",
+), (
+    "neovm-call-with-continuation-barrier",
+    "Call THUNK with a continuation barrier installed on the meta-stack.
+Suspending a delimited continuation across this barrier signals
+`continuation-barrier-violation', while `signal', `throw', and
+abort-style exits unwind past it normally.
+
+(fn THUNK)",
+), (
+    "neovm-continuation-p",
+    "Return t if OBJECT is a 1-shot delimited continuation object.
+
+(fn OBJECT)",
+), (
+    "neovm-make-prompt-tag",
+    "Return a fresh, unforgeable delimited-continuation prompt tag.
+Optional NAME is stored for debugging and printed representation.
+
+(fn &optional NAME)",
+), (
+    "neovm-prompt-available-p",
+    "Return t if PROMPT-TAG has an active prompt not blocked by a barrier.
+
+(fn PROMPT-TAG)",
+), (
+    "neovm-prompt-tag-p",
+    "Return t if OBJECT is a delimited-continuation prompt tag.
+
+(fn OBJECT)",
 )];
 
 const _: () = {

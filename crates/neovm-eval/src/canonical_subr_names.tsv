@@ -27,6 +27,11 @@ set-default	2	2	eval	always
 neovm--vm-profile-reset	0	0	eval	vm-profile
 neovm--vm-profile-dump	0	1	eval	vm-profile
 neovm--internal-panic	0	1	eval	always
+neovm-call-with-continuation-barrier	1	1	eval	always
+neovm-continuation-p	1	1	eval	always
+neovm-make-prompt-tag	0	1	eval	always
+neovm-prompt-available-p	1	1	eval	always
+neovm-prompt-tag-p	1	1	eval	always
 apply	1	-	eval	always
 funcall	1	-	eval	always
 funcall-interactively	1	-	eval	always

@@ -194,6 +194,31 @@ crate::emacs_core::subr::define_subrs! {
         |ctx, fixed_arg_0| neovm_internal_panic(ctx, ::std::vec![fixed_arg_0]),
         FixedMin1::Zero,
     )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "neovm-call-with-continuation-barrier",
+        crate::emacs_core::eval::meta_stack::builtin_neovm_call_with_continuation_barrier,
+        FixedMin1::One,
+    )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "neovm-continuation-p",
+        |_ctx, obj| Ok(Value::bool_val(obj.is_continuation())),
+        FixedMin1::One,
+    )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::stack_protocol(
+        "neovm-make-prompt-tag",
+        crate::emacs_core::eval::meta_stack::builtin_neovm_make_prompt_tag_stack,
+        SubrArity::new(0, Some(1)),
+    )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "neovm-prompt-available-p",
+        crate::emacs_core::eval::meta_stack::builtin_neovm_prompt_available_p,
+        FixedMin1::One,
+    )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "neovm-prompt-tag-p",
+        |_ctx, obj| Ok(Value::bool_val(obj.is_prompt_tag())),
+        FixedMin1::One,
+    )),
     crate::emacs_core::subr::world_subr!(SubrSpec::new(
         "apply",
         NativeFn::ContextSlice(builtin_apply_slice),

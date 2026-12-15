@@ -2594,6 +2594,10 @@ mod unit_runtime {
                 (Some(SubrFn::A6(a)), Some(SubrFn::A6(b))) => a as usize == b as usize,
                 (Some(SubrFn::A7(a)), Some(SubrFn::A7(b))) => a as usize == b as usize,
                 (Some(SubrFn::A8(a)), Some(SubrFn::A8(b))) => a as usize == b as usize,
+                (Some(SubrFn::StackProtocol(a)), Some(SubrFn::StackProtocol(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::Bytecode(a)), Some(SubrFn::Bytecode(b))) => a as usize == b as usize,
                 _ => false,
             }
         }};
@@ -2619,6 +2623,10 @@ mod unit_runtime {
                 (Some(SubrFn::A6(a)), Some(SubrFn::A6(b))) => a as usize == b as usize,
                 (Some(SubrFn::A7(a)), Some(SubrFn::A7(b))) => a as usize == b as usize,
                 (Some(SubrFn::A8(a)), Some(SubrFn::A8(b))) => a as usize == b as usize,
+                (Some(SubrFn::StackProtocol(a)), Some(SubrFn::StackProtocol(b))) => {
+                    a as usize == b as usize
+                }
+                (Some(SubrFn::Bytecode(a)), Some(SubrFn::Bytecode(b))) => a as usize == b as usize,
                 _ => false,
             }
         }};

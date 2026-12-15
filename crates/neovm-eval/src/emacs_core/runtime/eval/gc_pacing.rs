@@ -292,6 +292,9 @@ impl Context {
             }
         }
         group("handlers");
+        if let Some(meta) = self.meta_stack.as_deref() {
+            meta.trace_roots(visit);
+        }
         for frame in self.condition_stack.iter().chain(
             self.suspended_thread_bindings
                 .iter()

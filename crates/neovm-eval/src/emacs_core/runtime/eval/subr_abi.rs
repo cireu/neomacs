@@ -81,6 +81,15 @@ pub(crate) type SubrFn8 = fn(
     neovm_value::tagged::value::TaggedValue,
     neovm_value::tagged::value::TaggedValue,
 ) -> neovm_value::error::EvalResult;
+/// 显式栈回写调用协议：入参位于 `ctx.bc_buf[result_slot + 1 .. result_slot + 1 + nargs]`，
+/// 同步返回时将返回值写入 `ctx.bc_buf[result_slot]` 并截断至 `result_slot + 1`，返回 `StepControl`。
+pub(crate) type SubrFnStack = fn(
+    &mut crate::emacs_core::eval::Context,
+    usize,
+    usize,
+) -> crate::emacs_core::eval::meta_stack::StepControl;
+/// 白盒内置字节码 Subr：保留标准 `PVEC_SUBR` 身份，同时向 VM 与 `mini_jit` 暴露底层静态字节码。
+pub(crate) type SubrFnBytecode = fn() -> &'static crate::emacs_core::bytecode::ByteCodeFunction;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -97,6 +106,8 @@ pub(crate) enum SubrFn {
     A6(SubrFn6),
     A7(SubrFn7),
     A8(SubrFn8),
+    StackProtocol(SubrFnStack),
+    Bytecode(SubrFnBytecode),
 }
 
 pub(crate) type SubrObj = neovm_value::tagged::header::SubrObj<SubrFn>;
