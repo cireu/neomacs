@@ -94,10 +94,7 @@ fn backend_kind_defaults_to_gap_buffer_with_stable_symbol_spelling() {
     );
     assert_eq!(
         BufferTextBackendKind::non_gap_implemented_variants().collect::<Vec<_>>(),
-        vec![
-            BufferTextBackendKind::PieceTree,
-            BufferTextBackendKind::Rope,
-        ]
+        vec![BufferTextBackendKind::Rope]
     );
     assert_eq!(
         ImplementedBufferTextBackendKind::variants()
@@ -105,11 +102,9 @@ fn backend_kind_defaults_to_gap_buffer_with_stable_symbol_spelling() {
             .collect::<Vec<_>>(),
         BufferTextBackendKind::implemented_variants().collect::<Vec<_>>()
     );
-    assert_eq!(
-        ImplementedBufferTextBackendKind::PIECE_TREE.symbol_name(),
-        "piece-tree"
-    );
-    assert!(BufferTextBackendKind::PieceTree.is_implemented());
+    assert_eq!(ImplementedBufferTextBackendKind::ROPE.symbol_name(), "rope");
+    assert!(!BufferTextBackendKind::GapBuffer.is_implemented());
+    assert!(!BufferTextBackendKind::PieceTree.is_implemented());
     assert!(BufferTextBackendKind::Rope.is_implemented());
 }
 
@@ -406,7 +401,7 @@ fn newline_scans_match_gap_backend_after_edits() {
             BufferText::from_str_with_backend_kind("α\nβγ\n🙂\nend", implemented_kind(kind));
         let mut gap = BufferText::from_str_with_backend_kind(
             "α\nβγ\n🙂\nend",
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
         );
 
         let insert_pos = emacs_byte_pos("α\nβ".len());

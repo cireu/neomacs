@@ -1144,9 +1144,7 @@ impl BufferText {
     }
 
     pub fn new() -> Self {
-        Self::from_backend(TextBackend::new(
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
-        ))
+        Self::from_backend(TextBackend::new(ImplementedBufferTextBackendKind::ROPE))
     }
 
     #[cfg(test)]
@@ -1163,7 +1161,7 @@ impl BufferText {
     pub fn from_str(text: &str) -> Self {
         Self::from_backend(TextBackend::from_str(
             text,
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
         ))
     }
 
@@ -1185,7 +1183,7 @@ impl BufferText {
     }
 
     pub fn from_lisp_string(text: &neovm_value::heap_types::LispString) -> Self {
-        Self::from_lisp_string_with_backend_kind(text, ImplementedBufferTextBackendKind::GAP_BUFFER)
+        Self::from_lisp_string_with_backend_kind(text, ImplementedBufferTextBackendKind::ROPE)
     }
 
     pub(crate) fn from_lisp_string_with_backend_kind(
@@ -1201,6 +1199,12 @@ impl BufferText {
 
     pub fn backend_kind(&self) -> BufferTextBackendKind {
         self.storage.borrow().backend.kind().public_kind()
+    }
+
+    /// `O(1)` 拍取跨线程 `Send + Sync` 的不可变 Chunked B+ Rope 快照（零字节拷贝）。
+    #[inline]
+    pub fn shared_rope_snapshot(&self) -> crate::buffer::SharedRopeSnapshot {
+        self.storage.borrow().backend.shared_rope_snapshot()
     }
 
     pub(crate) fn implemented_backend_kind(&self) -> ImplementedBufferTextBackendKind {
@@ -1763,7 +1767,7 @@ impl BufferText {
     pub(in crate::buffer) fn from_snapshot(snapshot: BufferTextBytesSnapshot) -> Self {
         Self::from_backend(TextBackend::from_snapshot(
             snapshot,
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
         ))
     }
 

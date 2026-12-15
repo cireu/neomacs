@@ -18,9 +18,9 @@ use strum::{EnumIter, EnumString, IntoEnumIterator, IntoStaticStr};
 )]
 #[strum(serialize_all = "kebab-case")]
 pub enum BufferTextBackendKind {
-    #[default]
     GapBuffer = 0,
     PieceTree = 1,
+    #[default]
     Rope = 2,
 }
 
@@ -64,18 +64,17 @@ impl BufferTextBackendKind {
 
     #[doc(hidden)]
     pub fn implemented(self) -> Option<ImplementedBufferTextBackendKind> {
+        // Neomacs 永久锁定 Chunked B+ Rope 为唯一生产文本后端，确保后台异步布局与 Process Filter
+        // 并发写入始终满足 O(1) Arc CoW 不可变快照假设。
         match self {
-            Self::GapBuffer => Some(ImplementedBufferTextBackendKind::GAP_BUFFER),
-            Self::PieceTree => Some(ImplementedBufferTextBackendKind::PIECE_TREE),
             Self::Rope => Some(ImplementedBufferTextBackendKind::ROPE),
+            Self::GapBuffer | Self::PieceTree => None,
         }
     }
 }
 
 impl ImplementedBufferTextBackendKind {
-    pub(crate) const GAP_BUFFER: Self = Self(BufferTextBackendKind::GapBuffer);
-    pub(crate) const PIECE_TREE: Self = Self(BufferTextBackendKind::PieceTree);
-    pub(crate) const ROPE: Self = Self(BufferTextBackendKind::Rope);
+    pub const ROPE: Self = Self(BufferTextBackendKind::Rope);
 
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
     pub(crate) fn variants() -> impl Iterator<Item = Self> {

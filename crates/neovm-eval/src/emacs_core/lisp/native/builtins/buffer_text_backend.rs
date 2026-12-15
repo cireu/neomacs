@@ -21,7 +21,7 @@ fn value_to_buffer_text_backend_kind(
         signal(
             "error",
             vec![Value::string(format!(
-                "Unimplemented buffer text backend: {}",
+                "Buffer text backend '{}' is disabled; Neomacs permanently locks buffer storage to 'rope for CoW async layout safety",
                 kind.symbol_name()
             ))],
         )
