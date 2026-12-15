@@ -31,11 +31,11 @@ use neovm_value::error::Flow;
 /// `read-process-output-max`, and still covers the 128-byte burst the
 /// one-byte-read regression test builds.
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
+pub(crate) const MAX_MINIMUM_DRAIN_PASSES: usize = 4096;
+
 /// 连续异步进程输出触发 redisplay 的最小合并间隔（约 60Hz），
 /// 避免高频突发回调（如 telega 同步 / compilation / LSP）1:1 驱动全帧重排。
 const PROCESS_REDISPLAY_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
-
-pub(crate) const MAX_MINIMUM_DRAIN_PASSES: usize = 4096;
 
 /// GNU's `status_notify` call *inside* `wait_reading_process_output`
 /// (src/process.c:5554 and :5854), as a capability that only this module can
