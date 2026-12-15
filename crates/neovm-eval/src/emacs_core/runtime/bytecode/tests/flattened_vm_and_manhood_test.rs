@@ -1,0 +1,356 @@
+//! Phase 1 全 VM 平铺执行（`funcall`/`apply`/`Op::Apply`/`Op::Unbind`、`SubrFn::Bytecode`）
+//! 与双层 JIT / GNU 31.1 语义差异回归单测。
+
+use super::*;
+use crate::emacs_core::bytecode::{ByteCodeFunction, Op, StackDepth};
+use crate::emacs_core::eval::Context;
+use crate::emacs_core::print::print_value;
+use neovm_value::intern::intern;
+use neovm_value::value::{LambdaParams, Value};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+#[cfg(feature = "jit")]
+struct JitOffGuard;
+
+#[cfg(feature = "jit")]
+impl JitOffGuard {
+    fn new() -> Self {
+        crate::emacs_core::jit::force_jit_off_for_test(true);
+        Self
+    }
+}
+
+#[cfg(feature = "jit")]
+impl Drop for JitOffGuard {
+    fn drop(&mut self) {
+        crate::emacs_core::jit::force_jit_off_for_test(false);
+    }
+}
+
+fn make_sealed_bc(
+    required: usize,
+    optional: usize,
+    ops: Vec<Op>,
+    constants: Vec<Value>,
+    max_stack: usize,
+) -> ByteCodeFunction {
+    let mut bc = ByteCodeFunction::new(LambdaParams {
+        required: (0..required)
+            .map(|i| intern(&format!("flat-req-{i}")))
+            .collect(),
+        optional: (0..optional)
+            .map(|i| intern(&format!("flat-opt-{i}")))
+            .collect(),
+        rest: None,
+    });
+    let nonrest = required + optional;
+    bc.set_lexical(true);
+    bc.set_arglist(Value::fixnum((required | (nonrest << 8)) as i64));
+    bc.set_ops(ops);
+    bc.set_constants(constants.into());
+    bc.set_max_stack(StackDepth::for_test(max_stack));
+    bc.seal_hand_assembled_ops_for_test();
+    bc
+}
+
+#[test]
+fn flattened_funcall_apply_and_unbind_keep_run_loop_depth_one() {
+    crate::test_utils::init_test_tracing();
+    #[cfg(feature = "jit")]
+    let _jit_off = JitOffGuard::new();
+
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+    ctx.set_variable("max-lisp-eval-depth", Value::fixnum(30_000));
+
+    let sum_fc = Value::make_bytecode(make_sealed_bc(
+        2,
+        0,
+        vec![
+            Op::StackRef(1),
+            Op::Constant(0),
+            Op::Leq,
+            Op::GotoIfNil(6),
+            Op::StackRef(0),
+            Op::Return,
+            Op::Constant(1),
+            Op::Constant(2),
+            Op::StackRef(3),
+            Op::Sub1,
+            Op::StackRef(3),
+            Op::Add1,
+            Op::Call(3),
+            Op::Return,
+        ],
+        vec![
+            Value::fixnum(0),
+            Value::symbol("funcall"),
+            Value::symbol("flat-sum-fc"),
+        ],
+        8,
+    ));
+    ctx.obarray.set_symbol_function("flat-sum-fc", sum_fc);
+
+    reset_run_loop_max_depth();
+    let res_fc = ctx
+        .apply(sum_fc, vec![Value::fixnum(3000), Value::fixnum(0)])
+        .expect("3000-deep bytecode funcall recursion");
+    assert_eq!(res_fc, Value::fixnum(3000));
+    assert_eq!(
+        run_loop_max_depth(),
+        1,
+        "bytecode funcall chain must execute in a single flat Vm::run_loop"
+    );
+
+    let sum_ap = Value::make_bytecode(make_sealed_bc(
+        2,
+        0,
+        vec![
+            Op::StackRef(1),
+            Op::Constant(0),
+            Op::Leq,
+            Op::GotoIfNil(6),
+            Op::StackRef(0),
+            Op::Return,
+            Op::Constant(1),
+            Op::Constant(2),
+            Op::StackRef(3),
+            Op::Sub1,
+            Op::StackRef(3),
+            Op::Add1,
+            Op::List(2),
+            Op::Call(2),
+            Op::Return,
+        ],
+        vec![
+            Value::fixnum(0),
+            Value::symbol("apply"),
+            Value::symbol("flat-sum-ap"),
+        ],
+        8,
+    ));
+    ctx.obarray.set_symbol_function("flat-sum-ap", sum_ap);
+
+    reset_run_loop_max_depth();
+    let res_ap = ctx
+        .apply(sum_ap, vec![Value::fixnum(2000), Value::fixnum(0)])
+        .expect("2000-deep bytecode apply recursion");
+    assert_eq!(res_ap, Value::fixnum(2000));
+    assert_eq!(
+        run_loop_max_depth(),
+        1,
+        "bytecode apply chain must execute in a single flat Vm::run_loop"
+    );
+
+    ctx.set_variable("flat-cleanup-count", Value::fixnum(0));
+    let cleanup_fn = Value::make_bytecode(make_sealed_bc(
+        0,
+        0,
+        vec![
+            Op::VarRef(0),
+            Op::Add1,
+            Op::VarSet(0),
+            Op::Constant(1),
+            Op::Return,
+        ],
+        vec![Value::symbol("flat-cleanup-count"), Value::fixnum(999)],
+        4,
+    ));
+    let body_with_unwind = Value::make_bytecode(make_sealed_bc(
+        0,
+        0,
+        vec![
+            Op::Constant(0),
+            Op::UnwindProtectPop,
+            Op::Constant(1),
+            Op::Unbind(1),
+            Op::Return,
+        ],
+        vec![cleanup_fn, Value::fixnum(42)],
+        4,
+    ));
+
+    reset_run_loop_max_depth();
+    let res_uw = ctx
+        .apply(body_with_unwind, vec![])
+        .expect("iterative bytecode unwind-protect");
+    assert_eq!(res_uw, Value::fixnum(42));
+    assert_eq!(
+        ctx.eval_str("flat-cleanup-count").expect("cleanup count"),
+        Value::fixnum(1)
+    );
+    assert_eq!(
+        run_loop_max_depth(),
+        1,
+        "bytecode Op::Unbind cleanup must execute iteratively without re-entering Vm::run_loop"
+    );
+}
+
+#[test]
+fn white_box_bytecode_subr_exposes_transparent_bytecode_and_runs_flat() {
+    crate::test_utils::init_test_tracing();
+    #[cfg(feature = "jit")]
+    let _jit_off = JitOffGuard::new();
+
+    fn sample_whitebox_bc() -> &'static ByteCodeFunction {
+        static PTR: AtomicPtr<ByteCodeFunction> = AtomicPtr::new(std::ptr::null_mut());
+        let cur = PTR.load(Ordering::Acquire);
+        if !cur.is_null() {
+            // SAFETY: 一次性泄露的只读无常量 `ByteCodeFunction`，进程生命周期内有效。
+            return unsafe { &*cur };
+        }
+        let leaked = Box::into_raw(Box::new(make_sealed_bc(
+            1,
+            0,
+            vec![Op::StackRef(0), Op::Add1, Op::Return],
+            vec![],
+            3,
+        )));
+        match PTR.compare_exchange(
+            std::ptr::null_mut(),
+            leaked,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => unsafe { &*leaked },
+            Err(existing) => {
+                unsafe { drop(Box::from_raw(leaked)) };
+                unsafe { &*existing }
+            }
+        }
+    }
+
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+    let sym = intern("neovm--test-whitebox-inc");
+    crate::emacs_core::eval::register_global_subr_entry(
+        sym,
+        crate::emacs_core::eval::SubrEntry {
+            function: Some(crate::emacs_core::eval::subr_abi::SubrFn::Bytecode(
+                sample_whitebox_bc,
+            )),
+            min_args: 1,
+            max_args: Some(1),
+            dispatch_kind: neovm_value::tagged::header::SubrDispatchKind::Builtin,
+            interactive_spec: None,
+        },
+    );
+    let subr_val =
+        <Value as crate::emacs_core::eval::subr_abi::SubrValueExt>::subr_from_sym_id(sym);
+    ctx.obarray
+        .set_symbol_function("neovm--test-whitebox-inc", subr_val);
+
+    let pred_str = ctx
+        .eval_str("(list (subrp (symbol-function 'neovm--test-whitebox-inc)) (byte-code-function-p (symbol-function 'neovm--test-whitebox-inc)))")
+        .map(|v| print_value(&v))
+        .expect("subr predicates");
+    assert_eq!(pred_str, "(t nil)");
+    assert!(
+        ctx.get_transparent_bytecode(Value::symbol("neovm--test-whitebox-inc"))
+            .is_some()
+    );
+
+    let caller = Value::make_bytecode(make_sealed_bc(
+        1,
+        0,
+        vec![Op::Constant(0), Op::StackRef(1), Op::Call(1), Op::Return],
+        vec![Value::symbol("neovm--test-whitebox-inc")],
+        4,
+    ));
+    reset_run_loop_max_depth();
+    let out = ctx
+        .apply(caller, vec![Value::fixnum(41)])
+        .expect("call whitebox subr");
+    assert_eq!(out, Value::fixnum(42));
+    assert_eq!(run_loop_max_depth(), 1);
+}
+
+#[test]
+fn manhood_regressions_unwind_override_key_description_and_mini_jit_integerp() {
+    crate::test_utils::init_test_tracing();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+
+    let cleanup_throw = Value::make_bytecode(make_sealed_bc(
+        0,
+        0,
+        vec![
+            Op::Constant(0),
+            Op::Constant(1),
+            Op::Constant(2),
+            Op::Call(2),
+            Op::Return,
+        ],
+        vec![
+            Value::symbol("throw"),
+            Value::symbol("rescue"),
+            Value::symbol("cleanup-rescued"),
+        ],
+        5,
+    ));
+    let outer_catch_fn = Value::make_bytecode(make_sealed_bc(
+        0,
+        0,
+        vec![
+            Op::Constant(0),
+            Op::PushCatch(10),
+            Op::Constant(1),
+            Op::UnwindProtectPop,
+            Op::Constant(2),
+            Op::Constant(3),
+            Op::Constant(4),
+            Op::Call(2),
+            Op::Unbind(1),
+            Op::PopHandler,
+            Op::Return,
+        ],
+        vec![
+            Value::symbol("rescue"),
+            cleanup_throw,
+            Value::symbol("signal"),
+            Value::symbol("error"),
+            Value::list(vec![Value::string("orig-err")]),
+        ],
+        6,
+    ));
+    assert_eq!(
+        ctx.apply(outer_catch_fn, vec![])
+            .expect("cleanup throw caught by outer same-frame catch"),
+        Value::symbol("cleanup-rescued")
+    );
+
+    let kd_printed = ctx
+        .eval_str(
+            "(list (multibyte-string-p (key-description [tab]))                    (multibyte-string-p (key-description [tab return]))                    (multibyte-string-p (key-description []))                    (multibyte-string-p (key-description [?a]))                    (multibyte-string-p (key-description [tab ?a])))",
+        )
+        .map(|v| print_value(&v))
+        .expect("key-description multibyte flags");
+    assert_eq!(kd_printed, "(nil nil nil t t)");
+
+    let intp_bc = make_sealed_bc(
+        1,
+        0,
+        vec![Op::StackRef(0), Op::Integerp, Op::Return],
+        vec![],
+        3,
+    );
+    let intp_val = Value::make_bytecode(intp_bc);
+    ctx.obarray.set_symbol_function("neovm--test-intp", intp_val);
+    let big = ctx
+        .eval_str(r#"(string-to-number "999999999999999999999999999999")"#)
+        .expect("parse bignum");
+    crate::emacs_core::mini_jit::set_enabled_for_test(true);
+    let mut last_big = Value::NIL;
+    let mut last_fix = Value::NIL;
+    let mut last_str = Value::NIL;
+    for _ in 0..8 {
+        last_big = ctx.apply(intp_val, vec![big]).expect("intp bignum");
+        last_fix = ctx.apply(intp_val, vec![Value::fixnum(123)]).expect("intp fixnum");
+        last_str = ctx.apply(intp_val, vec![Value::string("no")]).expect("intp str");
+    }
+    crate::emacs_core::mini_jit::set_enabled_for_test(false);
+    assert_eq!(
+        last_big,
+        Value::T,
+        "mini_jit Op::Integerp must return t for bignum"
+    );
+    assert_eq!(last_fix, Value::T);
+    assert_eq!(last_str, Value::NIL);
+}
