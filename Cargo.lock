@@ -3991,6 +3991,7 @@ version = "0.0.22"
 dependencies = [
  "allsorts",
  "cosmic-text",
+ "dwrote",
  "flate2",
  "fontdb",
  "freetype-rs",
@@ -4003,6 +4004,7 @@ dependencies = [
  "tiny-skia",
  "tracing",
  "ttf-parser",
+ "winapi",
  "yeslogic-fontconfig-sys",
 ]
 

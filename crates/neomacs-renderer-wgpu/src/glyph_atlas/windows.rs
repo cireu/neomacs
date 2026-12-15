@@ -25,7 +25,7 @@ use dwrote::{
     DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXTURE_CLEARTYPE_3x1, FontFace, FontFile,
     GlyphRunAnalysis,
 };
-use neomacs_layout_engine::font::subpixel::{
+use neomacs_font_materializer::subpixel::{
     DirectWriteRenderingParams, query_windows_rendering_params,
 };
 use rustc_hash::FxHashMap;
