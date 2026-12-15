@@ -13,11 +13,11 @@ fn make_verified_bc(
     ops: Vec<Op>,
     constants: Vec<Value>,
 ) -> (ByteCodeFunction, Value) {
-    let tmpl = ArgTemplate::new(n_args, n_args, false);
+    let tmpl = ArgTemplate::from(((i64::from(n_args)) << 8) | i64::from(n_args));
     let mut bc = ByteCodeFunction::new(FunctionParams::Stack(tmpl));
     bc.set_ops(ops);
-    bc.set_constants(LispValueVec::from_vec(constants));
-    bc.set_max_stack(StackDepth::new(max_stack).expect("valid max_stack"));
+    bc.set_constants(constants.into());
+    bc.set_max_stack(StackDepth::for_test(max_stack));
     bc.seal_hand_assembled_ops_for_test();
     bc.refresh_stack_verification();
     assert!(
@@ -67,7 +67,7 @@ fn assert_parity(
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn baseline_arith_fixnum_overflow_and_float_parity() {
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     // (lambda (a b) (+ a b))
     let (bc_add, fv_add) = make_verified_bc(
         2,
@@ -133,7 +133,7 @@ fn baseline_arith_fixnum_overflow_and_float_parity() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn baseline_car_cdr_and_safe_variants_zero_osr() {
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     let pair = Value::cons(Value::fixnum(11), Value::fixnum(22));
 
     let (bc_car, fv_car) = make_verified_bc(1, 2, vec![Op::StackRef(0), Op::Car, Op::Return], vec![]);
@@ -164,7 +164,7 @@ fn baseline_car_cdr_and_safe_variants_zero_osr() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn baseline_loop_and_aref_and_handlers_parity() {
-    let mut ctx = Context::new();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
     // 累加循环 (>300 轮，覆盖回边 quit_counter 256 步翻转)：
     // (lambda (n) (let ((i 0) (s 0)) (while (< i n) (setq s (+ s i)) (setq i (1+ i))) s))
     // 栈布局：[n, i, s] -> n=StackRef(2), i=StackRef(1), s=StackRef(0)

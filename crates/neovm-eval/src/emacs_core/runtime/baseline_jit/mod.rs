@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::OnceLock;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
 use crate::emacs_core::bytecode::function_slots::{
     ArgTemplateExt as _, FunctionParamsExt as _, StackParamShapeExt as _,
@@ -53,13 +53,15 @@ static BASELINE_JIT_THRESHOLD: OnceLock<u32> = OnceLock::new();
 static BASELINE_JIT_STATS: OnceLock<bool> = OnceLock::new();
 
 #[cfg(test)]
-static TEST_FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static TEST_FORCE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
 
 /// 是否启用 `NEOVM_BASELINE_JIT=1`。
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
-    if TEST_FORCE_ENABLED.load(Ordering::Relaxed) {
+    if TEST_FORCE_ENABLED.with(Cell::get) {
         return true;
     }
     *BASELINE_JIT_ENABLED.get_or_init(|| {
@@ -72,14 +74,14 @@ pub(crate) fn enabled() -> bool {
 /// 测试专用：强制开关 Baseline JIT。
 #[cfg(test)]
 pub(crate) fn set_enabled_for_test(on: bool) {
-    TEST_FORCE_ENABLED.store(on, Ordering::Relaxed);
+    TEST_FORCE_ENABLED.with(|c| c.set(on));
 }
 
 /// 模板 JIT 触发编译阈值（`NEOVM_BASELINE_JIT_THRESHOLD`，默认 4 次调用）。
 #[inline(always)]
 pub(crate) fn compile_threshold() -> u32 {
     #[cfg(test)]
-    if TEST_FORCE_ENABLED.load(Ordering::Relaxed) {
+    if TEST_FORCE_ENABLED.with(Cell::get) {
         return 1;
     }
     *BASELINE_JIT_THRESHOLD.get_or_init(|| {
@@ -568,6 +570,7 @@ fn run_baseline_frame(
         }
     };
 
+    let eval_res = ctx.dispatch_signal_result_if_needed(eval_res);
     Vm::from_context(ctx).cleanup_bytecode_frame(
         eval_res,
         condition_stack_base,

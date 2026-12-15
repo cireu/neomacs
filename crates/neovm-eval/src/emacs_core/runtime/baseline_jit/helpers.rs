@@ -349,6 +349,10 @@ pub(crate) unsafe extern "C" fn bj_call(frame: *mut BaselineFrame, n: u64) -> i6
     let func_val = ctx.bc_buf[stack_after_call];
     let f = unsafe { &*frame };
     release_bytecode_frame(ctx, f.bc_position);
+    // 对齐 GNU `bytecode.c:Bcall` 与 `Vm::run_loop`：进入被调函数前轮询 `maybe_quit`。
+    if let Err(flow) = ctx.maybe_quit() {
+        return unsafe { record_flow(frame, flow) };
+    }
 
     let mut vm = Vm::from_context(ctx);
     if let Err(flow) = vm.enter_published_bytecode_call_depth() {
