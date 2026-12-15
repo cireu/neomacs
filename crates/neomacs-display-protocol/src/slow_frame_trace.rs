@@ -45,10 +45,36 @@ pub struct LayoutFrameTiming {
     pub snap_us: u64,
     pub comp_us: u64,
     pub walk_us: u64,
+    /// `PreparedGuiChromeSemantics::collect` 与帧级 menu/tool/compact bar 布局耗时。
+    pub gui_chrome_us: u64,
+    /// 帧前 `sync_runtime_faces_for_frame` + `prepare_frame_font_inputs` + `realize_frame_fonts` 耗时。
+    pub fonts_pre_us: u64,
+    /// Phase A 窗口参数采集/分类/retained face admission/tab-bar 与 Phase B 重采集耗时。
+    pub phase_a_us: u64,
+    /// Prepass 与 Post-walk `rows_fontification.ensure`（`jit-lock`）耗时。
+    pub fontify_us: u64,
+    /// Pre-walk 与 Post-walk `display (when ...)` Lisp 求值耗时。
+    pub display_when_us: u64,
+    /// `resolve_leaf_window_start`、滚动钩子、`PlaceRelativeToPoint`、`minibuffer` 缩放与重采集耗时。
+    pub motion_hook_us: u64,
+    /// `finish_frame_output`（含 `realize_frame_fonts_with_body_cache`）耗时。
+    pub finish_fonts_us: u64,
+    /// 帧尾 `face_seal`、retained 矩阵克隆、`prepared_viewports.export` 与 presentation 封装耗时。
+    pub commit_us: u64,
+    /// 顶层 Redisplay 期间嵌套触发的 `SynchronousQuery`/`MiniPreparation` 累计耗时（辅助观测，不重复扣除）。
+    pub nested_query_us: u64,
+    pub nested_query_count: u32,
     pub full_windows: u32,
     pub relaid_rows: u32,
     pub reused_rows: u32,
     pub retries: u32,
+    /// `'frame_layout` 整帧重试次数（不含首次尝试）。
+    pub frame_retries: u32,
+    pub retry_pt: u32,
+    pub retry_meas: u32,
+    pub retry_mis: u32,
+    pub retry_prepass: u32,
+    pub retry_effect: u32,
     pub overlay_full_retries: u32,
     pub cow_copies: u32,
     pub started_at: Option<Instant>,
@@ -144,6 +170,16 @@ struct TraceState {
     total_samples_us: Vec<u64>,
     e2e_samples_us: Vec<u64>,
     layout_samples_us: Vec<u64>,
+    layout_other_samples_us: Vec<u64>,
+    gui_chrome_samples_us: Vec<u64>,
+    fonts_pre_samples_us: Vec<u64>,
+    phase_a_samples_us: Vec<u64>,
+    fontify_samples_us: Vec<u64>,
+    display_when_samples_us: Vec<u64>,
+    motion_hook_samples_us: Vec<u64>,
+    finish_fonts_samples_us: Vec<u64>,
+    commit_samples_us: Vec<u64>,
+    nested_query_samples_us: Vec<u64>,
     prep_samples_us: Vec<u64>,
     render_samples_us: Vec<u64>,
     acquire_samples_us: Vec<u64>,
@@ -165,6 +201,16 @@ impl Default for TraceState {
             total_samples_us: Vec::new(),
             e2e_samples_us: Vec::new(),
             layout_samples_us: Vec::new(),
+            layout_other_samples_us: Vec::new(),
+            gui_chrome_samples_us: Vec::new(),
+            fonts_pre_samples_us: Vec::new(),
+            phase_a_samples_us: Vec::new(),
+            fontify_samples_us: Vec::new(),
+            display_when_samples_us: Vec::new(),
+            motion_hook_samples_us: Vec::new(),
+            finish_fonts_samples_us: Vec::new(),
+            commit_samples_us: Vec::new(),
+            nested_query_samples_us: Vec::new(),
             prep_samples_us: Vec::new(),
             render_samples_us: Vec::new(),
             acquire_samples_us: Vec::new(),
@@ -382,6 +428,33 @@ pub fn format_detailed_frame_line(
         .saturating_sub(l.snap_us)
         .saturating_sub(l.comp_us)
         .saturating_sub(l.walk_us);
+    let layout_rem_us = layout_other_us
+        .saturating_sub(l.gui_chrome_us)
+        .saturating_sub(l.fonts_pre_us)
+        .saturating_sub(l.phase_a_us)
+        .saturating_sub(l.fontify_us)
+        .saturating_sub(l.display_when_us)
+        .saturating_sub(l.motion_hook_us)
+        .saturating_sub(l.finish_fonts_us)
+        .saturating_sub(l.commit_us);
+    let ret_detail = if l.retries > 0
+        || l.frame_retries > 0
+        || l.retry_prepass > 0
+        || l.retry_effect > 0
+    {
+        format!(
+            "{}(fr={} pt={} ms={} mi={} pp={} ef={})",
+            l.retries,
+            l.frame_retries,
+            l.retry_pt,
+            l.retry_meas,
+            l.retry_mis,
+            l.retry_prepass,
+            l.retry_effect,
+        )
+    } else {
+        "0".to_string()
+    };
     let why = if r.reasons.is_empty() {
         "-"
     } else {
@@ -389,7 +462,7 @@ pub fn format_detailed_frame_line(
     };
     let atlas_total_us = r.atlas_raster_us.saturating_add(r.atlas_upload_us);
     format!(
-        "[render-debug] pres={} path={} why={} cpu={:.2}ms e2e={:.2}ms | layout={:.2}ms(snap={:.2} comp={:.2} walk={:.2} other={:.2} rows={}/{} full={} ret={}) | q_lp={:.2}ms prep={:.2}ms(build={:.2} scene={}/{} skip={}) q_pr={:.2}ms | render={:.2}ms(acq={:.2} cmp={:.2} pack={:.2} enc={:.2} chr={:.2} atlas={:.2}/{}m/{}u gpu={}/{}) present={:.2}ms dbg={:.2}ms draws={}",
+        "[render-debug] pres={} path={} why={} cpu={:.2}ms e2e={:.2}ms | layout={:.2}ms(snap={:.2} comp={:.2} walk={:.2} other={:.2}[gchr={:.2} fpre={:.2} pha={:.2} fnt={:.2} dwh={:.2} mot={:.2} ffin={:.2} cmt={:.2} rem={:.2} nq={:.2}/{}] rows={}/{} full={} ret={}) | q_lp={:.2}ms prep={:.2}ms(build={:.2} scene={}/{} skip={}) q_pr={:.2}ms | render={:.2}ms(acq={:.2} cmp={:.2} pack={:.2} enc={:.2} chr={:.2} atlas={:.2}/{}m/{}u gpu={}/{}) present={:.2}ms dbg={:.2}ms draws={}",
         pres.get(),
         r.mode,
         why,
@@ -400,10 +473,21 @@ pub fn format_detailed_frame_line(
         s.layout_comp_us as f64 / 1000.0,
         s.layout_walk_us as f64 / 1000.0,
         layout_other_us as f64 / 1000.0,
+        l.gui_chrome_us as f64 / 1000.0,
+        l.fonts_pre_us as f64 / 1000.0,
+        l.phase_a_us as f64 / 1000.0,
+        l.fontify_us as f64 / 1000.0,
+        l.display_when_us as f64 / 1000.0,
+        l.motion_hook_us as f64 / 1000.0,
+        l.finish_fonts_us as f64 / 1000.0,
+        l.commit_us as f64 / 1000.0,
+        layout_rem_us as f64 / 1000.0,
+        l.nested_query_us as f64 / 1000.0,
+        l.nested_query_count,
         l.relaid_rows,
         l.relaid_rows.saturating_add(l.reused_rows),
         l.full_windows,
-        l.retries,
+        ret_detail,
         s.q_lp_us as f64 / 1000.0,
         s.prep_us as f64 / 1000.0,
         s.scene_build_us as f64 / 1000.0,
@@ -445,6 +529,16 @@ pub fn flush_summary() {
     st.total_samples_us.sort_unstable();
     st.e2e_samples_us.sort_unstable();
     st.layout_samples_us.sort_unstable();
+    st.layout_other_samples_us.sort_unstable();
+    st.gui_chrome_samples_us.sort_unstable();
+    st.fonts_pre_samples_us.sort_unstable();
+    st.phase_a_samples_us.sort_unstable();
+    st.fontify_samples_us.sort_unstable();
+    st.display_when_samples_us.sort_unstable();
+    st.motion_hook_samples_us.sort_unstable();
+    st.finish_fonts_samples_us.sort_unstable();
+    st.commit_samples_us.sort_unstable();
+    st.nested_query_samples_us.sort_unstable();
     st.prep_samples_us.sort_unstable();
     st.render_samples_us.sort_unstable();
     st.acquire_samples_us.sort_unstable();
@@ -452,6 +546,34 @@ pub fn flush_summary() {
     st.atlas_samples_us.sort_unstable();
     st.present_samples_us.sort_unstable();
     let n = st.total_samples_us.len();
+    let other_summary = if cfg.detailed_format {
+        Some(format!(
+            "[render-debug-layout-other] layout_frames={} other_p95={:.2}ms other_max={:.2}ms | gchr={:.2}/{:.2} fpre={:.2}/{:.2} pha={:.2}/{:.2} fnt={:.2}/{:.2} dwh={:.2}/{:.2} mot={:.2}/{:.2} ffin={:.2}/{:.2} cmt={:.2}/{:.2} nq={:.2}/{:.2} (p95/max ms)",
+            st.layout_other_samples_us.len(),
+            percentile_us(&st.layout_other_samples_us, 95) as f64 / 1000.0,
+            *st.layout_other_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.gui_chrome_samples_us, 95) as f64 / 1000.0,
+            *st.gui_chrome_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.fonts_pre_samples_us, 95) as f64 / 1000.0,
+            *st.fonts_pre_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.phase_a_samples_us, 95) as f64 / 1000.0,
+            *st.phase_a_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.fontify_samples_us, 95) as f64 / 1000.0,
+            *st.fontify_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.display_when_samples_us, 95) as f64 / 1000.0,
+            *st.display_when_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.motion_hook_samples_us, 95) as f64 / 1000.0,
+            *st.motion_hook_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.finish_fonts_samples_us, 95) as f64 / 1000.0,
+            *st.finish_fonts_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.commit_samples_us, 95) as f64 / 1000.0,
+            *st.commit_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&st.nested_query_samples_us, 95) as f64 / 1000.0,
+            *st.nested_query_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
+        ))
+    } else {
+        None
+    };
     let line = if cfg.detailed_format {
         format!(
             "[render-debug-summary] frames={n} cpu_p50={:.2}ms cpu_p95={:.2}ms cpu_p99={:.2}ms cpu_max={:.2}ms e2e_p95={:.2}ms | layout_p95={:.2}ms layout_max={:.2}ms retries={} | prep_p95={:.2}ms | render_p95={:.2}ms render_max={:.2}ms acq_p95={:.2}ms cmp_p95={:.2}ms | atlas_p95={:.2}ms misses={} | present_p95={:.2}ms avg_draws={:.1}",
@@ -495,6 +617,16 @@ pub fn flush_summary() {
     st.total_samples_us.clear();
     st.e2e_samples_us.clear();
     st.layout_samples_us.clear();
+    st.layout_other_samples_us.clear();
+    st.gui_chrome_samples_us.clear();
+    st.fonts_pre_samples_us.clear();
+    st.phase_a_samples_us.clear();
+    st.fontify_samples_us.clear();
+    st.display_when_samples_us.clear();
+    st.motion_hook_samples_us.clear();
+    st.finish_fonts_samples_us.clear();
+    st.commit_samples_us.clear();
+    st.nested_query_samples_us.clear();
     st.prep_samples_us.clear();
     st.render_samples_us.clear();
     st.acquire_samples_us.clear();
@@ -505,6 +637,9 @@ pub fn flush_summary() {
     st.total_atlas_misses = 0;
     st.total_layout_retries = 0;
     emit_line_with_state(cfg, &mut st, &line);
+    if let Some(other_line) = other_summary {
+        emit_line_with_state(cfg, &mut st, &other_line);
+    }
 }
 
 #[inline]
@@ -578,6 +713,23 @@ pub fn record_render(pres: PresentationId, timing: RenderFrameTiming) -> Option<
     st.total_samples_us.push(sample_total_us);
     st.e2e_samples_us.push(summary.e2e_us);
     st.layout_samples_us.push(l.layout_us);
+    if l.layout_us > 0 {
+        let other_us = l
+            .layout_us
+            .saturating_sub(l.snap_us)
+            .saturating_sub(l.comp_us)
+            .saturating_sub(l.walk_us);
+        st.layout_other_samples_us.push(other_us);
+        st.gui_chrome_samples_us.push(l.gui_chrome_us);
+        st.fonts_pre_samples_us.push(l.fonts_pre_us);
+        st.phase_a_samples_us.push(l.phase_a_us);
+        st.fontify_samples_us.push(l.fontify_us);
+        st.display_when_samples_us.push(l.display_when_us);
+        st.motion_hook_samples_us.push(l.motion_hook_us);
+        st.finish_fonts_samples_us.push(l.finish_fonts_us);
+        st.commit_samples_us.push(l.commit_us);
+        st.nested_query_samples_us.push(l.nested_query_us);
+    }
     st.prep_samples_us.push(p.prep_us);
     st.render_samples_us.push(if cfg.detailed_format {
         summary.render_cpu_us
@@ -643,6 +795,9 @@ mod tests {
             snap_us: 120,
             comp_us: 40,
             walk_us: 380,
+            fontify_us: 30,
+            finish_fonts_us: 10,
+            commit_us: 10,
             relaid_rows: 2,
             reused_rows: 46,
             started_at: Some(t0),
@@ -692,7 +847,7 @@ mod tests {
             &s,
         );
         assert!(line.contains("[render-debug] pres=42 path=scene-ir why=redisplay"));
-        assert!(line.contains("layout=0.60ms(snap=0.12 comp=0.04 walk=0.38 other=0.06"));
+        assert!(line.contains("layout=0.60ms(snap=0.12 comp=0.04 walk=0.38 other=0.06[gchr=0.00 fpre=0.00 pha=0.00 fnt=0.03 dwh=0.00 mot=0.00 ffin=0.01 cmt=0.01 rem=0.01 nq=0.00/0]"));
         assert!(line.contains("render=0.50ms(acq=12.00 cmp=0.15 pack=0.10 enc=0.18 chr=0.07"));
     }
 }
