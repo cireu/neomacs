@@ -247,44 +247,41 @@ pub fn describe_single_key_value(
     no_angles: bool,
     mode: SymbolMode,
 ) -> Result<Vec<u8>, Flow> {
+    describe_single_key_text(value, no_angles, mode).map(|(bytes, _)| bytes)
+}
+
+/// 按 GNU `keymap.c:Fsingle_key_description` 格式化单个按键事件，并返回 `(bytes, is_multibyte)`。
+pub fn describe_single_key_text(
+    value: &Value,
+    no_angles: bool,
+    mode: SymbolMode,
+) -> Result<(Vec<u8>, bool), Flow> {
     let value = mode.unwrap(*value);
     match value.kind() {
-        ValueKind::Fixnum(n) => describe_int_key(n),
-        ValueKind::Symbol(id) => Ok(describe_symbol_key(resolve_sym(id), no_angles)),
-        ValueKind::T => Ok(describe_symbol_key("t", no_angles)),
-        ValueKind::Nil => Ok(describe_symbol_key("nil", no_angles)),
-        // A string key description is already Emacs text: pass its bytes
-        // through rather than decoding, so a raw byte in it survives too.
-        ValueKind::String => Ok(value
-            .as_lisp_string()
-            .map(|ls| ls.as_bytes().to_vec())
-            .expect("ValueKind::String must carry LispString payload")),
+        ValueKind::Fixnum(n) => describe_int_key(n).map(|b| (b, true)),
+        ValueKind::Symbol(id) => {
+            let b = describe_symbol_key(resolve_sym(id), no_angles);
+            let mb = !b.is_ascii();
+            Ok((b, mb))
+        }
+        ValueKind::T => Ok((describe_symbol_key("t", no_angles), false)),
+        ValueKind::Nil => Ok((describe_symbol_key("nil", no_angles), false)),
+        ValueKind::String => {
+            let ls = value
+                .as_lisp_string()
+                .expect("ValueKind::String must carry LispString payload");
+            Ok((ls.as_bytes().to_vec(), ls.is_multibyte()))
+        }
         ValueKind::Cons => {
-            // A cons of two fixnums is AN INTERVAL FROM A MAP-CHAR-TABLE, and
-            // GNU renders it FROM..TO (keymap.c:2322-2329). It has no
-            // "(MOD . CHAR) modifier event" case: measured on GNU 31.0.90,
-            // (single-key-description (cons 1 ?x)) is "C-a..x", not "S-x".
-            //
-            // describe-bindings depends on this. The widest key in the global
-            // section is a raw-byte range from the self-insert-command
-            // char-table, so rendering it as one modified character narrows
-            // the section and shifts describe-map--align-section's column for
-            // every row beneath it.
             if let (Some(_), Some(_)) = (value.cons_car().as_fixnum(), value.cons_cdr().as_fixnum())
             {
-                let mut out = describe_single_key_value(&value.cons_car(), no_angles, mode)?;
+                let (mut out, _) = describe_single_key_text(&value.cons_car(), no_angles, mode)?;
                 out.extend_from_slice(b"..");
-                out.extend_from_slice(&describe_single_key_value(
-                    &value.cons_cdr(),
-                    no_angles,
-                    mode,
-                )?);
-                return Ok(out);
+                let (rhs, _) = describe_single_key_text(&value.cons_cdr(), no_angles, mode)?;
+                out.extend_from_slice(&rhs);
+                return Ok((out, true));
             }
             if let Some(items) = list_to_vec(&value) {
-                // GNU lucid_event_type_list_p excludes position-bearing
-                // events. A proper list of symbols/integers is instead a
-                // Lucid event and must still be validated as such.
                 let lucid = !matches!(
                     value.cons_car().as_symbol_name(mode),
                     Some("help-echo" | "vertical-line" | "mode-line" | "tab-line" | "header-line")
@@ -294,16 +291,14 @@ pub fn describe_single_key_value(
                 if lucid {
                     let converted = convert_lucid_event_list(&items, mode)
                         .ok_or_else(invalid_single_key_error)?;
-                    return describe_single_key_value(&converted, no_angles, mode);
+                    return describe_single_key_text(&converted, no_angles, mode);
                 }
             }
-            // GNU EVENT_HEAD strips exactly one event wrapper, ignoring its
-            // position payload (which need not even be a proper list).
             let head = value.cons_car();
             if head.is_cons() {
                 Err(invalid_single_key_error())
             } else {
-                describe_single_key_value(&head, no_angles, mode)
+                describe_single_key_text(&head, no_angles, mode)
             }
         }
         _ => Err(invalid_single_key_error()),
