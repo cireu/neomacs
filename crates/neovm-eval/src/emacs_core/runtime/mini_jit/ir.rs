@@ -132,6 +132,8 @@ pub(crate) enum IrOp {
     IsNil(VReg),
     /// `(val & 3) == 2`，输出 `I64`（0/1）。
     IsFixnum(VReg),
+    /// `fixnum` 或 `VecLikeType::Bignum`，输出 `I64`（0/1）。
+    IsInteger(VReg),
     /// `(val & 7) == 3`，输出 `I64`（0/1）。
     IsCons(VReg),
     /// 直接读取 ConsCell 的 car（前置已 `GuardCons`）。
@@ -630,6 +632,7 @@ fn remap_op_uses(op: &mut IrOp, alias: &FxHashMap<VReg, VReg>) {
         | IrOp::BoolToLisp(val)
         | IrOp::IsNil(val)
         | IrOp::IsFixnum(val)
+        | IrOp::IsInteger(val)
         | IrOp::IsCons(val)
         | IrOp::Car(val)
         | IrOp::Cdr(val)
@@ -1261,6 +1264,7 @@ fn is_pure_op(op: &IrOp) -> bool {
             | IrOp::Eq { .. }
             | IrOp::IsNil(_)
             | IrOp::IsFixnum(_)
+            | IrOp::IsInteger(_)
             | IrOp::IsCons(_)
             | IrOp::Car(_)
             | IrOp::Cdr(_)
@@ -1280,6 +1284,7 @@ fn collect_op_uses(op: &IrOp, out: &mut FxHashSet<VReg>) {
         | IrOp::BoolToLisp(val)
         | IrOp::IsNil(val)
         | IrOp::IsFixnum(val)
+        | IrOp::IsInteger(val)
         | IrOp::IsCons(val)
         | IrOp::Car(val)
         | IrOp::Cdr(val)

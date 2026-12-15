@@ -713,6 +713,43 @@ pub(crate) fn compile_ir(
                         .icmp_imm(IntCC::Equal, masked, FIXNUM_CHECK_VALUE as i64);
                     Some(b.ins().uextend(types::I64, c))
                 }
+                IrOp::IsInteger(val) => {
+                    let v = vmap[val.0 as usize].unwrap();
+                    let fix_masked = b.ins().band_imm(v, FIXNUM_CHECK_MASK as i64);
+                    let is_fix = b
+                        .ins()
+                        .icmp_imm(IntCC::Equal, fix_masked, FIXNUM_CHECK_VALUE as i64);
+                    let check_vl_bb = b.create_block();
+                    let load_tag_bb = b.create_block();
+                    let done_bb = b.create_block();
+                    b.append_block_param(done_bb, types::I64);
+                    let one = b.ins().iconst(types::I64, 1);
+                    let zero = b.ins().iconst(types::I64, 0);
+                    b.ins()
+                        .brif(is_fix, done_bb, &[BlockArg::Value(one)], check_vl_bb, &[]);
+
+                    b.switch_to_block(check_vl_bb);
+                    let tag_masked = b.ins().band_imm(v, TAG_MASK as i64);
+                    let is_vl = b.ins().icmp_imm(IntCC::Equal, tag_masked, TAG_VECLIKE as i64);
+                    b.ins()
+                        .brif(is_vl, load_tag_bb, &[], done_bb, &[BlockArg::Value(zero)]);
+
+                    b.switch_to_block(load_tag_bb);
+                    let obj = b.ins().band_imm(v, !(TAG_MASK as i64));
+                    let tag_byte =
+                        b.ins()
+                            .load(types::I8, MemFlagsData::trusted(), obj, veclike_type_off);
+                    let is_big = b.ins().icmp_imm(
+                        IntCC::Equal,
+                        tag_byte,
+                        VecLikeType::Bignum as u8 as i64,
+                    );
+                    let big_i64 = b.ins().uextend(types::I64, is_big);
+                    b.ins().jump(done_bb, &[BlockArg::Value(big_i64)]);
+
+                    b.switch_to_block(done_bb);
+                    Some(b.block_params(done_bb)[0])
+                }
                 IrOp::IsCons(val) => {
                     let v = vmap[val.0 as usize].unwrap();
                     let masked = b.ins().band_imm(v, TAG_MASK as i64);

@@ -28,6 +28,8 @@ pub(crate) use deps::{
     MINI_JIT, MiniJitUnit, OsrExitDesc, RuntimeExitSlot, STATUS_OK, STATUS_OSR_TAG, STATUS_SIGNAL,
     compile_threshold, enabled, invalidate_symbol, trace_roots,
 };
+#[cfg(test)]
+pub(crate) use deps::set_enabled_for_test;
 
 /// 导出给上层 REPL / 测试的 MiniJIT 统计摘要。
 pub fn stats_summary() -> String {
