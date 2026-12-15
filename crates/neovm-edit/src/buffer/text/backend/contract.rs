@@ -7,8 +7,6 @@ use crate::buffer::position::{
 use crate::buffer::text::TextBackendDebugLayout;
 use crate::buffer::text::{TextEditRange, TextExtent, TextMetrics, TextReplacement};
 
-use super::gap::GapTextBackend;
-use super::piece_tree::PieceTreeTextBackend;
 use super::rope::RopeTextBackend;
 
 macro_rules! impl_physical_text_backend {
@@ -191,23 +189,6 @@ pub(super) trait PhysicalTextBackend: fmt::Display {
     fn replace_same_len_measured_range(&mut self, replacement: TextReplacement, bytes: &[u8]);
     fn dump_text(&self) -> Vec<u8>;
 }
-
-impl_physical_text_backend!(
-    GapTextBackend,
-    debug_layout = |backend: &GapTextBackend| TextBackendDebugLayout::Gap(
-        GapTextBackend::debug_layout(backend)
-    ),
-    position_lookup = |_backend: &GapTextBackend| TextPositionLookup::AnchorScan,
-    storage_position_hint =
-        |backend: &GapTextBackend| GapTextBackend::storage_position_hint(backend)
-);
-
-impl_physical_text_backend!(
-    PieceTreeTextBackend,
-    debug_layout = |backend: &PieceTreeTextBackend| PieceTreeTextBackend::debug_layout(backend),
-    position_lookup = |_backend: &PieceTreeTextBackend| TextPositionLookup::BackendIndex,
-    storage_position_hint = |_backend: &PieceTreeTextBackend| TextPositionHint::none()
-);
 
 impl_physical_text_backend!(
     RopeTextBackend,

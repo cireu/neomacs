@@ -20,7 +20,7 @@ fn buffer_id_equality() {
 }
 
 fn buf_with_text(text: &str) -> Buffer {
-    buf_with_text_backend(text, BufferTextBackendKind::GapBuffer)
+    buf_with_text_backend(text, BufferTextBackendKind::Rope)
 }
 
 fn buf_with_text_backend(text: &str, kind: BufferTextBackendKind) -> Buffer {

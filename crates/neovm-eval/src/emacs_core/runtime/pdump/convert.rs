@@ -4129,11 +4129,10 @@ fn dump_buffer_text_backend_kind(
 }
 
 fn load_buffer_text_backend_kind(
-    kind: DumpBufferTextBackendKind,
+    _kind: DumpBufferTextBackendKind,
 ) -> ImplementedBufferTextBackendKind {
-    neovm_edit::buffer::BufferTextBackendKind::from(kind)
-        .try_into()
-        .expect("pdump buffer text backend tag must be implemented at runtime")
+    // 永久锁定 Chunked B+ Rope，加载旧 pdump 时透明升级到 Rope 后端。
+    ImplementedBufferTextBackendKind::ROPE
 }
 
 fn dump_lisp_char_pos(pos: LispCharPos1) -> usize {

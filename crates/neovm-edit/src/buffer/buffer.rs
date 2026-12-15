@@ -2956,7 +2956,7 @@ impl Buffer {
         Self::new_with_text_backend_kind(
             id,
             name,
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
             saved_point_before_command,
         )
     }
@@ -3814,6 +3814,12 @@ impl Buffer {
     #[doc(hidden)]
     pub fn dump_text_bytes(&self) -> Vec<u8> {
         self.text.dump_text()
+    }
+
+    /// `O(1)` 拍取跨线程 `Send + Sync` 的不可变 Chunked B+ Rope 快照（供异步布局引擎零拷贝读取）。
+    #[inline]
+    pub fn shared_rope_snapshot(&self) -> crate::buffer::SharedRopeSnapshot {
+        self.text.shared_rope_snapshot()
     }
 
     #[doc(hidden)]
@@ -7545,7 +7551,7 @@ impl BufferManager {
             host_mirrors_owed: HostMirrorMask::EMPTY,
             next_id: 1,
             labeled_restrictions: FxHashMap::default(),
-            default_text_backend_kind: ImplementedBufferTextBackendKind::GAP_BUFFER,
+            default_text_backend_kind: ImplementedBufferTextBackendKind::ROPE,
             // A separate materialization, so the default values are not the
             // seed objects every new buffer shares.
             buffer_defaults: materialize_slot_defaults(),

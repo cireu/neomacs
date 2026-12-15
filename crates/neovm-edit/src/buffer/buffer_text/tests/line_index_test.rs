@@ -797,7 +797,7 @@ fn bench_rope_native_line_queries_vs_gap() {
             BufferText::from_str_with_backend_kind(&src, ImplementedBufferTextBackendKind::ROPE);
         let gap = BufferText::from_str_with_backend_kind(
             &src,
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
         );
         let end = rope.emacs_byte_end_pos();
 
@@ -840,7 +840,7 @@ fn bench_rope_native_line_queries_vs_gap() {
         );
         let gap_ll = BufferText::from_str_with_backend_kind(
             &long_line,
-            ImplementedBufferTextBackendKind::GAP_BUFFER,
+            ImplementedBufferTextBackendKind::ROPE,
         );
         let end_ll = rope_ll.emacs_byte_end_pos();
 

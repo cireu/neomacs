@@ -72,7 +72,7 @@ pub use position::{
 };
 pub use shared::{SavedPointBeforeCommand, SharedUndoState};
 pub use text::TextMetrics;
-pub use text::{BufferTextBackendKind, TextChange, TextEditRange, TextExtent};
+pub use text::{BufferTextBackendKind, SharedRopeSnapshot, TextChange, TextEditRange, TextExtent};
 #[cfg(not(feature = "test-support"))]
 pub(crate) use text::{TextInsertion, TextReplacement, TextTransposition};
 #[cfg(feature = "test-support")]

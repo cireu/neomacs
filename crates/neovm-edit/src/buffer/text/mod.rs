@@ -29,6 +29,7 @@ pub(in crate::buffer) use emacs_bytes::{
 pub(in crate::buffer) use emacs_bytes::{
     emacs_byte_to_char_in_slice, is_emacs_char_boundary, storage_string_to_emacs_buffer_bytes,
 };
+pub use backend::SharedRopeSnapshot;
 pub use kind::BufferTextBackendKind;
 #[doc(hidden)]
 pub use kind::ImplementedBufferTextBackendKind;
