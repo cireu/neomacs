@@ -57,6 +57,21 @@ impl BindStack {
         self.0.truncate(len);
     }
 
+    /// 1-Shot Continuation 异地恢复时按 `specpdl` 基准偏移平移本帧保存的所有绑定深度。
+    #[inline]
+    pub fn relocate_depths(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        for depth in &mut self.0 {
+            *depth = if delta >= 0 {
+                depth.saturating_add(delta as usize)
+            } else {
+                depth.saturating_sub(delta.unsigned_abs())
+            };
+        }
+    }
+
     #[cfg(any(test, feature = "jit"))]
     #[doc(hidden)]
     pub fn clear(&mut self) {

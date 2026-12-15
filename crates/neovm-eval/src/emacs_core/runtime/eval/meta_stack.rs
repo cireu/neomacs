@@ -95,7 +95,7 @@ pub struct PromptMark {
     pub tag: Value,
     /// 截获 `abort` 或 `suspend` 后的处理函数（`Value::NIL` 表示使用默认处理策略）。
     pub handler: Value,
-    /// 进入 Prompt 时的 `bc_buf` 深度。
+    /// 进入 Prompt 时存入 `parent_segments` 的父段下标。
     pub bc_depth: usize,
     /// 进入 Prompt 时的 VM 迭代调用帧深度。
     pub frame_depth: usize,
@@ -103,6 +103,24 @@ pub struct PromptMark {
     pub specpdl_depth: usize,
     /// 进入 Prompt 时的 `condition_stack` 深度。
     pub cond_depth: usize,
+    /// 所属迭代 VM `run_loop` 实例 ID（防止非法跨越中间原生 Rust 帧挂起）。
+    pub driver_id: u64,
+}
+
+/// 跨控制流边界的 Prompt 传递载荷（通过不可伪造私有 `transfer_sentinel` 路由，绝不与用户 `catch` 碰撞）。
+#[derive(Debug)]
+pub(crate) enum PromptTransfer {
+    /// `(neovm-abort-to-prompt TAG &rest VALS)` 单向销毁退栈。
+    Abort {
+        tag: Value,
+        values: Vec<Value>,
+    },
+    /// `(neovm-suspend-to-prompt TAG &rest VALS)` 1-shot 非破坏性摘栈。
+    Suspend {
+        tag: Value,
+        continuation: Value,
+        values: Vec<Value>,
+    },
 }
 
 /// Meta-Continuation 控制栈帧。
@@ -242,6 +260,15 @@ pub struct MetaStack {
     frames: Vec<MetaFrame>,
     parent_segments: Vec<StackSegment>,
     pool: SegmentPool,
+    /// 词法私有、Lisp 侧不可获取的控制流转移哨兵（确保 `abort`/`suspend` 永不被用户 `catch` 截胡）。
+    transfer_sentinel: Option<Value>,
+    /// 词法私有、供 `neovm-call-in-continuation` 挂链使用的内部段边界哨兵。
+    graft_sentinel: Option<Value>,
+    /// 正在向上传播的 `Abort` / `Suspend` 载荷。
+    pending_transfer: Option<PromptTransfer>,
+    /// 单调递增的迭代 VM driver ID 计数器与活跃 driver 栈。
+    next_driver_id: u64,
+    active_drivers: Vec<u64>,
 }
 
 impl MetaStack {
@@ -251,6 +278,83 @@ impl MetaStack {
             frames: Vec::new(),
             parent_segments: Vec::new(),
             pool: SegmentPool::new(),
+            transfer_sentinel: None,
+            graft_sentinel: None,
+            pending_transfer: None,
+            next_driver_id: 0,
+            active_drivers: Vec::new(),
+        }
+    }
+
+    /// 懒分配不可伪造的私有 `PromptTag` 转移哨兵。
+    pub(crate) fn transfer_sentinel(&mut self) -> Value {
+        if let Some(s) = self.transfer_sentinel {
+            return s;
+        }
+        let s = Value::make_prompt_tag(Value::NIL);
+        self.transfer_sentinel = Some(s);
+        s
+    }
+
+    /// 懒分配供挂链段边界使用的不可伪造私有 `PromptTag`。
+    pub(crate) fn graft_sentinel(&mut self) -> Value {
+        if let Some(s) = self.graft_sentinel {
+            return s;
+        }
+        let s = Value::make_prompt_tag(Value::NIL);
+        self.graft_sentinel = Some(s);
+        s
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_suspend_transfer(&self) -> bool {
+        matches!(self.pending_transfer, Some(PromptTransfer::Suspend { .. }))
+    }
+
+    #[inline]
+    pub(crate) fn is_transfer_sentinel(&self, tag: Value) -> bool {
+        self.transfer_sentinel
+            .is_some_and(|s| s.bits() == tag.bits())
+    }
+
+    pub(crate) fn set_pending_transfer(&mut self, transfer: PromptTransfer) {
+        self.pending_transfer = Some(transfer);
+    }
+
+    pub(crate) fn take_matching_transfer(&mut self, expected_tag: Value) -> Option<PromptTransfer> {
+        let matches = match &self.pending_transfer {
+            Some(PromptTransfer::Abort { tag, .. })
+            | Some(PromptTransfer::Suspend { tag, .. }) => Self::tags_match(*tag, expected_tag),
+            None => false,
+        };
+        if matches {
+            self.pending_transfer.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn allocate_driver_id(&mut self) -> u64 {
+        self.next_driver_id = self.next_driver_id.wrapping_add(1).max(1);
+        self.next_driver_id
+    }
+
+    pub(crate) fn push_active_driver(&mut self, id: u64) {
+        self.active_drivers.push(id);
+    }
+
+    pub(crate) fn pop_active_driver(&mut self) {
+        let _ = self.active_drivers.pop();
+    }
+
+    #[inline]
+    pub(crate) fn current_driver_id(&self) -> Option<u64> {
+        self.active_drivers.last().copied()
+    }
+
+    pub(crate) fn set_prompt_driver_id(&mut self, meta_index: usize, driver_id: u64) {
+        if let Some(MetaFrame::Prompt(mark)) = self.frames.get_mut(meta_index) {
+            mark.driver_id = driver_id;
         }
     }
 
@@ -361,6 +465,32 @@ impl MetaStack {
         for seg in &self.parent_segments {
             seg.trace_roots(visit);
         }
+        if let Some(s) = self.transfer_sentinel {
+            visit(s);
+        }
+        if let Some(s) = self.graft_sentinel {
+            visit(s);
+        }
+        match &self.pending_transfer {
+            Some(PromptTransfer::Abort { tag, values }) => {
+                visit(*tag);
+                for &v in values {
+                    visit(v);
+                }
+            }
+            Some(PromptTransfer::Suspend {
+                tag,
+                continuation,
+                values,
+            }) => {
+                visit(*tag);
+                visit(*continuation);
+                for &v in values {
+                    visit(v);
+                }
+            }
+            None => {}
+        }
     }
 }
 
@@ -424,6 +554,7 @@ impl super::Context {
             frame_depth,
             specpdl_depth,
             cond_depth: 0,
+            driver_id: 0,
         })
     }
 
@@ -501,6 +632,7 @@ impl super::Context {
             frame_depth,
             specpdl_depth,
             cond_depth: 0,
+            driver_id: 0,
         });
         for (seg, mut inner_mark) in chain.segments.into_iter().zip(chain.inner_prompts) {
             let idx = meta.parent_segments.len();
@@ -509,6 +641,42 @@ impl super::Context {
             meta.push_prompt(inner_mark);
         }
         resume_meta_idx
+    }
+
+    /// 退出顶层由 `neovm-call-in-continuation` 挂入的段边界：恢复 `bc_frames` 深度并无拷贝换回调用者段。
+    pub fn leave_top_grafted_segment(&mut self) {
+        let top = self
+            .meta_stack_ref()
+            .and_then(|m| {
+                let len = m.len();
+                if len == 0 {
+                    return None;
+                }
+                let idx = len - 1;
+                m.prompt_at(idx).map(|mark| (idx, mark.frame_depth))
+            });
+        if let Some((idx, frame_depth)) = top {
+            self.bc_frames.truncate(frame_depth);
+            self.leave_zero_copy_prompt_segment(idx);
+        }
+    }
+
+    /// 当未捕获的异常信号退出 Zero-Copy `StackSegment` 返回父段后，重置 `search_complete`
+    /// 并针对已换回的父段 `condition_stack` 重新派发，确保外层 `condition-case` 精确匹配。
+    pub(crate) fn redispatch_signal_after_segment_exit(
+        &mut self,
+        result: neovm_value::error::EvalResult,
+    ) -> neovm_value::error::EvalResult {
+        neovm_value::error::with_signal_result!(result, sig => {
+            let mut sig = sig;
+            if sig.selected_resume().is_none() {
+                *sig.search_complete_mut() = false;
+            }
+            match self.dispatch_signal_if_needed(sig) {
+                Ok(dispatched) => Err(Flow::signal_boxed(dispatched)),
+                Err(flow) => Err(flow),
+            }
+        })
     }
 
     #[inline]
@@ -562,6 +730,171 @@ pub(crate) fn builtin_neovm_call_with_continuation_barrier(
     ctx.with_continuation_barrier(BarrierReason::UserExplicit, |ctx| {
         ctx.apply(thunk, Vec::new())
     })
+}
+
+/// 校验 Prompt Tag 参数合法性（`nil` 或 `neovm-prompt-tag-p`）。
+fn validate_prompt_tag(tag: Value) -> Result<(), Flow> {
+    if !tag.is_nil() && !tag.is_prompt_tag() {
+        return Err(neovm_value::error::signal(
+            neovm_value::error::LispCondition::WrongTypeArgument,
+            vec![Value::symbol("neovm-prompt-tag-p"), tag],
+        ));
+    }
+    Ok(())
+}
+
+/// `(neovm-abort-to-prompt TAG &rest VALS)` 实现：
+/// 单向销毁退栈，允许穿透 `MetaFrame::Barrier`，完整执行沿途 `unwind-protect`。
+pub(crate) fn builtin_neovm_abort_to_prompt(
+    ctx: &mut super::Context,
+    args: &[Value],
+) -> neovm_value::error::EvalResult {
+    let tag = args.first().copied().unwrap_or(Value::NIL);
+    validate_prompt_tag(tag)?;
+    let has_prompt = ctx
+        .meta_stack_ref()
+        .and_then(|m| m.lookup_for_abort(tag))
+        .is_some();
+    if !has_prompt {
+        return Err(neovm_value::error::signal(
+            "no-continuation-prompt",
+            vec![tag],
+        ));
+    }
+    let values = args[1..].to_vec();
+    let sentinel = ctx.meta_stack_mut().transfer_sentinel();
+    ctx.meta_stack_mut()
+        .set_pending_transfer(PromptTransfer::Abort { tag, values });
+    Err(Flow::throw(sentinel, Value::NIL))
+}
+
+/// `(neovm-suspend-to-prompt TAG &rest VALS)` 兜底原生入口：
+/// 当脱离平铺迭代 VM（或跨越原生 Rust 栈帧）调用时，按规范返回精确错误。
+pub(crate) fn builtin_neovm_suspend_to_prompt(
+    ctx: &mut super::Context,
+    args: &[Value],
+) -> neovm_value::error::EvalResult {
+    let tag = args.first().copied().unwrap_or(Value::NIL);
+    validate_prompt_tag(tag)?;
+    match ctx.meta_stack_ref().map(|m| m.lookup_for_suspend(tag)) {
+        Some(SuspendPromptLookup::BlockedByBarrier(reason)) => Err(neovm_value::error::signal(
+            "continuation-barrier-violation",
+            vec![Value::string(reason.as_str())],
+        )),
+        Some(SuspendPromptLookup::Found { .. }) => Err(neovm_value::error::signal(
+            "continuation-barrier-violation",
+            vec![Value::string(BarrierReason::LegacyNativeReentry.as_str())],
+        )),
+        Some(SuspendPromptLookup::NotFound) | None => Err(neovm_value::error::signal(
+            "no-continuation-prompt",
+            vec![tag],
+        )),
+    }
+}
+
+/// `(neovm-call-with-prompt TAG THUNK HANDLER)` 实现：
+/// 开启 Zero-Copy 独立 `StackSegment` 定界段执行 `THUNK`，截获 `abort` 或 1-shot `suspend` 并委派 `HANDLER`。
+pub(crate) fn builtin_neovm_call_with_prompt(
+    ctx: &mut super::Context,
+    args: &[Value],
+) -> neovm_value::error::EvalResult {
+    let tag = args[0];
+    let thunk = args[1];
+    let handler = args[2];
+    validate_prompt_tag(tag)?;
+
+    let meta_idx = ctx.enter_zero_copy_prompt_segment(tag, handler);
+    let driver_id = ctx.meta_stack_mut().allocate_driver_id();
+    ctx.meta_stack_mut().set_prompt_driver_id(meta_idx, driver_id);
+
+    let outcome = crate::emacs_core::bytecode::Vm::execute_prompt_thunk(ctx, thunk, driver_id);
+
+    // 正常返回：归还 0 基段给 SegmentPool
+    if let Ok(val) = outcome {
+        if ctx.meta_stack_ref().is_some_and(|m| m.len() == meta_idx + 1) {
+            ctx.leave_zero_copy_prompt_segment(meta_idx);
+        }
+        return Ok(val);
+    }
+
+    let flow = outcome.unwrap_err();
+    let is_sentinel = match flow.kind() {
+        neovm_value::error::FlowRef::Throw(t) => ctx
+            .meta_stack_ref()
+            .is_some_and(|m| m.is_transfer_sentinel(t.tag)),
+        _ => false,
+    };
+
+    if is_sentinel {
+        if let Some(transfer) = ctx.meta_stack_mut().take_matching_transfer(tag) {
+            match transfer {
+                PromptTransfer::Abort { values, .. } => {
+                    if ctx.meta_stack_ref().is_some_and(|m| m.len() == meta_idx + 1) {
+                        ctx.leave_zero_copy_prompt_segment(meta_idx);
+                    }
+                    return if handler.is_nil() {
+                        Ok(values.into_iter().next().unwrap_or(Value::NIL))
+                    } else {
+                        ctx.apply(handler, values)
+                    };
+                }
+                PromptTransfer::Suspend {
+                    continuation,
+                    values,
+                    ..
+                } => {
+                    // `detach_segments_to_prompt` 已在摘链瞬间把父段零拷贝换回 `ctx.bc_buf`！
+                    let mut h_args = Vec::with_capacity(1 + values.len());
+                    h_args.push(continuation);
+                    h_args.extend(values);
+                    return if handler.is_nil() {
+                        Ok(continuation)
+                    } else {
+                        ctx.apply(handler, h_args)
+                    };
+                }
+            }
+        }
+    }
+
+    // 未匹配的内部转移（穿透本层 Prompt）或普通 signal/throw：若本段尚未被拆走则归还父段，继续向上传播。
+    if ctx.meta_stack_ref().is_some_and(|m| m.len() == meta_idx + 1) {
+        ctx.leave_zero_copy_prompt_segment(meta_idx);
+    }
+    ctx.redispatch_signal_after_segment_exit(Err(flow))
+}
+
+/// `(neovm-call-in-continuation K THUNK)` 实现：
+/// 线性消耗 1-shot 续体 `K`，Zero-Copy 挂回 `StackSegment`、恢复动态绑定与 `UnwindProtect`，
+/// 并在断点执行 `THUNK`（正常返回则接续执行，异常则按 `discontinue` 触发单次 `UnwindProtect` 清理）。
+pub(crate) fn builtin_neovm_call_in_continuation(
+    ctx: &mut super::Context,
+    args: &[Value],
+) -> neovm_value::error::EvalResult {
+    let cont = args[0];
+    let thunk = args[1];
+    if !cont.is_continuation() {
+        return Err(neovm_value::error::signal(
+            neovm_value::error::LispCondition::WrongTypeArgument,
+            vec![Value::symbol("neovm-continuation-p"), cont],
+        ));
+    }
+    let boxed = match cont.consume_continuation() {
+        Ok(b) => b,
+        Err(neovm_value::heap_types::continuation::ContinuationConsumeError::AlreadyConsumed) => {
+            return Err(neovm_value::error::signal(
+                "continuation-already-resumed",
+                vec![cont],
+            ));
+        }
+        Err(neovm_value::heap_types::continuation::ContinuationConsumeError::NotAContinuation) => {
+            return Err(neovm_value::error::signal(
+                neovm_value::error::LispCondition::WrongTypeArgument,
+                vec![Value::symbol("neovm-continuation-p"), cont],
+            ));
+        }
+    };
+    crate::emacs_core::bytecode::Vm::resume_captured_continuation(ctx, boxed, thunk)
 }
 
 #[cfg(test)]
@@ -669,5 +1002,392 @@ mod tests {
             Value::fixnum(99)
         );
         ctx.leave_zero_copy_prompt_segment(p_idx);
+    }
+
+    fn make_test_bc(
+        required: usize,
+        ops: Vec<crate::emacs_core::bytecode::Op>,
+        constants: Vec<Value>,
+        max_stack: usize,
+    ) -> Value {
+        use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
+        use crate::emacs_core::bytecode::*;
+        use neovm_value::intern::intern;
+        use neovm_value::value::LambdaParams;
+        let mut bc = ByteCodeFunction::new(LambdaParams {
+            required: (0..required)
+                .map(|i| intern(&format!("cont-arg-{i}")))
+                .collect(),
+            optional: Vec::new(),
+            rest: None,
+        });
+        bc.set_lexical(true);
+        bc.set_arglist(Value::fixnum((required | (required << 8)) as i64));
+        bc.set_ops(ops);
+        bc.set_constants(constants.into());
+        bc.set_max_stack(StackDepth::for_test(max_stack));
+        bc.seal_hand_assembled_ops_for_test();
+        Value::make_bytecode(bc)
+    }
+
+    #[test]
+    fn abort_crosses_barrier_and_runs_unwind_protect() {
+        crate::test_utils::init_test_tracing();
+        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+        let res = ctx
+            .eval_str(
+                r#"
+                (let ((tag (neovm-make-prompt-tag 'abort-tag))
+                      (cleaned 0))
+                  (let ((v (neovm-call-with-prompt
+                             tag
+                             (lambda ()
+                               (unwind-protect
+                                   (neovm-call-with-continuation-barrier
+                                     (lambda ()
+                                       (neovm-abort-to-prompt tag 10 32)))
+                                 (setq cleaned (1+ cleaned))))
+                             (lambda (a b) (+ a b)))))
+                    (list v cleaned)))
+                "#,
+            )
+            .expect("abort across barrier");
+        assert_eq!(
+            crate::emacs_core::print::print_value(&res),
+            "(42 1)",
+            "abort must cross barrier, run unwind-protect once, and pass values to handler"
+        );
+    }
+
+    #[test]
+    fn suspend_resume_dynamic_let_unwind_protect_gc_and_double_resume() {
+        use crate::emacs_core::bytecode::Op;
+        crate::test_utils::init_test_tracing();
+        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+
+        ctx.set_variable("neovm--dyn-var", Value::symbol("outer"));
+        ctx.set_variable("neovm--uwp-count", Value::fixnum(0));
+        let tag = Value::make_prompt_tag(Value::symbol("susp-tag"));
+        ctx.set_variable("neovm--susp-tag", tag);
+
+        // cleanup: (setq neovm--uwp-count (1+ neovm--uwp-count))
+        let cleanup_bc = make_test_bc(
+            0,
+            vec![
+                Op::VarRef(0),
+                Op::Add1,
+                Op::VarSet(0),
+                Op::Return,
+            ],
+            vec![Value::symbol("neovm--uwp-count")],
+            4,
+        );
+
+        // inner: (+ (neovm-suspend-to-prompt tag "live-heap-str" neovm--dyn-var) 100)
+        // 并用动态绑定 (let ((neovm--dyn-var 'inner)) ...) 和 unwind-protect 包裹
+        let body_bc = make_test_bc(
+            0,
+            vec![
+                // (let ((neovm--dyn-var 'inner))
+                Op::Constant(0), // 'inner
+                Op::VarBind(1),  // neovm--dyn-var
+                //   (unwind-protect ... cleanup_bc)
+                Op::Constant(2), // cleanup_bc
+                Op::UnwindProtectPop,
+                //   在堆栈上压入一个堆分配字符串用于验证 GC 保活
+                Op::Constant(3), // "stack-pinned-str"
+                //   (neovm-suspend-to-prompt tag neovm--dyn-var)
+                Op::Constant(4), // 'neovm-suspend-to-prompt
+                Op::Constant(5), // tag
+                Op::VarRef(1),   // neovm--dyn-var ('inner)
+                Op::Call(2),
+                //   恢复后把返回值、动态变量值与栈上字符串拼成 list
+                Op::VarRef(1),   // neovm--dyn-var (应恢复为 'inner)
+                Op::List(3),     // (list "stack-pinned-str" resumed-val neovm--dyn-var)
+                Op::Unbind(2),   // 弹出 unwind-protect（执行 cleanup_bc 一次）与 VarBind
+                Op::Return,
+            ],
+            vec![
+                Value::symbol("inner"),
+                Value::symbol("neovm--dyn-var"),
+                cleanup_bc,
+                Value::string("stack-pinned-str"),
+                Value::symbol("neovm-suspend-to-prompt"),
+                tag,
+            ],
+            8,
+        );
+        ctx.obarray.set_symbol_function("neovm--test-body", body_bc);
+
+        // 启动 prompt 并截获 (k . dyn-at-suspend)
+        let pair = ctx
+            .eval_str(
+                r#"
+                (neovm-call-with-prompt
+                  neovm--susp-tag
+                  #'neovm--test-body
+                  (lambda (k yielded-dyn)
+                    (list k yielded-dyn neovm--dyn-var neovm--uwp-count)))
+                "#,
+            )
+            .expect("suspend must yield continuation");
+        let items = crate::emacs_core::eval::list_to_vec(&pair).expect("result list");
+        assert_eq!(items.len(), 4);
+        let k = items[0];
+        assert!(k.is_continuation(), "first handler arg must be continuation");
+        assert_eq!(items[1], Value::symbol("inner"), "yielded dyn inside coroutine");
+        assert_eq!(
+            items[2],
+            Value::symbol("outer"),
+            "dynamic binding MUST be swapped out to outer while suspended"
+        );
+        assert_eq!(
+            items[3],
+            Value::fixnum(0),
+            "unwind-protect MUST NOT run on suspend"
+        );
+
+        // 挂起态强压 GC，验证续体内部 bc_buf/specpdl/bc_frames 根不丢失
+        ctx.set_variable("neovm--held-k", k);
+        ctx.gc_collect();
+        ctx.gc_collect();
+
+        // 恢复续体
+        let resumed = ctx
+            .eval_str("(neovm-call-in-continuation neovm--held-k (lambda () 777))")
+            .expect("resume continuation");
+        assert_eq!(
+            crate::emacs_core::print::print_value(&resumed),
+            "(\"stack-pinned-str\" 777 inner)"
+        );
+        assert_eq!(
+            ctx.eval_str("neovm--dyn-var").unwrap(),
+            Value::symbol("outer"),
+            "outer dynamic binding restored after coroutine returns"
+        );
+        assert_eq!(
+            ctx.eval_str("neovm--uwp-count").unwrap(),
+            Value::fixnum(1),
+            "unwind-protect must execute exactly once on normal completion"
+        );
+
+        // 二次恢复同一 1-shot 续体必须触发 continuation-already-resumed
+        let double_err = ctx
+            .eval_str(
+                "(condition-case err (neovm-call-in-continuation neovm--held-k (lambda () 1)) (continuation-already-resumed (car err)))",
+            )
+            .expect("catch double resume");
+        assert_eq!(double_err, Value::symbol("continuation-already-resumed"));
+    }
+
+    #[test]
+    fn suspend_discontinue_runs_unwind_protect_exactly_once() {
+        use crate::emacs_core::bytecode::Op;
+        crate::test_utils::init_test_tracing();
+        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+
+        ctx.set_variable("neovm--disc-uwp", Value::fixnum(0));
+        let tag = Value::make_prompt_tag(Value::symbol("disc-tag"));
+        ctx.set_variable("neovm--disc-tag", tag);
+
+        let cleanup_bc = make_test_bc(
+            0,
+            vec![Op::VarRef(0), Op::Add1, Op::VarSet(0), Op::Return],
+            vec![Value::symbol("neovm--disc-uwp")],
+            4,
+        );
+        let body_bc = make_test_bc(
+            0,
+            vec![
+                Op::Constant(0), // cleanup_bc
+                Op::UnwindProtectPop,
+                Op::Constant(1), // 'neovm-suspend-to-prompt
+                Op::Constant(2), // tag
+                Op::Constant(3), // 'paused
+                Op::Call(2),
+                Op::Unbind(1),
+                Op::Return,
+            ],
+            vec![
+                cleanup_bc,
+                Value::symbol("neovm-suspend-to-prompt"),
+                tag,
+                Value::symbol("paused"),
+            ],
+            6,
+        );
+        ctx.obarray.set_symbol_function("neovm--disc-body", body_bc);
+
+        let k = ctx
+            .eval_str("(neovm-call-with-prompt neovm--disc-tag #'neovm--disc-body (lambda (k _v) k))")
+            .expect("capture k");
+        assert!(k.is_continuation());
+        assert_eq!(ctx.eval_str("neovm--disc-uwp").unwrap(), Value::fixnum(0));
+        ctx.set_variable("neovm--disc-k", k);
+
+        // 通过向续体注入异常实现 discontinue：必须精确执行 1 次 unwind-protect 并把异常传出
+        let caught = ctx
+            .eval_str(
+                r#"
+                (condition-case err
+                    (neovm-call-in-continuation neovm--disc-k (lambda () (signal 'error '("cancelled"))))
+                  (error (car (cdr err))))
+                "#,
+            )
+            .expect("discontinue signal caught");
+        assert_eq!(
+            crate::emacs_core::print::print_value(&caught),
+            "\"cancelled\""
+        );
+        assert_eq!(
+            ctx.eval_str("neovm--disc-uwp").unwrap(),
+            Value::fixnum(1),
+            "discontinue must execute unwind-protect exactly once"
+        );
+    }
+
+    #[test]
+    fn multi_step_generator_repeated_suspend_and_resume_across_prompts() {
+        use crate::emacs_core::bytecode::Op;
+        crate::test_utils::init_test_tracing();
+        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+
+        let tag = Value::make_prompt_tag(Value::symbol("gen"));
+        ctx.set_variable("neovm--gen-tag", tag);
+
+        // 两步生成器字节码：
+        // x = (neovm-suspend-to-prompt tag 1)
+        // y = (neovm-suspend-to-prompt tag (+ x 10))
+        // return (+ x y)
+        let gen_bc = make_test_bc(
+            0,
+            vec![
+                Op::Constant(0), // 'neovm-suspend-to-prompt
+                Op::Constant(1), // tag
+                Op::Constant(2), // 1
+                Op::Call(2),     // stack: [x]
+                Op::Constant(0), // 'neovm-suspend-to-prompt
+                Op::Constant(1), // tag
+                Op::StackRef(2), // x
+                Op::Constant(3), // 10
+                Op::Add,         // (+ x 10)
+                Op::Call(2),     // stack: [x, y]
+                Op::Add,         // (+ x y)
+                Op::Return,
+            ],
+            vec![
+                Value::symbol("neovm-suspend-to-prompt"),
+                tag,
+                Value::fixnum(1),
+                Value::fixnum(10),
+            ],
+            8,
+        );
+        ctx.obarray.set_symbol_function("neovm--gen-body", gen_bc);
+
+        // 驱动器字节码：接收 (k val)，在同层 driver 内调用 (neovm-call-in-continuation k (lambda () val))
+        // 注意：为避免嵌套解释器帧，使用一个 0 参字节码 thunk 读取全局变量 neovm--send-val
+        let send_thunk_bc = make_test_bc(
+            0,
+            vec![Op::VarRef(0), Op::Return],
+            vec![Value::symbol("neovm--send-val")],
+            2,
+        );
+        let resume_step_bc = make_test_bc(
+            0,
+            vec![
+                Op::Constant(0), // 'neovm-call-in-continuation
+                Op::VarRef(1),   // neovm--cur-k
+                Op::Constant(2), // send_thunk_bc
+                Op::Call(2),
+                Op::Return,
+            ],
+            vec![
+                Value::symbol("neovm-call-in-continuation"),
+                Value::symbol("neovm--cur-k"),
+                send_thunk_bc,
+            ],
+            6,
+        );
+        ctx.obarray
+            .set_symbol_function("neovm--resume-step", resume_step_bc);
+
+        // Step 1: 启动生成器 -> yield 1
+        let s1 = ctx
+            .eval_str("(neovm-call-with-prompt neovm--gen-tag #'neovm--gen-body (lambda (k v) (cons k v)))")
+            .expect("step 1");
+        let k1 = s1.cons_car();
+        assert!(k1.is_continuation());
+        assert_eq!(s1.cons_cdr(), Value::fixnum(1));
+
+        // Step 2: 送入 x=5 -> 第二次 yield (+ 5 10) = 15
+        ctx.set_variable("neovm--cur-k", k1);
+        ctx.set_variable("neovm--send-val", Value::fixnum(5));
+        let s2 = ctx
+            .eval_str("(neovm-call-with-prompt neovm--gen-tag #'neovm--resume-step (lambda (k v) (cons k v)))")
+            .expect("step 2");
+        let k2 = s2.cons_car();
+        assert!(k2.is_continuation());
+        assert_eq!(s2.cons_cdr(), Value::fixnum(15));
+
+        // Step 3: 送入 y=20 -> 生成器结束返回 (+ 5 20) = 25
+        ctx.set_variable("neovm--cur-k", k2);
+        ctx.set_variable("neovm--send-val", Value::fixnum(20));
+        let s3 = ctx
+            .eval_str("(neovm-call-with-prompt neovm--gen-tag #'neovm--resume-step (lambda (k v) (cons k v)))")
+            .expect("step 3");
+        assert_eq!(s3, Value::fixnum(25));
+    }
+
+    #[test]
+    fn suspend_errors_for_missing_prompt_and_barrier_violation() {
+        use crate::emacs_core::bytecode::Op;
+        crate::test_utils::init_test_tracing();
+        let mut ctx = Context::new(crate::test_utils::unit_runtime());
+        let tag = Value::make_prompt_tag(Value::symbol("err-tag"));
+        ctx.set_variable("neovm--err-tag", tag);
+
+        let susp_bc = make_test_bc(
+            0,
+            vec![
+                Op::Constant(0),
+                Op::Constant(1),
+                Op::Call(1),
+                Op::Return,
+            ],
+            vec![Value::symbol("neovm-suspend-to-prompt"), tag],
+            4,
+        );
+        ctx.obarray.set_symbol_function("neovm--do-susp", susp_bc);
+
+        // 无匹配 Prompt -> no-continuation-prompt
+        let no_prompt = ctx
+            .eval_str("(condition-case e (neovm--do-susp) (no-continuation-prompt (car e)))")
+            .expect("no-prompt");
+        assert_eq!(no_prompt, Value::symbol("no-continuation-prompt"));
+
+        // 跨越 ContinuationBarrier -> continuation-barrier-violation
+        let barrier_bc = make_test_bc(
+            0,
+            vec![
+                Op::Constant(0), // 'neovm-call-with-continuation-barrier
+                Op::Constant(1), // susp_bc
+                Op::Call(1),
+                Op::Return,
+            ],
+            vec![
+                Value::symbol("neovm-call-with-continuation-barrier"),
+                susp_bc,
+            ],
+            4,
+        );
+        ctx.obarray
+            .set_symbol_function("neovm--barrier-susp", barrier_bc);
+        let barrier_err = ctx
+            .eval_str(
+                "(condition-case e (neovm-call-with-prompt neovm--err-tag #'neovm--barrier-susp (lambda (k) k)) (continuation-barrier-violation (car e)))",
+            )
+            .expect("barrier violation");
+        assert_eq!(barrier_err, Value::symbol("continuation-barrier-violation"));
     }
 }

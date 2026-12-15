@@ -1086,6 +1086,15 @@ impl InterpreterFrameCleanup {
     fn specpdl_base(self) -> usize {
         self.specpdl_base as usize
     }
+
+    #[inline]
+    fn relocate_specpdl_base(&mut self, delta: isize) {
+        let shifted = (self.specpdl_base as isize)
+            .checked_add(delta)
+            .and_then(|v| u32::try_from(v).ok())
+            .expect("relocated specpdl_base out of range");
+        self.specpdl_base = shifted;
+    }
 }
 
 /// Storage protocol for the Lisp value that keeps an executing bytecode
@@ -1338,6 +1347,9 @@ impl InterpreterCallerReturn {
     /// 外层 backtrace 帧是否持有超大参数堆槽。
     #[doc(hidden)]
     pub const OUTER_OWNED_BACKTRACE_ARGS_FLAG: usize = 1usize << (usize::BITS - 4);
+    /// 返回或异常退栈离开本帧时需退出一层 `neovm-call-in-continuation` 挂入的 `StackSegment` 边界。
+    #[doc(hidden)]
+    pub const SEGMENT_BOUNDARY_FLAG: usize = 1usize << (usize::BITS - 5);
     /// The low bits: the consumed call operand's `bc_buf` index.
     #[doc(hidden)]
     pub const VALUE_SLOT_MASK: usize = (1usize << 32) - 1;
@@ -1374,6 +1386,11 @@ impl InterpreterCallerReturn {
     }
 
     #[inline(always)]
+    pub fn with_segment_boundary(self) -> Self {
+        Self(self.0 | Self::SEGMENT_BOUNDARY_FLAG)
+    }
+
+    #[inline(always)]
     #[doc(hidden)]
     pub fn stack_after_call(self) -> usize {
         self.0 & Self::VALUE_SLOT_MASK
@@ -1398,6 +1415,11 @@ impl InterpreterCallerReturn {
     #[inline(always)]
     pub fn outer_owns_backtrace_args(self) -> bool {
         self.0 & Self::OUTER_OWNED_BACKTRACE_ARGS_FLAG != 0
+    }
+
+    #[inline(always)]
+    pub fn is_segment_boundary(self) -> bool {
+        self.0 & Self::SEGMENT_BOUNDARY_FLAG != 0
     }
 }
 
@@ -1708,6 +1730,53 @@ impl InterpreterFrameAuxStack {
         (entry.handlers, entry.bind_stack)
     }
 
+    /// 1-Shot 续体独立恢复专用：原样保留 `current` 与 `suspended` 辅助帧状态。
+    pub(crate) fn from_captured(
+        current: InterpreterFrameAux,
+        suspended: Vec<SuspendedInterpreterFrameAux>,
+    ) -> Self {
+        let current_occupancy = if current.is_empty() {
+            InterpreterFrameAuxOccupancy::KnownEmpty
+        } else {
+            InterpreterFrameAuxOccupancy::MayContainState
+        };
+        Self {
+            current: std::mem::ManuallyDrop::new(current),
+            current_occupancy,
+            suspended: std::mem::ManuallyDrop::new(suspended),
+            _owner: std::marker::PhantomData,
+        }
+    }
+
+    /// 1-Shot 续体摘栈专用：一次性移出当前与全部挂起辅助帧状态，原地置空。
+    pub(crate) fn take_all_parts(
+        &mut self,
+    ) -> (InterpreterFrameAux, Vec<SuspendedInterpreterFrameAux>) {
+        let current = std::mem::replace(&mut *self.current, InterpreterFrameAux::empty());
+        self.current_occupancy = InterpreterFrameAuxOccupancy::KnownEmpty;
+        let suspended = std::mem::take(&mut *self.suspended);
+        (current, suspended)
+    }
+
+    /// 1-Shot 续体挂链专用：将恢复出的辅助帧状态以 `depth_offset` 偏移拼接到当前 driver 顶部。
+    pub(crate) fn splice_parts(
+        &mut self,
+        current: InterpreterFrameAux,
+        mut suspended: Vec<SuspendedInterpreterFrameAux>,
+        depth_offset: usize,
+    ) {
+        for item in &mut suspended {
+            item.depth = InterpreterDriverDepth(item.depth.0 + depth_offset);
+        }
+        self.suspended.extend(suspended);
+        self.current_occupancy = if current.is_empty() {
+            InterpreterFrameAuxOccupancy::KnownEmpty
+        } else {
+            InterpreterFrameAuxOccupancy::MayContainState
+        };
+        *self.current = current;
+    }
+
     #[cfg(test)]
     #[doc(hidden)]
     pub fn materialized_suspended_len(&self) -> usize {
@@ -1809,6 +1878,7 @@ const _: () = {
 struct BytecodeCallContinuation {
     stack_after_call: usize,
     discard_return: bool,
+    is_segment_boundary: bool,
     backtrace: BytecodeBacktraceFrame,
     outer_backtrace: Option<BytecodeBacktraceFrame>,
 }
@@ -2042,6 +2112,7 @@ impl InterpreterCallerStack {
         Some(BytecodeCallContinuation {
             stack_after_call: caller_return.stack_after_call(),
             discard_return: caller_return.discard_return(),
+            is_segment_boundary: caller_return.is_segment_boundary(),
             // SAFETY: as above, and the frame was just popped, so this is the
             // one reclaim of its parked token.
             backtrace: unsafe {
@@ -2052,6 +2123,106 @@ impl InterpreterCallerStack {
             },
             outer_backtrace,
         })
+    }
+
+    /// 1-Shot 续体摘栈专用：移出全部迭代帧。
+    pub(crate) fn take_all_frames(&mut self) -> Vec<InterpreterFrame> {
+        std::mem::take(&mut self.frames)
+    }
+
+    /// 1-Shot 续体挂链专用：将恢复出的迭代帧追加到当前帧栈顶部。
+    pub(crate) fn append_frames(&mut self, frames: Vec<InterpreterFrame>) {
+        self.frames.extend(frames);
+    }
+
+    /// 从已有帧向量直接构造（供独立 `neovm-call-in-continuation` 恢复使用）。
+    pub(crate) fn from_captured_frames(frames: Vec<InterpreterFrame>) -> Self {
+        debug_assert!(!frames.is_empty());
+        Self { frames }
+    }
+}
+
+/// 1-Shot Delimited Continuation 完整字节码 VM 快照载体。
+///
+/// 独占持有零拷贝摘链的 [`CapturedSegmentChain`]、未执行 `UnwindProtect` 的 [`CapturedSpecpdl`]、
+/// 迭代字节码帧栈与辅助 `BindStack`/`HandlerStack`，并向 GC 精确暴露所有堆根。
+struct CapturedVmContinuation {
+    segments: crate::emacs_core::eval::meta_stack::CapturedSegmentChain,
+    specpdl: crate::emacs_core::eval::specpdl::CapturedSpecpdl,
+    frames: Vec<InterpreterFrame>,
+    aux_current: InterpreterFrameAux,
+    aux_suspended: Vec<SuspendedInterpreterFrameAux>,
+    bc_frames: Vec<crate::emacs_core::eval::BcFrame>,
+    entry_func_val: Value,
+    result_slot: usize,
+    interior_depth_delta: usize,
+}
+
+impl neovm_value::heap_types::continuation::ContinuationTraceable for CapturedVmContinuation {
+    fn visit_children(&self, visitor: &mut dyn FnMut(Value)) {
+        self.segments.visit_children(visitor);
+        self.specpdl.trace_roots(visitor);
+        visitor(self.entry_func_val);
+        for bf in &self.bc_frames {
+            visitor(bf.fun);
+        }
+    }
+
+    fn backing_bytes(&self) -> usize {
+        self.segments.backing_bytes()
+            + self.specpdl.backing_bytes()
+            + self.frames.capacity() * std::mem::size_of::<InterpreterFrame>()
+            + self.aux_suspended.capacity() * std::mem::size_of::<SuspendedInterpreterFrameAux>()
+            + self.bc_frames.capacity() * std::mem::size_of::<crate::emacs_core::eval::BcFrame>()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+/// 续体恢复时按 `specpdl_delta` 重定位单个 `ConditionFrame` 切片内的 VM `spec_depth`。
+fn relocate_condition_frames_spec_depth(
+    frames: &mut [crate::emacs_core::eval::ConditionFrame],
+    delta: isize,
+) {
+    if delta == 0 {
+        return;
+    }
+    for cf in frames {
+        match cf {
+            crate::emacs_core::eval::ConditionFrame::Catch { resume, .. }
+            | crate::emacs_core::eval::ConditionFrame::ConditionCase { resume, .. } => {
+                match resume {
+                    ResumeTarget::VmCatch { spec_depth, .. }
+                    | ResumeTarget::VmConditionCase { spec_depth, .. } => {
+                        *spec_depth = (*spec_depth as isize + delta) as usize;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 对 `CapturedVmContinuation` 执行全量 `specpdl` 深度重定位（包含嵌套段与全部帧/绑定栈）。
+fn relocate_captured_continuation_specpdl(
+    captured: &mut CapturedVmContinuation,
+    delta: isize,
+) {
+    if delta == 0 {
+        return;
+    }
+    for seg in &mut captured.segments.segments {
+        relocate_condition_frames_spec_depth(&mut seg.cond_frames, delta);
+    }
+    for frame in captured.frames.iter_mut().skip(1) {
+        frame.cleanup.relocate_specpdl_base(delta);
+    }
+    captured.aux_current.bind_stack.relocate_depths(delta);
+    for item in &mut captured.aux_suspended {
+        item.state.bind_stack.relocate_depths(delta);
     }
 }
 
@@ -2071,6 +2242,19 @@ enum InterpreterStackCall {
         outer_owns_args: bool,
         inner_backtrace: BytecodeBacktraceFrame,
         bc_position_after: usize,
+    },
+    /// 在单层迭代 driver 内非破坏性摘栈挂起至目标 `Prompt`。
+    SuspendToPrompt {
+        tag: Value,
+        values: Vec<Value>,
+        root_slot: ConsumedCallOperandRootSlot,
+    },
+    /// 在单层迭代 driver 内线性消费 1-shot 续体并零拷贝挂链恢复（支持多步 generator 重复 suspend/resume）。
+    ResumeContinuation {
+        cont: Value,
+        thunk: Value,
+        root_slot: ConsumedCallOperandRootSlot,
+        backtrace: BytecodeBacktraceFrame,
     },
     Complete(EvalResult),
 }
@@ -4506,6 +4690,203 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// 解析 `(neovm-call-with-prompt tag thunk handler)` 的 0 参字节码 `thunk`。
+    fn resolve_prompt_bytecode_thunk(
+        ctx: &crate::emacs_core::eval::Context,
+        thunk: Value,
+    ) -> Option<(Value, *const ByteCodeFunction)> {
+        let mut cur = thunk;
+        for _ in 0..8 {
+            if let Some(bc) = cur.get_bytecode_data() {
+                return Some((cur, bc as *const ByteCodeFunction));
+            }
+            if let Some(bc) = ctx.get_transparent_bytecode(cur) {
+                return Some((cur, bc as *const ByteCodeFunction));
+            }
+            if let ValueKind::Symbol(sym) = cur.kind() {
+                cur = ctx.obarray.symbol_function_id(sym)?;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// 在已建立 Zero-Copy `Prompt` 段的上下文内以单层迭代 `InterpreterOnly` driver 执行 `thunk`。
+    pub(crate) fn execute_prompt_thunk(
+        ctx: &mut crate::emacs_core::eval::Context,
+        thunk: Value,
+        driver_id: u64,
+    ) -> EvalResult {
+        let Some((func_val, func_ptr)) = Self::resolve_prompt_bytecode_thunk(ctx, thunk) else {
+            // 非字节码 thunk（解释型 lambda/subr）：走常规 apply（支持正常返回与 abort）。
+            return ctx.apply(thunk, Vec::new());
+        };
+        // SAFETY: `func_val` 在下方立即压入 `ctx.bc_frames` 并固定在堆上，其字节码槽不可移动。
+        let func: &ByteCodeFunction = unsafe { &*func_ptr };
+        if !func.executes_sealed_ops() {
+            return ctx.apply(thunk, Vec::new());
+        }
+        let shape = match func.params() {
+            super::FunctionParams::Stack(template) => template.call_shape(0).ok(),
+            super::FunctionParams::Named(_) => func.params().stack_shape().filter(|s| s.required() == 0),
+            super::FunctionParams::Dynamic(_) => None,
+        };
+        let Some(shape) = shape else {
+            return ctx.apply(thunk, Vec::new());
+        };
+        let Some(saved_bc_pos) = charge_bytecode_frame(ctx, func.max_stack().get()) else {
+            return Err(signal("error", vec![Value::string("Bytecode stack overflow")]));
+        };
+        let frame_base = ctx.bc_buf.len();
+        let specpdl_base = ctx.specpdl.len();
+        let condition_stack_base = ctx.condition_stack_len();
+        ctx.bc_frames.push(crate::emacs_core::eval::BcFrame {
+            base: frame_base,
+            fun: func_val,
+        });
+        let max_stack = func.max_stack().get();
+        if ctx.bc_buf.capacity() < frame_base + max_stack {
+            let _ = ctx.bc_buf.try_reserve_exact(frame_base + max_stack - ctx.bc_buf.len());
+        }
+        let nonrest = shape.nonrest();
+        let has_rest = shape.rest().is_present();
+        for _ in 0..nonrest {
+            ctx.bc_buf.push(Value::NIL);
+        }
+        if has_rest {
+            ctx.bc_buf.push(Value::NIL);
+        }
+        if let Some(env) = func.env() {
+            let old_lexenv = ctx.lexenv;
+            ctx.push_specpdl_with(|| crate::emacs_core::eval::SpecBinding::LexicalEnv { old_lexenv });
+            ctx.lexenv = env;
+        }
+
+        let entry_frame = InterpreterFrame {
+            function: InterpreterFunction::new(func),
+            code: ActiveCodeView::of(func),
+            frame_base,
+            bytecode_position: ctx.bytecode_stack_position,
+            #[cfg(feature = "jit")]
+            resume: InterpreterResumePoint::new(0, false),
+            #[cfg(not(feature = "jit"))]
+            pc: 0,
+            cleanup: InterpreterFrameCleanup::ENTRY,
+            caller_return: InterpreterCallerReturn::ENTRY,
+            #[cfg(debug_assertions)]
+            entry_lexenv: ctx.lexenv,
+        };
+        let mut callers = InterpreterCallerStack::with_storage(Vec::new(), entry_frame);
+        let mut aux_stack =
+            InterpreterFrameAuxStack::with_suspended(HandlerStack::new(), BindStack::new(), Vec::new());
+        let mut quitcounter = 1u8;
+
+        ctx.meta_stack_mut().push_active_driver(driver_id);
+        let result = {
+            let mut vm = Vm::from_context(ctx);
+            vm.bytecode_tier_policy = BytecodeTierPolicy::InterpreterOnly;
+            vm.run_checked_interpreter(&mut callers, &mut aux_stack, &mut quitcounter)
+        };
+        ctx.meta_stack_mut().pop_active_driver();
+        ctx.bytecode_stack_position = saved_bc_pos;
+
+        // 若 `SuspendToPrompt` 已完整摘走本 driver 的帧、specpdl 与 StackSegment，直接返回给 prompt 处理器。
+        if callers.frames.is_empty() {
+            return result;
+        }
+        let mut vm = Vm::from_context(ctx);
+        vm.cleanup_bytecode_frame(result, condition_stack_base, specpdl_base, frame_base)
+    }
+
+    /// 独立入口（非迭代字节码调用方）恢复 1-shot 续体：Zero-Copy 挂链并执行 `thunk`。
+    pub(crate) fn resume_captured_continuation(
+        ctx: &mut crate::emacs_core::eval::Context,
+        boxed: Box<dyn neovm_value::heap_types::continuation::ContinuationTraceable>,
+        thunk: Value,
+    ) -> EvalResult {
+        let mut captured = match boxed.into_any().downcast::<CapturedVmContinuation>() {
+            Ok(c) => *c,
+            Err(_) => {
+                return Err(signal(
+                    "error",
+                    vec![Value::string("Invalid continuation payload")],
+                ));
+            }
+        };
+        let captured_specpdl = std::mem::take(&mut captured.specpdl);
+        let (new_specpdl_base, specpdl_delta) = ctx.swap_in_specpdl_slice(captured_specpdl)?;
+        relocate_captured_continuation_specpdl(&mut captured, specpdl_delta);
+
+        let graft_tag = ctx.meta_stack_mut().graft_sentinel();
+        let graft_meta_idx = ctx.graft_captured_segments(captured.segments, graft_tag);
+        let outer_bc_frames_len = ctx.bc_frames.len();
+        ctx.bc_frames.extend(captured.bc_frames);
+        let saved_bc_pos = ctx.bytecode_stack_position;
+        if let Some(top) = captured.frames.last() {
+            ctx.bytecode_stack_position = top.bytecode_position;
+        }
+        ctx.depth += captured.interior_depth_delta;
+
+        let mut callers = InterpreterCallerStack::from_captured_frames(captured.frames);
+        let mut aux_stack =
+            InterpreterFrameAuxStack::from_captured(captured.aux_current, captured.aux_suspended);
+        let driver_id = ctx.meta_stack_mut().allocate_driver_id();
+        ctx.meta_stack_mut().push_active_driver(driver_id);
+
+        let thunk_res = ctx.apply(thunk, Vec::new());
+        let mut quitcounter = 1u8;
+        let result = {
+            let mut vm = Vm::from_context(ctx);
+            vm.bytecode_tier_policy = BytecodeTierPolicy::InterpreterOnly;
+            match thunk_res {
+                Ok(val) => {
+                    vm.ctx.bc_buf[captured.result_slot] = val;
+                    vm.run_checked_interpreter(&mut callers, &mut aux_stack, &mut quitcounter)
+                }
+                Err(flow) => {
+                    let mut pc_local = callers.active().pc();
+                    #[cfg(feature = "jit")]
+                    let osr_tried = callers.active().resume.osr_tried();
+                    #[cfg(not(feature = "jit"))]
+                    let osr_tried = false;
+                    match vm.resume_flow_out_of_line(
+                        &mut pc_local,
+                        osr_tried,
+                        quitcounter,
+                        &mut quitcounter,
+                        &mut aux_stack,
+                        &mut callers,
+                        flow,
+                    ) {
+                        ResumeFlowOutcome::ResumeOp | ResumeFlowOutcome::ResumeFrame => {
+                            callers.active_mut().set_pc(pc_local);
+                            vm.run_checked_interpreter(&mut callers, &mut aux_stack, &mut quitcounter)
+                        }
+                        ResumeFlowOutcome::Exit(res) => res,
+                    }
+                }
+            }
+        };
+
+        ctx.meta_stack_mut().pop_active_driver();
+        ctx.bytecode_stack_position = saved_bc_pos;
+        if callers.frames.is_empty() {
+            return result;
+        }
+        ctx.truncate_condition_stack(0);
+        let final_res = ctx.unbind_to_with_result(new_specpdl_base, result);
+        ctx.bc_buf.clear();
+        ctx.bc_frames.truncate(outer_bc_frames_len);
+        if ctx
+            .meta_stack_ref()
+            .is_some_and(|m| m.len() == graft_meta_idx + 1)
+        {
+            ctx.leave_zero_copy_prompt_segment(graft_meta_idx);
+        }
+        ctx.redispatch_signal_after_segment_exit(final_res)
+    }
+
     /// Cold stacker arm of [`Vm::execute_from_stack_args`]: grow the native
     /// stack segment if the red zone is near, then run the body inside it.
     #[cold]
@@ -5613,6 +5994,15 @@ impl<'a> Vm<'a> {
         *IDS.get_or_init(|| (intern("funcall"), intern("apply")))
     }
 
+    #[inline]
+    fn continuation_control_sym_ids() -> (SymId, SymId) {
+        static IDS: std::sync::OnceLock<(SymId, SymId)> = std::sync::OnceLock::new();
+        *IDS.get_or_init(|| (
+            intern("neovm-suspend-to-prompt"),
+            intern("neovm-call-in-continuation"),
+        ))
+    }
+
     /// 尝试将 `Op::Call` 命中的内置 `SubrFn::Bytecode`、`'funcall` 或 `'apply` 平铺为迭代帧。
     fn try_prepare_flattened_builtin_call(
         &mut self,
@@ -5649,6 +6039,30 @@ impl<'a> Vm<'a> {
                 });
             }
             return None;
+        }
+
+        let (suspend_id, call_in_cont_id) = Self::continuation_control_sym_ids();
+        if sym_id == suspend_id && nargs >= 1 {
+            let tag = self.ctx.bc_buf[args_start];
+            let values = self.ctx.bc_buf[args_start + 1..args_start + nargs].to_vec();
+            return Some(InterpreterStackCall::SuspendToPrompt {
+                tag,
+                values,
+                root_slot: ConsumedCallOperandRootSlot::from_args_start(args_start),
+            });
+        }
+        if sym_id == call_in_cont_id && nargs == 2 {
+            let cont = self.ctx.bc_buf[args_start];
+            let thunk = self.ctx.bc_buf[args_start + 1];
+            let backtrace = self
+                .ctx
+                .push_backtrace_frame_from_bc_stack(func_val, args_start, nargs);
+            return Some(InterpreterStackCall::ResumeContinuation {
+                cont,
+                thunk,
+                root_slot: ConsumedCallOperandRootSlot::from_args_start(args_start),
+                backtrace,
+            });
         }
 
         let (funcall_id, apply_id) = Self::funcall_and_apply_sym_ids();
@@ -5916,6 +6330,12 @@ impl<'a> Vm<'a> {
             aux_stack.restore_current(InterpreterDriverDepth::from_suspended_callers(
                 callers.suspended_len(),
             ));
+            if continuation.is_segment_boundary {
+                self.ctx.leave_top_grafted_segment();
+                if result.is_err() {
+                    result = self.ctx.redispatch_signal_after_segment_exit(result);
+                }
+            }
 
             match result {
                 Ok(value) => {
@@ -5997,7 +6417,9 @@ impl<'a> Vm<'a> {
             .truncate_condition_stack(cleanup.condition_stack_base());
         let returning_frame = cleanup.specpdl_base() - 1;
         let has_outer_bt = callers.active().caller_return.has_extra_outer_backtrace();
-        if self.ctx.specpdl.len() != cleanup.specpdl_base()
+        let is_seg_boundary = callers.active().caller_return.is_segment_boundary();
+        if is_seg_boundary
+            || self.ctx.specpdl.len() != cleanup.specpdl_base()
             || self
                 .ctx
                 .backtrace_frame_wants_debug_on_exit(returning_frame)
@@ -8393,6 +8815,256 @@ impl<'a> Vm<'a> {
                                 target,
                                 bc_position,
                             ) {
+                                InterpreterStackCall::SuspendToPrompt {
+                                    tag,
+                                    values,
+                                    root_slot,
+                                } => {
+                                    use crate::emacs_core::eval::meta_stack::{
+                                        BarrierReason, PromptTransfer, SuspendPromptLookup,
+                                    };
+                                    self.leave_bytecode_call_depth();
+                                    if !tag.is_nil() && !tag.is_prompt_tag() {
+                                        resume_flow!(signal(
+                                            LispCondition::WrongTypeArgument,
+                                            vec![Value::symbol("neovm-prompt-tag-p"), tag],
+                                        ))
+                                    }
+                                    let lookup = self
+                                        .ctx
+                                        .meta_stack_ref()
+                                        .map(|m| m.lookup_for_suspend(tag));
+                                    let cur_driver = self
+                                        .ctx
+                                        .meta_stack_ref()
+                                        .and_then(|m| m.current_driver_id());
+                                    let meta_index = match lookup {
+                                        Some(SuspendPromptLookup::Found { meta_index }) => {
+                                            let mark = self
+                                                .ctx
+                                                .meta_stack_ref()
+                                                .and_then(|m| m.prompt_at(meta_index));
+                                            if let (Some(mark), Some(drv)) = (mark, cur_driver)
+                                                && mark.driver_id == drv
+                                                && drv != 0
+                                            {
+                                                meta_index
+                                            } else {
+                                                resume_flow!(signal(
+                                                    "continuation-barrier-violation",
+                                                    vec![Value::string(
+                                                        BarrierReason::LegacyNativeReentry.as_str()
+                                                    )],
+                                                ))
+                                            }
+                                        }
+                                        Some(SuspendPromptLookup::BlockedByBarrier(reason)) => {
+                                            resume_flow!(signal(
+                                                "continuation-barrier-violation",
+                                                vec![Value::string(reason.as_str())],
+                                            ))
+                                        }
+                                        Some(SuspendPromptLookup::NotFound) | None => {
+                                            resume_flow!(signal(
+                                                "no-continuation-prompt",
+                                                vec![tag],
+                                            ))
+                                        }
+                                    };
+                                    callers
+                                        .active_mut()
+                                        .save_execution_state(pc_local, osr_tried);
+                                    *driver_quitcounter = quitcounter;
+                                    self.ctx.bc_buf.truncate(root_slot.0 + 1);
+                                    self.ctx.bc_buf[root_slot.0] = Value::NIL;
+                                    let mark = self
+                                        .ctx
+                                        .meta_stack_ref()
+                                        .and_then(|m| m.prompt_at(meta_index))
+                                        .expect("prompt mark validated above");
+                                    let captured_specpdl =
+                                        match self.ctx.swap_out_specpdl_slice(mark.specpdl_depth) {
+                                            Ok(c) => c,
+                                            Err(flow) => resume_flow!(flow),
+                                        };
+                                    let captured_bc_frames: Vec<_> =
+                                        self.ctx.bc_frames.drain(mark.frame_depth..).collect();
+                                    let entry_func_val = captured_bc_frames
+                                        .first()
+                                        .map(|bf| bf.fun)
+                                        .unwrap_or(Value::NIL);
+                                    let segments = self.ctx.detach_segments_to_prompt(meta_index);
+                                    let frames = callers.take_all_frames();
+                                    let (aux_current, aux_suspended) = aux_stack.take_all_parts();
+                                    let interior_depth_delta: usize = frames
+                                        .iter()
+                                        .skip(1)
+                                        .map(|f| {
+                                            1 + usize::from(
+                                                f.caller_return.has_extra_outer_backtrace(),
+                                            )
+                                        })
+                                        .sum();
+                                    self.ctx.depth =
+                                        self.ctx.depth.saturating_sub(interior_depth_delta);
+                                    let captured = CapturedVmContinuation {
+                                        segments,
+                                        specpdl: captured_specpdl,
+                                        frames,
+                                        aux_current,
+                                        aux_suspended,
+                                        bc_frames: captured_bc_frames,
+                                        entry_func_val,
+                                        result_slot: root_slot.0,
+                                        interior_depth_delta,
+                                    };
+                                    let continuation =
+                                        Value::make_continuation(tag, Box::new(captured));
+                                    let sentinel = self.ctx.meta_stack_mut().transfer_sentinel();
+                                    self.ctx.meta_stack_mut().set_pending_transfer(
+                                        PromptTransfer::Suspend {
+                                            tag,
+                                            continuation,
+                                            values,
+                                        },
+                                    );
+                                    published.finish();
+                                    flush_owner_dispatches!();
+                                    return Err(Flow::throw(sentinel, Value::NIL));
+                                }
+                                InterpreterStackCall::ResumeContinuation {
+                                    cont,
+                                    thunk,
+                                    root_slot,
+                                    backtrace,
+                                } => {
+                                    if !cont.is_continuation() {
+                                        let _ = self.ctx.pop_bytecode_backtrace_token_with_result(
+                                            backtrace,
+                                            Ok(Value::NIL),
+                                        );
+                                        self.leave_bytecode_call_depth();
+                                        resume_flow!(signal(
+                                            LispCondition::WrongTypeArgument,
+                                            vec![Value::symbol("neovm-continuation-p"), cont],
+                                        ))
+                                    }
+                                    let boxed = match cont.consume_continuation() {
+                                        Ok(b) => b,
+                                        Err(neovm_value::heap_types::continuation::ContinuationConsumeError::AlreadyConsumed) => {
+                                            let _ = self.ctx.pop_bytecode_backtrace_token_with_result(
+                                                backtrace,
+                                                Ok(Value::NIL),
+                                            );
+                                            self.leave_bytecode_call_depth();
+                                            resume_flow!(signal(
+                                                "continuation-already-resumed",
+                                                vec![cont],
+                                            ))
+                                        }
+                                        Err(_) => {
+                                            let _ = self.ctx.pop_bytecode_backtrace_token_with_result(
+                                                backtrace,
+                                                Ok(Value::NIL),
+                                            );
+                                            self.leave_bytecode_call_depth();
+                                            resume_flow!(signal(
+                                                LispCondition::WrongTypeArgument,
+                                                vec![Value::symbol("neovm-continuation-p"), cont],
+                                            ))
+                                        }
+                                    };
+                                    let mut captured = match boxed
+                                        .into_any()
+                                        .downcast::<CapturedVmContinuation>()
+                                    {
+                                        Ok(c) => *c,
+                                        Err(_) => {
+                                            let _ = self.ctx.pop_bytecode_backtrace_token_with_result(
+                                                backtrace,
+                                                Ok(Value::NIL),
+                                            );
+                                            self.leave_bytecode_call_depth();
+                                            resume_flow!(signal(
+                                                "error",
+                                                vec![Value::string(
+                                                    "Invalid continuation payload"
+                                                )],
+                                            ))
+                                        }
+                                    };
+                                    callers
+                                        .active_mut()
+                                        .save_execution_state(pc_local, osr_tried);
+                                    *driver_quitcounter = quitcounter;
+                                    let caller_frame_count = callers.frames.len();
+                                    let caller_depth =
+                                        InterpreterDriverDepth::from_suspended_callers(
+                                            callers.suspended_len(),
+                                        );
+                                    aux_stack.suspend_current(caller_depth);
+                                    let outer_specpdl_base = self.ctx.specpdl.len();
+                                    let owns_bt_args = backtrace.park_in_frame(outer_specpdl_base);
+                                    let captured_specpdl = std::mem::take(&mut captured.specpdl);
+                                    let (_new_base, specpdl_delta) =
+                                        match self.ctx.swap_in_specpdl_slice(captured_specpdl) {
+                                            Ok(r) => r,
+                                            Err(flow) => {
+                                                let bt = unsafe {
+                                                    BytecodeBacktraceFrame::reclaim_from_frame(
+                                                        outer_specpdl_base,
+                                                        owns_bt_args,
+                                                    )
+                                                };
+                                                let _ = self
+                                                    .ctx
+                                                    .pop_bytecode_backtrace_token_with_result(
+                                                        bt,
+                                                        Ok(Value::NIL),
+                                                    );
+                                                self.leave_bytecode_call_depth();
+                                                aux_stack.restore_current(caller_depth);
+                                                resume_flow!(flow)
+                                            }
+                                        };
+                                    relocate_captured_continuation_specpdl(
+                                        &mut captured,
+                                        specpdl_delta,
+                                    );
+                                    let graft_tag = self.ctx.meta_stack_mut().graft_sentinel();
+                                    let _graft_meta_idx = self
+                                        .ctx
+                                        .graft_captured_segments(captured.segments, graft_tag);
+                                    self.ctx.bc_frames.extend(captured.bc_frames);
+                                    captured.frames[0].cleanup =
+                                        InterpreterFrameCleanup::new(0, outer_specpdl_base);
+                                    captured.frames[0].caller_return =
+                                        InterpreterCallerReturn::new(root_slot, owns_bt_args)
+                                            .with_segment_boundary();
+                                    self.ctx.depth += captured.interior_depth_delta;
+                                    callers.append_frames(captured.frames);
+                                    aux_stack.splice_parts(
+                                        captured.aux_current,
+                                        captured.aux_suspended,
+                                        caller_frame_count,
+                                    );
+                                    let thunk_res = self.ctx.apply(thunk, Vec::new());
+                                    match thunk_res {
+                                        Ok(val) => {
+                                            self.ctx.bc_buf[captured.result_slot] = val;
+                                            rejoin_phase_raw!();
+                                            continue 'frame;
+                                        }
+                                        Err(flow) => {
+                                            pc_local = callers.active().pc();
+                                            #[cfg(feature = "jit")]
+                                            {
+                                                osr_tried = callers.active().resume.osr_tried();
+                                            }
+                                            resume_flow!(flow)
+                                        }
+                                    }
+                                }
                                 InterpreterStackCall::EnterForwarded {
                                     callee,
                                     outer_root_slot,

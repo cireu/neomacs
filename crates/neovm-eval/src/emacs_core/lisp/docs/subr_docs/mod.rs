@@ -259,6 +259,22 @@ threads and retain the legacy JIT unchanged.\n\
 \n\
 (fn FUNCTION &optional NAME BUFFER-DISPOSITION)",
 ), (
+    "neovm-abort-to-prompt",
+    "Abort execution to the nearest enclosing prompt matching PROMPT-TAG.
+Runs `unwind-protect' cleanups along the way and crosses continuation barriers.
+Passes VALUES to the prompt's handler.
+
+(fn PROMPT-TAG &rest VALUES)",
+), (
+    "neovm-call-in-continuation",
+    "Consume the 1-shot delimited continuation CONT and run THUNK inside it.
+If THUNK returns normally, its return value becomes the result of the
+suspended `neovm-suspend-to-prompt' call; if THUNK signals or throws,
+CONT unwinds and runs its `unwind-protect' cleanups once.
+Calling this more than once on the same CONT signals `continuation-already-resumed'.
+
+(fn CONT THUNK)",
+), (
     "neovm-call-with-continuation-barrier",
     "Call THUNK with a continuation barrier installed on the meta-stack.
 Suspending a delimited continuation across this barrier signals
@@ -266,6 +282,13 @@ Suspending a delimited continuation across this barrier signals
 abort-style exits unwind past it normally.
 
 (fn THUNK)",
+), (
+    "neovm-call-with-prompt",
+    "Establish a delimited continuation prompt for PROMPT-TAG and call THUNK.
+If THUNK aborts or suspends to PROMPT-TAG, invoke HANDLER with the
+delivered values (preceded by the 1-shot continuation on suspend).
+
+(fn PROMPT-TAG THUNK HANDLER)",
 ), (
     "neovm-continuation-p",
     "Return t if OBJECT is a 1-shot delimited continuation object.
@@ -287,6 +310,14 @@ Optional NAME is stored for debugging and printed representation.
     "Return t if OBJECT is a delimited-continuation prompt tag.
 
 (fn OBJECT)",
+), (
+    "neovm-suspend-to-prompt",
+    "Suspend the current bytecode continuation up to the nearest PROMPT-TAG.
+Captures a 1-shot continuation without running `unwind-protect' cleanups,
+swaps out dynamic bindings, and invokes the prompt's handler with the
+continuation followed by VALUES.
+
+(fn PROMPT-TAG &rest VALUES)",
 )];
 
 const _: () = {
