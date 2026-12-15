@@ -1410,7 +1410,7 @@ impl PartialEq for RowAppearance {
 /// Per-row fringe-bitmap reference: the resolved registry index and the face id
 /// used for its foreground/background colors. The actual bits live once per
 /// frame in `FrameGlyphBuffer::fringe_bitmaps`, keyed by `bitmap_index`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FringeBitmapInfo {
     pub bitmap_index: u16,
     pub face_id: FaceId,
@@ -1940,6 +1940,11 @@ impl MatrixRow {
     /// construction), copy-on-write when shared (reused rows).
     pub fn make_mut(this: &mut Self) -> &mut GlyphRow {
         std::sync::Arc::make_mut(&mut this.0)
+    }
+
+    /// 返回底层 `GlyphRow` 的裸指针地址，配合 `RowDamage::Reused` 做零 COW 的 O(1) 身份校验。
+    pub fn as_ptr(&self) -> *const GlyphRow {
+        std::sync::Arc::as_ptr(&self.0)
     }
 }
 
@@ -3215,6 +3220,88 @@ impl FrameDisplayState {
         buf
     }
 
+    /// 零字形展开的轻量元数据壳（用于 `renderer-scene-ir` 路径跳过每帧整屏 `for_each_glyph` 摊平）。
+    /// 保留 `presentation_id`、`window_infos`、`cursors`、`frame_chrome`、`presented_hit_index` 与
+    /// `Arc` 共享的字体/face 资源表，供事件命中、光标动画与窗口生命周期外围协议零改动复用。
+    pub fn materialize_metadata_only(&self) -> FrameGlyphBuffer {
+        let mut buf = FrameGlyphBuffer::with_size(self.frame_pixel_width, self.frame_pixel_height);
+        buf.presentation_id = self.presentation_id;
+        buf.scroll_input_policy = self.scroll_input_policy;
+        buf.input_checkpoint = self.input_checkpoint.clone();
+        buf.scroll_coverage_renewals = self.scroll_coverage_renewals.clone();
+        buf.frame_placement = self.frame_placement;
+        buf.origin = self.origin;
+        buf.char_width = self.char_width;
+        buf.char_height = self.char_height;
+        buf.font_pixel_size = self.font_pixel_size;
+        buf.background = self.background;
+        buf.undecorated = self.undecorated;
+        buf.border_width = self.border_width;
+        buf.border_color = self.border_color;
+        buf.outer_border_width = self.outer_border_width;
+        buf.outer_border_color = self.outer_border_color;
+        buf.background_alpha = self.background_alpha;
+        buf.frame_alpha = self.frame_alpha;
+        buf.no_accept_focus = self.no_accept_focus;
+        buf.faces = self.faces.clone();
+        buf.font_catalog_generation = self.font_catalog_generation;
+        buf.desktop_font_render_options = self.desktop_font_render_options;
+        buf.fonts = self.fonts.clone();
+        buf.char_fonts = self.char_fonts.clone();
+        buf.shaped_clusters = self.shaped_clusters.clone();
+        buf.window_infos = self.window_infos.clone();
+        buf.fringe_bitmaps = self.fringe_bitmaps.clone();
+        buf.transition_hints = self.transition_hints.clone();
+        buf.frame_chrome = self.frame_chrome.clone();
+        for cursor in &self.cursors {
+            let (style, (x, y, width, height)) = self.resolve_cursor_draw_rect(
+                cursor.slot_id,
+                cursor.style,
+                (cursor.x, cursor.y, cursor.width, cursor.height),
+                false,
+            );
+            buf.window_cursors.push(WindowCursor {
+                window_id: cursor.window_id,
+                slot_id: cursor.slot_id,
+                x,
+                y,
+                width,
+                height,
+                style,
+                color: cursor.color,
+                cursor_fg: cursor.cursor_fg,
+                ascent: cursor.ascent,
+                active: false,
+                clip_window_id: cursor.clip_window_id,
+            });
+        }
+        buf.cursor_effects_by_window = self.cursor_effects_by_window.clone();
+        if let Some(mut cursor) = self.phys_cursor.clone() {
+            let (style, (x, y, width, height)) = self.resolve_cursor_draw_rect(
+                cursor.slot_id,
+                cursor.style,
+                (cursor.x, cursor.y, cursor.width, cursor.height),
+                true,
+            );
+            cursor.style = style;
+            cursor.x = x;
+            cursor.y = y;
+            cursor.width = width;
+            cursor.height = height;
+            buf.set_phys_cursor(cursor);
+        }
+        let hit_index = if self.presented_hit_index.is_empty()
+            && self.presented_hit_index.presentation() != self.presentation_id
+        {
+            crate::PresentedHitIndex::empty(self.presentation_id)
+        } else {
+            self.presented_hit_index.clone()
+        };
+        buf.install_presented_hit_index(hit_index)
+            .expect("FrameDisplayState hit index must match its presentation");
+        buf
+    }
+
     /// Visit every `FrameGlyph` this state materializes, in the canonical
     /// `materialize()` order, calling `push` for each.
     ///
@@ -3504,7 +3591,150 @@ impl FrameDisplayState {
     }
 
     /// One window-matrix row of [`Self::for_each_glyph`].
-    fn for_each_window_row_glyph(
+    /// 仅扫描光标所在的单窗口单行，按与 `FrameGlyphBuffer::set_phys_cursor` / `cursor_draw_rect`
+    /// 完全一致的语义解析光标真实绘制矩形（避免整帧物化，同时消除含 SVG/emoji/缩放字体时的网格偏移）。
+    pub(crate) fn resolve_cursor_draw_rect(
+        &self,
+        slot_id: DisplaySlotId,
+        mut style: CursorStyle,
+        fallback: (f32, f32, f32, f32),
+        downgrade_media_to_hollow: bool,
+    ) -> (CursorStyle, (f32, f32, f32, f32)) {
+        let mut matched_slot: Option<FrameGlyph> = None;
+        let mut best_prev: Option<(u16, f32)> = None;
+
+        if let Some(entry) = self
+            .window_matrices
+            .iter()
+            .find(|e| e.window_id == slot_id.window_id)
+            && let Some(matrix_row) = entry.matrix.rows.get(slot_id.row as usize)
+        {
+            let glyph_row: &GlyphRow = matrix_row;
+            if glyph_row.enabled {
+                self.for_each_window_row_glyph(entry, slot_id.row as usize, glyph_row, &mut |g| {
+                    let Some(s) = g.slot_id() else {
+                        return;
+                    };
+                    if s == slot_id && matched_slot.is_none() {
+                        matched_slot = Some(g);
+                        return;
+                    }
+                    if s.window_id == slot_id.window_id
+                        && s.row == slot_id.row
+                        && s.col < slot_id.col
+                        && let Some((gx, _gy, gw, _gh)) = g.cell_rect()
+                        && best_prev.is_none_or(|(prev_col, _)| s.col > prev_col)
+                    {
+                        best_prev = Some((s.col, gx + gw));
+                    }
+                });
+            }
+        }
+
+        if downgrade_media_to_hollow
+            && matches!(
+                matched_slot,
+                Some(
+                    FrameGlyph::Image { .. }
+                        | FrameGlyph::Video { .. }
+                        | FrameGlyph::Xwidget { .. }
+                        | FrameGlyph::Surface { .. }
+                )
+            )
+        {
+            style = CursorStyle::Hollow;
+        }
+
+        let mut x = fallback.0;
+        let mut y = fallback.1;
+        let mut width = fallback.2.max(1.0);
+        let height = fallback.3.max(1.0);
+
+        if let Some(ref slot) = matched_slot {
+            match slot {
+                FrameGlyph::Char {
+                    x: slot_x,
+                    y: row_y,
+                    width: slot_width,
+                    height: row_height,
+                    ..
+                } => {
+                    x = *slot_x;
+                    if y + height <= *row_y || y >= *row_y + *row_height {
+                        y = *row_y;
+                    }
+                    if !matches!(style, CursorStyle::Bar(_)) {
+                        width = slot_width.max(1.0);
+                    }
+                }
+                FrameGlyph::Stretch { .. } => {}
+                FrameGlyph::Image { slot_rect, .. } => {
+                    return (
+                        style,
+                        (
+                            slot_rect.x,
+                            slot_rect.y,
+                            slot_rect.width.max(1.0),
+                            slot_rect.height.max(1.0),
+                        ),
+                    );
+                }
+                FrameGlyph::Video {
+                    x: slot_x,
+                    y: slot_y,
+                    width: slot_width,
+                    height: slot_height,
+                    ..
+                }
+                | FrameGlyph::Surface {
+                    x: slot_x,
+                    y: slot_y,
+                    width: slot_width,
+                    height: slot_height,
+                    ..
+                } => {
+                    return (
+                        style,
+                        (*slot_x, *slot_y, slot_width.max(1.0), slot_height.max(1.0)),
+                    );
+                }
+                FrameGlyph::Xwidget { presentation, .. } => {
+                    let slot = presentation.layout_slot_rect();
+                    return (
+                        style,
+                        (
+                            slot.x(),
+                            slot.y(),
+                            slot.width().max(1.0),
+                            slot.height().max(1.0),
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        } else if let Some((_, end_x)) = best_prev {
+            x = end_x;
+        }
+
+        if matches!(
+            style,
+            CursorStyle::Bar(_) | CursorStyle::Hbar(_) | CursorStyle::Hollow
+        ) && let Some(ref slot) = matched_slot
+            && slot.bidi_level().is_some_and(|level| level & 1 != 0)
+        {
+            let slot_width = match slot {
+                FrameGlyph::Char { width, .. } | FrameGlyph::Stretch { width, .. } => *width,
+                _ => width,
+            };
+            if slot_width > width {
+                x += slot_width - width;
+            }
+        }
+
+        (style, (x, y, width, height))
+    }
+
+    pub(crate) fn for_each_window_row_glyph(
         &self,
         entry: &WindowMatrixEntry,
         row_idx: usize,
@@ -4052,7 +4282,7 @@ impl FrameDisplayState {
     /// side from the preceding glyph, so this path keeps the row affine until
     /// the completion is known.  Callers that consume only slot identity and
     /// geometry use [`Self::for_each_window_matrix_row_materialized_glyph`].
-    fn for_each_grid_row_glyph(
+    pub(crate) fn for_each_grid_row_glyph(
         &self,
         window_id: DisplayWindowId,
         row_index: u32,
