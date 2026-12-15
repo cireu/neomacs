@@ -18,6 +18,42 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 
+#[cfg(windows)]
+fn windows_default_lang_abbrev() -> Option<String> {
+    use windows_sys::Win32::Globalization::{
+        GetLocaleInfoW, GetUserDefaultUILanguage, LOCALE_SABBREVLANGNAME,
+    };
+
+    const LOCALE_USER_DEFAULT_LCID: u32 = 0x0400;
+
+    fn query_abbrev(lcid: u32) -> Option<String> {
+        let mut buf = [0u16; 32];
+        // SAFETY: `buf` 是栈上有效可写 UTF-16 缓冲区，长度按 `u16` 元素个数传入。
+        let len = unsafe {
+            GetLocaleInfoW(lcid, LOCALE_SABBREVLANGNAME, buf.as_mut_ptr(), buf.len() as i32)
+        };
+        if len <= 1 {
+            return None;
+        }
+        let slice = &buf[..(len as usize - 1)];
+        let s = String::from_utf16_lossy(slice);
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    let mut lang = query_abbrev(LOCALE_USER_DEFAULT_LCID)?;
+    if lang == "ZZZ" {
+        // SAFETY: 无参数只读 Win32 API。
+        let ui_lang = unsafe { GetUserDefaultUILanguage() };
+        if ui_lang != 0 {
+            let def_lcid = u32::from(ui_lang);
+            if let Some(fallback) = query_abbrev(def_lcid) {
+                lang = fallback;
+            }
+        }
+    }
+    Some(lang)
+}
+
 pub(crate) enum EnvironmentLookup {
     Value(Value),
     Negative,
@@ -50,6 +86,18 @@ fn host_process_environment() -> Value {
         let shell = super::shell_file_name::resolve_current();
         entries.retain(|(name, _)| !name.eq_ignore_ascii_case("SHELL"));
         entries.push(("SHELL".to_owned(), shell.lisp_name().to_owned()));
+    }
+    // 对齐 GNU `w32.c:2994-3033 init_environment`：宿主环境未显式提供 `LANG` 时，
+    // 按 `LOCALE_USER_DEFAULT` 的 `LOCALE_SABBREVLANGNAME`（中文 Windows 为 `"CHS"`）填入默认 `LANG`。
+    #[cfg(windows)]
+    if !entries
+        .iter()
+        .any(|(name, value)| name.eq_ignore_ascii_case("LANG") && !value.is_empty())
+    {
+        if let Some(lang) = windows_default_lang_abbrev() {
+            entries.retain(|(name, _)| !name.eq_ignore_ascii_case("LANG"));
+            entries.push(("LANG".to_owned(), lang));
+        }
     }
 
     Value::list(
