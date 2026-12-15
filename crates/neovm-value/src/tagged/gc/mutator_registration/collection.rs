@@ -315,7 +315,9 @@ pub(in crate::tagged::gc) fn supported_at(
                 // records the id. No native callback runs inside the stop.
                 | VecLikeType::Finalizer
                 | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => Ok(()),
+                | VecLikeType::VideoHandle
+                | VecLikeType::PromptTag
+                | VecLikeType::Continuation => Ok(()),
             }
         }
     };

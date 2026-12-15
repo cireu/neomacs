@@ -122,6 +122,8 @@ pub enum HeapWriteKind {
     ModuleFunction,
     /// Owned thread/mutex/condition payload before any of its children change.
     ThreadingPayload,
+    /// 1-shot delimited continuation payload before linear consumption detaches its children.
+    ContinuationPayload,
 }
 
 /// A single heap mutation event.
@@ -2036,6 +2038,10 @@ impl TaggedHeap {
                         VecLikeType::CondVar => (&*(ptr as *const CondVarObj)).owned_bytes(),
                         VecLikeType::UserPtr => size_of::<UserPtrObj>(),
                         VecLikeType::ModuleFunction => size_of::<ModuleFunctionObj>(),
+                        VecLikeType::PromptTag => size_of::<PromptTagObj>(),
+                        VecLikeType::Continuation => {
+                            (&*(ptr as *const ContinuationObj)).owned_bytes()
+                        }
                     }
                 }
             }
@@ -2221,6 +2227,8 @@ impl TaggedHeap {
                     VecLikeType::Timer => "timer",
                     VecLikeType::SurfaceHandle => "surface-handle",
                     VecLikeType::VideoHandle => "video-handle",
+                    VecLikeType::PromptTag => "continuation-prompt-tag",
+                    VecLikeType::Continuation => "continuation",
                 },
             }
         }

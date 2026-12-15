@@ -1259,6 +1259,20 @@ impl TaggedHeap {
                     self.mark_or_push_child(child, "condvar-payload");
                 });
             }
+            VecLikeType::PromptTag => {
+                // SAFETY: PromptTagObj 分配后不可变。
+                let payload = unsafe { &(*(ptr as *const PromptTagObj)).payload };
+                payload.visit_children(&mut |child| {
+                    self.mark_or_push_child(child, "prompt-tag-name");
+                });
+            }
+            VecLikeType::Continuation => {
+                // SAFETY: termination 阶段扫描排除了所有 Mutator 并发消费。
+                let payload = unsafe { &(*(ptr as *const ContinuationObj)).payload };
+                payload.visit_children(&mut |child| {
+                    self.mark_or_push_child(child, "continuation-payload");
+                });
+            }
             VecLikeType::Buffer
             | VecLikeType::Window
             | VecLikeType::Frame
@@ -2057,6 +2071,12 @@ impl TaggedHeap {
                         self.pending_video_destroys.push(video_id);
                         unsafe { drop(Box::from_raw(obj)) };
                     }
+                    VecLikeType::PromptTag => unsafe {
+                        drop(Box::from_raw(ptr as *mut PromptTagObj))
+                    },
+                    VecLikeType::Continuation => unsafe {
+                        drop(Box::from_raw(ptr as *mut ContinuationObj))
+                    },
                     VecLikeType::Subr => {
                         // SAFETY: this sweep owns the detached managed allocation;
                         // static/mapped subrs never enter this ownership list.

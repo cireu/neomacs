@@ -710,6 +710,10 @@ pub enum VecLikeType {
     /// The stable [`VideoId`] names a session across native decoder recovery;
     /// it is deliberately a different identity domain from glyph ids.
     VideoHandle = 40,
+    /// 1-shot delimited continuation prompt tag (NeoMacs-only).
+    PromptTag = 41,
+    /// 1-shot delimited continuation object (NeoMacs-only).
+    Continuation = 42,
 }
 
 impl VecLikeType {}
@@ -2285,6 +2289,44 @@ impl CondVarObj {
     pub(crate) fn new(payload: crate::heap_types::threading::CondVarPayload) -> Self {
         Self {
             header: VecLikeHeader::new(VecLikeType::CondVar),
+            payload,
+        }
+    }
+
+    pub(crate) fn owned_bytes(&self) -> usize {
+        size_of::<Self>().saturating_add(self.payload.backing_bytes())
+    }
+}
+
+/// 不可伪造的定界续体 Prompt Tag 堆对象。
+#[repr(C)]
+#[doc(hidden)]
+pub struct PromptTagObj {
+    pub(crate) header: VecLikeHeader,
+    pub(crate) payload: crate::heap_types::continuation::PromptTagPayload,
+}
+
+impl PromptTagObj {
+    pub(crate) fn new(payload: crate::heap_types::continuation::PromptTagPayload) -> Self {
+        Self {
+            header: VecLikeHeader::new(VecLikeType::PromptTag),
+            payload,
+        }
+    }
+}
+
+/// 1-shot Delimited Continuation 堆对象。
+#[repr(C)]
+#[doc(hidden)]
+pub struct ContinuationObj {
+    pub(crate) header: VecLikeHeader,
+    pub(crate) payload: crate::heap_types::continuation::ContinuationPayload,
+}
+
+impl ContinuationObj {
+    pub(crate) fn new(payload: crate::heap_types::continuation::ContinuationPayload) -> Self {
+        Self {
+            header: VecLikeHeader::new(VecLikeType::Continuation),
             payload,
         }
     }

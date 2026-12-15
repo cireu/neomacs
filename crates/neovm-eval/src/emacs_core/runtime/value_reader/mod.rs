@@ -1486,7 +1486,9 @@ impl SubstituteWalk {
             | VecLikeType::Font
             | VecLikeType::Timer
             | VecLikeType::SurfaceHandle
-            | VecLikeType::VideoHandle => return Err(not_a_sequence(subtree)),
+            | VecLikeType::VideoHandle
+            | VecLikeType::PromptTag
+            | VecLikeType::Continuation => return Err(not_a_sequence(subtree)),
         }
         Ok(())
     }

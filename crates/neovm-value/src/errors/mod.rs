@@ -314,6 +314,24 @@ pub fn init_standard_errors(obarray: &mut Obarray) {
         &["error"],
     );
     register_simple(obarray, "no-catch", "No catch for tag", &["error"]);
+    register_simple(
+        obarray,
+        "no-continuation-prompt",
+        "No matching continuation prompt tag",
+        &["error"],
+    );
+    register_simple(
+        obarray,
+        "continuation-barrier-violation",
+        "Cannot capture continuation across continuation barrier",
+        &["error"],
+    );
+    register_simple(
+        obarray,
+        "continuation-already-resumed",
+        "One-shot continuation has already been resumed",
+        &["error"],
+    );
     register_simple(obarray, "scan-error", "Scan error", &["error"]);
     register_simple(obarray, "search-failed", "Search failed", &["error"]);
     register_simple(

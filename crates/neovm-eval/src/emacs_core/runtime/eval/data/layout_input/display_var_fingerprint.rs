@@ -953,7 +953,9 @@ impl StructuralHasher {
                 | VecLikeType::ByteCode
                 | VecLikeType::Timer
                 | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => Err(()),
+                | VecLikeType::VideoHandle
+                | VecLikeType::PromptTag
+                | VecLikeType::Continuation => Err(()),
             },
             ValueKind::Unknown => Err(()),
         }
@@ -1072,7 +1074,9 @@ fn is_provably_immutable_value(value: Value) -> bool {
             | VecLikeType::ByteCode
             | VecLikeType::Timer
             | VecLikeType::SurfaceHandle
-            | VecLikeType::VideoHandle => false,
+            | VecLikeType::VideoHandle
+            | VecLikeType::PromptTag
+            | VecLikeType::Continuation => false,
         },
         ValueKind::String | ValueKind::Cons | ValueKind::Unknown => false,
     }

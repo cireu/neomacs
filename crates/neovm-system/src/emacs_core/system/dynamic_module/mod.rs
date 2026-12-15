@@ -1153,6 +1153,8 @@ unsafe extern "C" fn module_type_of(env: *mut emacs_env, arg: emacs_value) -> em
                 VecLikeType::BoolVector => "bool-vector",
                 VecLikeType::SurfaceHandle => "neomacs-surface",
                 VecLikeType::VideoHandle => "neomacs-video",
+                VecLikeType::PromptTag => "continuation-prompt-tag",
+                VecLikeType::Continuation => "continuation",
                 VecLikeType::Subr => "primitive-function",
                 VecLikeType::Bignum => "bignum",
                 VecLikeType::SymbolWithPos => "symbol-with-pos",

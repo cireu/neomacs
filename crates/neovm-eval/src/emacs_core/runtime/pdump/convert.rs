@@ -363,6 +363,12 @@ impl DumpEncoder {
             ValueKind::Veclike(VecLikeType::VideoHandle) => {
                 panic!("pdump: video-session handles are not portable")
             }
+            ValueKind::Veclike(VecLikeType::PromptTag) => {
+                panic!("pdump: continuation prompt tags are runtime-unique and not portable")
+            }
+            ValueKind::Veclike(VecLikeType::Continuation) => {
+                panic!("pdump: suspended continuations are not portable")
+            }
             ValueKind::Veclike(VecLikeType::Bignum) => {
                 DumpValue::Bignum(v.as_bignum().unwrap().to_string())
             }
@@ -3679,6 +3685,12 @@ fn dump_heap_object_from_value(encoder: &mut DumpEncoder, value: Value) -> DumpH
         }
         ValueKind::Veclike(VecLikeType::VideoHandle) => {
             panic!("pdump: video-session handles are not portable")
+        }
+        ValueKind::Veclike(VecLikeType::PromptTag) => {
+            panic!("pdump: continuation prompt tags are runtime-unique and not portable")
+        }
+        ValueKind::Veclike(VecLikeType::Continuation) => {
+            panic!("pdump: suspended continuations are not portable")
         }
         // Explicit (not the `Free` fallback) so a live finalizer can never be
         // silently dropped from an image. `dump-emacs-portable` pre-scans the

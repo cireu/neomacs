@@ -866,7 +866,9 @@ fn unreadable_object(value: Value) -> bool {
             | VecLikeType::Font
             | VecLikeType::Timer
             | VecLikeType::SurfaceHandle
-            | VecLikeType::VideoHandle => true,
+            | VecLikeType::VideoHandle
+            | VecLikeType::PromptTag
+            | VecLikeType::Continuation => true,
         },
         ValueKind::Nil
         | ValueKind::T
@@ -2356,6 +2358,19 @@ fn write_value_stateful_inner(
             let id = value.as_video_handle().unwrap();
             write!(out, "#<neomacs-video {id}>").unwrap();
         }
+        ValueKind::Veclike(VecLikeType::PromptTag) => {
+            let (id, name) = value.as_prompt_tag_info().unwrap_or((0, Value::NIL));
+            if let Some(sym_name) = name.as_bare_symbol_name() {
+                write!(out, "#<continuation-prompt-tag {sym_name}:{id}>").unwrap();
+            } else {
+                write!(out, "#<continuation-prompt-tag {id}>").unwrap();
+            }
+        }
+        ValueKind::Veclike(VecLikeType::Continuation) => {
+            let (id, suspended, _) = value.as_continuation_info().unwrap_or((0, false, Value::NIL));
+            let st = if suspended { "suspended" } else { "consumed" };
+            write!(out, "#<continuation {id} ({st})>").unwrap();
+        }
         ValueKind::Veclike(VecLikeType::Bignum) => {
             // GNU `print_object` formats bignums via `mpz_get_str`
             // (`src/print.c` PRINT_INTEGER branch). `malachite::Integer`'s
@@ -2679,7 +2694,9 @@ impl<'value> LiteralSlots<'value> {
                 | VecLikeType::Font
                 | VecLikeType::Timer
                 | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => return None,
+                | VecLikeType::VideoHandle
+                | VecLikeType::PromptTag
+                | VecLikeType::Continuation => return None,
             },
             ValueKind::Nil
             | ValueKind::T
@@ -3850,6 +3867,21 @@ fn append_print_value_bytes(value: &Value, out: &mut Vec<u8>, options: PrintOpti
         ValueKind::Veclike(VecLikeType::VideoHandle) => {
             let id = value.as_video_handle().unwrap();
             out.extend_from_slice(format!("#<neomacs-video {id}>").as_bytes());
+        }
+        ValueKind::Veclike(VecLikeType::PromptTag) => {
+            let (id, name) = value.as_prompt_tag_info().unwrap_or((0, Value::NIL));
+            if let Some(sym_name) = name.as_bare_symbol_name() {
+                out.extend_from_slice(
+                    format!("#<continuation-prompt-tag {sym_name}:{id}>").as_bytes(),
+                );
+            } else {
+                out.extend_from_slice(format!("#<continuation-prompt-tag {id}>").as_bytes());
+            }
+        }
+        ValueKind::Veclike(VecLikeType::Continuation) => {
+            let (id, suspended, _) = value.as_continuation_info().unwrap_or((0, false, Value::NIL));
+            let st = if suspended { "suspended" } else { "consumed" };
+            out.extend_from_slice(format!("#<continuation {id} ({st})>").as_bytes());
         }
         ValueKind::Veclike(VecLikeType::Bignum) => {
             out.extend_from_slice(value.as_bignum().unwrap().to_string().as_bytes());

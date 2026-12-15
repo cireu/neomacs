@@ -291,7 +291,9 @@ impl CoreEqualityEncoder {
                 | VecLikeType::ByteCode
                 | VecLikeType::Timer
                 | VecLikeType::SurfaceHandle
-                | VecLikeType::VideoHandle => Err(NotPlain),
+                | VecLikeType::VideoHandle
+                | VecLikeType::PromptTag
+                | VecLikeType::Continuation => Err(NotPlain),
             },
             ValueKind::Unbound | ValueKind::Unknown => Err(NotPlain),
         }

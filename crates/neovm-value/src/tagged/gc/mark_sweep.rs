@@ -1831,6 +1831,16 @@ impl TaggedHeap {
                         .payload
                         .visit_children(&mut |child| sink.child(child));
                 }
+                VecLikeType::PromptTag => {
+                    (*(ptr as *const PromptTagObj))
+                        .payload
+                        .visit_children(&mut |child| sink.child(child));
+                }
+                VecLikeType::Continuation => {
+                    (*(ptr as *const ContinuationObj))
+                        .payload
+                        .visit_children(&mut |child| sink.child(child));
+                }
                 // Buffer/Window/Frame/Timer/Process/Terminal/Marker/Subr/
                 // Bignum/BoolVector/Sqlite/UserPtr/SurfaceHandle/VideoHandle
                 // have no Value children to trace (mirrors trace_veclike).

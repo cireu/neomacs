@@ -1464,6 +1464,8 @@ impl TaggedValue {
                 VecLikeType::Obarray => "obarray",
                 VecLikeType::SurfaceHandle => "neomacs-surface",
                 VecLikeType::VideoHandle => "neomacs-video",
+                VecLikeType::PromptTag => "continuation-prompt-tag",
+                VecLikeType::Continuation => "continuation",
             },
             ValueKind::Unbound => "unbound",
             ValueKind::Unknown => "unknown",

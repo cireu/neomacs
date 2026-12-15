@@ -658,6 +658,76 @@ impl TaggedHeap {
         unsafe { TaggedValue::from_veclike_ptr(ptr.cast()) }
     }
 
+    /// 分配一个不可伪造的定界续体 Prompt Tag 对象（分配绝不触发 GC）。
+    #[doc(hidden)]
+    pub fn alloc_prompt_tag(&mut self, name: TaggedValue) -> TaggedValue {
+        let payload = crate::heap_types::continuation::PromptTagPayload::new(name);
+        let object = Box::new(PromptTagObj::new(payload));
+        let bytes = size_of::<PromptTagObj>();
+        let ptr = Box::into_raw(object);
+        // SAFETY: 新装箱的 PromptTagObj 已初始化 VecLikeHeader 且尚未链入堆链表。
+        unsafe { self.link_veclike(ptr.cast()) };
+        self.current_mutator_gc_mut().allocated_count += 1;
+        self.note_allocation_bytes(bytes);
+        // SAFETY: 已完成初始化与链表挂载。
+        unsafe { TaggedValue::from_veclike_ptr(ptr.cast()) }
+    }
+
+    /// 分配一个挂起态 1-shot Delimited Continuation 对象（分配绝不触发 GC）。
+    #[doc(hidden)]
+    pub fn alloc_continuation(
+        &mut self,
+        prompt_tag: TaggedValue,
+        captured: Box<dyn crate::heap_types::continuation::ContinuationTraceable>,
+    ) -> TaggedValue {
+        let payload =
+            crate::heap_types::continuation::ContinuationPayload::new_suspended(prompt_tag, captured);
+        let object = Box::new(ContinuationObj::new(payload));
+        let bytes = object.owned_bytes();
+        let ptr = Box::into_raw(object);
+        // SAFETY: 新装箱的 ContinuationObj 已初始化 VecLikeHeader 且尚未链入堆链表。
+        unsafe { self.link_veclike(ptr.cast()) };
+        self.current_mutator_gc_mut().allocated_count += 1;
+        self.note_allocation_bytes(bytes);
+        // SAFETY: 已完成初始化与链表挂载。
+        unsafe { TaggedValue::from_veclike_ptr(ptr.cast()) }
+    }
+
+    /// 线性消费一个 1-shot Delimited Continuation 对象，并在清空其切片前触发精确 SATB 写屏障。
+    #[doc(hidden)]
+    pub fn consume_continuation(
+        &mut self,
+        value: TaggedValue,
+    ) -> Result<
+        Box<dyn crate::heap_types::continuation::ContinuationTraceable>,
+        crate::heap_types::continuation::ContinuationConsumeError,
+    > {
+        use crate::heap_types::continuation::ContinuationConsumeError;
+        if value.veclike_type() != Some(VecLikeType::Continuation) {
+            return Err(ContinuationConsumeError::NotAContinuation);
+        }
+        let Some(veclike_ptr) = value.gc_veclike_ptr() else {
+            return Err(ContinuationConsumeError::NotAContinuation);
+        };
+        let ptr = veclike_ptr as *mut ContinuationObj;
+        // 先检查是否已消费，避免对已空对象记录无谓写屏障
+        // SAFETY: 当前位于串行 Mutator 权限下，且并发标记线程将 Continuation 延迟至 STW termination 扫描。
+        if !unsafe { (*ptr).payload.is_suspended() } {
+            return Err(ContinuationConsumeError::AlreadyConsumed);
+        }
+        // 在移除内部子引用前执行 SATB pre-write 屏障，确保并发标记波前不漏标即将移回活动栈的值
+        self.record_heap_write(super::HeapWriteRecord::bulk(
+            value,
+            super::HeapWriteKind::ContinuationPayload,
+        ));
+        #[cfg(feature = "gc-riptide")]
+        if self.concurrent_mark_running() {
+            self.riptide.barrier.record_dirty_bits_in_mode(value.bits(), true);
+        }
+        // SAFETY: pre-write SATB 快照已记录完毕，串行独占修改 state 为 Consumed。
+        unsafe { (*ptr).payload.take_suspended() }
+    }
+
     /// Allocate a mutex with its owned state and name storage charged together.
     #[doc(hidden)]
     pub fn alloc_mutex(
@@ -1266,7 +1336,15 @@ impl TaggedHeap {
                         payload.backing_bytes(),
                     )
                 }
-                VecLikeType::Bignum
+                VecLikeType::Continuation => {
+                    let payload = &(*(header as *const ContinuationObj)).payload;
+                    Self::threading_payload_layout(
+                        payload.logical_backing_bytes(),
+                        payload.backing_bytes(),
+                    )
+                }
+                VecLikeType::PromptTag
+                | VecLikeType::Bignum
                 | VecLikeType::Marker
                 | VecLikeType::Overlay
                 | VecLikeType::Finalizer

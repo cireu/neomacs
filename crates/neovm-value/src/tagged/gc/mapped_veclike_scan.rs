@@ -206,7 +206,9 @@ impl MappedVeclikeScanSnapshot {
                     | VecLikeType::ByteCode
                     | VecLikeType::Timer
                     | VecLikeType::SurfaceHandle
-                    | VecLikeType::VideoHandle => MappedVeclikePayload::Deferred(owner),
+                    | VecLikeType::VideoHandle
+                    | VecLikeType::PromptTag
+                    | VecLikeType::Continuation => MappedVeclikePayload::Deferred(owner),
                 };
                 MappedVeclikeScanEntry {
                     heap_identity: SnapshotHeapIdentity::from(world),

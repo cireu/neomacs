@@ -369,6 +369,8 @@ pub fn builtin_cl_type_of(args: &[Value]) -> EvalResult {
         ValueKind::Veclike(VecLikeType::SurfaceHandle) => "neomacs-surface",
         // NeoMacs-only GC-managed video-session handle.
         ValueKind::Veclike(VecLikeType::VideoHandle) => "neomacs-video",
+        ValueKind::Veclike(VecLikeType::PromptTag) => "continuation-prompt-tag",
+        ValueKind::Veclike(VecLikeType::Continuation) => "continuation",
         // GNU `Fcl_type_of` reports bignums as `bignum`.
         ValueKind::Veclike(VecLikeType::Bignum) => "bignum",
         // GNU `Fcl_type_of` reports symbol-with-pos as `symbol-with-pos`.
