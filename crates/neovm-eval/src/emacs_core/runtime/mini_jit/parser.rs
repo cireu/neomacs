@@ -1228,15 +1228,13 @@ impl<'a> Parser<'a> {
                 stack.push(AbsVal::Bool(r));
             }
             Op::Integerp => {
-                let pre = stack.clone();
                 let x = stack.pop().ok_or(())?;
-                // Fixnum 快路径；若是 bignum 则暂由 host 判断，此处只对 fixnum/非 veclike 快速处理
+                // 完整 `integerp` 判定：同时覆盖立即数 fixnum 与堆对象 `VecLikeType::Bignum`。
                 let xv = self.materialize_tagged(cur_bb, &x);
                 let r = self
                     .ir
-                    .push_inst(cur_bb, Some(ValType::I64), IrOp::IsFixnum(xv))
+                    .push_inst(cur_bb, Some(ValType::I64), IrOp::IsInteger(xv))
                     .unwrap();
-                let _ = pre;
                 stack.push(AbsVal::Bool(r));
             }
             Op::Car | Op::Cdr => {

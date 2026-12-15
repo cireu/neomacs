@@ -340,9 +340,23 @@ static ENABLED: OnceLock<bool> = OnceLock::new();
 static STATS_ENABLED: OnceLock<bool> = OnceLock::new();
 static THRESHOLD: OnceLock<u32> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_enabled_for_test(on: bool) {
+    TEST_FORCE_ENABLED.with(|c| c.set(on));
+}
+
 /// 是否启用 MiniJIT（由单一环境变量 `NEOVM_MINI_JIT=1/on/true` 控制，默认关闭）。
 #[inline]
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_FORCE_ENABLED.with(Cell::get) {
+        return true;
+    }
     *ENABLED.get_or_init(|| {
         std::env::var("NEOVM_MINI_JIT")
             .ok()
@@ -363,6 +377,10 @@ pub(crate) fn stats_enabled() -> bool {
 /// 触发 MiniJIT 编译的调用次数阈值（默认 32，可通过 `NEOVM_MINI_JIT_THRESHOLD` 调整）。
 #[inline]
 pub(crate) fn compile_threshold() -> u32 {
+    #[cfg(test)]
+    if TEST_FORCE_ENABLED.with(Cell::get) {
+        return 1;
+    }
     *THRESHOLD.get_or_init(|| {
         std::env::var("NEOVM_MINI_JIT_THRESHOLD")
             .ok()
