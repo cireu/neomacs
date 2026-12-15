@@ -1112,6 +1112,7 @@ pub(crate) struct OverlayState {
     pub(super) fps: FpsCounter,
     pub(super) typing_speed: TypingSpeedState,
     pub(super) idle_dim: IdleDimState,
+    pub(super) scene_debug: super::render_pass::SceneDebugOverlayState,
 }
 
 /// One complete native input-method preedit update.
@@ -1285,6 +1286,7 @@ impl GuiFrameRenderState {
                 },
                 typing_speed: TypingSpeedState::default(),
                 idle_dim: IdleDimState::new(at),
+                scene_debug: super::render_pass::SceneDebugOverlayState::default(),
             },
             frame_post_src: None,
             native_content_src: None,

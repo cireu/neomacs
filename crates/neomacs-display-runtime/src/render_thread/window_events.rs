@@ -633,7 +633,11 @@ impl RenderApp {
                         plan.work,
                         super::frame_sched::RenderWork::CompositeOnly { .. }
                     );
-                    let result = self.render_frame_window_hinted(emacs_fid, compositor_only);
+                    let result = self.render_frame_window_hinted(
+                        emacs_fid,
+                        compositor_only,
+                        plan.reasons,
+                    );
                     let action = self.frame_coordinator.finish_frame(
                         sched_id,
                         &plan,

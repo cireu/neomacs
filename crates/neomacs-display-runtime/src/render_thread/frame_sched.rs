@@ -193,6 +193,8 @@ pub(crate) enum DemandReason {
     TransientEffect,
     /// Finite cursor position/size interpolation, independent of blink.
     CursorMotion,
+    /// Decay ticks for the Scene IR render debug overlay (`NEOMACS_RENDER_DEBUG`).
+    DebugOverlay,
 }
 
 impl DemandReason {

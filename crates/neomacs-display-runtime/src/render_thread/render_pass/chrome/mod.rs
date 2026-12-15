@@ -54,6 +54,8 @@ pub(super) fn render_frame_window_overlays_with_toolbar_resources(
     scroll_indicators_enabled: bool,
     toolbar: &ToolbarResources,
 ) -> Result<(), super::surface::FrameRenderFailure> {
+    let chrome_t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+        .then(std::time::Instant::now);
     // Content overlays are the *editor's* picture — child frames, breadcrumbs,
     // scroll indicators, watermarks — and belong to `scene`, which is where
     // they are drawn. They open this pass rather than closing `scene` because
@@ -102,5 +104,11 @@ pub(super) fn render_frame_window_overlays_with_toolbar_resources(
         native.content_size.1,
     );
     transient_overlays::draw_typing_speed(renderer, render, surface_view, frame);
+    if let Some(t0) = chrome_t0 {
+        render
+            .overlays
+            .scene_debug
+            .add_chrome_us(t0.elapsed().as_micros() as u64);
+    }
     Ok(())
 }

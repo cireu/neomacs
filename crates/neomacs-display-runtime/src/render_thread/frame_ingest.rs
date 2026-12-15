@@ -393,6 +393,7 @@ impl RenderApp {
     fn ingest_frame_window_root_frame(
         window_state: &mut GuiFrameWindowState,
         frame: crate::core::frame_glyphs::FrameGlyphBuffer,
+        scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
         row_damage: neomacs_renderer_wgpu::FrameRowDamage,
         cursor_config: CursorConfigSnapshot,
         scroll_anchors: crate::render_thread::frame_compositor::ScrollAnchorsByWindow,
@@ -401,6 +402,7 @@ impl RenderApp {
         Self::ingest_top_level_render_frame(
             &mut window_state.render,
             frame,
+            scene,
             row_damage,
             cursor_config,
             scroll_anchors,
@@ -411,6 +413,7 @@ impl RenderApp {
     fn ingest_top_level_render_frame(
         render: &mut GuiFrameRenderState,
         frame: crate::core::frame_glyphs::FrameGlyphBuffer,
+        scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
         row_damage: neomacs_renderer_wgpu::FrameRowDamage,
         cursor_config: CursorConfigSnapshot,
         scroll_anchors: crate::render_thread::frame_compositor::ScrollAnchorsByWindow,
@@ -442,6 +445,7 @@ impl RenderApp {
             scroll_anchors,
             reflow_imprints,
         );
+        render.compositor.current_scene = scene;
         let cursor_sync = Self::sync_render_cursor(render, cursor_config);
         render.sync_visual_cursors_from_current_frame(
             |cursor| cursor.apply_config(cursor_config),
@@ -647,6 +651,7 @@ impl RenderApp {
 
                 let super::frame_preparation::PreparedFrame {
                     frame,
+                    scene,
                     damage: row_damage,
                     scroll: scroll_anchors,
                     reflow: reflow_imprints,
@@ -858,6 +863,7 @@ impl RenderApp {
                         let outcome = Self::ingest_frame_window_root_frame(
                             window_state,
                             frame,
+                            scene,
                             row_damage,
                             cursor_config,
                             scroll_anchors,
@@ -1091,6 +1097,7 @@ impl RenderApp {
                         let outcome = Self::ingest_top_level_render_frame(
                             primary_frame,
                             frame,
+                            scene,
                             row_damage,
                             cursor_config,
                             scroll_anchors,

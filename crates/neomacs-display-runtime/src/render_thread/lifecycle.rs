@@ -1183,6 +1183,34 @@ impl RenderApp {
                     .retract(id, DemandReason::FrameShader);
             }
 
+            // Scene IR 调试屏高亮淡出期间按显示器刷新率推进衰减；全部淡出后立即撤回，空闲时严格零唤醒。
+            let render_debug_cfg = neomacs_display_protocol::render_debug::config();
+            if render_debug_cfg.show_damage
+                && window_state
+                    .render
+                    .overlays
+                    .scene_debug
+                    .has_active_flashes(now, render_debug_cfg)
+            {
+                let debug_action = self.frame_coordinator.submit_demand(
+                    id,
+                    FrameDemand {
+                        invalidation: Invalidation::CompositeOnly {
+                            layers: LayerMask::TRANSIENT_OVERLAYS,
+                        },
+                        cadence: Cadence::MaxRate(max_rate),
+                        reason: DemandReason::DebugOverlay,
+                    },
+                    now,
+                );
+                if debug_action == PacingAction::RequestRedraw {
+                    action = PacingAction::RequestRedraw;
+                }
+            } else {
+                self.frame_coordinator
+                    .retract(id, DemandReason::DebugOverlay);
+            }
+
             // Infinite ambient effect: cursor color cycle animates whenever a
             // cursor exists in a committed frame. Its configured cadence is
             // non-zero in the control-plane type and capped to the display rate

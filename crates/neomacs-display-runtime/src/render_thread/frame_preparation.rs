@@ -5,11 +5,15 @@
 
 use super::frame_compositor::{ReflowImprintsByWindow, ScrollAnchorsByWindow};
 use crossbeam_channel::{Receiver, Sender, bounded, select};
+use neomacs_display_protocol::scene_ir::{FrameScene, RowSceneReuseCache};
 use neomacs_display_protocol::{FrameGlyphBuffer, SealedFramePresentation};
+use std::sync::Arc;
 
 pub(super) struct PreparedFrame {
     pub state: SealedFramePresentation,
     pub frame: FrameGlyphBuffer,
+    /// `renderer-scene-ir` 开启时直接携带按行增量复用的不可变 `FrameScene`（零整帧 `materialize`）。
+    pub scene: Option<Arc<FrameScene>>,
     pub damage: neomacs_renderer_wgpu::FrameRowDamage,
     pub scroll: ScrollAnchorsByWindow,
     pub reflow: ReflowImprintsByWindow,
@@ -29,11 +33,83 @@ impl PreparedFrame {
     }
 
     pub(super) fn from_queued(queued: crate::thread_comm::QueuedPresentation) -> Self {
-        let mut prepared = Self::new(queued.state);
-        if queued.skipped_predecessor {
+        let mut reuse = RowSceneReuseCache::new();
+        Self::from_queued_with_reuse(queued, &mut reuse)
+    }
+
+    pub(super) fn from_queued_with_reuse(
+        queued: crate::thread_comm::QueuedPresentation,
+        row_reuse: &mut RowSceneReuseCache,
+    ) -> Self {
+        let t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+            .then(std::time::Instant::now);
+        let pres = queued.state.presentation();
+        let skipped = queued.skipped_predecessor;
+        let is_root_frame = queued.state.state().frame_placement.parent().is_none();
+        let dump_glyphs = super::frame_ingest::dump_frame_glyphs_mode().is_some();
+        // 仅顶层 Root Frame（且未开启全帧字形 dump 调试）走零 materialize 的 Scene IR；
+        // Child Frame（如 pyim/corfu posframe）走完整 materialize，以保留 render_child_frame 的圆角阴影、淡入淡出与文字绘制。
+        let use_scene_ir = neomacs_renderer_wgpu::scene_renderer::scene_ir_runtime_enabled()
+            && is_root_frame
+            && !dump_glyphs;
+        let (mut prepared, scene_build_us) = if use_scene_ir {
+            Self::new_scene_ir_timed(queued.state, row_reuse, t0.is_some())
+        } else {
+            (Self::new(queued.state), 0)
+        };
+        // Scene IR 渲染端采用按 (RowSceneId, content_hash) 的内容寻址缓存，完全免疫跳帧，
+        // 仅在旧路径上才需要保守打废 row_reuse。
+        if skipped && !use_scene_ir {
             prepared.invalidate_row_reuse();
         }
+        if let Some(t0) = t0 {
+            let now = std::time::Instant::now();
+            let (scene_rows, scene_reused_rows) = prepared
+                .scene
+                .as_ref()
+                .map(|s| (s.build_stats.total_rows, s.build_stats.reused_rows))
+                .unwrap_or((0, 0));
+            neomacs_display_protocol::slow_frame_trace::record_prepare(
+                pres,
+                neomacs_display_protocol::slow_frame_trace::PrepareFrameTiming {
+                    prep_us: now.saturating_duration_since(t0).as_micros() as u64,
+                    scene_build_us,
+                    skipped_predecessor: skipped,
+                    scene_rows,
+                    scene_reused_rows,
+                    started_at: Some(t0),
+                    finished_at: Some(now),
+                },
+            );
+        }
         prepared
+    }
+
+    fn new_scene_ir_timed(
+        state: SealedFramePresentation,
+        row_reuse: &mut RowSceneReuseCache,
+        measure_build: bool,
+    ) -> (Self, u64) {
+        let received = neomacs_display_protocol::frame_time::observe_platform_now();
+        let scroll = super::frame_compositor::continuity::scroll::anchors_by_window(&state);
+        let reflow = super::frame_compositor::continuity::reflow::imprints_by_window(&state);
+        let damage = neomacs_renderer_wgpu::FrameRowDamage::from_display_state(&state);
+        let build_t0 = measure_build.then(std::time::Instant::now);
+        let scene = state.state().to_scene(row_reuse);
+        let scene_build_us = build_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let frame = state.state().materialize_metadata_only();
+        (
+            Self {
+                state,
+                frame,
+                scene: Some(scene),
+                damage,
+                scroll,
+                reflow,
+                received,
+            },
+            scene_build_us,
+        )
     }
 
     pub(super) fn new(state: SealedFramePresentation) -> Self {
@@ -45,6 +121,7 @@ impl PreparedFrame {
         Self {
             state,
             frame,
+            scene: None,
             damage,
             scroll,
             reflow,
@@ -70,6 +147,7 @@ impl FramePreparation {
         std::thread::Builder::new()
             .name("neomacs-frame-prepare".into())
             .spawn(move || {
+                let mut row_reuse = RowSceneReuseCache::new();
                 loop {
                     if stopped.try_recv().is_ok() {
                         break;
@@ -85,7 +163,7 @@ impl FramePreparation {
                             continue;
                         }
                     };
-                    let prepared = PreparedFrame::from_queued(state);
+                    let prepared = PreparedFrame::from_queued_with_reuse(state, &mut row_reuse);
                     select! {
                         recv(stopped) -> _ => break,
                         send(completed, prepared) -> sent => if sent.is_err() { break; },
