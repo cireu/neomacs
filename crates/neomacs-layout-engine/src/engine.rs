@@ -11,15 +11,28 @@ use neovm_core::window::display::WindowDisplayContextExt;
 mod cursor_geometry_log;
 mod diagnostic_knobs;
 
-/// 按帧 Layout 子阶段耗时剖面（仅当设置 `NEOMACS_LAYOUT_STATS_FILE` 时采样，稳态零开销）。
+/// 按帧 Layout 子阶段耗时剖面（仅当开启 `NEOMACS_LAYOUT_STATS_FILE` / `NEOMACS_RENDER_DEBUG` / `NEOMACS_SLOW_FRAME_MS` 时采样，稳态零开销）。
 #[derive(Default, Clone, Copy)]
 struct LayoutPhaseProfile {
     snap_us: u64,
     comp_us: u64,
     walk_us: u64,
+    gui_chrome_us: u64,
+    fonts_pre_us: u64,
+    phase_a_us: u64,
+    fontify_us: u64,
+    display_when_us: u64,
+    motion_hook_us: u64,
+    finish_fonts_us: u64,
+    commit_us: u64,
+    nested_query_us: u64,
+    nested_query_count: u32,
+    frame_retries: u32,
     r_meas: u32,
     r_pt: u32,
     r_mis: u32,
+    r_prepass: u32,
+    r_effect: u32,
     r_other: u32,
 }
 
@@ -29,12 +42,27 @@ thread_local! {
             snap_us: 0,
             comp_us: 0,
             walk_us: 0,
+            gui_chrome_us: 0,
+            fonts_pre_us: 0,
+            phase_a_us: 0,
+            fontify_us: 0,
+            display_when_us: 0,
+            motion_hook_us: 0,
+            finish_fonts_us: 0,
+            commit_us: 0,
+            nested_query_us: 0,
+            nested_query_count: 0,
+            frame_retries: 0,
             r_meas: 0,
             r_pt: 0,
             r_mis: 0,
+            r_prepass: 0,
+            r_effect: 0,
             r_other: 0,
         })
     };
+    /// 顶层 Redisplay 剖面重入深度：0=未在 Redisplay 中；1=顶层 Redisplay；>=2=嵌套同步查询。
+    static LAYOUT_PROF_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[inline]
@@ -43,19 +71,105 @@ fn layout_prof_enabled() -> bool {
         || neomacs_display_protocol::slow_frame_trace::is_enabled()
 }
 
+/// 仅当当前位于顶层非查询 Redisplay 中且剖面开关开启时返回 true。
+/// 嵌套同步查询返回 false，避免清零或重复累加外层子阶段耗时。
 #[inline]
-fn layout_prof_reset() {
-    if layout_prof_enabled() {
-        LAYOUT_PHASE_PROF.set(LayoutPhaseProfile::default());
-    }
+fn layout_prof_top_enabled() -> bool {
+    layout_prof_enabled() && LAYOUT_PROF_DEPTH.get() == 1
 }
 
 #[inline]
 fn layout_prof_update(f: impl FnOnce(&mut LayoutPhaseProfile)) {
-    if layout_prof_enabled() {
+    if layout_prof_top_enabled() {
         let mut p = LAYOUT_PHASE_PROF.get();
         f(&mut p);
         LAYOUT_PHASE_PROF.set(p);
+    }
+}
+
+/// RAII 作用域守卫：保护顶层 Redisplay 剖面不被嵌套 `SynchronousQuery` 清零，
+/// 同时记录顶层 Redisplay 期间触发的嵌套同步查询次数与耗时。
+struct LayoutProfScope {
+    active: bool,
+    nested_started: Option<std::time::Instant>,
+}
+
+impl LayoutProfScope {
+    #[inline]
+    fn enter(is_query: bool) -> Self {
+        if !layout_prof_enabled() {
+            return Self {
+                active: false,
+                nested_started: None,
+            };
+        }
+        let prev = LAYOUT_PROF_DEPTH.get();
+        if prev == 0 {
+            if is_query {
+                return Self {
+                    active: false,
+                    nested_started: None,
+                };
+            }
+            LAYOUT_PHASE_PROF.set(LayoutPhaseProfile::default());
+            LAYOUT_PROF_DEPTH.set(1);
+            Self {
+                active: true,
+                nested_started: None,
+            }
+        } else {
+            LAYOUT_PROF_DEPTH.set(prev.saturating_add(1));
+            Self {
+                active: true,
+                nested_started: (prev == 1).then(std::time::Instant::now),
+            }
+        }
+    }
+}
+
+impl Drop for LayoutProfScope {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let cur = LAYOUT_PROF_DEPTH.get();
+        LAYOUT_PROF_DEPTH.set(cur.saturating_sub(1));
+        if let Some(t0) = self.nested_started {
+            let us = t0.elapsed().as_micros() as u64;
+            let mut p = LAYOUT_PHASE_PROF.get();
+            p.nested_query_us = p.nested_query_us.saturating_add(us);
+            p.nested_query_count = p.nested_query_count.saturating_add(1);
+            LAYOUT_PHASE_PROF.set(p);
+        }
+    }
+}
+
+/// RAII 子阶段计时器：确保任意提前 `return`/`continue`/`break` 都能准确记入对应子阶段。
+struct LayoutProfSpan {
+    started: Option<std::time::Instant>,
+    record: fn(&mut LayoutPhaseProfile, u64),
+}
+
+impl LayoutProfSpan {
+    #[inline]
+    fn start(record: fn(&mut LayoutPhaseProfile, u64)) -> Self {
+        Self {
+            started: layout_prof_top_enabled().then(std::time::Instant::now),
+            record,
+        }
+    }
+}
+
+impl Drop for LayoutProfSpan {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(t0) = self.started {
+            let us = t0.elapsed().as_micros() as u64;
+            let mut p = LAYOUT_PHASE_PROF.get();
+            (self.record)(&mut p, us);
+            LAYOUT_PHASE_PROF.set(p);
+        }
     }
 }
 mod leaf_cursor_checkpoint;
@@ -3171,9 +3285,10 @@ impl LayoutEngine {
         position_chrome: Option<&position_chrome::MeasuredPositionChrome>,
         mut external_lisp_ledger: Option<&mut RedisplayLispLedger>,
     ) -> FrameLayoutInnerOutcome {
-        layout_prof_reset();
-        let slow_frame_t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
-            .then(std::time::Instant::now);
+        let _layout_prof_scope = LayoutProfScope::enter(purpose.query_window().is_some());
+        let slow_frame_t0 = (purpose.query_window().is_none()
+            && neomacs_display_protocol::slow_frame_trace::is_enabled())
+        .then(std::time::Instant::now);
         let mut slow_frame_retries: u32 = 0;
         let mut slow_frame_ov_full: u32 = 0;
         // Anything recorded since the last pass that no pass has reported yet.
@@ -3229,6 +3344,9 @@ impl LayoutEngine {
         // reuse the typed result below. Keep its Lisp values rooted until the
         // accepted presentation has consumed them.
         let gui_chrome_gc_roots = ScratchGcRootScope::new();
+        let _prof_gui_chrome = LayoutProfSpan::start(|p, us| {
+            p.gui_chrome_us = p.gui_chrome_us.saturating_add(us);
+        });
         let prepared_gui_chrome = query_window
             .is_none()
             .then(|| {
@@ -3240,9 +3358,13 @@ impl LayoutEngine {
                 )
             })
             .flatten();
+        drop(_prof_gui_chrome);
 
         // Queries normalize faces inside their dependency observation before
         // entering the row producer; redisplay normalizes after chrome Lisp.
+        let _prof_fonts_pre = LayoutProfSpan::start(|p, us| {
+            p.fonts_pre_us = p.fonts_pre_us.saturating_add(us);
+        });
         if query_window.is_none() {
             evaluator.sync_runtime_faces_for_frame(frame_id);
         }
@@ -3269,6 +3391,7 @@ impl LayoutEngine {
             default_metrics: mut default_metrics,
             face_epoch,
         } = self.realize_frame_fonts(evaluator, frame_id, &font_inputs);
+        drop(_prof_fonts_pre);
         let mut resolver_face_change_count = face_epoch.get();
         enum FaceResolverRefresh {
             Current,
@@ -3383,6 +3506,7 @@ impl LayoutEngine {
                 }
             };
         }
+        let mut frame_attempt_idx: u32 = 0;
         let (
             frame_params,
             curr_window_infos,
@@ -3395,6 +3519,10 @@ impl LayoutEngine {
             accepted_window_navigation_intents,
             accepted_frame_navigation_intent,
         ) = 'frame_layout: loop {
+            if frame_attempt_idx > 0 {
+                layout_prof_update(|p| p.frame_retries = p.frame_retries.saturating_add(1));
+            }
+            frame_attempt_idx = frame_attempt_idx.saturating_add(1);
             lisp_ledger.completed_body_inputs.clear();
             lisp_ledger.source_only_retry = None;
             let chrome_remeasured = std::mem::take(&mut chrome_remeasured_next_round);
@@ -3402,6 +3530,9 @@ impl LayoutEngine {
             // was rejected. Restore every leaf publication before collecting
             // the next attempt's canonical previous-viewport evidence.
             frame_window_end_attempts.reject_all(evaluator);
+            let _prof_retry_fonts = LayoutProfSpan::start(|p, us| {
+                p.fonts_pre_us = p.fonts_pre_us.saturating_add(us);
+            });
             if attempt_mode == FrameAttemptMode::ExhaustionSnapshot {
                 // Converging callbacks (e.g. a face-mutating header-line) may
                 // have updated the live face table and bumped face_change_count.
@@ -3538,6 +3669,10 @@ impl LayoutEngine {
                     None => FrameFaceArena::default(),
                 };
             }
+            drop(_prof_retry_fonts);
+            let _prof_phase_a = LayoutProfSpan::start(|p, us| {
+                p.phase_a_us = p.phase_a_us.saturating_add(us);
+            });
             // Layout retries are speculative. GNU logs invalid face references
             // observed by the accepted redisplay, not once per discarded
             // geometry attempt.
@@ -4445,6 +4580,7 @@ impl LayoutEngine {
                 );
             }
 
+            drop(_prof_phase_a);
             tracing::debug!(
                 "layout_frame_rust: {}x{} char={}x{} windows={}",
                 frame_params.width,
@@ -4459,6 +4595,9 @@ impl LayoutEngine {
             for (window_index, (planned_params, mut plan)) in
                 window_params_list.iter().zip(window_plans).enumerate()
             {
+                let _prof_phase_b_prep = LayoutProfSpan::start(|p, us| {
+                    p.phase_a_us = p.phase_a_us.saturating_add(us);
+                });
                 let window_id = neovm_core::window::WindowId(planned_params.window_id as u64);
                 let Some(window_path) = window_paths.get(&window_id) else {
                     let request = FrameRelayoutRequest::LogicalInputsChanged {
@@ -4871,6 +5010,7 @@ impl LayoutEngine {
                 } else if retained_keys[window_index].1 != live_key {
                     plan.disable_reuse();
                 }
+                drop(_prof_phase_b_prep);
                 let mut consumed_force_start = live_inputs.window.force_start;
                 let params = &live_inputs.window;
                 tracing::debug!(
@@ -5135,6 +5275,9 @@ impl LayoutEngine {
                             break WindowLoopExit::FaceRelayout { before, after };
                         }
                         LeafLayoutAttempt::ForceStartHookDirtied => {
+                            let _prof_motion = LayoutProfSpan::start(|p, us| {
+                                p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+                            });
                             if evaluator.has_mode_line_display_flow()
                                 || evaluator.redisplay_hook_flow_pending()
                             {
@@ -5335,6 +5478,10 @@ impl LayoutEngine {
                             });
                         }
                         LeafLayoutAttempt::Effect(effect) => {
+                            layout_prof_update(|p| p.r_effect = p.r_effect.saturating_add(1));
+                            let _prof_motion = LayoutProfSpan::start(|p, us| {
+                                p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+                            });
                             lisp_ledger.acknowledge_scroll_hook(&effect);
                             if let Err(flow) = effect.execute_inline(evaluator) {
                                 evaluator.defer_redisplay_hook_flow(flow);
@@ -5422,6 +5569,10 @@ impl LayoutEngine {
                             });
                         }
                         LeafLayoutAttempt::PrepassInputsChanged(next_recollect) => {
+                            layout_prof_update(|p| p.r_prepass = p.r_prepass.saturating_add(1));
+                            let _prof_motion = LayoutProfSpan::start(|p, us| {
+                                p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+                            });
                             let Some(mut current) = collect_live_window_layout_inputs(
                                 evaluator,
                                 frame_id,
@@ -5841,6 +5992,9 @@ impl LayoutEngine {
                     Px(frame_params.char_height.max(1.0)),
                 )
             {
+                let _prof_motion = LayoutProfSpan::start(|p, us| {
+                    p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+                });
                 let char_h = frame_params.char_height.max(1.0);
                 let frame_rows = frame_params.height / char_h;
                 let max_mini_lines =
@@ -6095,6 +6249,9 @@ impl LayoutEngine {
                 ..
             }) = prepared_gui_chrome.as_ref()
             {
+                let _prof_gui_chrome = LayoutProfSpan::start(|p, us| {
+                    p.gui_chrome_us = p.gui_chrome_us.saturating_add(us);
+                });
                 let pixel_to_color = |pixel: u32| -> Color {
                     Color::rgb(
                         ((pixel >> 16) & 0xFF) as f32 / 255.0,
@@ -6270,6 +6427,9 @@ impl LayoutEngine {
             // Publication requires the exclusive table owner. The output
             // builder drops its own handle; release the last producer here.
             drop(face_attempt);
+            let _prof_finish_fonts = LayoutProfSpan::start(|p, us| {
+                p.finish_fonts_us = p.finish_fonts_us.saturating_add(us);
+            });
             let (frame_display_state, face_seal, window_body_content_ids) = match self
                 .finish_frame_output(frame_id, frame_face_epoch, &frame_params, face_table)
             {
@@ -6283,6 +6443,7 @@ impl LayoutEngine {
                     };
                 }
             };
+            drop(_prof_finish_fonts);
             let Some(current_smallest_font_height) = evaluator
                 .frame_manager()
                 .get(frame_id)
@@ -6370,6 +6531,9 @@ impl LayoutEngine {
             );
         };
 
+        let _prof_commit = LayoutProfSpan::start(|p, us| {
+            p.commit_us = p.commit_us.saturating_add(us);
+        });
         // xterm.c reads Vx_scroll_event_delta_factor from the C global in
         // the event path (xterm.c:22802); a live `let` is visible.
         frame_display_state.scroll_input_policy.x11_delta_factor =
@@ -6874,6 +7038,7 @@ impl LayoutEngine {
             .layout_stats
             .relaid_chrome_rows
             .saturating_sub(reused_chrome);
+        drop(_prof_commit);
         if let Some(t0) = slow_frame_t0 {
             let s = &self.layout_stats;
             let prof = LAYOUT_PHASE_PROF.get();
@@ -6885,11 +7050,27 @@ impl LayoutEngine {
                     snap_us: prof.snap_us,
                     comp_us: prof.comp_us,
                     walk_us: prof.walk_us,
+                    gui_chrome_us: prof.gui_chrome_us,
+                    fonts_pre_us: prof.fonts_pre_us,
+                    phase_a_us: prof.phase_a_us,
+                    fontify_us: prof.fontify_us,
+                    display_when_us: prof.display_when_us,
+                    motion_hook_us: prof.motion_hook_us,
+                    finish_fonts_us: prof.finish_fonts_us,
+                    commit_us: prof.commit_us,
+                    nested_query_us: prof.nested_query_us,
+                    nested_query_count: prof.nested_query_count,
                     full_windows: s.full_windows as u32,
                     relaid_rows: (s.relaid_body_rows + s.relaid_chrome_rows) as u32,
                     reused_rows: (s.reused_rows + s.reused_shifted_rows + s.reused_chrome_rows)
                         as u32,
                     retries: slow_frame_retries,
+                    frame_retries: prof.frame_retries,
+                    retry_pt: prof.r_pt,
+                    retry_meas: prof.r_meas,
+                    retry_mis: prof.r_mis,
+                    retry_prepass: prof.r_prepass,
+                    retry_effect: prof.r_effect,
                     overlay_full_retries: slow_frame_ov_full,
                     cow_copies: s.buffer_text_cow_copies as u32,
                     started_at: Some(t0),
@@ -9108,6 +9289,9 @@ impl LayoutEngine {
         );
         let window_id = neovm_core::window::WindowId(params.window_id as u64);
         let live_window_start = ResolvedWindowStart::from_layout_charpos(params.window_start);
+        let _prof_window_start = LayoutProfSpan::start(|p, us| {
+            p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+        });
         let resolved_window_start = match &viewport_resolution {
             ViewportResolutionPhase::Resolve => lisp_ledger
                 .exact_hook_resume(window_id, live_window_start)
@@ -9205,6 +9389,7 @@ impl LayoutEngine {
         ) {
             return LeafLayoutAttempt::Effect(effect);
         }
+        drop(_prof_window_start);
         // When `resolve_leaf_window_start` discovers a new `window_start`
         // before walking (for example, point stepping off the bottom of a
         // window whose last row fit without clipping), classify a `ScrollReplay`
@@ -9378,6 +9563,9 @@ impl LayoutEngine {
                 carried_display_when,
             ) = match incoming_recollect {
                 PrepassRecollectState::Fresh => {
+                    let _prof_fontify = LayoutProfSpan::start(|p, us| {
+                        p.fontify_us = p.fontify_us.saturating_add(us);
+                    });
                     lisp_ledger.rows_fontification.begin_leaf(window_id, buf_id);
                     let prepass_request = if position_publication.is_synchronous_query() {
                         neovm_core::emacs_core::xdisp::RedisplayFontificationRequest::PrepassObserveOnly
@@ -9448,6 +9636,9 @@ impl LayoutEngine {
                     (outcome, false, false, Some(display_when))
                 }
             };
+            let _prof_display_when = LayoutProfSpan::start(|p, us| {
+                p.display_when_us = p.display_when_us.saturating_add(us);
+            });
             let accepted_display_when =
                 self.frame_visual_histories
                     .get(frame_id)
@@ -9607,6 +9798,7 @@ impl LayoutEngine {
                 }
                 after
             };
+            drop(_prof_display_when);
             (
                 fontification_outcome,
                 display_when,
@@ -9632,7 +9824,7 @@ impl LayoutEngine {
             .unwrap_or(0.0);
         // `params` already names the semantic display source chosen before
         // fontification and incremental classification.
-        let snap_t0 = layout_prof_enabled().then(std::time::Instant::now);
+        let snap_t0 = layout_prof_top_enabled().then(std::time::Instant::now);
         let mut layout_buffer = match evaluator.buffer_manager().get(buf_id) {
             Some(buffer) => {
                 let overlay_source =
@@ -9848,7 +10040,7 @@ impl LayoutEngine {
                 resolve_start..resolve_end,
                 seeded_ref,
             );
-            if layout_prof_enabled() {
+            if layout_prof_top_enabled() {
                 let us = composition_resolve_started.elapsed().as_micros() as u64;
                 layout_prof_update(|p| p.comp_us = p.comp_us.saturating_add(us));
             }
@@ -10085,7 +10277,7 @@ impl LayoutEngine {
         let candidate_cursor_only_body_face_ids = cursor_only_replay
             .as_ref()
             .map(|replay| std::sync::Arc::clone(&replay.body_face_ids));
-        let walk_t0 = layout_prof_enabled().then(std::time::Instant::now);
+        let walk_t0 = layout_prof_top_enabled().then(std::time::Instant::now);
         let render_outcome = render_request.render_into(
             BufferSourceRenderAttemptContext::from_frame_output_owner(
                 &mut self.frame_output,
@@ -10421,6 +10613,9 @@ impl LayoutEngine {
             && !pending_sync_image_retry
             && let Some((window_end, skip_probe)) = finished_walk
         {
+            let _prof_fontify = LayoutProfSpan::start(|p, us| {
+                p.fontify_us = p.fontify_us.saturating_add(us);
+            });
             // GNU `partial_line_height` (`src/xdisp.c:11630-11661`): when
             // `try_window` ran with TRY_WINDOW_CHECK_MARGINS, it re-walks to
             // the window bottom and then scans the FIRST screen row after the
@@ -10584,6 +10779,9 @@ impl LayoutEngine {
                 BufferSourceRenderAttemptOutcome::Finished { .. }
             )
         {
+            let _prof_display_when = LayoutProfSpan::start(|p, us| {
+                p.display_when_us = p.display_when_us.saturating_add(us);
+            });
             if attempt_mode == FrameAttemptMode::ExhaustionSnapshot {
                 lisp_ledger
                     .display_when
@@ -10868,6 +11066,9 @@ impl LayoutEngine {
                         fallback_window_start,
                     },
             } => {
+                let _prof_motion = LayoutProfSpan::start(|p, us| {
+                    p.motion_hook_us = p.motion_hook_us.saturating_add(us);
+                });
                 if let Some(attempt) = window_end_attempt.take() {
                     evaluator.reject_redisplay_window_end_attempt(attempt);
                 }
