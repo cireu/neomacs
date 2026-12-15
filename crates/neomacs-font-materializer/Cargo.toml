@@ -29,7 +29,9 @@ freetype-rs = { version = "0.38.0" }
 yeslogic-fontconfig-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+dwrote.workspace = true
 freetype-rs = { version = "0.38.0", features = ["bundled"] }
+winapi = { workspace = true, features = ["dwrite_1", "winerror"] }
 
 [dev-dependencies]
 tempfile.workspace = true

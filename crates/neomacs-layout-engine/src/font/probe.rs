@@ -702,50 +702,9 @@ std::cfg_select! {
             Ok(DeviceGlyphAdvance { device_pixel_size: size, advance_px })
         }
 
-        /// The `wght` design-axis values of a variable font's fvar NAMED
-        /// INSTANCES (OT axis units == CSS weight), sorted ascending and
-        /// deduped. Empty for a non-variable font or one whose instances omit
-        /// a `wght` axis.
-        ///
-        /// GNU/fontconfig expose named instances as separate font entities,
-        /// so weight resolution snaps a request to the nearest instance
-        /// rather than synthesizing an arbitrary axis value
-        /// (font_match::resolve_requested_weight).
+        /// 读取可变字体 `fvar` 命名实例的 `wght` 轴字重集合（委托至 `neomacs-font-materializer` 单一实现）。
         pub fn named_instance_wght_values(file: &str, face_index: u32) -> Vec<u16> {
-            use freetype::freetype_sys as ft;
-            let Ok(library) = Library::init() else {
-                return Vec::new();
-            };
-            let Ok(mut face) = library.new_face(file, face_index as isize) else {
-                return Vec::new();
-            };
-            let mut weights = Vec::new();
-            unsafe {
-                let raw = std::ptr::from_mut(face.raw_mut());
-                let mut mm: *mut ft::FT_MM_Var = std::ptr::null_mut();
-                if ft::FT_Get_MM_Var(raw, &mut mm) != 0 || mm.is_null() {
-                    return Vec::new();
-                }
-                let axis_count = (*mm).num_axis as usize;
-                let axes = std::slice::from_raw_parts((*mm).axis, axis_count);
-                let wght_tag = u32::from_be_bytes(*b"wght") as ft::FT_ULong;
-                if let Some(wght_index) = axes.iter().position(|axis| axis.tag == wght_tag) {
-                    let n = (*mm).num_namedstyles as usize;
-                    let styles = std::slice::from_raw_parts((*mm).namedstyle, n);
-                    for style in styles {
-                        let coords = std::slice::from_raw_parts(style.coords, axis_count);
-                        // FT_Fixed 16.16 → integer CSS weight.
-                        let value = (coords[wght_index] as f64 / 65536.0).round();
-                        if (1.0..=1000.0).contains(&value) {
-                            weights.push(value as u16);
-                        }
-                    }
-                }
-                ft::FT_Done_MM_Var(library.raw(), mm);
-            }
-            weights.sort_unstable();
-            weights.dedup();
-            weights
+            neomacs_font_materializer::font_match::named_instance_wght_values(file, face_index)
         }
 
         /// Decode the complete axis tuple selected by a Fontconfig/FreeType

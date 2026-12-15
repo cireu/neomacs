@@ -1026,6 +1026,49 @@ impl Drop for Pattern {
     }
 }
 
+/// 查询并缓存系统 Fontconfig 默认子像素排列顺序（匹配 `"Monospace"` 的 `rgba` 属性）。
+pub fn default_subpixel_order() -> crate::subpixel::FontconfigSubpixelOrder {
+    use crate::subpixel::FontconfigSubpixelOrder;
+    static ORDER: std::sync::OnceLock<FontconfigSubpixelOrder> = std::sync::OnceLock::new();
+    *ORDER.get_or_init(|| {
+        let Some(ctx) = FontconfigContext::system() else {
+            return FontconfigSubpixelOrder::Unknown;
+        };
+        let Some(pattern) = Pattern::new() else {
+            return FontconfigSubpixelOrder::Unknown;
+        };
+        if pattern.string(c"family", c"Monospace").is_none() {
+            return FontconfigSubpixelOrder::Unknown;
+        }
+        // SAFETY: `ctx.raw` 为有效系统配置句柄（NULL 表示进程默认配置），`pattern` 由当前栈帧独占持有。
+        unsafe {
+            if fc::FcConfigSubstitute(ctx.raw, pattern.raw(), fc::FcMatchPattern) == 0 {
+                return FontconfigSubpixelOrder::Unknown;
+            }
+            fc::FcDefaultSubstitute(pattern.raw());
+        }
+        let mut result = fc::FcResultNoMatch;
+        // SAFETY: 返回的匹配 pattern 由 `Pattern` RAII 包装器独立接管并在离开作用域时销毁。
+        let Some(matched) =
+            NonNull::new(unsafe { fc::FcFontMatch(ctx.raw, pattern.raw(), &mut result) })
+                .map(Pattern)
+        else {
+            return FontconfigSubpixelOrder::Unknown;
+        };
+        if result != fc::FcResultMatch {
+            return FontconfigSubpixelOrder::Unknown;
+        }
+        match matched.get_integer(c"rgba") {
+            Some(1) => FontconfigSubpixelOrder::Rgb,
+            Some(2) => FontconfigSubpixelOrder::Bgr,
+            Some(3) => FontconfigSubpixelOrder::VRgb,
+            Some(4) => FontconfigSubpixelOrder::VBgr,
+            Some(5) => FontconfigSubpixelOrder::None,
+            _ => FontconfigSubpixelOrder::Unknown,
+        }
+    })
+}
+
 #[cfg(test)]
 #[path = "tests/fontconfig_test.rs"]
 mod tests;
