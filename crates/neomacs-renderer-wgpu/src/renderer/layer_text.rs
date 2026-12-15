@@ -216,7 +216,8 @@ impl WgpuRenderer {
         };
 
         let record_key_stats = super::stats::stats_enabled();
-        let (out, segments, captures, reuse_stats) = {
+        glyph_atlas.begin_upload_batch();
+        let (mut out, segments, captures, reuse_stats) = {
             let renderer: &WgpuRenderer = self;
             let cache = &renderer.row_reuse;
             let mut tessellator = LiveRowTessellator {
@@ -234,6 +235,28 @@ impl WgpuRenderer {
             };
             row_reuse::assemble_row_order_with_reuse(&plan, &ctx, cache, &mut tessellator)
         };
+        glyph_atlas.flush_upload_batch(&self.queue);
+
+        // 在每个 Text 区段内按 Atlas Page 分桶排序，消除中英混排跨页导致的 Draw Call 碎裂，
+        // 同时保持 Text 与 Media 区段之间严格的绘制顺序。
+        for segment in &segments {
+            if let row_reuse::RowOrderDrawSegment::Text {
+                mask_range,
+                subpixel_range,
+                color_range,
+            } = segment
+            {
+                if mask_range.len() > 1 {
+                    out.mask[mask_range.clone()].sort_by_key(|(e, _)| e.binding_id_value());
+                }
+                if subpixel_range.len() > 1 {
+                    out.subpixel[subpixel_range.clone()].sort_by_key(|(e, _)| e.binding_id_value());
+                }
+                if color_range.len() > 1 {
+                    out.color[color_range.clone()].sort_by_key(|(e, _)| e.binding_id_value());
+                }
+            }
+        }
 
         self.row_reuse.stage(captures);
         stats.rows_tessellated += reuse_stats.rows_tessellated;
@@ -432,7 +455,7 @@ impl row_reuse::RowTessellator for LiveRowTessellator<'_, '_> {
                                 fg.a
                             );
                         }
-                        match self.atlas.get_or_create_atlas(
+                        match self.atlas.get_or_create_atlas_with_identity(
                             &self.renderer.device,
                             &self.renderer.queue,
                             &key,

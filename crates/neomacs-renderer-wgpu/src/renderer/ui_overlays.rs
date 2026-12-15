@@ -69,7 +69,7 @@ pub(super) fn toolbar_icon_quad(
 }
 
 impl WgpuRenderer {
-    fn render_overlay_glyphs(
+    pub(crate) fn render_overlay_glyphs(
         &mut self,
         view: &wgpu::TextureView,
         glyphs: &mut [(GlyphAtlasHandle, f32, f32, [f32; 4])],

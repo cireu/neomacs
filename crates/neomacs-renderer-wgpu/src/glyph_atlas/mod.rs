@@ -15,6 +15,7 @@ mod windows;
 #[cfg(any(target_os = "windows", test))]
 mod windows_mask;
 
+pub use neomacs_display_protocol::font::GlyphSampling;
 pub use types::{
     AnyAtlasEntry, GlyphAtlasError, GlyphAtlasHandle, GlyphCoverageBlend, GlyphMaterialKind,
     SubpixelRequest,
@@ -760,6 +761,17 @@ pub struct WgpuGlyphAtlas {
     pub(crate) cache_hits_this_frame: usize,
     pub(crate) cache_misses_this_frame: usize,
     pub(crate) page_evictions_this_frame: usize,
+    /// 本帧字形光栅化总微秒数（仅在慢帧遥测启用时采样）。
+    pub(crate) atlas_raster_us_this_frame: u64,
+    /// 本帧图集纹理上传总微秒数。
+    pub(crate) atlas_upload_us_this_frame: u64,
+    /// 本帧实际发起的 `queue.write_texture` 次数。
+    pub(crate) atlas_upload_calls_this_frame: u32,
+    /// 是否处于按页合批上传窗口（开启后新字形先暂存，帧渲染前统一按 shelf 合并上传）。
+    upload_batch_active: bool,
+    pending_uploads: Vec<PendingAtlasUpload>,
+    /// 合批打包复用的临时行缓冲，避免每条 shelf 重复分配。
+    upload_scratch: Vec<u8>,
     /// Monotonic count of UV-invalidating events (page eviction/reset and
     /// whole-atlas clears). Cached vertices embed atlas UVs, so any consumer
     /// caching tessellated output MUST key on this and drop its cache when it
@@ -812,6 +824,14 @@ pub struct WgpuGlyphAtlas {
     /// Face ids already warned about, so the emergency path logs once per
     /// face instead of per glyph.
     unresolved_face_warned: HashSet<FaceId>,
+}
+
+/// 暂存的单字图集上传项（合批窗口内由 `flush_upload_batch` 按同页连续 shelf 合并提交）。
+struct PendingAtlasUpload {
+    material: GlyphMaterialKind,
+    page_id: u32,
+    rect: AtlasContentRect,
+    bytes: Vec<u8>,
 }
 
 /// Whether the single-char cmap fast path in [`WgpuGlyphAtlas::rasterize_glyph`]
@@ -934,6 +954,12 @@ impl WgpuGlyphAtlas {
             cache_hits_this_frame: 0,
             cache_misses_this_frame: 0,
             page_evictions_this_frame: 0,
+            atlas_raster_us_this_frame: 0,
+            atlas_upload_us_this_frame: 0,
+            atlas_upload_calls_this_frame: 0,
+            upload_batch_active: false,
+            pending_uploads: Vec::new(),
+            upload_scratch: Vec::new(),
             eviction_generation: 0,
         }
     }
@@ -2532,6 +2558,7 @@ impl WgpuGlyphAtlas {
         self.non_drawing_cache.clear();
         self.non_drawing_composed_cache.clear();
         self.whitespace_skip.clear();
+        self.pending_uploads.clear();
         self.atlas_pages.clear();
         self.cached_char_width = None;
         self.cached_font_ascent = None;
@@ -2775,6 +2802,7 @@ impl WgpuGlyphAtlas {
             self.non_drawing_cache.clear();
             self.non_drawing_composed_cache.clear();
             self.whitespace_skip.clear();
+            self.pending_uploads.clear();
             self.atlas_pages.clear();
             tracing::info!(
                 "Glyph atlas: scale factor -> {}, cache cleared",
@@ -2855,6 +2883,9 @@ impl WgpuGlyphAtlas {
         self.cache_hits_this_frame = 0;
         self.cache_misses_this_frame = 0;
         self.page_evictions_this_frame = 0;
+        self.atlas_raster_us_this_frame = 0;
+        self.atlas_upload_us_this_frame = 0;
+        self.atlas_upload_calls_this_frame = 0;
         self.atlas_pages.begin_frame();
         if self.atlas_composed_cache.len() > 1024 {
             let cutoff = self.generation.saturating_sub(60);
@@ -2907,22 +2938,175 @@ impl WgpuGlyphAtlas {
         }
     }
 
+    /// 导出本帧 Atlas 耗时与上传次数统计（供慢帧分段遥测采集）。
+    #[inline]
+    pub fn frame_timing_stats(&self) -> (u32, u64, u64, u32) {
+        (
+            self.cache_misses_this_frame as u32,
+            self.atlas_raster_us_this_frame,
+            self.atlas_upload_us_this_frame,
+            self.atlas_upload_calls_this_frame,
+        )
+    }
+
+    /// 开启本帧按页合批纹理上传窗口。
+    /// 开启后，新光栅化字形仅写入 CPU 待上传队列，在 `flush_upload_batch` 时按同页连续 shelf
+    /// 合并为少量 `queue.write_texture` 提交（零常驻镜像内存，绝不覆写旧字形像素）。
+    #[inline]
+    pub fn begin_upload_batch(&mut self) {
+        self.upload_batch_active = true;
+    }
+
+    /// 将当前合批窗口内暂存的全部新字形按 `(material, page_id)` 与同横条紧邻区间合并上传至 GPU。
+    pub fn flush_upload_batch(&mut self, queue: &wgpu::Queue) {
+        self.upload_batch_active = false;
+        if self.pending_uploads.is_empty() {
+            return;
+        }
+        let timing = neomacs_display_protocol::slow_frame_trace::is_enabled();
+        let t0 = timing.then(std::time::Instant::now);
+
+        let mut pending = std::mem::take(&mut self.pending_uploads);
+        // 按材质、页号、行起始 y、列起始 x 排序，确保同页同 shelf 连续字形紧邻排列。
+        pending.sort_unstable_by_key(|u| (u.material, u.page_id, u.rect.y(), u.rect.x()));
+
+        let max_gap = self.atlas_config.padding.saturating_mul(2).saturating_add(2);
+        let mut upload_calls: u32 = 0;
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            let mat = pending[idx].material;
+            let page_id = pending[idx].page_id;
+            let bpp = mat.bytes_per_pixel();
+            let group_y = pending[idx].rect.y();
+            let x_min = pending[idx].rect.x();
+            let mut x_max = x_min + pending[idx].rect.width();
+            let mut y_max = group_y + pending[idx].rect.height();
+
+            let start = idx;
+            idx += 1;
+            // 仅合并同页、同 shelf 起始 y 且横向紧邻（间隔 <= 2*padding+2）的新字形，
+            // 保证合并矩形完全落在本帧新分配区间内，绝不覆写历史旧字形像素。
+            while idx < pending.len() {
+                let next = &pending[idx];
+                if next.material != mat || next.page_id != page_id || next.rect.y() != group_y {
+                    break;
+                }
+                let nx = next.rect.x();
+                if nx > x_max.saturating_add(max_gap) {
+                    break;
+                }
+                let nx_end = nx + next.rect.width();
+                let ny_end = next.rect.y() + next.rect.height();
+                if nx_end > x_max {
+                    x_max = nx_end;
+                }
+                if ny_end > y_max {
+                    y_max = ny_end;
+                }
+                idx += 1;
+            }
+
+            let texture = match mat {
+                GlyphMaterialKind::AlphaMask => std::num::NonZeroU32::new(page_id)
+                    .and_then(|nz| self.atlas_pages.alpha_page(PageId::new(nz)))
+                    .map(|p| &p.texture),
+                GlyphMaterialKind::SubpixelMask => std::num::NonZeroU32::new(page_id)
+                    .and_then(|nz| self.atlas_pages.subpixel_page(PageId::new(nz)))
+                    .map(|p| &p.texture),
+                GlyphMaterialKind::ColorRgba => std::num::NonZeroU32::new(page_id)
+                    .and_then(|nz| self.atlas_pages.color_page(PageId::new(nz)))
+                    .map(|p| &p.texture),
+            };
+            let Some(texture) = texture else {
+                continue;
+            };
+
+            if idx - start == 1 {
+                let item = &pending[start];
+                Self::upload_to_atlas_page(
+                    queue,
+                    texture,
+                    item.rect,
+                    &item.bytes,
+                    item.rect.width(),
+                    item.rect.height(),
+                    bpp,
+                );
+                upload_calls += 1;
+                continue;
+            }
+
+            let band_w = x_max - x_min;
+            let band_h = y_max - group_y;
+            let row_stride = (band_w * bpp) as usize;
+            let total_bytes = row_stride * band_h as usize;
+            self.upload_scratch.clear();
+            self.upload_scratch.resize(total_bytes, 0);
+
+            for item in &pending[start..idx] {
+                let rel_x = (item.rect.x() - x_min) as usize;
+                let w = item.rect.width() as usize;
+                let h = item.rect.height() as usize;
+                let src_stride = w * bpp as usize;
+                for row in 0..h {
+                    let src_off = row * src_stride;
+                    let dst_off = row * row_stride + rel_x * bpp as usize;
+                    self.upload_scratch[dst_off..dst_off + src_stride]
+                        .copy_from_slice(&item.bytes[src_off..src_off + src_stride]);
+                }
+            }
+
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: x_min,
+                        y: group_y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.upload_scratch,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(band_w * bpp),
+                    rows_per_image: Some(band_h),
+                },
+                wgpu::Extent3d {
+                    width: band_w,
+                    height: band_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            upload_calls += 1;
+        }
+
+        self.atlas_upload_calls_this_frame =
+            self.atlas_upload_calls_this_frame.saturating_add(upload_calls);
+        if let Some(t0) = t0 {
+            self.atlas_upload_us_this_frame = self
+                .atlas_upload_us_this_frame
+                .saturating_add(t0.elapsed().as_micros() as u64);
+        }
+    }
+
     fn rasterize_result_to_pixels(
-        result: &RasterizeResult,
+        result: RasterizeResult,
     ) -> Result<RasterizedGlyphPixels, GlyphAtlasError> {
         let size = PixelSize::new(result.width, result.height).ok_or(GlyphAtlasError::ZeroSize)?;
         let pixels = match result.pixel_kind {
             GlyphPixelKind::ColorRgba => RasterizedGlyphPixels::Color {
                 size,
-                rgba_srgb: result.pixel_data.clone(),
+                rgba_srgb: result.pixel_data,
             },
             GlyphPixelKind::SubpixelRgba => RasterizedGlyphPixels::Subpixel {
                 size,
-                rgba: result.pixel_data.clone(),
+                rgba: result.pixel_data,
             },
             GlyphPixelKind::AlphaMask => RasterizedGlyphPixels::Alpha {
                 size,
-                bytes: result.pixel_data.clone(),
+                bytes: result.pixel_data,
             },
         };
         pixels.validated()
@@ -2963,6 +3147,8 @@ impl WgpuGlyphAtlas {
     }
 
     fn remove_alpha_page_entries(&mut self, evicted_id: PageId<AlphaMask>) {
+        self.pending_uploads
+            .retain(|u| !(u.material == GlyphMaterialKind::AlphaMask && u.page_id == evicted_id.get()));
         self.atlas_cache
             .retain(|_, v| !(matches!(v.entry, AnyAtlasEntry::Alpha(e) if e.page() == evicted_id)));
         self.atlas_composed_cache.retain(|_, v| {
@@ -2973,6 +3159,9 @@ impl WgpuGlyphAtlas {
     }
 
     fn remove_subpixel_page_entries(&mut self, evicted_id: PageId<SubpixelMask>) {
+        self.pending_uploads.retain(|u| {
+            !(u.material == GlyphMaterialKind::SubpixelMask && u.page_id == evicted_id.get())
+        });
         self.atlas_cache.retain(
             |_, v| !(matches!(v.entry, AnyAtlasEntry::Subpixel(e) if e.page() == evicted_id)),
         );
@@ -2986,6 +3175,8 @@ impl WgpuGlyphAtlas {
     }
 
     fn remove_color_page_entries(&mut self, evicted_id: PageId<ColorRgba>) {
+        self.pending_uploads
+            .retain(|u| !(u.material == GlyphMaterialKind::ColorRgba && u.page_id == evicted_id.get()));
         self.atlas_cache
             .retain(|_, v| !(matches!(v.entry, AnyAtlasEntry::Color(e) if e.page() == evicted_id)));
         self.atlas_composed_cache.retain(|_, v| {
@@ -3155,16 +3346,18 @@ impl WgpuGlyphAtlas {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        result: &RasterizeResult,
+        result: RasterizeResult,
     ) -> Result<AnyAtlasEntry, GlyphAtlasError> {
-        let pixels = Self::rasterize_result_to_pixels(result)?;
-        let size = pixels.size();
         let page_size = self.atlas_config.page_size;
         let metrics = GlyphMetrics {
             bearing_x: result.bearing_x,
             bearing_y: result.bearing_y,
             advance_width: result.advance_width,
         };
+        let sampling = result.sampling;
+        let blend = result.blend;
+        let pixels = Self::rasterize_result_to_pixels(result)?;
+        let size = pixels.size();
 
         match pixels {
             RasterizedGlyphPixels::Alpha { bytes, .. } => {
@@ -3173,21 +3366,39 @@ impl WgpuGlyphAtlas {
                     generation,
                     allocation,
                 } = self.allocate_alpha_with_eviction(size, device)?;
-                let page = self.atlas_pages.alpha_page(page_id).ok_or(
-                    GlyphAtlasError::StaleAtlasEntry {
+                if self.upload_batch_active {
+                    self.pending_uploads.push(PendingAtlasUpload {
                         material: GlyphMaterialKind::AlphaMask,
-                        page: page_id.get(),
-                    },
-                )?;
-                Self::upload_to_atlas_page(
-                    queue,
-                    &page.texture,
-                    allocation.content_rect,
-                    &bytes,
-                    size.width(),
-                    size.height(),
-                    AlphaMask::BYTES_PER_PIXEL,
-                );
+                        page_id: page_id.get(),
+                        rect: allocation.content_rect,
+                        bytes,
+                    });
+                } else {
+                    let t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+                        .then(std::time::Instant::now);
+                    let page = self.atlas_pages.alpha_page(page_id).ok_or(
+                        GlyphAtlasError::StaleAtlasEntry {
+                            material: GlyphMaterialKind::AlphaMask,
+                            page: page_id.get(),
+                        },
+                    )?;
+                    Self::upload_to_atlas_page(
+                        queue,
+                        &page.texture,
+                        allocation.content_rect,
+                        &bytes,
+                        size.width(),
+                        size.height(),
+                        AlphaMask::BYTES_PER_PIXEL,
+                    );
+                    self.atlas_upload_calls_this_frame =
+                        self.atlas_upload_calls_this_frame.saturating_add(1);
+                    if let Some(t0) = t0 {
+                        self.atlas_upload_us_this_frame = self
+                            .atlas_upload_us_this_frame
+                            .saturating_add(t0.elapsed().as_micros() as u64);
+                    }
+                }
                 let uv = UvRect::from_content_rect(allocation.content_rect, page_size);
                 Ok(AnyAtlasEntry::Alpha(
                     AtlasEntry::new_with_sampling_and_blend(
@@ -3196,8 +3407,8 @@ impl WgpuGlyphAtlas {
                         allocation.content_rect,
                         uv,
                         metrics,
-                        result.sampling,
-                        result.blend,
+                        sampling,
+                        blend,
                     ),
                 ))
             }
@@ -3207,21 +3418,39 @@ impl WgpuGlyphAtlas {
                     generation,
                     allocation,
                 } = self.allocate_subpixel_with_eviction(size, device)?;
-                let page = self.atlas_pages.subpixel_page(page_id).ok_or(
-                    GlyphAtlasError::StaleAtlasEntry {
+                if self.upload_batch_active {
+                    self.pending_uploads.push(PendingAtlasUpload {
                         material: GlyphMaterialKind::SubpixelMask,
-                        page: page_id.get(),
-                    },
-                )?;
-                Self::upload_to_atlas_page(
-                    queue,
-                    &page.texture,
-                    allocation.content_rect,
-                    &rgba,
-                    size.width(),
-                    size.height(),
-                    SubpixelMask::BYTES_PER_PIXEL,
-                );
+                        page_id: page_id.get(),
+                        rect: allocation.content_rect,
+                        bytes: rgba,
+                    });
+                } else {
+                    let t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+                        .then(std::time::Instant::now);
+                    let page = self.atlas_pages.subpixel_page(page_id).ok_or(
+                        GlyphAtlasError::StaleAtlasEntry {
+                            material: GlyphMaterialKind::SubpixelMask,
+                            page: page_id.get(),
+                        },
+                    )?;
+                    Self::upload_to_atlas_page(
+                        queue,
+                        &page.texture,
+                        allocation.content_rect,
+                        &rgba,
+                        size.width(),
+                        size.height(),
+                        SubpixelMask::BYTES_PER_PIXEL,
+                    );
+                    self.atlas_upload_calls_this_frame =
+                        self.atlas_upload_calls_this_frame.saturating_add(1);
+                    if let Some(t0) = t0 {
+                        self.atlas_upload_us_this_frame = self
+                            .atlas_upload_us_this_frame
+                            .saturating_add(t0.elapsed().as_micros() as u64);
+                    }
+                }
                 let uv = UvRect::from_content_rect(allocation.content_rect, page_size);
                 Ok(AnyAtlasEntry::Subpixel(
                     AtlasEntry::new_with_sampling_and_blend(
@@ -3230,8 +3459,8 @@ impl WgpuGlyphAtlas {
                         allocation.content_rect,
                         uv,
                         metrics,
-                        result.sampling,
-                        result.blend,
+                        sampling,
+                        blend,
                     ),
                 ))
             }
@@ -3241,21 +3470,39 @@ impl WgpuGlyphAtlas {
                     generation,
                     allocation,
                 } = self.allocate_color_with_eviction(size, device)?;
-                let page = self.atlas_pages.color_page(page_id).ok_or(
-                    GlyphAtlasError::StaleAtlasEntry {
+                if self.upload_batch_active {
+                    self.pending_uploads.push(PendingAtlasUpload {
                         material: GlyphMaterialKind::ColorRgba,
-                        page: page_id.get(),
-                    },
-                )?;
-                Self::upload_to_atlas_page(
-                    queue,
-                    &page.texture,
-                    allocation.content_rect,
-                    &rgba_srgb,
-                    size.width(),
-                    size.height(),
-                    ColorRgba::BYTES_PER_PIXEL,
-                );
+                        page_id: page_id.get(),
+                        rect: allocation.content_rect,
+                        bytes: rgba_srgb,
+                    });
+                } else {
+                    let t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+                        .then(std::time::Instant::now);
+                    let page = self.atlas_pages.color_page(page_id).ok_or(
+                        GlyphAtlasError::StaleAtlasEntry {
+                            material: GlyphMaterialKind::ColorRgba,
+                            page: page_id.get(),
+                        },
+                    )?;
+                    Self::upload_to_atlas_page(
+                        queue,
+                        &page.texture,
+                        allocation.content_rect,
+                        &rgba_srgb,
+                        size.width(),
+                        size.height(),
+                        ColorRgba::BYTES_PER_PIXEL,
+                    );
+                    self.atlas_upload_calls_this_frame =
+                        self.atlas_upload_calls_this_frame.saturating_add(1);
+                    if let Some(t0) = t0 {
+                        self.atlas_upload_us_this_frame = self
+                            .atlas_upload_us_this_frame
+                            .saturating_add(t0.elapsed().as_micros() as u64);
+                    }
+                }
                 let uv = UvRect::from_content_rect(allocation.content_rect, page_size);
                 Ok(AnyAtlasEntry::Color(
                     AtlasEntry::new_with_sampling_and_blend(
@@ -3264,8 +3511,8 @@ impl WgpuGlyphAtlas {
                         allocation.content_rect,
                         uv,
                         metrics,
-                        result.sampling,
-                        result.blend,
+                        sampling,
+                        blend,
                     ),
                 ))
             }
@@ -3345,6 +3592,31 @@ impl WgpuGlyphAtlas {
         })
     }
 
+    /// 复用调用方已计算好的 `key.font_identity`，避免每字重复跑一遍 `glyph_font_identity_for_char` + `DefaultHasher`。
+    pub fn get_or_create_atlas_with_identity(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &GlyphKey,
+        face: Option<&Face>,
+        subpixel: SubpixelRequest,
+    ) -> Option<GlyphAtlasHandle> {
+        let cache_key = CachedGlyphKey {
+            glyph: key.identity(),
+            mode: self.render_mode_from_request(subpixel),
+        };
+        match self.get_or_create_atlas_for_cache_key(device, queue, key, face, subpixel, cache_key)
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                if err != GlyphAtlasError::Whitespace && !err.is_stable_raster_failure() {
+                    tracing::warn!(?err, charcode = key.charcode, "glyph atlas lookup failed");
+                }
+                None
+            }
+        }
+    }
+
     pub fn get_or_create_atlas(
         &mut self,
         device: &wgpu::Device,
@@ -3374,6 +3646,18 @@ impl WgpuGlyphAtlas {
         subpixel: SubpixelRequest,
     ) -> Result<Option<GlyphAtlasHandle>, GlyphAtlasError> {
         let cache_key = self.cached_glyph_key(key, face, subpixel)?;
+        self.get_or_create_atlas_for_cache_key(device, queue, key, face, subpixel, cache_key)
+    }
+
+    fn get_or_create_atlas_for_cache_key(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &GlyphKey,
+        face: Option<&Face>,
+        subpixel: SubpixelRequest,
+        cache_key: CachedGlyphKey,
+    ) -> Result<Option<GlyphAtlasHandle>, GlyphAtlasError> {
 
         if let Some(cached) = self.atlas_cache.get_mut(&cache_key) {
             cached.last_accessed = self.generation;
@@ -3481,10 +3765,17 @@ impl WgpuGlyphAtlas {
             cache_len = self.atlas_cache.len(),
             "single-glyph atlas MISS"
         );
+        let raster_t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+            .then(std::time::Instant::now);
         let outcome = match whitespace_result {
             Some(result) => Rasterized::from_result(result)?,
             None => self.rasterize_glyph(c, face, key.x_bin, key.y_bin, enable_subpixel)?,
         };
+        if let Some(t0) = raster_t0 {
+            self.atlas_raster_us_this_frame = self
+                .atlas_raster_us_this_frame
+                .saturating_add(t0.elapsed().as_micros() as u64);
+        }
         let result = match outcome {
             Rasterized::Empty { advance_width } => return Ok(Rasterized::Empty { advance_width }),
             Rasterized::Ink(result) => result,
@@ -3497,18 +3788,19 @@ impl WgpuGlyphAtlas {
             self.cached_font_ascent = Some(result.bearing_y / self.scale_factor);
         }
 
-        let entry = self.rasterize_result_to_atlas_entry(device, queue, &result)?;
+        let advance_width = result.advance_width;
+        let entry = self.rasterize_result_to_atlas_entry(device, queue, result)?;
 
         let handle = GlyphAtlasHandle {
             entry,
-            advance_width: result.advance_width,
+            advance_width,
         };
 
         self.atlas_cache.insert(
             cache_key,
             CachedAtlasGlyph {
                 entry,
-                advance_width: result.advance_width,
+                advance_width,
                 last_accessed: self.generation,
             },
         );
@@ -3765,11 +4057,12 @@ impl WgpuGlyphAtlas {
             if result.width == 0 || result.height == 0 {
                 return Err(GlyphAtlasError::ZeroSize);
             }
-            let entry = self.rasterize_result_to_atlas_entry(device, queue, &result)?;
+            let advance_width = result.advance_width;
+            let entry = self.rasterize_result_to_atlas_entry(device, queue, result)?;
             self.pin_entry_page(entry)?;
             handles.push(GlyphAtlasHandle {
                 entry,
-                advance_width: result.advance_width,
+                advance_width,
             });
         }
 

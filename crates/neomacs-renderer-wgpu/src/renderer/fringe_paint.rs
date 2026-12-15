@@ -13,14 +13,14 @@ use neomacs_display_protocol::types::{Color, Rect};
 
 /// Which of the fringe face's two colours a rectangle is painted with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FringeInk {
+pub(crate) enum FringeInk {
     Foreground,
     Background,
 }
 
 /// One opaque rectangle, in paint order.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct FringeRect {
+pub(crate) struct FringeRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -31,7 +31,7 @@ pub(super) struct FringeRect {
 /// One fringe bitmap draw: the fringe column it goes into and the row it
 /// decorates, in frame pixels.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FringeBitmapPlace<'a> {
+pub(crate) struct FringeBitmapPlace<'a> {
     /// Left edge and width of the fringe column.
     pub column_x: i32,
     pub column_width: i32,
@@ -63,7 +63,7 @@ impl FringeBitmapPlace<'_> {
 /// and the band it clips to, both moved by the paint offset of the layer that
 /// draws it.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fringe_place(
+pub(crate) fn fringe_place(
     x: f32,
     y: f32,
     width: f32,
@@ -94,7 +94,7 @@ pub(super) fn fringe_place(
 }
 
 /// The rectangles that paint `place`, in the order GNU paints them.
-pub(super) fn fringe_bitmap_rects(place: FringeBitmapPlace<'_>) -> Vec<FringeRect> {
+pub(crate) fn fringe_bitmap_rects(place: FringeBitmapPlace<'_>) -> Vec<FringeRect> {
     let (band_y, band_h) = place.visible_band();
     if band_h <= 0 || place.column_width <= 0 {
         return Vec::new();
@@ -179,7 +179,7 @@ pub(super) fn fringe_bitmap_rects(place: FringeBitmapPlace<'_>) -> Vec<FringeRec
 /// The colour a rectangle paints with, or `None` when it paints nothing: a
 /// face that sets no background shows the window background, which is what an
 /// unspecified GNU face background inherits from the default face.
-pub(super) fn fringe_ink_color(
+pub(crate) fn fringe_ink_color(
     ink: FringeInk,
     foreground: Color,
     background: Color,

@@ -54,12 +54,12 @@ use crate::vertex::Uniforms;
 /// The bind group retains its immutable buffer; queued commands retain the
 /// binding even after this snapshot or its cache entry is dropped.
 #[derive(Clone)]
-pub(in crate::renderer) struct DrawParameters {
+pub(crate) struct DrawParameters {
     binding: wgpu::BindGroup,
 }
 
 impl DrawParameters {
-    pub(in crate::renderer) fn binding(&self) -> &wgpu::BindGroup {
+    pub(crate) fn binding(&self) -> &wgpu::BindGroup {
         &self.binding
     }
 }
@@ -79,6 +79,10 @@ impl DrawParameterCache {
             entries: RefCell::new(VecDeque::new()),
             lost: Cell::new(false),
         }
+    }
+
+    pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
     }
 
     pub(in crate::renderer) fn mark_lost(&self) {

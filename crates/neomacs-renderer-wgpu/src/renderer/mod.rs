@@ -19,11 +19,11 @@ mod child_frames;
 pub use child_frames::{ChildPreparationError, ChildResizePicture, PreparedChildFrame};
 mod composition_ring;
 pub use composition_ring::CompositionRing;
-mod content;
+pub(crate) mod content;
 mod cursor_effects;
 mod cursor_presentation;
 mod deform;
-mod draw;
+pub(crate) mod draw;
 mod dynamic_buffer;
 pub use draw::{DeviceLost, DrawContext};
 mod paint;
@@ -32,11 +32,11 @@ pub use target::{NativeContentPlacement, NativePlacementError, RenderTarget, Sna
 mod effect_common;
 mod effects_state;
 pub(crate) mod frame_pass;
-mod fringe_paint;
+pub(crate) mod fringe_paint;
 mod full_frame_texture;
 pub use full_frame_texture::FullFrameTexture;
 mod fx_state;
-mod glyphs;
+pub(crate) mod glyphs;
 pub use glyphs::RetainedCursorCellDraw;
 mod gpu_budget;
 pub use gpu_budget::{BudgetExceeded, GpuBudget, GpuBudgetOwner, UnpooledTexture};
@@ -45,7 +45,7 @@ mod layout_pass;
 pub use layout_pass::{PaneBlit, PaneSource};
 mod layer_chrome;
 mod layer_effects;
-mod layer_media;
+pub(crate) mod layer_media;
 mod layer_text;
 mod media;
 mod pattern_effects;
@@ -251,6 +251,8 @@ pub struct WgpuRenderer {
     pub(super) frame_seq: u64,
     /// Monotonic count of `wgpu::Queue::submit` calls issued by this renderer.
     pub(super) queue_submits: std::sync::atomic::AtomicU64,
+    /// 惰性挂载的 Scene IR Instanced 渲染器状态（`renderer-scene-ir`）。
+    pub(crate) scene_renderer: Option<crate::scene_renderer::SceneRendererState>,
 }
 
 impl WgpuRenderer {
@@ -1296,6 +1298,7 @@ impl WgpuRenderer {
             glyph_stats: GlyphRenderStats::new(),
             frame_seq: 0,
             queue_submits: std::sync::atomic::AtomicU64::new(0),
+            scene_renderer: None,
             frame_sample: neomacs_display_protocol::frame_time::FrameSample::new(
                 neomacs_display_protocol::frame_time::observe_platform_now(),
                 std::time::Duration::from_millis(16),
@@ -1988,6 +1991,31 @@ impl WgpuRenderer {
     /// Get the surface format
     pub fn surface_format(&self) -> wgpu::TextureFormat {
         self.surface_format
+    }
+
+    pub(crate) fn draw_parameters_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        self.draw_parameters.layout()
+    }
+
+    pub(crate) fn scene_uniform_bind_group(
+        &self,
+        width: f32,
+        height: f32,
+        content_alpha: f32,
+    ) -> Result<draw::DrawParameters, draw::DeviceLost> {
+        self.draw_parameters.get(
+            &self.device,
+            [width, height],
+            0.0,
+            content_alpha,
+            1.0,
+            [0.0, 0.0],
+        )
+    }
+
+    /// 重置 overlay glyph arena 游标，供独立叠加渲染 pass（如 Scene IR 调试屏 HUD）安全复用。
+    pub(crate) fn reset_glyph_arena(&mut self) {
+        self.arenas.glyph.begin_frame();
     }
 
     /// The image cache, for a caller that needs a texture's own state rather

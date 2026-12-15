@@ -751,11 +751,11 @@ fn frame_default_glyph_metrics(frame_glyphs: &FrameGlyphBuffer) -> Option<(f32, 
 }
 
 /// Keep opacity separate from color until coverage is composed in encoded RGB.
-pub(super) fn coverage_foreground_color(fg: Color, opacity: f32) -> [f32; 4] {
+pub(crate) fn coverage_foreground_color(fg: Color, opacity: f32) -> [f32; 4] {
     [fg.r, fg.g, fg.b, opacity.clamp(0.0, 1.0)]
 }
 
-pub(super) fn coverage_background_color(bg: Color) -> [f32; 4] {
+pub(crate) fn coverage_background_color(bg: Color) -> [f32; 4] {
     [bg.r, bg.g, bg.b, bg.a]
 }
 
