@@ -689,7 +689,8 @@ impl BufferSourceTruncationSkipAction {
                     .is_some_and(|p| p < next_raw_nl);
             let has_overlays = !buffer.layout_overlays().is_empty();
             if !has_display_in_span && !has_overlays {
-                reached = position.consume_until_line_break(text);
+                reached = position
+                    .consume_until_line_break_with_encoding(text, buffer.layout_is_multibyte());
                 crossed_any_buffer_newline |= reached;
             } else {
                 // Slow path (`src/xdisp.c:7784-7794`): keep stepping elements.

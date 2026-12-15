@@ -70,6 +70,7 @@ pub mod unicode;
 pub(crate) mod viewport_resolution;
 pub(crate) mod window_layout;
 pub mod window_output;
+pub mod xdisp;
 
 pub use engine::*;
 pub use types::*;

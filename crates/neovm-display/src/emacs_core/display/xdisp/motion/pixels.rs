@@ -29,6 +29,7 @@ pub(crate) fn backward_extent(
     // Start near the requested anchor. Wrapped lines and larger pixel
     // displacements expand through the same canonical row query below.
     let mut count = 4usize;
+    let mut prev_progress = None;
     loop {
         let Some(snapshot) = measurement::query(
             eval,
@@ -53,6 +54,15 @@ pub(crate) fn backward_extent(
             })?
             .accessible_char_region();
         let rows = snapshot_text_rows(&snapshot);
+        let cur_progress = (
+            start,
+            rows.len(),
+            rows.last().and_then(|row| row.end_buffer_pos),
+        );
+        if prev_progress == Some(cur_progress) {
+            return Ok(None);
+        }
+        prev_progress = Some(cur_progress);
         // A continuation boundary can also be the preceding row's end. The
         // row starting at the anchor owns its y, not the preceding row.
         let anchor = rows
