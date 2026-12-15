@@ -159,6 +159,8 @@ fn owner_allows(path: &str, owner: NativeOwner) -> bool {
                     "color_glyph.rs",
                     "raster_sources.rs",
                     "fontconfig.rs",
+                    "font_match.rs",
+                    "subpixel.rs",
                 ]
                 .iter()
                 .any(|file| path == format!("neomacs-font-materializer/src/{file}"))

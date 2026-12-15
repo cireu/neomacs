@@ -5,11 +5,14 @@
 //! opened font. File-container detection, FreeType handles, fixed-strike
 //! selection, and pixel-format normalization remain implementation details.
 
+pub mod cluster;
 pub mod color_glyph;
+pub mod font_match;
 #[cfg(target_os = "linux")]
 pub mod fontconfig;
 mod fontdb;
 pub mod raster_sources;
+pub mod subpixel;
 
 pub use color_glyph::{
     ColorGlyphError, ColorGlyphRaster, ColorGlyphRasterizer, ColorGlyphRequest, Tag,

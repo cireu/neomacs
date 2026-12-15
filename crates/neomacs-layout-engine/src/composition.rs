@@ -85,44 +85,11 @@ pub(crate) fn last_text_cluster_tail_in_glyphs(area: &[Glyph]) -> Option<(char, 
     }
 }
 
-/// A zero-width *composition joiner / selector*: a format character that the
-/// generic glyphless-char check would skip, but which actually binds an emoji
-/// or text composition together and so must be absorbed into the active
-/// cluster instead (GNU consumes these via `composition_it`). Covers ZWJ/ZWNJ,
-/// variation selectors (incl. the supplement), and tag characters (subdivision
-/// flag tag sequences). Deliberately EXCLUDES bidi controls (LRM/RLM), spaces
-/// (ZWSP/ZWNBSP), line/paragraph separators, and C1 controls — those stay
-/// glyphless so they still display as their own replacement glyph.
-pub fn is_composition_joiner(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x200C | 0x200D            // ZERO WIDTH NON-JOINER / JOINER
-            | 0xFE00..=0xFE0F      // variation selectors 1-16
-            | 0xE0001              // language tag
-            | 0xE0020..=0xE007F    // tag characters (tag sequences)
-            | 0xE0100..=0xE01EF    // variation selectors supplement
-    )
-}
-
-/// The character that decides which font a cluster resolves through.
-///
-/// Shared by the layout-side per-char font realization and the renderer's
-/// rasterization so both threads make the same fallback decision:
-/// - A cluster containing U+FE0F (emoji variation selector) requests EMOJI
-///   presentation for the whole cluster, so the font is resolved the way an
-///   emoji codepoint is — probe with a canonical emoji (U+1F600) to reach
-///   the color emoji font (an emoji keycap is digit + U+FE0F + U+20E3; the
-///   digit alone would pick a monochrome font).
-/// - Otherwise the first glyph-bearing non-ASCII character, skipping
-///   zero-width joiners/selectors that don't determine the font.
-/// - `None` means the cluster is ASCII-only: the face's primary font applies.
-pub fn representative_char_for_cluster(text: &str) -> Option<char> {
-    if text.contains('\u{FE0F}') {
-        return Some('\u{1F600}');
-    }
-    text.chars()
-        .find(|&ch| !ch.is_ascii() && !is_composition_joiner(ch))
-}
+// 字素簇连接符与代表字符规则统一由底层 `neomacs-font-materializer` 提供，
+// 供排版线程与独立编译的渲染器共享同一份实现。
+pub use neomacs_font_materializer::cluster::{
+    is_composition_joiner, representative_char_for_cluster,
+};
 
 /// Whether a composed payload can be replayed as independent cmap glyphs or
 /// must pass through a shaping engine. Keeping this decision typed prevents a
