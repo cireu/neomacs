@@ -74,7 +74,7 @@ use neomacs_renderer_wgpu::WgpuRenderer;
 /// does owe the screen is a *repaint* — the rows it carried are in the texture
 /// now, and the frame already on screen was drawn without them — which is the
 /// render thread's own business and does not go through the evaluator either.
-fn publish_image_cache_event(
+pub(crate) fn publish_image_cache_event(
     shared: &super::SharedImageRenderState,
     event: neomacs_renderer_wgpu::ImageCacheEvent,
 ) -> Option<crate::thread_comm::ImageStateEvent> {

@@ -45,10 +45,16 @@ pub struct InitialWindowPreparation {
 /// loop after publishing their outcome; an idle loop never needs a polling timer.
 pub struct InitialWindowReply {
     sender: Option<Sender<Result<InitialWindowPreparation, String>>>,
-    proxy: RenderEventLoopProxy,
+    waker: super::RenderLoopWaker,
 }
 
 pub struct InitialWindowReceiver(Receiver<Result<InitialWindowPreparation, String>>);
+
+impl InitialWindowReceiver {
+    pub(crate) fn as_receiver(&self) -> &Receiver<Result<InitialWindowPreparation, String>> {
+        &self.0
+    }
+}
 
 /// Retain on the evaluator stack until it exits. While surfaces are unavailable,
 /// the native loop must distinguish prepared geometry from a departed evaluator.
@@ -59,11 +65,15 @@ pub struct InitialWindowLifetime {
 
 impl InitialWindowReply {
     pub fn channel(proxy: RenderEventLoopProxy) -> (Self, InitialWindowReceiver) {
+        Self::channel_with_waker(super::RenderLoopWaker::Winit(proxy))
+    }
+
+    pub fn channel_with_waker(waker: super::RenderLoopWaker) -> (Self, InitialWindowReceiver) {
         let (sender, receiver) = crossbeam_channel::bounded(1);
         (
             Self {
                 sender: Some(sender),
-                proxy,
+                waker,
             },
             InitialWindowReceiver(receiver),
         )
@@ -72,7 +82,7 @@ impl InitialWindowReply {
     /// None means the native loop has already closed; abandon GUI installation.
     pub fn ready(self, preparation: InitialWindowPreparation) -> Option<InitialWindowLifetime> {
         self.sender.as_ref().unwrap().send(Ok(preparation)).ok()?;
-        self.proxy.wake_up();
+        self.waker.wake_up();
         Some(InitialWindowLifetime { _reply: self })
     }
 
@@ -85,7 +95,7 @@ impl Drop for InitialWindowReply {
     fn drop(&mut self) {
         // Disconnect before waking on unwind, or try_recv could still see Empty.
         drop(self.sender.take());
-        self.proxy.wake_up();
+        self.waker.wake_up();
     }
 }
 

@@ -39,6 +39,7 @@ mod window_icon;
 mod window_identity;
 
 pub mod render_thread;
+pub mod scene_backend;
 
 #[cfg(feature = "neo-term")]
 pub mod terminal;

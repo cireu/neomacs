@@ -34,7 +34,7 @@ mod macos_monitors;
 mod macos_quit_redirect;
 #[cfg(target_os = "macos")]
 mod macos_tool_bar;
-mod media;
+pub(crate) mod media;
 #[cfg(test)]
 #[path = "tests/modifier_policy_cooking_test.rs"]
 mod modifier_policy_cooking_test;
@@ -204,6 +204,31 @@ impl RenderEventLoopProxy {
     #[inline(always)]
     pub fn wake_up(&self) {
         self.0.wake_up();
+    }
+}
+
+/// 跨后端通用的渲染循环唤醒句柄（原生 winit 代理或无头 Channel）。
+#[derive(Clone)]
+pub enum RenderLoopWaker {
+    Winit(RenderEventLoopProxy),
+    Channel(crossbeam_channel::Sender<()>),
+}
+
+impl RenderLoopWaker {
+    #[inline]
+    pub fn wake_up(&self) {
+        match self {
+            Self::Winit(proxy) => proxy.wake_up(),
+            Self::Channel(tx) => {
+                let _ = tx.try_send(());
+            }
+        }
+    }
+}
+
+impl From<RenderEventLoopProxy> for RenderLoopWaker {
+    fn from(proxy: RenderEventLoopProxy) -> Self {
+        Self::Winit(proxy)
     }
 }
 
