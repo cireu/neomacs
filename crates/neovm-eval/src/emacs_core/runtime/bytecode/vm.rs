@@ -1329,6 +1329,15 @@ struct InterpreterCallerReturn(usize);
 impl InterpreterCallerReturn {
     #[doc(hidden)]
     pub const OWNED_BACKTRACE_ARGS_FLAG: usize = 1usize << (usize::BITS - 1);
+    /// 返回时丢弃返回值并将栈截断回 `stack_after_call`（用于迭代 `Op::Unbind` 清理帧）。
+    #[doc(hidden)]
+    pub const DISCARD_RETURN_FLAG: usize = 1usize << (usize::BITS - 2);
+    /// 在 `specpdl_base - 2` 处额外拥有一层外层 `'funcall` / `'apply` backtrace 帧。
+    #[doc(hidden)]
+    pub const EXTRA_OUTER_BACKTRACE_FLAG: usize = 1usize << (usize::BITS - 3);
+    /// 外层 backtrace 帧是否持有超大参数堆槽。
+    #[doc(hidden)]
+    pub const OUTER_OWNED_BACKTRACE_ARGS_FLAG: usize = 1usize << (usize::BITS - 4);
     /// The low bits: the consumed call operand's `bc_buf` index.
     #[doc(hidden)]
     pub const VALUE_SLOT_MASK: usize = (1usize << 32) - 1;
@@ -1351,6 +1360,20 @@ impl InterpreterCallerReturn {
     }
 
     #[inline(always)]
+    pub fn with_discard_return(self) -> Self {
+        Self(self.0 | Self::DISCARD_RETURN_FLAG)
+    }
+
+    #[inline(always)]
+    pub fn with_outer_backtrace(self, outer_owns_args: bool) -> Self {
+        Self(
+            self.0
+                | Self::EXTRA_OUTER_BACKTRACE_FLAG
+                | (usize::from(outer_owns_args) * Self::OUTER_OWNED_BACKTRACE_ARGS_FLAG),
+        )
+    }
+
+    #[inline(always)]
     #[doc(hidden)]
     pub fn stack_after_call(self) -> usize {
         self.0 & Self::VALUE_SLOT_MASK
@@ -1360,6 +1383,21 @@ impl InterpreterCallerReturn {
     #[doc(hidden)]
     pub fn owns_backtrace_args(self) -> bool {
         self.0 & Self::OWNED_BACKTRACE_ARGS_FLAG != 0
+    }
+
+    #[inline(always)]
+    pub fn discard_return(self) -> bool {
+        self.0 & Self::DISCARD_RETURN_FLAG != 0
+    }
+
+    #[inline(always)]
+    pub fn has_extra_outer_backtrace(self) -> bool {
+        self.0 & Self::EXTRA_OUTER_BACKTRACE_FLAG != 0
+    }
+
+    #[inline(always)]
+    pub fn outer_owns_backtrace_args(self) -> bool {
+        self.0 & Self::OUTER_OWNED_BACKTRACE_ARGS_FLAG != 0
     }
 }
 
@@ -1770,7 +1808,9 @@ const _: () = {
 /// consumed on the spot; nothing stores one.
 struct BytecodeCallContinuation {
     stack_after_call: usize,
+    discard_return: bool,
     backtrace: BytecodeBacktraceFrame,
+    outer_backtrace: Option<BytecodeBacktraceFrame>,
 }
 
 /// The interpreter's frame stack. **The ACTIVE frame is the last element** of
@@ -1986,16 +2026,31 @@ impl InterpreterCallerStack {
         // backtrace entry its Bcall pushed, and its caller-return word holds
         // the bit that token's `park_in_frame` returned.
         let caller_return = callee.caller_return;
+        let specpdl_base = callee.cleanup.specpdl_base();
+        let outer_backtrace = if caller_return.has_extra_outer_backtrace() {
+            // SAFETY: `EXTRA_OUTER_BACKTRACE_FLAG` 仅在压入 `outer_bt` (specpdl_base - 2) 与
+            // `inner_bt` (specpdl_base - 1) 后设置，且每帧仅在此处回收一次。
+            Some(unsafe {
+                BytecodeBacktraceFrame::reclaim_from_frame(
+                    specpdl_base - 1,
+                    caller_return.outer_owns_backtrace_args(),
+                )
+            })
+        } else {
+            None
+        };
         Some(BytecodeCallContinuation {
             stack_after_call: caller_return.stack_after_call(),
+            discard_return: caller_return.discard_return(),
             // SAFETY: as above, and the frame was just popped, so this is the
             // one reclaim of its parked token.
             backtrace: unsafe {
                 BytecodeBacktraceFrame::reclaim_from_frame(
-                    callee.cleanup.specpdl_base(),
+                    specpdl_base,
                     caller_return.owns_backtrace_args(),
                 )
             },
+            outer_backtrace,
         })
     }
 }
@@ -2006,6 +2061,16 @@ enum InterpreterStackCall {
         root_slot: ConsumedCallOperandRootSlot,
         nargs: usize,
         backtrace: BytecodeBacktraceFrame,
+    },
+    /// 平铺 `funcall` / `apply`：保留外层与内层双 backtrace 帧，直接迭代进入内层字节码帧。
+    EnterForwarded {
+        callee: PreparedInterpreterCallee,
+        outer_root_slot: ConsumedCallOperandRootSlot,
+        inner_args_start: usize,
+        inner_nargs: usize,
+        outer_owns_args: bool,
+        inner_backtrace: BytecodeBacktraceFrame,
+        bc_position_after: usize,
     },
     Complete(EvalResult),
 }
@@ -5346,6 +5411,393 @@ impl<'a> Vm<'a> {
         })
     }
 
+    /// 判断字节码函数是否允许进入平铺迭代帧（在 `can_enter_interpreter_frame_iteratively` 基础上，
+    /// 额外允许携带 `env` 词法环境闭包的 0-rest 栈帧函数通过 `SpecBinding::LexicalEnv` 迭代进入）。
+    fn can_enter_flattened_frame(&self, func: &ByteCodeFunction, nargs: usize) -> bool {
+        if self.can_enter_interpreter_frame_iteratively(func, nargs) {
+            return true;
+        }
+        if func.env().is_none() {
+            return false;
+        }
+        if func.lazy_gnu_code().is_some() {
+            let _ = func.executable_ops();
+        }
+        let Some(shape) = func.params().stack_shape() else {
+            return false;
+        };
+        let required = shape.required();
+        let nonrest = shape.nonrest();
+        let has_named_params = nonrest > 0;
+        let params_on_stack = match func.params() {
+            super::FunctionParams::Stack(_) => true,
+            super::FunctionParams::Dynamic(_) => false,
+            super::FunctionParams::Named(_) => {
+                func.lexical()
+                    || func.env().is_some()
+                    || matches!(func.arglist().kind(), ValueKind::Fixnum(_))
+            }
+        };
+        !shape.rest().is_present()
+            && (!has_named_params || params_on_stack)
+            && required <= nargs
+            && nargs <= nonrest
+            && nonrest <= func.max_stack().get()
+            && func.max_stack() <= super::StackDepth::ITERATIVE_FRAME_LIMIT
+            && func.executes_sealed_ops()
+            && func.executes_verified_ops()
+    }
+
+    /// 通用平铺迭代帧安装器：支持转发调用（`inner_args_start` 与 `root_slot` 解耦、可选双 backtrace）
+    /// 与 `Op::Unbind` 清理帧（`discard_return` 丢弃返回值，且支持 `func.env()` 闭包环境切换）。
+    #[allow(clippy::too_many_arguments)]
+    fn install_custom_iterative_frame(
+        &mut self,
+        cursor: &mut StackCursor,
+        callee: PreparedInterpreterCallee,
+        root_slot: ConsumedCallOperandRootSlot,
+        inner_args_start: usize,
+        nargs: usize,
+        backtrace: BytecodeBacktraceFrame,
+        outer_backtrace_owns_args: Option<bool>,
+        discard_return: bool,
+        bc_position: usize,
+    ) -> InstalledCalleeFrame {
+        root_slot.install_exact_callee(
+            unsafe { std::slice::from_raw_parts_mut(cursor.base, cursor.len) },
+            callee.value,
+        );
+        let func = callee.code();
+        debug_assert!(self.can_enter_flattened_frame(func, nargs));
+        let condition_stack_base = self.ctx.condition_stack_len();
+        let specpdl_base = self.ctx.specpdl.len();
+        let owns_backtrace_args = backtrace.park_in_frame(specpdl_base);
+        if let Some(env) = func.env() {
+            let old_lexenv = self.ctx.lexenv;
+            self.ctx.push_specpdl_with(|| {
+                crate::emacs_core::eval::SpecBinding::LexicalEnv { old_lexenv }
+            });
+            self.ctx.lexenv = env;
+        }
+        let frame_base = cursor.len;
+        debug_assert!(inner_args_start + nargs <= frame_base);
+        let frame_limit = frame_base
+            .checked_add(func.max_stack().get())
+            .expect("iterative frame limit prevalidated");
+
+        #[cfg(test)]
+        observe_iterative_context_bc_frames_len(self.ctx.bc_frames.len());
+        if self.ctx.bc_buf.capacity() < frame_limit {
+            unsafe { self.ctx.bc_buf.set_len(cursor.len) };
+            self.ctx.bc_buf.reserve_exact(frame_limit - cursor.len);
+            cursor.base = self.ctx.bc_buf.as_mut_ptr();
+        }
+
+        let nonrest = func
+            .params()
+            .stack_shape()
+            .expect("iterative parameter shape prevalidated")
+            .nonrest();
+        unsafe {
+            for offset in 0..nargs {
+                *cursor.base.add(cursor.len) = *cursor.base.add(inner_args_start + offset);
+                cursor.len += 1;
+            }
+            for _ in nargs..nonrest {
+                *cursor.base.add(cursor.len) = Value::NIL;
+                cursor.len += 1;
+            }
+        }
+
+        let mut caller_return = InterpreterCallerReturn::new(root_slot, owns_backtrace_args);
+        if discard_return {
+            caller_return = caller_return.with_discard_return();
+        }
+        if let Some(outer_owns) = outer_backtrace_owns_args {
+            caller_return = caller_return.with_outer_backtrace(outer_owns);
+        }
+
+        InstalledCalleeFrame(InterpreterFrame {
+            function: callee.function,
+            code: callee.code,
+            frame_base,
+            bytecode_position: bc_position,
+            #[cfg(feature = "jit")]
+            resume: InterpreterResumePoint::new(0, false),
+            #[cfg(not(feature = "jit"))]
+            pc: 0,
+            cleanup: InterpreterFrameCleanup::new(condition_stack_base, specpdl_base),
+            caller_return,
+            #[cfg(debug_assertions)]
+            entry_lexenv: self.ctx.lexenv,
+        })
+    }
+
+    /// 解析可平铺进入的字节码目标（支持直接 `ByteCode` 对象、指向 `ByteCode` 的符号，以及 `SubrFn::Bytecode`）。
+    /// 无任何执行副作用。
+    fn resolve_flattenable_callee(
+        &self,
+        designator: Value,
+        nargs: usize,
+    ) -> Option<PreparedInterpreterCallee> {
+        let jit_active = self.bytecode_tier_policy != BytecodeTierPolicy::InterpreterOnly
+            || crate::emacs_core::mini_jit::enabled()
+            || crate::emacs_core::baseline_jit::enabled();
+        if jit_active && self.ctx.depth < 64 {
+            return None;
+        }
+        let mut cur = designator;
+        let mut resolved_bc: Option<(Value, &ByteCodeFunction)> = None;
+        for _ in 0..8 {
+            if let Some(bc) = cur.get_bytecode_data() {
+                resolved_bc = Some((cur, bc));
+                break;
+            }
+            if let Some((_, entry)) = crate::emacs_core::eval::subr_entry_from_value(cur) {
+                if let Some(SubrFn::Bytecode(get_bc)) = entry.function
+                    && nargs >= usize::from(entry.min_args)
+                    && entry.max_args.is_none_or(|max| nargs <= usize::from(max))
+                {
+                    resolved_bc = Some((cur, get_bc()));
+                }
+                break;
+            }
+            if let ValueKind::Symbol(sym) = cur.kind() {
+                if self.ctx.compiler_function_overrides_active() {
+                    return None;
+                }
+                cur = self.ctx.obarray.symbol_function_id(sym)?;
+            } else {
+                break;
+            }
+        }
+        let (callee_val, func) = resolved_bc?;
+        if !self.can_enter_flattened_frame(func, nargs) {
+            return None;
+        }
+        Some(PreparedInterpreterCallee::new(
+            callee_val,
+            func,
+            ActiveCodeView::of(func),
+        ))
+    }
+
+    /// 带 Floyd 判环的有限真列表展开：若含点对（improper list）或环则返回 `None`，交给原慢路径报标准 GNU 错误。
+    fn try_spread_proper_list(head: Value) -> Option<SmallVec<[Value; 8]>> {
+        let mut out = SmallVec::<[Value; 8]>::new();
+        let mut tortoise = head;
+        let mut hare = head;
+        let mut step_tortoise = false;
+        loop {
+            if hare.is_nil() {
+                return Some(out);
+            }
+            if !hare.is_cons() {
+                return None;
+            }
+            out.push(hare.cons_car());
+            hare = hare.cons_cdr();
+            if step_tortoise {
+                tortoise = tortoise.cons_cdr();
+                if hare.bits() == tortoise.bits() {
+                    return None;
+                }
+            }
+            step_tortoise = !step_tortoise;
+        }
+    }
+
+    #[inline]
+    fn funcall_and_apply_sym_ids() -> (SymId, SymId) {
+        static IDS: std::sync::OnceLock<(SymId, SymId)> = std::sync::OnceLock::new();
+        *IDS.get_or_init(|| (intern("funcall"), intern("apply")))
+    }
+
+    /// 尝试将 `Op::Call` 命中的内置 `SubrFn::Bytecode`、`'funcall` 或 `'apply` 平铺为迭代帧。
+    fn try_prepare_flattened_builtin_call(
+        &mut self,
+        func_val: Value,
+        args_start: usize,
+        nargs: usize,
+        callee: ResolvedBuiltinCallee,
+        bc_position: usize,
+    ) -> Option<InterpreterStackCall> {
+        if self.ctx.debug_on_next_call_is_armed() {
+            return None;
+        }
+        let (sym_id, function, min_args, max_args) = callee.dispatch_parts();
+        if nargs < usize::from(min_args) || max_args.is_some_and(|max| nargs > usize::from(max)) {
+            return None;
+        }
+        if let Some(SubrFn::Bytecode(get_bc)) = function {
+            let func = get_bc();
+            if self.can_enter_flattened_frame(func, nargs)
+                && charge_frame_position(bc_position, func.max_stack().get()).is_some()
+            {
+                let backtrace = self
+                    .ctx
+                    .push_backtrace_frame_from_bc_stack(func_val, args_start, nargs);
+                return Some(InterpreterStackCall::Enter {
+                    callee: PreparedInterpreterCallee::new(
+                        func_val,
+                        func,
+                        ActiveCodeView::of(func),
+                    ),
+                    root_slot: ConsumedCallOperandRootSlot::from_args_start(args_start),
+                    nargs,
+                    backtrace,
+                });
+            }
+            return None;
+        }
+
+        let (funcall_id, apply_id) = Self::funcall_and_apply_sym_ids();
+        if sym_id == funcall_id && nargs >= 1 {
+            let real_func = self.ctx.bc_buf[args_start];
+            let inner_nargs = nargs - 1;
+            let inner_callee = self.resolve_flattenable_callee(real_func, inner_nargs)?;
+            let bc_position_after =
+                charge_frame_position(bc_position, inner_callee.code().max_stack().get())?;
+            if self.enter_published_bytecode_call_depth().is_err() {
+                return None;
+            }
+            let outer_bt = self
+                .ctx
+                .push_backtrace_frame_from_bc_stack(func_val, args_start, nargs);
+            let outer_owns_args = outer_bt.park_in_frame(self.ctx.specpdl.len());
+            let inner_args_start = args_start + 1;
+            let inner_bt = self.ctx.push_backtrace_frame_from_bc_stack(
+                real_func,
+                inner_args_start,
+                inner_nargs,
+            );
+            return Some(InterpreterStackCall::EnterForwarded {
+                callee: inner_callee,
+                outer_root_slot: ConsumedCallOperandRootSlot::from_args_start(args_start),
+                inner_args_start,
+                inner_nargs,
+                outer_owns_args,
+                inner_backtrace: inner_bt,
+                bc_position_after,
+            });
+        }
+
+        if sym_id == apply_id && nargs >= 2 {
+            let real_func = self.ctx.bc_buf[args_start];
+            let tail = self.ctx.bc_buf[args_start + nargs - 1];
+            let spread = Self::try_spread_proper_list(tail)?;
+            let prefix_count = nargs - 2;
+            let inner_nargs = prefix_count + spread.len();
+            let inner_callee = self.resolve_flattenable_callee(real_func, inner_nargs)?;
+            let bc_position_after =
+                charge_frame_position(bc_position, inner_callee.code().max_stack().get())?;
+            if self.enter_published_bytecode_call_depth().is_err() {
+                return None;
+            }
+            let outer_bt = self
+                .ctx
+                .push_backtrace_frame_from_bc_stack(func_val, args_start, nargs);
+            let outer_owns_args = outer_bt.park_in_frame(self.ctx.specpdl.len());
+            let inner_args_start = self.ctx.bc_buf.len();
+            self.ctx.bc_buf.reserve(inner_nargs);
+            for i in 0..prefix_count {
+                let v = self.ctx.bc_buf[args_start + 1 + i];
+                self.ctx.bc_buf.push(v);
+            }
+            self.ctx.bc_buf.extend_from_slice(&spread);
+            let inner_bt = self.ctx.push_backtrace_frame_from_bc_stack(
+                real_func,
+                inner_args_start,
+                inner_nargs,
+            );
+            return Some(InterpreterStackCall::EnterForwarded {
+                callee: inner_callee,
+                outer_root_slot: ConsumedCallOperandRootSlot::from_args_start(args_start),
+                inner_args_start,
+                inner_nargs,
+                outer_owns_args,
+                inner_backtrace: inner_bt,
+                bc_position_after,
+            });
+        }
+
+        None
+    }
+
+    /// 尝试在 `Op::Unbind(unbind_count)` 中把遇到的 0 参字节码 `UnwindProtect` 平铺安装为迭代帧。
+    ///
+    /// - 返回 `Ok(Some((callee, cleanup_slot, cleanup_bt, bc_pos_after)))`：已弹出该 `UnwindProtect`、
+    ///   安装 `IterativeUnwindCleanup` 环境恢复钩子并将 `target_depth` 回推 `bind_stack`，调用方直接 `enter_callee` 并回退 `pc_local - 1`；
+    /// - 返回 `Ok(None)`：所有条目已同步解绑完毕；
+    /// - 返回 `Err(flow)`：解绑中途产生异常。
+    fn unbind_frame_target_with_flatten(
+        &mut self,
+        target: Result<Option<frame_bindings::FrameUnbindTarget>, frame_bindings::FrameUnbindError>,
+        unbind_count: usize,
+        bind_stack: &mut BindStack,
+        bc_position: usize,
+    ) -> Result<
+        Option<(
+            PreparedInterpreterCallee,
+            ConsumedCallOperandRootSlot,
+            BytecodeBacktraceFrame,
+            usize,
+        )>,
+        Flow,
+    > {
+        let target_depth = match target {
+            Ok(Some(t)) => t.depth(),
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(invalid_bytecode_flow()),
+        };
+        if self.ctx.debug_on_next_call_is_armed()
+            || self.ctx.lisp_execution() != crate::emacs_core::eval::LispExecution::Live
+        {
+            let _ = self
+                .ctx
+                .unbind_to_with_result(target_depth, Ok(Value::NIL))?;
+            return Ok(None);
+        }
+        while self.ctx.specpdl.len() > target_depth {
+            let top_idx = self.ctx.specpdl.len() - 1;
+            if let Some(crate::emacs_core::eval::SpecBinding::UnwindProtect { forms, lexenv }) =
+                self.ctx.specpdl.last().cloned()
+                && !forms.is_cons()
+                && !forms.is_nil()
+                && let Some(callee) = self.resolve_flattenable_callee(forms, 0)
+                && let Some(bc_pos_after) =
+                    charge_frame_position(bc_position, callee.code().max_stack().get())
+                && self.enter_published_bytecode_call_depth().is_ok()
+            {
+                let _ = self.ctx.specpdl.pop();
+                let saved_lexenv = self.ctx.enter_iterative_unwind_cleanup(lexenv);
+                self.ctx.push_specpdl_with(|| {
+                    crate::emacs_core::eval::SpecBinding::NativeUnwind {
+                        action: crate::emacs_core::eval::NativeUnwindAction::IterativeUnwindCleanup {
+                            saved_lexenv,
+                        },
+                    }
+                });
+                for _ in 0..unbind_count {
+                    bind_stack.push(target_depth);
+                }
+                let cleanup_slot = self.ctx.bc_buf.len();
+                self.ctx.bc_buf.push(forms);
+                let cleanup_bt =
+                    self.ctx
+                        .push_backtrace_frame_from_bc_stack(forms, cleanup_slot + 1, 0);
+                return Ok(Some((
+                    callee,
+                    ConsumedCallOperandRootSlot(cleanup_slot),
+                    cleanup_bt,
+                    bc_pos_after,
+                )));
+            }
+            let _ = self.ctx.unbind_to_with_result(top_idx, Ok(Value::NIL))?;
+        }
+        Ok(None)
+    }
+
     /// [`Self::finish_interpreter_frame`] with the position a NONLOCAL exit
     /// must publish for this frame's cleanup.
     ///
@@ -5444,15 +5896,21 @@ impl<'a> Vm<'a> {
                 .pop_fast_bytecode_backtrace_frame(continuation.backtrace)
             {
                 crate::emacs_core::eval::FastBytecodePop::Popped => {}
-                // GNU `Breturn`'s `val = call_debugger (list2 (Qexit, val))`
-                // (`src/bytecode.c:825-828`): the exit debugger's return value
-                // REPLACES this call's, so it has to be spent here where the
-                // result is still in hand.  `backtrace-debug` can raise the
-                // flag on this frame from inside the call that is returning.
                 crate::emacs_core::eval::FastBytecodePop::OwesDebugOnExit(frame) => {
                     result = self
                         .ctx
                         .pop_bytecode_backtrace_token_with_result(frame, result);
+                }
+            }
+            if let Some(outer_bt) = continuation.outer_backtrace {
+                self.leave_bytecode_call_depth();
+                match self.ctx.pop_fast_bytecode_backtrace_frame(outer_bt) {
+                    crate::emacs_core::eval::FastBytecodePop::Popped => {}
+                    crate::emacs_core::eval::FastBytecodePop::OwesDebugOnExit(frame) => {
+                        result = self
+                            .ctx
+                            .pop_bytecode_backtrace_token_with_result(frame, result);
+                    }
                 }
             }
             aux_stack.restore_current(InterpreterDriverDepth::from_suspended_callers(
@@ -5462,9 +5920,11 @@ impl<'a> Vm<'a> {
             match result {
                 Ok(value) => {
                     self.ctx.bc_buf.truncate(continuation.stack_after_call);
-                    let current = callers.active_mut();
-                    debug_assert!(self.ctx.bc_buf.len() < current.frame_limit());
-                    self.ctx.bc_buf.push(value);
+                    if !continuation.discard_return {
+                        let current = callers.active_mut();
+                        debug_assert!(self.ctx.bc_buf.len() < current.frame_limit());
+                        self.ctx.bc_buf.push(value);
+                    }
                     return InterpreterFrameCompletion::Resume;
                 }
                 Err(flow) => {
@@ -5528,31 +5988,23 @@ impl<'a> Vm<'a> {
         let entry_lexenv = callers.active().entry_lexenv;
         #[cfg(debug_assertions)]
         debug_assert!(
-            lexenv_tail_reachable(self.ctx.lexenv, entry_lexenv),
+            callers.active().function.code().env().is_some()
+                || lexenv_tail_reachable(self.ctx.lexenv, entry_lexenv),
             "env-less iterative bytecode frame changed ctx.lexenv beyond defvar markers"
         );
 
-        // ConditionFrame has no Drop and truncation cannot run Lisp or GC.
-        // Do it before classifying the specpdl state so the slow fallback has
-        // exactly the same observable unwind state as the generic path.
         self.ctx
             .truncate_condition_stack(cleanup.condition_stack_base());
-        // GNU `Breturn` tests `backtrace_debug_on_exit` BEFORE its
-        // `specpdl_ptr--` (`src/bytecode.c:825-828`) because the debugger's
-        // return value replaces the call's.  This return has no way to carry a
-        // replaced value or a nonlocal exit, so a flagged frame is part of the
-        // ineligibility test rather than something the pop discovers: the
-        // frame this return pops is the one immediately below the callee's
-        // base, which the line above just proved is the specpdl top.
-        // Only a callee frame reaches this point (the entry frame returned
-        // `Exit` above), and a callee frame's base sits exactly one above the
-        // backtrace entry its Bcall pushed -- the invariant its parked token
-        // already relies on -- so the subtraction cannot underflow.
         let returning_frame = cleanup.specpdl_base() - 1;
+        let has_outer_bt = callers.active().caller_return.has_extra_outer_backtrace();
         if self.ctx.specpdl.len() != cleanup.specpdl_base()
             || self
                 .ctx
                 .backtrace_frame_wants_debug_on_exit(returning_frame)
+            || (has_outer_bt
+                && self
+                    .ctx
+                    .backtrace_frame_wants_debug_on_exit(returning_frame - 1))
         {
             return InterpreterValueCompletion::NeedsSlowCleanup(value);
         }
@@ -5577,24 +6029,26 @@ impl<'a> Vm<'a> {
         // `run_loop`). The slow path publishes the caller's position in
         // finish_interpreter_frame before its cleanup can run Lisp.
         self.leave_bytecode_call_depth();
-        // The eligibility gate above asked `backtrace_debug_on_exit` about
-        // exactly this index, so the checking pop would ask a second time on
-        // the interpreter's hottest return.
         self.ctx
             .pop_fast_bytecode_backtrace_frame_unchecked(continuation.backtrace);
+        if let Some(outer_bt) = continuation.outer_backtrace {
+            self.leave_bytecode_call_depth();
+            self.ctx
+                .pop_fast_bytecode_backtrace_frame_unchecked(outer_bt);
+        }
         aux_stack.restore_current(InterpreterDriverDepth::from_suspended_callers(
             callers.suspended_len(),
         ));
-        // GNU Breturn value delivery on the live cursor: the result lands in
-        // the consumed function-operand slot, everything above is discarded.
-        // SAFETY: `stack_after_call = args_start - 1 < frame_base`, and the
-        // truncate above set the cursor exactly to that frame_base.
         let after = continuation.stack_after_call;
-        debug_assert!(after < cursor.len);
-        unsafe {
-            *cursor.base.add(after) = value;
+        if continuation.discard_return {
+            cursor.len = after;
+        } else {
+            debug_assert!(after < cursor.len);
+            unsafe {
+                *cursor.base.add(after) = value;
+            }
+            cursor.len = after + 1;
         }
-        cursor.len = after + 1;
         debug_assert!(cursor.len <= callers.active().frame_limit());
         InterpreterValueCompletion::Resume
     }
@@ -5614,6 +6068,7 @@ impl<'a> Vm<'a> {
         args_start: usize,
         nargs: usize,
         target: ResolvedStackCallTarget,
+        bc_position: usize,
     ) -> InterpreterStackCall {
         match target {
             ResolvedStackCallTarget::Interpreter { call } => {
@@ -5692,14 +6147,25 @@ impl<'a> Vm<'a> {
                     }
                 }
             }
-            ResolvedStackCallTarget::Builtin { callee } => InterpreterStackCall::Complete(
-                /* SAFETY: bc_buf[args_start..args_start + nargs] is the staged span this call passes on. */
-                unsafe {
-                    Self::call_resolved_builtin_from_stack_args(
-                        self.ctx, func_val, args_start, nargs, callee,
-                    )
-                },
-            ),
+            ResolvedStackCallTarget::Builtin { callee } => {
+                if let Some(flattened) = self.try_prepare_flattened_builtin_call(
+                    func_val,
+                    args_start,
+                    nargs,
+                    callee,
+                    bc_position,
+                ) {
+                    return flattened;
+                }
+                InterpreterStackCall::Complete(
+                    /* SAFETY: bc_buf[args_start..args_start + nargs] is the staged span this call passes on. */
+                    unsafe {
+                        Self::call_resolved_builtin_from_stack_args(
+                            self.ctx, func_val, args_start, nargs, callee,
+                        )
+                    },
+                )
+            }
             ResolvedStackCallTarget::BuiltinLeaf { callee, leaf } => {
                 InterpreterStackCall::Complete(
                     /* SAFETY: bc_buf[args_start..args_start + nargs] is the staged span this call passes on. */
@@ -7376,20 +7842,55 @@ impl<'a> Vm<'a> {
                         aux_stack.current_mut().bind_stack.push(bind_depth);
                     }
                     Op::Unbind(n) => {
+                        let unbind_count = *n as usize;
                         let target = aux_stack
                             .current_mut()
                             .bind_stack
-                            .consume(*n as usize, self.ctx.specpdl.len());
-                        // Cleanup watcher/unwind-protect exits, and a count the
-                        // frame does not own, supersede normal bytecode
-                        // execution and re-enter the VM's nonlocal dispatcher
-                        // through the one published-cursor path. Unbinding an
-                        // `unwind-protect` evaluates its cleanup forms and a
-                        // `let` of a watched variable runs its watchers, both
-                        // arbitrary Lisp that re-enters bytecode through the
-                        // mirror: publish the active frame's position first.
+                            .consume(unbind_count, self.ctx.specpdl.len());
                         release_bytecode_frame(self.ctx, bc_position);
-                        let _ = vm_try!(self.unbind_frame_target(target));
+                        if OWNER {
+                            let _ = vm_try!(self.unbind_frame_target(target));
+                        } else {
+                            publish_phase!();
+                            let outcome = self.unbind_frame_target_with_flatten(
+                                target,
+                                unbind_count,
+                                &mut aux_stack.current_mut().bind_stack,
+                                bc_position,
+                            );
+                            match outcome {
+                                Ok(Some((callee, root_slot, backtrace, bc_pos_after))) => {
+                                    rejoin_phase_checked!();
+                                    let cleanup_args_start = cursor.len;
+                                    callers
+                                        .active_mut()
+                                        .save_execution_state(pc_local - 1, osr_tried);
+                                    *driver_quitcounter = quitcounter;
+                                    let caller_depth =
+                                        InterpreterDriverDepth::from_suspended_callers(
+                                            callers.suspended_len(),
+                                        );
+                                    aux_stack.suspend_current(caller_depth);
+                                    let callee_frame = self.install_custom_iterative_frame(
+                                        &mut cursor,
+                                        callee,
+                                        root_slot,
+                                        cleanup_args_start,
+                                        0,
+                                        backtrace,
+                                        None,
+                                        true,
+                                        bc_pos_after,
+                                    );
+                                    callers.enter_callee(callee_frame);
+                                    continue 'frame;
+                                }
+                                Ok(None) => {
+                                    rejoin_phase_checked!();
+                                }
+                                Err(flow) => resume_flow!(flow),
+                            }
+                        }
                     }
 
                     // -- Function calls --
@@ -7885,9 +8386,47 @@ impl<'a> Vm<'a> {
                             if let Err(flow) = self.enter_published_bytecode_call_depth() {
                                 resume_flow!(flow)
                             }
-                            match self
-                                .dispatch_interpreter_stack_call(func_val, args_start, n, target)
-                            {
+                            match self.dispatch_interpreter_stack_call(
+                                func_val,
+                                args_start,
+                                n,
+                                target,
+                                bc_position,
+                            ) {
+                                InterpreterStackCall::EnterForwarded {
+                                    callee,
+                                    outer_root_slot,
+                                    inner_args_start,
+                                    inner_nargs,
+                                    outer_owns_args,
+                                    inner_backtrace,
+                                    bc_position_after,
+                                } => {
+                                    rejoin_phase_checked!();
+                                    callers
+                                        .active_mut()
+                                        .save_execution_state(pc_local, osr_tried);
+                                    *driver_quitcounter = quitcounter;
+                                    let caller_depth =
+                                        InterpreterDriverDepth::from_suspended_callers(
+                                            callers.suspended_len(),
+                                        );
+                                    aux_stack.suspend_current(caller_depth);
+                                    debug_assert_eq!(outer_root_slot.0, stack_after_call);
+                                    let callee_frame = self.install_custom_iterative_frame(
+                                        &mut cursor,
+                                        callee,
+                                        outer_root_slot,
+                                        inner_args_start,
+                                        inner_nargs,
+                                        inner_backtrace,
+                                        Some(outer_owns_args),
+                                        false,
+                                        bc_position_after,
+                                    );
+                                    callers.enter_callee(callee_frame);
+                                    continue 'frame;
+                                }
                                 InterpreterStackCall::Enter {
                                     callee,
                                     root_slot,
@@ -7976,6 +8515,55 @@ impl<'a> Vm<'a> {
                             } else {
                                 Value::NIL
                             };
+                            if !OWNER && !self.ctx.debug_on_next_call_is_armed() {
+                                let last = stk!()[args_start + n - 1];
+                                if let Some(spread) = Self::try_spread_proper_list(last) {
+                                    let total = (n - 1) + spread.len();
+                                    if let Some(callee) =
+                                        self.resolve_flattenable_callee(func_val, total)
+                                        && let Some(bc_pos_after) = charge_frame_position(
+                                            bc_position,
+                                            callee.code().max_stack().get(),
+                                        )
+                                    {
+                                        publish_phase!();
+                                        if self.enter_published_bytecode_call_depth().is_ok() {
+                                            self.ctx.bc_buf.truncate(args_start + n - 1);
+                                            self.ctx.bc_buf.reserve(spread.len());
+                                            self.ctx.bc_buf.extend_from_slice(&spread);
+                                            let backtrace = self
+                                                .ctx
+                                                .push_backtrace_frame_from_bc_stack(
+                                                    func_val,
+                                                    args_start,
+                                                    total,
+                                                );
+                                            rejoin_phase_checked!();
+                                            callers
+                                                .active_mut()
+                                                .save_execution_state(pc_local, osr_tried);
+                                            *driver_quitcounter = quitcounter;
+                                            let caller_depth =
+                                                InterpreterDriverDepth::from_suspended_callers(
+                                                    callers.suspended_len(),
+                                                );
+                                            aux_stack.suspend_current(caller_depth);
+                                            let callee_frame = self
+                                                .install_iterative_interpreter_frame(
+                                                    &mut cursor,
+                                                    callee,
+                                                    ConsumedCallOperandRootSlot(stack_after_call),
+                                                    total,
+                                                    backtrace,
+                                                    bc_pos_after,
+                                                );
+                                            callers.enter_callee(callee_frame);
+                                            continue 'frame;
+                                        }
+                                        rejoin_phase_checked!();
+                                    }
+                                }
+                            }
                             let result =
                                 vm_try!(self.apply_arguments_from_stack(func_val, args_start, n,));
                             stk!().truncate(stack_after_call);
@@ -11984,6 +12572,13 @@ impl<'a> Vm<'a> {
                     Self::call_many_slice_subr_from_stack_args(ctx, func, args_start, nargs)
                 }
             }
+            SubrFn::StackProtocol(func) => {
+                ctx.invoke_stack_protocol_from_bc_span(func, args_start, nargs)
+            }
+            SubrFn::Bytecode(get_bc) => {
+                let bc = get_bc();
+                Vm::from_context(ctx).execute_from_stack_args(bc, args_start, nargs, Value::NIL)
+            }
         }
     }
 
@@ -13797,3 +14392,7 @@ mod fixed_physical_width_tests;
 #[cfg(test)]
 #[path = "tests/prepared_call_cache_test.rs"]
 mod prepared_call_cache_tests;
+
+#[cfg(test)]
+#[path = "tests/flattened_vm_and_manhood_test.rs"]
+mod flattened_vm_and_manhood_tests;
