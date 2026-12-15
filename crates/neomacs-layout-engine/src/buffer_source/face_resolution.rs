@@ -251,6 +251,15 @@ impl<'a, B: LayoutBufferView> BufferSourceFaceResolutionContext<'a, B> {
         state: &mut BufferSourceFaceResolutionState<'_, '_, FS>,
         charpos: i64,
     ) -> bool {
+        self.resolve_at_checkpoint_with_cache(state, charpos, None)
+    }
+
+    pub(crate) fn resolve_at_checkpoint_with_cache<FS: crate::neovm_bridge::FaceServices>(
+        &self,
+        state: &mut BufferSourceFaceResolutionState<'_, '_, FS>,
+        charpos: i64,
+        active_face_cache: Option<&mut rustc_hash::FxHashMap<FaceId, DisplayRowActiveFaceState>>,
+    ) -> bool {
         if !state.face_scan.should_resolve_at(charpos as usize) {
             return false;
         }
@@ -266,15 +275,31 @@ impl<'a, B: LayoutBufferView> BufferSourceFaceResolutionContext<'a, B> {
         state.source_render.realize_face_for_display(&mut resolved);
         let face_id = stable_face_id_for_resolved(state.face_ids, &resolved);
         let resolved_box_type = resolved.box_type;
-        *state.active_face_state = {
-            let bound = state.source_render.bind_resolved_face(face_id, &resolved);
-            state.source_render.resolve_and_install_measured_face(
-                self.measurement_policy,
-                bound,
-                self.window_metrics.char_width(),
-                self.window_metrics,
-            )
-        };
+        if let Some(cache) = active_face_cache {
+            if let Some(cached) = cache.get(&face_id) {
+                *state.active_face_state = cached.clone();
+            } else {
+                let bound = state.source_render.bind_resolved_face(face_id, &resolved);
+                let installed = state.source_render.resolve_and_install_measured_face(
+                    self.measurement_policy,
+                    bound,
+                    self.window_metrics.char_width(),
+                    self.window_metrics,
+                );
+                cache.insert(face_id, installed.clone());
+                *state.active_face_state = installed;
+            }
+        } else {
+            *state.active_face_state = {
+                let bound = state.source_render.bind_resolved_face(face_id, &resolved);
+                state.source_render.resolve_and_install_measured_face(
+                    self.measurement_policy,
+                    bound,
+                    self.window_metrics.char_width(),
+                    self.window_metrics,
+                )
+            };
+        }
         let face_metrics = state.active_face_state.metrics();
         state
             .row_geometry
@@ -388,8 +413,9 @@ impl<'a, B: LayoutBufferView> BufferSourceFaceResolutionContext<'a, B> {
         box_face: &mut BoxFaceRowState,
         x: f32,
         charpos: i64,
+        active_face_cache: Option<&mut rustc_hash::FxHashMap<FaceId, DisplayRowActiveFaceState>>,
     ) -> bool {
-        self.resolve_at_checkpoint(
+        self.resolve_at_checkpoint_with_cache(
             &mut BufferSourceFaceResolutionState::new(
                 source_render,
                 face_scan,
@@ -401,6 +427,7 @@ impl<'a, B: LayoutBufferView> BufferSourceFaceResolutionContext<'a, B> {
                 x,
             ),
             charpos,
+            active_face_cache,
         )
     }
 }

@@ -10,6 +10,54 @@ use neovm_core::emacs_core::xdisp::XdispContextExt;
 use neovm_core::window::display::WindowDisplayContextExt;
 mod cursor_geometry_log;
 mod diagnostic_knobs;
+
+/// 按帧 Layout 子阶段耗时剖面（仅当设置 `NEOMACS_LAYOUT_STATS_FILE` 时采样，稳态零开销）。
+#[derive(Default, Clone, Copy)]
+struct LayoutPhaseProfile {
+    snap_us: u64,
+    comp_us: u64,
+    walk_us: u64,
+    r_meas: u32,
+    r_pt: u32,
+    r_mis: u32,
+    r_other: u32,
+}
+
+thread_local! {
+    static LAYOUT_PHASE_PROF: std::cell::Cell<LayoutPhaseProfile> = const {
+        std::cell::Cell::new(LayoutPhaseProfile {
+            snap_us: 0,
+            comp_us: 0,
+            walk_us: 0,
+            r_meas: 0,
+            r_pt: 0,
+            r_mis: 0,
+            r_other: 0,
+        })
+    };
+}
+
+#[inline]
+fn layout_prof_enabled() -> bool {
+    diagnostic_knobs::layout_stats_path().is_some()
+        || neomacs_display_protocol::slow_frame_trace::is_enabled()
+}
+
+#[inline]
+fn layout_prof_reset() {
+    if layout_prof_enabled() {
+        LAYOUT_PHASE_PROF.set(LayoutPhaseProfile::default());
+    }
+}
+
+#[inline]
+fn layout_prof_update(f: impl FnOnce(&mut LayoutPhaseProfile)) {
+    if layout_prof_enabled() {
+        let mut p = LAYOUT_PHASE_PROF.get();
+        f(&mut p);
+        LAYOUT_PHASE_PROF.set(p);
+    }
+}
 mod leaf_cursor_checkpoint;
 mod window_input_ownership;
 use neovm_core::window::DisplayFrameExt;
@@ -3123,6 +3171,11 @@ impl LayoutEngine {
         position_chrome: Option<&position_chrome::MeasuredPositionChrome>,
         mut external_lisp_ledger: Option<&mut RedisplayLispLedger>,
     ) -> FrameLayoutInnerOutcome {
+        layout_prof_reset();
+        let slow_frame_t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
+            .then(std::time::Instant::now);
+        let mut slow_frame_retries: u32 = 0;
+        let mut slow_frame_ov_full: u32 = 0;
         // Anything recorded since the last pass that no pass has reported yet.
         // The drain below covers what this pass observes; this one covers
         // whatever a path outside layout observed -- a `:channel0` image spec
@@ -4106,9 +4159,7 @@ impl LayoutEngine {
                     && self
                         .retained_window_matrices
                         .get(&DisplayWindowId::new(params.window_id))
-                        .is_some_and(|previous| {
-                            RetainedWindowKey::scroll_eligible(&previous.key, key)
-                        })
+                        .is_some_and(|previous| previous.is_scroll_eligible(key))
                 {
                     let reused = scroll.as_ref().map_or(0, |replay| replay.reused_rows.len());
                     if let Some((replay, faces, sources)) = self.prepared_viewports.scroll_replay(
@@ -5019,6 +5070,7 @@ impl LayoutEngine {
                             };
                         }
                         LeafLayoutAttempt::Retry(retry) => {
+                            slow_frame_retries = slow_frame_retries.saturating_add(1);
                             // Same-inputs continuation: the attempt committed a
                             // new window start (or point) and asks for one more
                             // bounded attempt.  Do not re-collect live inputs —
@@ -5170,6 +5222,8 @@ impl LayoutEngine {
                                     "whole-buffer overlay view reported exhaustion/underflow"
                                 );
                                 overlay_view_full = true;
+                                slow_frame_retries = slow_frame_retries.saturating_add(1);
+                                slow_frame_ov_full = slow_frame_ov_full.saturating_add(1);
                                 continue;
                             }
                             crate::neovm_bridge::OverlayViewUnusable::Stale => {
@@ -5247,7 +5301,9 @@ impl LayoutEngine {
                                 } else {
                                     overlay_view_force_captured = true;
                                     overlay_view_full = true;
+                                    slow_frame_ov_full = slow_frame_ov_full.saturating_add(1);
                                 }
+                                slow_frame_retries = slow_frame_retries.saturating_add(1);
                                 continue;
                             }
                         },
@@ -5255,6 +5311,7 @@ impl LayoutEngine {
                             resolve_from,
                             resolve_through,
                         } => {
+                            slow_frame_retries = slow_frame_retries.saturating_add(1);
                             // The walk painted a composition the visible-range
                             // pass did not resolve. Discard the attempt and
                             // retry with the range widened to cover it; if that
@@ -6817,6 +6874,29 @@ impl LayoutEngine {
             .layout_stats
             .relaid_chrome_rows
             .saturating_sub(reused_chrome);
+        if let Some(t0) = slow_frame_t0 {
+            let s = &self.layout_stats;
+            let prof = LAYOUT_PHASE_PROF.get();
+            let now = std::time::Instant::now();
+            neomacs_display_protocol::slow_frame_trace::record_layout(
+                sealed.presentation(),
+                neomacs_display_protocol::slow_frame_trace::LayoutFrameTiming {
+                    layout_us: now.saturating_duration_since(t0).as_micros() as u64,
+                    snap_us: prof.snap_us,
+                    comp_us: prof.comp_us,
+                    walk_us: prof.walk_us,
+                    full_windows: s.full_windows as u32,
+                    relaid_rows: (s.relaid_body_rows + s.relaid_chrome_rows) as u32,
+                    reused_rows: (s.reused_rows + s.reused_shifted_rows + s.reused_chrome_rows)
+                        as u32,
+                    retries: slow_frame_retries,
+                    overlay_full_retries: slow_frame_ov_full,
+                    cow_copies: s.buffer_text_cow_copies as u32,
+                    started_at: Some(t0),
+                    finished_at: Some(now),
+                },
+            );
+        }
         // Per-frame incremental-layout observability: append one line per
         // accepted frame when NEOMACS_LAYOUT_STATS_FILE names a path. This is
         // the only consumer-facing view of LayoutStats; the TTY typing
@@ -6830,9 +6910,10 @@ impl LayoutEngine {
                 .open(stats_path)
             {
                 let overlay_stats = neovm_core::buffer::overlay::take_overlay_layout_stats();
+                let prof = LAYOUT_PHASE_PROF.get();
                 let _ = writeln!(
                     f,
-                    "full={} cursor_only={} scroll={} edit={} relaid_body={} relaid_chrome={} reused={} reused_shifted={} reused_chrome={} snapshots={} compose_bytes={} text_cow_copies={} mini_still={} chrome_memo={} prepared={} {}",
+                    "full={} cursor_only={} scroll={} edit={} relaid_body={} relaid_chrome={} reused={} reused_shifted={} reused_chrome={} snapshots={} compose_bytes={} text_cow_copies={} mini_still={} chrome_memo={} prepared={} {} prof_snap_us={} prof_comp_us={} prof_walk_us={} r_meas={} r_pt={} r_mis={} r_other={}",
                     s.full_windows,
                     s.cursor_only_windows,
                     s.scroll_windows,
@@ -6849,6 +6930,13 @@ impl LayoutEngine {
                     s.chrome_memo_hits,
                     s.prepared_windows,
                     neovm_core::buffer::overlay::format_overlay_layout_stats(overlay_stats),
+                    prof.snap_us,
+                    prof.comp_us,
+                    prof.walk_us,
+                    prof.r_meas,
+                    prof.r_pt,
+                    prof.r_mis,
+                    prof.r_other,
                 );
             }
         }
@@ -9544,6 +9632,7 @@ impl LayoutEngine {
             .unwrap_or(0.0);
         // `params` already names the semantic display source chosen before
         // fontification and incremental classification.
+        let snap_t0 = layout_prof_enabled().then(std::time::Instant::now);
         let mut layout_buffer = match evaluator.buffer_manager().get(buf_id) {
             Some(buffer) => {
                 let overlay_source =
@@ -9609,6 +9698,10 @@ impl LayoutEngine {
                 };
             }
         };
+        if let Some(t0) = snap_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            layout_prof_update(|p| p.snap_us = p.snap_us.saturating_add(us));
+        }
         // GNU resolves an automatic composition's rule lazily while the
         // display iterator reaches it; the snapshot is immutable across the
         // row walk (and may feed a worker), so resolve the visible spans'
@@ -9755,6 +9848,10 @@ impl LayoutEngine {
                 resolve_start..resolve_end,
                 seeded_ref,
             );
+            if layout_prof_enabled() {
+                let us = composition_resolve_started.elapsed().as_micros() as u64;
+                layout_prof_update(|p| p.comp_us = p.comp_us.saturating_add(us));
+            }
             #[cfg(test)]
             {
                 self.composition_resolve_calls += 1;
@@ -9988,6 +10085,7 @@ impl LayoutEngine {
         let candidate_cursor_only_body_face_ids = cursor_only_replay
             .as_ref()
             .map(|replay| std::sync::Arc::clone(&replay.body_face_ids));
+        let walk_t0 = layout_prof_enabled().then(std::time::Instant::now);
         let render_outcome = render_request.render_into(
             BufferSourceRenderAttemptContext::from_frame_output_owner(
                 &mut self.frame_output,
@@ -10010,6 +10108,10 @@ impl LayoutEngine {
             scroll_replay,
             &mut self.pass_records,
         );
+        if let Some(t0) = walk_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            layout_prof_update(|p| p.walk_us = p.walk_us.saturating_add(us));
+        }
         let cursor_only_replay_finished = matches!(
             &render_outcome,
             BufferSourceRenderAttemptOutcome::Finished {
@@ -10733,6 +10835,7 @@ impl LayoutEngine {
                 // (span re-wrapped / re-measured / lost position continuity).
                 // Re-lay this window from scratch with no fast-path plan —
                 // replay-free layout cannot mispredict, so this terminates.
+                layout_prof_update(|p| p.r_mis = p.r_mis.saturating_add(1));
                 return LeafLayoutAttempt::Retry(Box::new(WindowLayoutRetry {
                     params: params.clone(),
                     remaining_visibility_retries,
@@ -10750,6 +10853,7 @@ impl LayoutEngine {
                 measurement_params.window_start = measurement.probe_window_start().get();
                 measurement_params.force_start = false;
                 measurement_params.previous_visible_end = None;
+                layout_prof_update(|p| p.r_meas = p.r_meas.saturating_add(1));
                 return LeafLayoutAttempt::Retry(Box::new(WindowLayoutRetry {
                     params: measurement_params,
                     remaining_visibility_retries: remaining_visibility_retries.saturating_sub(1),
@@ -10837,6 +10941,7 @@ impl LayoutEngine {
                 retry_params.window_start = resolved_start.get();
                 retry_params.force_start = false;
                 retry_params.previous_visible_end = None;
+                layout_prof_update(|p| p.r_pt = p.r_pt.saturating_add(1));
                 return LeafLayoutAttempt::Retry(Box::new(WindowLayoutRetry {
                     params: retry_params,
                     remaining_visibility_retries: next_visibility_retries,

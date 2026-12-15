@@ -978,7 +978,44 @@ impl MetricsCacheKey {
             && self.foundry.as_deref() == foundry
             && self.family == selection.family
     }
+
+    #[inline]
+    fn matches_full_realized_selection(
+        &self,
+        selection: RealizedFaceFontSelection<'_>,
+        device_scale: neomacs_display_protocol::geometry::DeviceScale,
+        fontset_generation: u64,
+    ) -> bool {
+        let foundry = selection.foundry.filter(|value| !value.is_empty());
+        self.weight == selection.weight
+            && self.slant == selection.slant.gnu_numeric()
+            && self.font_size_centipx == (selection.font_size * 100.0) as i32
+            && self.width == selection.width.gnu_numeric()
+            && self.italic == selection.slant.is_italic()
+            && self.device_scale_bits == device_scale.get().to_bits()
+            && self.fontset_generation == fontset_generation
+            && self.fontset == selection.fontset
+            && self.fontset_name.as_deref() == selection.fontset_name
+            && self.foundry.as_deref() == foundry
+            && self.family == selection.family
+    }
 }
+
+/// 非 ASCII 字符（CJK/标点/Emoji）零堆分配 L1 测量槽位。
+struct NonAsciiCharL1 {
+    advance_px: Option<f32>,
+    vertical: Option<Option<FontVerticalMetrics>>,
+    fallback: Option<crate::font::fallback_order::FallbackAnswerStamp>,
+}
+
+/// 按完整 `RealizedFaceFontSelection`（含 fontset/fontset_name）分组的 8 槽 MRU，
+/// 纯借用比对 `&str`，消除每个中文字符 3 次 `String` 堆分配与 `LayoutFontHandle` 深克隆。
+struct NonAsciiFaceMruSlot {
+    key: RealizedFaceFontCacheKey,
+    chars: rustc_hash::FxHashMap<char, NonAsciiCharL1>,
+}
+
+const NON_ASCII_FACE_MRU_CAP: usize = 8;
 
 /// Pre-resolved ASCII glyph advance and vertical metrics for one realized face.
 /// Resolved once per face run instead of rebuilding and hashing
@@ -1280,6 +1317,8 @@ pub struct FontMetricsService {
     /// vertical metrics, and aggregate observation without heap-allocating or
     /// hashing a `MetricsCacheKey` per item/char.
     face_metrics_mru: Vec<CachedFaceMetricsSlot>,
+    /// 非 ASCII 字符热态 L1 测量快表（避免每字符分配 `RealizedFaceFontCacheKey` 与克隆 `LayoutFontHandle`）。
+    non_ascii_face_mru: Vec<NonAsciiFaceMruSlot>,
     /// Cache: complete realized face/fontset selection → single-char width.
     /// GNU's `use-default-font-for-symbols` branch can select the ASCII
     /// primary before fontset fallback, so both families belong in this key.
@@ -1729,6 +1768,7 @@ impl FontMetricsService {
             #[cfg(windows)]
             directwrite_faces: Default::default(),
             face_metrics_mru: Vec::with_capacity(FACE_METRICS_MRU_CAP),
+            non_ascii_face_mru: Vec::with_capacity(NON_ASCII_FACE_MRU_CAP),
             char_cache: HashMap::default(),
             metrics_cache: HashMap::default(),
             font_file_cache: FontFileCache::new(),
@@ -4331,6 +4371,122 @@ impl FontMetricsService {
         }
     }
 
+    #[inline]
+    fn find_non_ascii_face_mru(&mut self, selection: RealizedFaceFontSelection<'_>) -> Option<usize> {
+        let generation = self.font_resolver.active_fontset_generation();
+        let device_scale = self.device_scale;
+        let idx = self.non_ascii_face_mru.iter().position(|slot| {
+            slot.key
+                .matches_full_realized_selection(selection, device_scale, generation)
+        })?;
+        if idx > 0 {
+            self.non_ascii_face_mru[..=idx].rotate_right(1);
+        }
+        Some(0)
+    }
+
+    fn ensure_non_ascii_face_mru(&mut self, selection: RealizedFaceFontSelection<'_>) -> usize {
+        if let Some(idx) = self.find_non_ascii_face_mru(selection) {
+            return idx;
+        }
+        let key = self.realized_face_font_cache_key(selection);
+        if self.non_ascii_face_mru.len() >= NON_ASCII_FACE_MRU_CAP {
+            self.non_ascii_face_mru.pop();
+        }
+        self.non_ascii_face_mru.insert(
+            0,
+            NonAsciiFaceMruSlot {
+                key,
+                chars: rustc_hash::FxHashMap::default(),
+            },
+        );
+        0
+    }
+
+    fn vertical_metrics_for_non_ascii_char(
+        &mut self,
+        ch: char,
+        selection: RealizedFaceFontSelection<'_>,
+    ) -> Option<FontVerticalMetrics> {
+        // 1. 优先命中零堆分配 L1 槽位
+        if let Some(slot_idx) = self.find_non_ascii_face_mru(selection) {
+            if let Some(entry) = self.non_ascii_face_mru[slot_idx].chars.get_mut(&ch)
+                && fallback_stamp_holds(&mut entry.fallback)
+                && let Some(vertical) = entry.vertical
+            {
+                return vertical;
+            }
+        }
+
+        // 2. 符号优先主字体策略分支（与 materialized_font_for_realized_face_char 保持严格一致）
+        if self.symbol_font_policy.uses_primary_font_for(ch)
+            && let Some(primary) = self.materialized_font_for_face_style(
+                selection.family,
+                selection.foundry,
+                selection.weight,
+                selection.slant,
+                selection.width,
+                selection.font_size,
+            )
+            && self.materialized_font_has_char(&primary, ch)
+        {
+            let vertical = Some(FontVerticalMetrics::from_layout_font_handle(&primary));
+            let slot_idx = self.ensure_non_ascii_face_mru(selection);
+            let chars = &mut self.non_ascii_face_mru[slot_idx].chars;
+            if chars.len() < 4096 {
+                let entry = chars.entry(ch).or_insert_with(|| NonAsciiCharL1 {
+                    advance_px: None,
+                    vertical: None,
+                    fallback: None,
+                });
+                entry.vertical = Some(vertical);
+            }
+            return vertical;
+        }
+
+        // 3. L2 借用读取（绝不深克隆整个 LayoutFontHandle）
+        let key = (self.realized_face_font_cache_key(selection), ch);
+        let (vertical, fallback) = if let Some(cached) = self.resolved_char_font_cache.get_mut(&key)
+            && fallback_stamp_holds(&mut cached.fallback)
+        {
+            (
+                cached
+                    .value
+                    .as_ref()
+                    .map(FontVerticalMetrics::from_layout_font_handle),
+                cached.fallback.clone(),
+            )
+        } else {
+            let (materialized, fallback) = self.materialize_char_font(ch, selection);
+            let vertical = materialized
+                .as_ref()
+                .map(FontVerticalMetrics::from_layout_font_handle);
+            self.resolved_char_font_cache.insert(
+                key,
+                OrderStamped {
+                    value: materialized,
+                    fallback: fallback.clone(),
+                },
+            );
+            (vertical, fallback)
+        };
+
+        let slot_idx = self.ensure_non_ascii_face_mru(selection);
+        let chars = &mut self.non_ascii_face_mru[slot_idx].chars;
+        if chars.len() < 4096 {
+            let entry = chars.entry(ch).or_insert_with(|| NonAsciiCharL1 {
+                advance_px: None,
+                vertical: None,
+                fallback: None,
+            });
+            entry.vertical = Some(vertical);
+            if entry.fallback.is_none() {
+                entry.fallback = fallback;
+            }
+        }
+        vertical
+    }
+
     #[inline(always)]
     pub(crate) fn vertical_metrics_for_realized_face_char(
         &mut self,
@@ -4376,10 +4532,12 @@ impl FontMetricsService {
                     return vertical;
                 }
             }
+            return self
+                .materialized_font_for_realized_face_char(ch, selection)
+                .as_ref()
+                .map(|handle| FontVerticalMetrics::from_layout_font_handle(handle));
         }
-        self.materialized_font_for_realized_face_char(ch, selection)
-            .as_ref()
-            .map(|handle| FontVerticalMetrics::from_layout_font_handle(handle))
+        self.vertical_metrics_for_non_ascii_char(ch, selection)
     }
 
     /// Line box for the window-start face probe. Out of line so the hot
@@ -5342,6 +5500,16 @@ impl FontMetricsService {
             return self.resolved_face_ascii_metrics(selection).ascii_widths[cp as usize];
         }
 
+        // Non-ASCII: 优先走零堆分配 L1 槽位（纯借用比对完整 selection + char 键查找）
+        if let Some(slot_idx) = self.find_non_ascii_face_mru(selection) {
+            if let Some(entry) = self.non_ascii_face_mru[slot_idx].chars.get_mut(&ch)
+                && fallback_stamp_holds(&mut entry.fallback)
+                && let Some(advance) = entry.advance_px
+            {
+                return advance;
+            }
+        }
+
         // Non-ASCII: resolve the actual covering font for this character.
         // GNU's font_range starts from the selected font and advances only
         // while font_encode_char accepts each concrete character; a broad
@@ -5350,7 +5518,22 @@ impl FontMetricsService {
         if let Some(cached) = self.char_cache.get_mut(&char_key)
             && fallback_stamp_holds(&mut cached.fallback)
         {
-            return cached.value;
+            let w = cached.value;
+            let fb = cached.fallback.clone();
+            let slot_idx = self.ensure_non_ascii_face_mru(selection);
+            let chars = &mut self.non_ascii_face_mru[slot_idx].chars;
+            if chars.len() < 4096 {
+                let entry = chars.entry(ch).or_insert_with(|| NonAsciiCharL1 {
+                    advance_px: None,
+                    vertical: None,
+                    fallback: None,
+                });
+                entry.advance_px = Some(w);
+                if entry.fallback.is_none() {
+                    entry.fallback = fb;
+                }
+            }
+            return w;
         }
 
         let materialized = self.materialized_font_for_realized_face_char(ch, selection);
@@ -5384,8 +5567,26 @@ impl FontMetricsService {
                 self.measure_resolved_char(ch, &resolved, selection.font_size)
             });
         let fallback = self.cached_char_fallback(&char_key.0, ch);
-        self.char_cache
-            .insert(char_key, OrderStamped { value: w, fallback });
+        self.char_cache.insert(
+            char_key,
+            OrderStamped {
+                value: w,
+                fallback: fallback.clone(),
+            },
+        );
+        let slot_idx = self.ensure_non_ascii_face_mru(selection);
+        let chars = &mut self.non_ascii_face_mru[slot_idx].chars;
+        if chars.len() < 4096 {
+            let entry = chars.entry(ch).or_insert_with(|| NonAsciiCharL1 {
+                advance_px: None,
+                vertical: None,
+                fallback: None,
+            });
+            entry.advance_px = Some(w);
+            if entry.fallback.is_none() {
+                entry.fallback = fallback;
+            }
+        }
         w
     }
 
@@ -6003,6 +6204,7 @@ impl FontMetricsService {
         self.coverage_bitmap_fonts.clear();
         self.ascii_cache.clear();
         self.face_metrics_mru.clear();
+        self.non_ascii_face_mru.clear();
         self.char_cache.clear();
         self.metrics_cache.clear();
         self.shaped_run_cache.clear();

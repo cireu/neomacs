@@ -810,6 +810,61 @@ pub(crate) fn row_has_boxed_glyph(row: &GlyphRow) -> bool {
 /// equality guard proves that these row positions have not changed. A scroll
 /// margin is refused too: a row pushed into it would make the full layout
 /// scroll, which a replay never does.
+/// 快速证明在 `bidi-paragraph-direction = nil` 下当前缓冲区可访问文本不可能产生任何 RTL 段落或行内 Bidi 重排。
+///
+/// 对照 GNU Emacs `src/xdisp.c:22773-22783`（`GIVE_UP (22)`）：自动段落方向唯一需要整段重排的风险是
+/// 在段落首个强方向字符前增删字符导致段落基础方向在 LTR 与 RTL 间翻转。
+/// 当可访问文本完全不含任何 RTL 强/弱类别（`R`/`AL`/`AN`）及显式 Bidi 嵌入/覆盖/隔离控制符时，
+/// 根据 UAX#9 规则 P2/P3，任意编辑前后的所有段落基础方向恒为 LTR（level 0）。
+fn buffer_provably_pure_ltr_for_edit_sync(buffer: &neovm_core::buffer::Buffer) -> bool {
+    use crate::bidi::tables::bidi_class;
+    use crate::bidi::types::BidiClass;
+
+    const MAX_LTR_PROOF_SCAN_BYTES: usize = 512 * 1024;
+
+    if !buffer.get_multibyte() {
+        // 单字节缓冲区所有 0x00..=0xFF 字节在 Emacs 字符域中均无 RTL Bidi 类别。
+        return true;
+    }
+    let range = buffer.accessible_emacs_byte_range();
+    if range.len().get() > MAX_LTR_PROOF_SCAN_BYTES {
+        return false;
+    }
+    buffer
+        .try_for_each_emacs_byte_range_chunk(range, |chunk| {
+            let mut idx = 0usize;
+            while idx < chunk.len() {
+                let b0 = chunk[idx];
+                // 纯 ASCII 紧循环快路径（0x00..=0x7F 无任何 RTL 或显式 Bidi 控制符）。
+                if b0 < 0x80 {
+                    idx += 1;
+                    continue;
+                }
+                let (ch, consumed) = crate::unicode::decode_utf8(&chunk[idx..]);
+                idx += consumed.max(1);
+                if matches!(
+                    bidi_class(ch),
+                    BidiClass::R
+                        | BidiClass::AL
+                        | BidiClass::AN
+                        | BidiClass::LRE
+                        | BidiClass::LRO
+                        | BidiClass::RLE
+                        | BidiClass::RLO
+                        | BidiClass::PDF
+                        | BidiClass::LRI
+                        | BidiClass::RLI
+                        | BidiClass::FSI
+                        | BidiClass::PDI
+                ) {
+                    return Err(());
+                }
+            }
+            Ok(())
+        })
+        .is_ok()
+}
+
 pub(crate) fn sync_allowed(
     curr: &super::RetainedWindowKey,
     scroll_margin: ScrollMargin,
@@ -819,7 +874,8 @@ pub(crate) fn sync_allowed(
     // direction; a face-only overlay change cannot. Both of the edit-only
     // refusals therefore live here, not in the shared set below.
     curr.extra_line_spacing == 0.0
-        && !super::mode_line_gate::bidi_auto_paragraph(buffer)
+        && (!super::mode_line_gate::bidi_auto_paragraph(buffer)
+            || buffer_provably_pure_ltr_for_edit_sync(buffer))
         && sync_layout_conditions(curr, scroll_margin)
 }
 

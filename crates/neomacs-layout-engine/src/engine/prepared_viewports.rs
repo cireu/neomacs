@@ -70,7 +70,11 @@ impl PreparedViewport {
             && self.frame == frame
             && self.window == window
             && self.dependencies_valid()
-            && RetainedWindowKey::row_content_eligible(&self.retained.key, key)
+            && RetainedWindowKey::row_content_eligible_for_media(
+                &self.retained.key,
+                key,
+                self.retained.has_media_content(),
+            )
     }
 
     fn dependencies_valid(&self) -> bool {
@@ -200,7 +204,11 @@ impl PreparedViewports {
                     && entry.frame == frame
                     && entry.window == window
                     && entry.retained.key.window_start == retained.key.window_start
-                    && RetainedWindowKey::row_content_eligible(&entry.retained.key, &retained.key)
+                    && RetainedWindowKey::row_content_eligible_for_media(
+                        &entry.retained.key,
+                        &retained.key,
+                        entry.retained.has_media_content(),
+                    )
                     && entry.dependencies_valid()
             })
         {
@@ -400,7 +408,11 @@ impl PreparedViewports {
                 || entry.frame != frame
                 || entry.window != window
                 || entry.retained.key.window_start <= key.window_start
-                || !RetainedWindowKey::row_content_eligible(&entry.retained.key, key)
+                || !RetainedWindowKey::row_content_eligible_for_media(
+                    &entry.retained.key,
+                    key,
+                    entry.retained.has_media_content(),
+                )
             {
                 return None;
             }
@@ -688,14 +700,19 @@ impl PreparedViewports {
                 return true;
             }
             next.get(&entry.window).is_some_and(|current| {
+                let has_media = entry.retained.has_media_content();
                 if entry.computed {
-                    RetainedWindowKey::row_content_eligible(&entry.retained.key, &current.key)
+                    RetainedWindowKey::row_content_eligible_for_media(
+                        &entry.retained.key,
+                        &current.key,
+                        has_media,
+                    )
                 } else {
                     let delta = WindowDelta::between(&entry.retained.key, &current.key);
                     !delta.text_changed
                         && !delta.properties_changed
                         && !delta.overlays_changed
-                        && !delta.other_changed
+                        && !delta.structural_or_media_changed(has_media)
                         && delta.window_start_moved
                 }
             })
@@ -715,8 +732,7 @@ impl PreparedViewports {
             let Some(current) = next.get(&window) else {
                 continue;
             };
-            if retained.validity != MatrixValidity::Valid
-                || !RetainedWindowKey::scroll_eligible(&retained.key, &current.key)
+            if retained.validity != MatrixValidity::Valid || !retained.is_scroll_eligible(&current.key)
             {
                 continue;
             }
@@ -740,7 +756,11 @@ impl PreparedViewports {
                     && entry.frame == frame
                     && entry.window == window
                     && entry.retained.key.window_start == retained.key.window_start
-                    && RetainedWindowKey::row_content_eligible(&entry.retained.key, &retained.key)
+                    && RetainedWindowKey::row_content_eligible_for_media(
+                        &entry.retained.key,
+                        &retained.key,
+                        entry.retained.has_media_content(),
+                    )
             }) {
                 let entry = self.entries.remove(index).expect("located prepared page");
                 self.entries.push_back(entry);

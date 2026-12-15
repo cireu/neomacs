@@ -58,6 +58,11 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
         // needs no invalidation — point does not move during a walk, and a
         // window the walk has passed can never cover a later position.
         let mut route_refusals = crate::buffer_source::row_route::RouteRefusalWindow::default();
+        // Walk 局部已安装 FaceId -> ActiveFaceState 缓存，避免每行反复切回同一高亮 face 时重走绑定与空格测量
+        let mut active_face_cache: rustc_hash::FxHashMap<
+            neomacs_display_protocol::types::FaceId,
+            DisplayRowActiveFaceState,
+        > = rustc_hash::FxHashMap::default();
         let tty_glyphless = crate::neovm_bridge::TtyGlyphlessCharDisplay::capture(buffer);
         while self.progress.byte_idx() < text.len()
             && self
@@ -175,7 +180,11 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
                 continue;
             }
 
-            self.render_face_checkpoint_for_context(face_resolution_context, active_face_state);
+            self.render_face_checkpoint_for_context(
+                face_resolution_context,
+                active_face_state,
+                &mut active_face_cache,
+            );
 
             // The two cooperating render paths, tried in order. The route is
             // the WHOLE-ROW fast path: when the classifier can prove a row
@@ -617,6 +626,10 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
         &mut self,
         face_resolution_context: BufferSourceFaceResolutionContext<'_, B>,
         active_face_state: &mut DisplayRowActiveFaceState,
+        active_face_cache: &mut rustc_hash::FxHashMap<
+            neomacs_display_protocol::types::FaceId,
+            DisplayRowActiveFaceState,
+        >,
     ) {
         face_resolution_context.resolve_at_checkpoint_with_source_state(
             &mut self.source_render.reborrow(),
@@ -628,6 +641,7 @@ impl<'rows, 'emit, 'surface, FS: crate::neovm_bridge::FaceServices>
             self.row_build.box_face,
             self.progress.row_progress().x(),
             self.progress.charpos(),
+            Some(active_face_cache),
         );
     }
 }

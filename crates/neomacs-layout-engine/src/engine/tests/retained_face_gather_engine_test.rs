@@ -315,7 +315,7 @@ fn prepared_face_replay_keeps_the_collector_and_source_namespace_validation() {
             1,
             "prepared arm must keep its original collector"
         );
-        assert_eq!(attempt.faces(), expected);
+        assert_eq!(attempt.faces(), expected.clone().into());
         probes::reset_counts();
         plan.prepared_faces = Some(FrameFaceArena::default().prepared_snapshot());
         let mut foreign = arena.begin_attempt();
