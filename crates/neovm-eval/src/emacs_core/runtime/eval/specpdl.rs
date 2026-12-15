@@ -1532,6 +1532,158 @@ impl Context {
         Ok(())
     }
 
+    /// 1-Shot Delimited Continuation 专用：从 `base` 起将动态绑定、`LexicalEnv` 与 `SaveCurrentBuffer`
+    /// 倒序与外层环境互换（绝不执行沿途 `UnwindProtect`），并把整个 `[base..]` 切片抽离移入续体对象。
+    pub(crate) fn swap_out_specpdl_slice(&mut self, base: usize) -> Result<CapturedSpecpdl, Flow> {
+        let len = self.specpdl.len();
+        if base >= len {
+            return Ok(CapturedSpecpdl {
+                old_base: base,
+                entries: Vec::new(),
+            });
+        }
+        let mut swapped = Vec::with_capacity(len - base);
+        for index in (base..len).rev() {
+            if let Err(flow) = self.swap_single_specpdl_entry_for_cont(index) {
+                for rollback_idx in swapped.into_iter().rev() {
+                    let _ = self.swap_single_specpdl_entry_for_cont(rollback_idx);
+                }
+                self.lexenv_assq_cache.clear();
+                self.lexenv_special_cache.clear();
+                return Err(flow);
+            }
+            swapped.push(index);
+        }
+        let entries: Vec<SpecBinding> = self.specpdl.drain(base..).collect();
+        self.lexenv_assq_cache.clear();
+        self.lexenv_special_cache.clear();
+        Ok(CapturedSpecpdl {
+            old_base: base,
+            entries,
+        })
+    }
+
+    /// 1-Shot Delimited Continuation 专用：将 `captured` 切片正序压回当前 `specpdl` 顶部，
+    /// 反向互换恢复挂起时的动态绑定、`LexicalEnv` 与 `SaveCurrentBuffer`（`UnwindProtect` 原样就位待退栈执行）。
+    /// 返回 `(new_base, specpdl_delta)` 供调用方重定位恢复帧内的 `specpdl` 下标。
+    pub(crate) fn swap_in_specpdl_slice(
+        &mut self,
+        captured: CapturedSpecpdl,
+    ) -> Result<(usize, isize), Flow> {
+        let new_base = self.specpdl.len();
+        let delta = (new_base as isize) - (captured.old_base as isize);
+        let count = captured.entries.len();
+        self.specpdl.extend(captured.entries);
+        let mut swapped = Vec::with_capacity(count);
+        for index in new_base..(new_base + count) {
+            if let Err(flow) = self.swap_single_specpdl_entry_for_cont(index) {
+                for rollback_idx in swapped.into_iter().rev() {
+                    let _ = self.swap_single_specpdl_entry_for_cont(rollback_idx);
+                }
+                self.specpdl.truncate(new_base);
+                self.lexenv_assq_cache.clear();
+                self.lexenv_special_cache.clear();
+                return Err(flow);
+            }
+            swapped.push(index);
+        }
+        self.lexenv_assq_cache.clear();
+        self.lexenv_special_cache.clear();
+        Ok((new_base, delta))
+    }
+
+    fn swap_single_specpdl_entry_for_cont(&mut self, index: usize) -> Result<(), Flow> {
+        match self.specpdl.get(index) {
+            Some(SpecBinding::Let { .. })
+            | Some(SpecBinding::LetDefault { .. })
+            | Some(SpecBinding::NativeUnwind { .. }) => {
+                self.swap_let_binding_for_thread_switch(index)?;
+            }
+            Some(SpecBinding::LetLocal { .. }) => {
+                self.swap_local_let_binding_for_thread_switch(index);
+            }
+            Some(SpecBinding::LexicalEnv { old_lexenv }) => {
+                let saved = *old_lexenv;
+                let cur = self.lexenv;
+                self.lexenv = saved;
+                if let Some(SpecBinding::LexicalEnv { old_lexenv }) = self.specpdl.get_mut(index) {
+                    *old_lexenv = cur;
+                }
+            }
+            Some(SpecBinding::SaveCurrentBuffer { buffer_id }) => {
+                let target_buf = *buffer_id;
+                let cur_buf = self.edit.buffers.current_buffer_id();
+                self.restore_current_buffer_storage_if_live(target_buf);
+                if let Some(cur) = cur_buf
+                    && let Some(SpecBinding::SaveCurrentBuffer { buffer_id }) =
+                        self.specpdl.get_mut(index)
+                {
+                    *buffer_id = cur;
+                }
+            }
+            // `UnwindProtect` 绝不在此处执行，随切片原样移入续体，待最终正常退栈或 discontinue 时精确执行 1 次。
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// 随 1-Shot Continuation 迁移的 `specpdl` 切片载体（含精确 GC 根扫描）。
+#[derive(Debug, Default)]
+pub(crate) struct CapturedSpecpdl {
+    pub(crate) old_base: usize,
+    pub(crate) entries: Vec<SpecBinding>,
+}
+
+impl CapturedSpecpdl {
+    pub(crate) fn trace_roots(&self, visit: &mut dyn FnMut(Value)) {
+        for binding in &self.entries {
+            match binding {
+                SpecBinding::Let { old_value, .. } | SpecBinding::LetDefault { old_value, .. } => {
+                    if let Some(v) = old_value.get() {
+                        visit(v);
+                    }
+                }
+                SpecBinding::LetLocal { old_value, .. } => visit(*old_value),
+                SpecBinding::LexicalEnv { old_lexenv } => visit(*old_lexenv),
+                SpecBinding::GcRoot { value } => visit(*value),
+                SpecBinding::Backtrace { function, args, .. } => {
+                    visit(*function);
+                    if let super::BacktraceArgsView::Unevalled(form) = args.view() {
+                        visit(form);
+                    }
+                }
+                SpecBinding::Backtrace1 { function, arg, .. } => {
+                    visit(*function);
+                    visit(*arg);
+                }
+                SpecBinding::Backtrace2 {
+                    function,
+                    arg0,
+                    arg1,
+                } => {
+                    visit(*function);
+                    visit(*arg0);
+                    visit(*arg1);
+                }
+                SpecBinding::UnwindProtect { forms, lexenv } => {
+                    visit(*forms);
+                    visit(*lexenv);
+                }
+                SpecBinding::SaveExcursion { marker, .. } => visit(*marker),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<SpecBinding>()
+    }
+}
+
+impl Context {
+    // 保留原文件后续 impl Context 块的闭合衔接
+
     /// GNU `specpdl_unrewind` (eval.c:4134-4234): swap each entry's saved
     /// state with the live state it protects, in place — the pointer-reversal
     /// trick `backtrace-eval` uses to evaluate a form under an earlier frame's

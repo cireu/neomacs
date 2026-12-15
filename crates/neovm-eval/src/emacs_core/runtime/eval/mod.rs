@@ -8863,7 +8863,7 @@ pub use variable_access::{VariableStore, VariableView};
 pub use variable_access::{
     buffer_local_value_in, builtin_buffer_local_value, builtin_buffer_local_value_2,
 };
-mod specpdl;
+pub(crate) mod specpdl;
 mod thread_projection;
 #[doc(hidden)]
 pub use specpdl::{CurrentBufferScope, ExcursionScope, RestrictionScope};

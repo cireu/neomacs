@@ -1830,8 +1830,9 @@ impl<'a> Parser<'a> {
         callee: AbsVal,
         args: SmallVec<[AbsVal; 8]>,
     ) -> Result<BlockId, ()> {
-        // 解析目标函数值（若是静态符号，跟踪别名链并记录所有依赖符号）
+        // 解析目标函数值（若是静态符号，跟踪别名链并记录所有依赖符号，支持白盒 `SubrFn::Bytecode` 穿透）
         let mut resolved_bc_val: Option<Value> = None;
+        let mut resolved_transparent_bc: Option<(Value, &'static ByteCodeFunction)> = None;
         let mut fallback_callee_val: Option<Value> = None;
 
         if let AbsVal::Const(cv) = &callee {
@@ -1864,6 +1865,8 @@ impl<'a> Parser<'a> {
                         }
                         if fval.get_bytecode_data().is_some() {
                             resolved_bc_val = Some(fval);
+                        } else if let Some(subr_bc) = self.ctx.get_transparent_bytecode(fval) {
+                            resolved_transparent_bc = Some((fval, subr_bc));
                         }
                         break;
                     }
@@ -1872,6 +1875,8 @@ impl<'a> Parser<'a> {
                 _ => {
                     if cv.get_bytecode_data().is_some() {
                         resolved_bc_val = Some(*cv);
+                    } else if let Some(subr_bc) = self.ctx.get_transparent_bytecode(*cv) {
+                        resolved_transparent_bc = Some((*cv, subr_bc));
                     }
                     fallback_callee_val = Some(*cv);
                 }
@@ -1937,13 +1942,21 @@ impl<'a> Parser<'a> {
             return Ok(cur_bb);
         }
 
-        // 若目标为可支持的字节码函数且未超预算/深度/无递归回环：直接穿透整体 parse！
-        if let Some(target_val) = resolved_bc_val
+        // 若目标为可支持的字节码函数（含白盒 `SubrFn::Bytecode`）且未超预算/深度/无递归回环：直接穿透整体 parse！
+        let inline_target: Option<(Value, &ByteCodeFunction)> =
+            if let Some(target_val) = resolved_bc_val {
+                target_val.get_bytecode_data().map(|target_bc| {
+                    // SAFETY: `target_val` 已被 `pin_value` 固定且在当前解析期间无 GC 发生。
+                    (target_val, unsafe { &*(target_bc as *const ByteCodeFunction) })
+                })
+            } else {
+                resolved_transparent_bc
+            };
+        if let Some((target_val, target_bc_ref)) = inline_target
             && self.active_funcs.len() < MAX_PARSE_DEPTH
             && self.ir.total_insts() < MAX_IR_INSTS
             && !self.active_funcs.contains(&target_val.bits())
-            && let Some(target_bc) = target_val.get_bytecode_data()
-            && let Ok((mandatory, nonrest, has_rest)) = Self::is_func_supported(target_bc)
+            && let Ok((mandatory, nonrest, has_rest)) = Self::is_func_supported(target_bc_ref)
             && let Some(init_stack) = Self::bind_callee_args(mandatory, nonrest, has_rest, &args)
         {
             // 冻结当前外层逻辑帧（恢复点为 call_pc + 1，即调用指令之后）
@@ -1956,8 +1969,6 @@ impl<'a> Parser<'a> {
                 resume_pc: call_pc + 1,
                 stack: outer_stack,
             });
-            // SAFETY: `target_val` 已被 `pin_value` 固定且在当前解析期间无 GC 发生。
-            let target_bc_ref: &ByteCodeFunction = unsafe { &*(target_bc as *const ByteCodeFunction) };
             let parse_res = self.parse_function_body(
                 target_bc_ref,
                 target_val,
