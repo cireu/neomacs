@@ -12843,52 +12843,49 @@ impl<'a> Vm<'a> {
                 let selected_resume = self
                     .ctx
                     .matching_catch_resume_with_symbols(&tag, thrown.symbol_mode());
-                if let Some(ResumeTarget::VmCatch {
-                    target,
-                    stack_len,
-                    spec_depth,
-                    bind_stack_len,
-                    ..
-                }) = unwind_handlers_to_selected_resume(
+                if selected_resume.is_none() {
+                    // 对齐 GNU `eval.c:Fthrow`：若整个调用栈无匹配 `catch`，在抛出点立即转为 `no-catch` 信号。
+                    tracing::debug!(
+                        target: "neomacs::throw_on_input",
+                        ?tag,
+                        ?value,
+                        condition_stack_len = self.ctx.condition_stack.len(),
+                        handler_stack_len = handlers.len(),
+                        "vm resume_nonlocal: no matching catch for throw"
+                    );
+                    let no_catch = signal(LispCondition::NoCatch, vec![tag, value]);
+                    return self.resume_nonlocal(_func, pc, handlers, bind_stack, no_catch);
+                }
+                let unwind_res = self.unwind_frame_handlers_interleaved(
                     handlers,
-                    &mut self.ctx.condition_stack,
+                    bind_stack,
                     selected_resume.as_ref(),
-                ) {
-                    let root_scope = self.ctx.save_vm_roots();
-                    self.ctx.push_vm_frame_root(tag);
-                    self.ctx.push_vm_frame_root(value);
-                    let unwind = self.ctx.unbind_to_with_result(spec_depth, Ok(Value::NIL));
-                    bind_stack.truncate(bind_stack_len);
-                    if let Err(flow) = unwind {
-                        self.ctx.restore_vm_roots(root_scope);
-                        return self.resume_nonlocal(_func, pc, handlers, bind_stack, flow);
-                    }
-                    self.ctx.bc_buf.truncate(stack_len);
-                    self.ctx.bc_buf.push(value);
-                    self.ctx.restore_vm_roots(root_scope);
-                    *pc = target as usize;
-                    return Ok(());
-                }
-
-                if selected_resume.is_some() {
-                    // Preserve the already selected equality policy and its owned roots.
-                    return Err(Flow::from_kind(FlowKind::Throw(thrown)));
-                }
-                tracing::debug!(
-                    target: "neomacs::throw_on_input",
-                    ?tag,
-                    ?value,
-                    condition_stack_len = self.ctx.condition_stack.len(),
-                    handler_stack_len = handlers.len(),
-                    "vm resume_nonlocal: no matching catch for throw"
+                    &[tag, value],
                 );
-                Err(signal(LispCondition::NoCatch, vec![tag, value]))
+                match unwind_res {
+                    Err(override_flow) => {
+                        return self.resume_nonlocal(
+                            _func,
+                            pc,
+                            handlers,
+                            bind_stack,
+                            override_flow,
+                        );
+                    }
+                    Ok(Some(ResumeTarget::VmCatch {
+                        target, stack_len, ..
+                    })) => {
+                        self.ctx.bc_buf.truncate(stack_len);
+                        self.ctx.bc_buf.push(value);
+                        *pc = target as usize;
+                        return Ok(());
+                    }
+                    Ok(_) => {
+                        return Err(Flow::from_kind(FlowKind::Throw(thrown)));
+                    }
+                }
             }
             FlowKind::Signal(sig) => {
-                // dispatch_signal_if_needed may call signal hooks and
-                // handler-bind handlers via eval.apply(), which can trigger
-                // GC.  We must root the current frame so values survive
-                // collection.
                 let mut sig_extra = Vec::new();
                 Self::collect_signal_roots(&sig, &mut sig_extra);
                 let sig = match self.with_frame_roots(_func, &sig_extra, |vm| {
@@ -12899,38 +12896,38 @@ impl<'a> Vm<'a> {
                         return self.resume_nonlocal(_func, pc, handlers, bind_stack, flow);
                     }
                 };
-                if let Some(ResumeTarget::VmConditionCase {
-                    target,
-                    stack_len,
-                    spec_depth,
-                    bind_stack_len,
-                    ..
-                }) = unwind_handlers_to_selected_resume(
-                    handlers,
-                    &mut self.ctx.condition_stack,
-                    sig.selected_resume().as_ref(),
-                ) {
-                    let root_scope = self.ctx.save_vm_roots();
-                    self.ctx.push_vm_frame_root(Value::from_sym_id(sig.symbol));
-                    for value in sig.data.iter().copied() {
-                        self.ctx.push_vm_frame_root(value);
-                    }
-                    if let Some(raw_data) = sig.raw_data {
-                        self.ctx.push_vm_frame_root(raw_data);
-                    }
-                    let unwind = self.ctx.unbind_to_with_result(spec_depth, Ok(Value::NIL));
-                    bind_stack.truncate(bind_stack_len);
-                    if let Err(flow) = unwind {
-                        self.ctx.restore_vm_roots(root_scope);
-                        return self.resume_nonlocal(_func, pc, handlers, bind_stack, flow);
-                    }
-                    self.ctx.bc_buf.truncate(stack_len);
-                    self.ctx.bc_buf.push(make_signal_binding_value(&sig));
-                    self.ctx.restore_vm_roots(root_scope);
-                    *pc = target as usize;
-                    return Ok(());
+                let mut sig_roots = Vec::with_capacity(sig.data.len() + 2);
+                sig_roots.push(Value::from_sym_id(sig.symbol));
+                sig_roots.extend(sig.data.iter().copied());
+                if let Some(raw_data) = sig.raw_data {
+                    sig_roots.push(raw_data);
                 }
-                Err(Flow::signal_boxed(sig))
+                let unwind_res = self.unwind_frame_handlers_interleaved(
+                    handlers,
+                    bind_stack,
+                    sig.selected_resume().as_ref(),
+                    &sig_roots,
+                );
+                match unwind_res {
+                    Err(override_flow) => {
+                        return self.resume_nonlocal(
+                            _func,
+                            pc,
+                            handlers,
+                            bind_stack,
+                            override_flow,
+                        );
+                    }
+                    Ok(Some(ResumeTarget::VmConditionCase {
+                        target, stack_len, ..
+                    })) => {
+                        self.ctx.bc_buf.truncate(stack_len);
+                        self.ctx.bc_buf.push(make_signal_binding_value(&sig));
+                        *pc = target as usize;
+                        return Ok(());
+                    }
+                    Ok(_) => Err(Flow::signal_boxed(sig)),
+                }
             }
         }
     }
@@ -13443,26 +13440,70 @@ pub(crate) fn condition_frame_resume(frame: ConditionFrame) -> ResumeTarget {
     }
 }
 
-fn unwind_handlers_to_selected_resume(
-    handlers: &mut HandlerStack,
-    condition_stack: &mut Vec<ConditionFrame>,
-    selected_resume: Option<&ResumeTarget>,
-) -> Option<ResumeTarget> {
-    while let Some(handler) = handlers.pop() {
-        match handler {
-            Handler::Condition => {
-                let resume = condition_frame_resume(
-                    condition_stack
-                        .pop()
-                        .expect("handler stack and condition stack diverged"),
-                );
-                if selected_resume.is_some_and(|selected| &resume == selected) {
-                    return Some(resume);
+impl<'a> Vm<'a> {
+    /// 按 GNU `eval.c:unwind_to_catch` 顺序交错退栈本帧的 `specpdl` 与 `ConditionFrame`：
+    /// 在弹出每一层 `Catch` / `ConditionCase` 前先解绑其内部 `specpdl`，使 `UnwindProtect` 抛出的 `throw` 能被同帧外层 `catch` 捕获。
+    fn unwind_frame_handlers_interleaved(
+        &mut self,
+        handlers: &mut HandlerStack,
+        bind_stack: &mut BindStack,
+        selected_resume: Option<&ResumeTarget>,
+        extra_roots: &[Value],
+    ) -> Result<Option<ResumeTarget>, Flow> {
+        while let Some(Handler::Condition) = handlers.last() {
+            let (spec_depth, bind_stack_len) = match self
+                .ctx
+                .condition_stack
+                .last()
+                .expect("handler stack and condition stack diverged")
+            {
+                ConditionFrame::Catch { resume, .. }
+                | ConditionFrame::ConditionCase { resume, .. } => match *resume {
+                    ResumeTarget::VmCatch {
+                        spec_depth,
+                        bind_stack_len,
+                        ..
+                    }
+                    | ResumeTarget::VmConditionCase {
+                        spec_depth,
+                        bind_stack_len,
+                        ..
+                    } => (spec_depth, bind_stack_len),
+                    _ => unreachable!("VM condition frame must carry VmCatch or VmConditionCase"),
+                },
+                ConditionFrame::HandlerBind { .. } | ConditionFrame::SkipConditions { .. } => {
+                    unreachable!("VM handler stack only mirrors catch/condition-case frames")
                 }
+            };
+
+            if self.ctx.specpdl.len() > spec_depth {
+                let root_scope = self.ctx.save_vm_roots();
+                for &v in extra_roots {
+                    self.ctx.push_vm_frame_root(v);
+                }
+                let unwind = self.ctx.unbind_to_with_result(spec_depth, Ok(Value::NIL));
+                bind_stack.truncate(bind_stack_len);
+                self.ctx.restore_vm_roots(root_scope);
+                if let Err(override_flow) = unwind {
+                    return Err(override_flow);
+                }
+            } else {
+                bind_stack.truncate(bind_stack_len);
+            }
+
+            handlers.pop();
+            let resume = condition_frame_resume(
+                self.ctx
+                    .condition_stack
+                    .pop()
+                    .expect("handler stack and condition stack diverged"),
+            );
+            if selected_resume.is_some_and(|selected| &resume == selected) {
+                return Ok(Some(resume));
             }
         }
+        Ok(None)
     }
-    None
 }
 
 /// `Op::Switch`'s lookup: the jump table answers through its switch plan
