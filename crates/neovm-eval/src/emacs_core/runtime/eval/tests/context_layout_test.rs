@@ -204,6 +204,9 @@ fn every_context_offset_is_mains() {
     // G6 appends `reclaim_participant: Box<ReclaimParticipant>` (+8 bytes) at
     // the tail of Context without shifting any pinned offset.
     const RECLAIM_PARTICIPANT_EXTRA: usize = 8;
+    // Phase 0 appends `meta_stack: Option<Box<MetaStack>>` (+8 bytes) at the
+    // tail of Context without shifting any pinned offset.
+    const META_STACK_EXTRA: usize = 8;
     #[cfg(debug_assertions)]
     assert_eq!(
         size_of::<Context>(),
@@ -212,7 +215,8 @@ fn every_context_offset_is_mains() {
             + NMJIT_ERA_CACHE_EXTRA
             + DISPLAY_VAR_MEMO_EXTRA
             + QUIT_SUSPENSIONS_EXTRA
-            + RECLAIM_PARTICIPANT_EXTRA,
+            + RECLAIM_PARTICIPANT_EXTRA
+            + META_STACK_EXTRA,
         "Context size (debug with test instrumentation)"
     );
     #[cfg(not(debug_assertions))]
@@ -223,7 +227,8 @@ fn every_context_offset_is_mains() {
             + NMJIT_ERA_CACHE_EXTRA
             + DISPLAY_VAR_MEMO_EXTRA
             + QUIT_SUSPENSIONS_EXTRA
-            + RECLAIM_PARTICIPANT_EXTRA,
+            + RECLAIM_PARTICIPANT_EXTRA
+            + META_STACK_EXTRA,
         "Context size (release with test instrumentation)"
     );
     let table: &[(usize, usize, &str)] = &[

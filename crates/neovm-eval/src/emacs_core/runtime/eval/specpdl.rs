@@ -484,6 +484,10 @@ impl Context {
                     // `NativeUnwindAction::run`; the PureStorage replay (Rust
                     // panic containment) must not skip the restore.
                     NativeUnwindAction::PrintBufferUnwind => self.world_print().unwind_recorded(),
+                    NativeUnwindAction::IterativeUnwindCleanup { saved_lexenv } => {
+                        self.lexenv = saved_lexenv;
+                        self.unwind_cleanup_depth = self.unwind_cleanup_depth.saturating_sub(1);
+                    }
                 },
                 SpecBinding::GcRoot { .. }
                 | SpecBinding::Backtrace1 { .. }

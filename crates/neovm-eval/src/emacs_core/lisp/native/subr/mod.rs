@@ -59,7 +59,7 @@
 use crate::emacs_core::eval::interactive_registry::BuiltinInteractiveSpec;
 use crate::emacs_core::eval::subr_abi::{
     SubrFn, SubrFn0, SubrFn1, SubrFn2, SubrFn3, SubrFn4, SubrFn5, SubrFn6, SubrFn7, SubrFn8,
-    SubrFnMany, SubrFnManyNoContext, SubrFnManySlice,
+    SubrFnBytecode, SubrFnMany, SubrFnManyNoContext, SubrFnManySlice, SubrFnStack,
 };
 use neovm_value::intern::{SymId, intern};
 use neovm_value::tagged::header::SubrDispatchKind;
@@ -442,6 +442,16 @@ impl SubrSpec {
             SubrFn::A8(function),
             SubrArity::new(minimum.get(), Some(8)),
         )
+    }
+
+    /// 声明一个采用显式栈回写协议 (`SubrFnStack`) 的原语。
+    pub const fn stack_protocol(name: &'static str, function: SubrFnStack, arity: SubrArity) -> Self {
+        Self::native(name, SubrFn::StackProtocol(function), arity).requires_eval_state()
+    }
+
+    /// 声明一个对 VM 与 JIT 白盒可见的内置字节码 Subr (`SubrFnBytecode`)。
+    pub const fn bytecode(name: &'static str, function: SubrFnBytecode, arity: SubrArity) -> Self {
+        Self::native(name, SubrFn::Bytecode(function), arity).requires_eval_state()
     }
 
     #[doc(hidden)]

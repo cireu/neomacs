@@ -68,7 +68,8 @@ const DECLARED_HERE_ONLY: &str = "
   neomacs-surface-destroy neomacs-surface-set-uniform neomacs-terminal-create
   neomacs-terminal-destroy neomacs-terminal-get-text neomacs-terminal-resize
   neomacs-terminal-set-float neomacs-terminal-write neomacs-tls-available-p
-  neovm--internal-panic x-load-color-file
+  neovm--internal-panic neovm-call-with-continuation-barrier neovm-continuation-p
+  neovm-make-prompt-tag neovm-prompt-available-p neovm-prompt-tag-p x-load-color-file
 ";
 
 /// Every xwidget subr this repository declares, and neither editor declares

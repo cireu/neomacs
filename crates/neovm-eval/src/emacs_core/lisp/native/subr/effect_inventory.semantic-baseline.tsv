@@ -997,6 +997,11 @@ Primitive	neomacs-video-stop	World	World	None	None
 Primitive	neovm--internal-panic	World	World	None	None
 Primitive	neovm--vm-profile-dump	World	World	None	None
 Primitive	neovm--vm-profile-reset	World	World	None	None
+Primitive	neovm-call-with-continuation-barrier	World	World	None	None
+Primitive	neovm-continuation-p	World	World	None	None
+Primitive	neovm-make-prompt-tag	World	World	None	None
+Primitive	neovm-prompt-available-p	World	World	None	None
+Primitive	neovm-prompt-tag-p	World	World	None	None
 Primitive	network-interface-info	World	World	None	None
 Primitive	network-interface-list	World	World	None	None
 Primitive	network-lookup-address-info	World	World	None	None

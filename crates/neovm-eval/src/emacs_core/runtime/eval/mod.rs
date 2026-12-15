@@ -79,6 +79,8 @@ pub mod host_input;
 pub mod keyboard;
 #[doc(hidden)]
 pub mod keyboard_input;
+#[doc(hidden)]
+pub mod meta_stack;
 pub(crate) mod print_buffer;
 pub(crate) mod world;
 
@@ -1707,6 +1709,8 @@ pub enum NativeUnwindAction {
     /// bytes restored, `pos` left alone), on normal finish and on every
     /// non-local exit alike (design rev 2 A2).
     PrintBufferUnwind,
+    /// 平铺字节码 `Op::Unbind` 迭代执行 `UnwindProtect` 清理函数期间的环境恢复动作。
+    IterativeUnwindCleanup { saved_lexenv: Value },
 }
 
 impl NativeUnwindAction {
@@ -1722,6 +1726,7 @@ impl NativeUnwindAction {
             Self::BacktraceEvalRewind { .. } => {}
             Self::OwnerBinding(_) => {}
             Self::PrintBufferUnwind => {}
+            Self::IterativeUnwindCleanup { saved_lexenv } => visit(*saved_lexenv),
             Self::KeyboardBinding(binding) => visit(binding.old_value),
         }
     }
@@ -1761,6 +1766,11 @@ impl NativeUnwindAction {
                 // are already inserted by print_finish; this is the partial
                 // restore of the accumulator only.
                 context.world_print().unwind_recorded();
+                Ok(Value::NIL)
+            }
+            Self::IterativeUnwindCleanup { saved_lexenv } => {
+                context.lexenv = saved_lexenv;
+                context.unwind_cleanup_depth = context.unwind_cleanup_depth.saturating_sub(1);
                 Ok(Value::NIL)
             }
         };
@@ -4377,6 +4387,8 @@ pub struct Context {
     ///   the tail so every pinned offset in `context_layout_test` stays
     ///   unchanged).
     pub(crate) reclaim_participant: Option<Box<neovm_value::tagged::gc::ReclaimParticipant>>,
+    /// Meta-Continuation 控制栈（Prompt / Barrier）。惰性装箱（8 字节尾字段），零偏移扰动。
+    pub(crate) meta_stack: Option<Box<meta_stack::MetaStack>>,
 }
 
 /// Token identifying one active suspension entry in [`QuitSuspensionStack`].
@@ -5450,6 +5462,17 @@ impl Drop for GcInhibitGuard<'_> {
 /// [`GcInhibitGuard`].
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) struct UnwindCleanupGuard<'a>(&'a mut Context);
+
+impl Context {
+    /// 进入迭代式字节码 `UnwindProtect` 清理体前的词法环境与 `unwind_cleanup_depth` 切换。
+    #[inline]
+    pub(crate) fn enter_iterative_unwind_cleanup(&mut self, cleanup_lexenv: Value) -> Value {
+        let saved = self.lexenv;
+        self.lexenv = cleanup_lexenv;
+        self.unwind_cleanup_depth += 1;
+        saved
+    }
+}
 
 impl<'a> UnwindCleanupGuard<'a> {
     #[doc(hidden)]
