@@ -151,7 +151,8 @@ use neomacs_display_runtime::render_thread::run_render_loop_current_thread;
 #[cfg(feature = "neo-term")]
 use neomacs_display_runtime::render_thread::run_render_loop_current_thread_with_terminals;
 use neomacs_display_runtime::render_thread::{
-    RenderEventLoop, RenderEventLoopProxy, SharedImageRenderState, SharedMonitorInfo,
+    RenderEventLoop, RenderEventLoopProxy, RenderLoopWaker, SharedImageRenderState,
+    SharedMonitorInfo,
 };
 use neomacs_display_runtime::shader_surface::{
     SurfaceChannelSource as RendererChannelSource, SurfaceContract,
@@ -447,6 +448,43 @@ fn finish_gui_connection(
         }
         (observation, _) => observation,
     };
+    let mut display = bootstrap_gui_display_config(
+        interactivity,
+        gui_frame_font_scale_from_observation(observation),
+        identity,
+    );
+    display.font_defaults = font_observer.initial().clone();
+    Ok(GuiConnectionSetup {
+        display,
+        font_observer,
+    })
+}
+
+/// 为无头 Scene IR 后端（`NEOMACS_SCENE_BACKEND=offscreen|dump`）构造确定性显示配置，
+/// 不连接任何原生显示服务器，也不启动桌面字体监听线程。
+fn finish_headless_scene_connection(
+    interactivity: Interactivity,
+) -> Result<GuiConnectionSetup, String> {
+    #[cfg(target_os = "windows")]
+    let (backend, observation) = (
+        neomacs_display_protocol::GraphicalBackend::Windows,
+        neomacs_display_protocol::DisplayObservation::Windows,
+    );
+    #[cfg(target_os = "macos")]
+    let (backend, observation) = (
+        neomacs_display_protocol::GraphicalBackend::Cocoa,
+        neomacs_display_protocol::DisplayObservation::Cocoa,
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (backend, observation) = (
+        neomacs_display_protocol::GraphicalBackend::Wayland,
+        neomacs_display_protocol::DisplayObservation::Wayland,
+    );
+
+    let identity =
+        neomacs_display_protocol::GraphicalDisplayIdentity::named(backend, "offscreen")
+            .map_err(|err| format!("failed to build headless display identity: {err:?}"))?;
+    let font_observer = neomacs_display_runtime::font_defaults::headless_font_defaults(backend);
     let mut display = bootstrap_gui_display_config(
         interactivity,
         gui_frame_font_scale_from_observation(observation),
@@ -1205,16 +1243,24 @@ impl FrontendHandle {
 
 #[derive(Clone)]
 struct GuiEventLoopWaker {
-    proxy: RenderEventLoopProxy,
+    waker: RenderLoopWaker,
 }
 
 impl GuiEventLoopWaker {
     fn new(proxy: RenderEventLoopProxy) -> Self {
-        Self { proxy }
+        Self {
+            waker: RenderLoopWaker::Winit(proxy),
+        }
+    }
+
+    fn from_channel(tx: crossbeam_channel::Sender<()>) -> Self {
+        Self {
+            waker: RenderLoopWaker::Channel(tx),
+        }
     }
 
     fn wake(&self) {
-        self.proxy.wake_up();
+        self.waker.wake_up();
     }
 }
 
@@ -5061,6 +5107,94 @@ fn run_gui_main_thread(
     }
 }
 
+/// 在无显示服务器环境下运行 Scene IR 消费后端主循环（`NEOMACS_SCENE_BACKEND=offscreen|dump`）。
+///
+/// 复用与原生 GUI 完全一致的 evaluator 线程、布局管线与 `ThreadComms`，仅将最终的
+/// `FrameScene` 消费端替换为无头 `SceneIrBackend`（不创建 `winit::EventLoop` 或任何 OS 窗口）。
+fn run_scene_backend_main_thread(
+    scene_backend_cfg: &'static neomacs_display_protocol::scene_backend::SceneBackendConfig,
+    mode: RuntimeMode,
+    startup: StartupOptions,
+    daemon_notifier: Option<neovm_core::emacs_core::eval::DaemonNotifier>,
+    bootstrap_display: BootstrapDisplayConfig,
+    font_observer: neomacs_display_runtime::font_defaults::FontDefaultsObserver,
+) {
+    let daemon_args = startup
+        .daemon
+        .as_ref()
+        .map(|_| std::env::args_os().collect::<Vec<_>>());
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+    let render_waker = GuiEventLoopWaker::from_channel(wake_tx.clone());
+    let image_decoder = neomacs_display_runtime::render_thread::ImageDecoder::new();
+    let image_decode_client = image_decoder.client();
+
+    let comms = ThreadComms::new().with_image_decoder(image_decoder);
+    let (emacs_comms, render_comms) = comms.split();
+    let (startup_reply, startup_ready) =
+        neomacs_display_runtime::render_thread::InitialWindowReply::channel_with_waker(
+            RenderLoopWaker::Channel(wake_tx),
+        );
+    let gui_image_metadata: SharedImageRenderState =
+        Arc::new(neomacs_display_runtime::render_thread::ImageRenderState::default());
+    let shared_monitors: SharedMonitorInfo = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+    #[cfg(feature = "neo-term")]
+    let shared_terminals = new_shared_terminals();
+
+    let evaluator_handle = spawn_gui_evaluator_worker(
+        mode,
+        startup,
+        daemon_notifier,
+        startup_reply,
+        bootstrap_display,
+        font_observer,
+        emacs_comms,
+        image_decode_client,
+        Arc::clone(&gui_image_metadata),
+        Arc::clone(&shared_monitors),
+        #[cfg(feature = "neo-term")]
+        shared_terminals,
+        render_waker,
+    );
+
+    tracing::info!(
+        backend = scene_backend_cfg.kind.as_str(),
+        width = scene_backend_cfg.width,
+        height = scene_backend_cfg.height,
+        scale = scene_backend_cfg.scale_factor,
+        "Scene IR headless backend loop entering on main thread"
+    );
+    let render_result = neomacs_display_runtime::scene_backend::run_scene_backend_loop(
+        scene_backend_cfg,
+        render_comms,
+        startup_ready,
+        wake_rx,
+        gui_image_metadata,
+        shared_monitors,
+    );
+    if let Err(err) = &render_result {
+        tracing::error!("Scene IR backend loop exited with error: {err}");
+        eprintln!("neomacs: {err}");
+    }
+
+    let evaluator_exit = match evaluator_handle.join() {
+        Ok(exit) => exit,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
+
+    if evaluator_exit.restart {
+        if let Some(args) = &daemon_args {
+            daemon::restart(args);
+        }
+        tracing::warn!("restart requested via kill-emacs, but restart is not implemented yet");
+    }
+    if evaluator_exit.exit_code != 0 {
+        std::process::exit(evaluator_exit.exit_code);
+    }
+    if render_result.is_err() {
+        std::process::exit(1);
+    }
+}
+
 fn exit_cancelled_gui_startup(status: i32) -> ! {
     // Normal exit runs foreign-library finalizers. Vulkan's loader_release
     // locks the same mutex as driver discovery, so a cancelled, blocked worker
@@ -5865,6 +5999,9 @@ fn maybe_start_diagnostics(
 fn should_configure_webview_before_threads(mode: RuntimeMode, startup: &StartupOptions) -> bool {
     mode == RuntimeMode::FinalRun
         && !startup.noninteractive
+        && !neomacs_display_protocol::scene_backend::SceneBackendConfig::from_env()
+            .kind
+            .is_headless()
         && (startup.frontend == FrontendKind::Gui || startup.daemon.is_some())
 }
 
@@ -6085,13 +6222,28 @@ pub unsafe fn run(mode: RuntimeMode) {
         );
     }
 
+    let scene_backend_cfg = neomacs_display_protocol::scene_backend::SceneBackendConfig::from_env();
     let interactivity =
         Interactivity::from_noninteractive(startup.noninteractive || startup.daemon.is_some());
+    let headless_scene_setup =
+        if startup.frontend == FrontendKind::Gui && scene_backend_cfg.kind.is_headless() {
+            match finish_headless_scene_connection(interactivity) {
+                Ok(setup) => Some(setup),
+                Err(error) => {
+                    eprintln!("neomacs: {error}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            None
+        };
     // Daemons still bootstrap an initial TTY frame. When a client starts one
     // from a graphical session, retain native hosting on the OS main thread;
     // the existing startup lifecycle waits without creating a window until
     // Lisp receives the first graphical frame request.
-    let gui_connection = if startup.frontend == FrontendKind::Gui {
+    let gui_connection = if headless_scene_setup.is_some() {
+        None
+    } else if startup.frontend == FrontendKind::Gui {
         let system_name = graphical_system_name();
         Some(
             match neomacs_display_runtime::render_thread::open_gui_connection_host_with_display(
@@ -6143,6 +6295,19 @@ pub unsafe fn run(mode: RuntimeMode) {
         crossbeam_channel::unbounded::<neovm_core::emacs_core::eval::EvalThreadTask>();
     *DIAG_TASK_RX.lock().unwrap() = Some(diag_task_rx);
     maybe_start_diagnostics(diag_task_tx);
+
+    if let Some(setup) = headless_scene_setup {
+        run_scene_backend_main_thread(
+            scene_backend_cfg,
+            mode,
+            startup,
+            daemon_notifier,
+            setup.display,
+            setup.font_observer,
+        );
+        log_clean_process_exit(process_started_at, &process_args);
+        return;
+    }
 
     if let Some((host, setup)) = gui_connection {
         run_gui_main_thread(

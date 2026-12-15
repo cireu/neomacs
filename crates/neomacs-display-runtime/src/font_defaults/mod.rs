@@ -89,6 +89,11 @@ impl FontDefaultsObserver {
     }
 }
 
+/// 无头/离屏模式专用的确定性默认字体观察器（不启动桌面 GIO/AppKit 监听线程）。
+pub fn headless_font_defaults(backend: GraphicalBackend) -> FontDefaultsObserver {
+    FontDefaultsObserver::unsupported(GuiFontDefaults::for_backend(backend))
+}
+
 /// Capture preferences before opening fonts. AppKit discovery stays on the
 /// calling main thread; Linux owns discovery and monitoring on one GIO thread.
 pub fn observe_font_defaults(backend: GraphicalBackend) -> std::io::Result<FontDefaultsObserver> {
