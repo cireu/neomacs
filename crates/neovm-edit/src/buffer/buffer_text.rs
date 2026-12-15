@@ -1426,6 +1426,9 @@ impl BufferText {
         if from >= limit {
             return None;
         }
+        if let Some(found) = self.storage.borrow().backend.native_next_newline(from, limit) {
+            return found;
+        }
         let mut base = from;
         let mut found = None;
         let _ =
@@ -1529,6 +1532,9 @@ impl BufferText {
         let floor = floor.min(total);
         if from <= floor {
             return None;
+        }
+        if let Some(found) = self.storage.borrow().backend.native_prev_newline(from, floor) {
+            return found;
         }
         let mut hi = from;
         let mut window = EmacsByteLen::new(256);

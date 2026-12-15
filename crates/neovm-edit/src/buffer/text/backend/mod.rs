@@ -198,15 +198,83 @@ impl TextBackend {
         dispatch_backend_ref!(self, storage => PhysicalTextBackend::contiguous_window_at(storage, pos))
     }
 
-    /// Optional borrowed span for reverse scans. Indexed backends already
-    /// resolve character positions through their trees rather than scanning.
+    /// Optional borrowed span for reverse scans. Gap and chunked Rope backends
+    /// borrow their contiguous pre-gap/post-gap slices directly.
     pub(in crate::buffer) fn contiguous_window_before(
         &self,
         end: EmacsBytePos,
     ) -> Option<(EmacsBytePos, &[u8])> {
         match self {
             Self::Gap(storage) => storage.contiguous_window_before(end),
-            Self::PieceTree(_) | Self::Rope(_) => None,
+            Self::Rope(storage) => storage.contiguous_window_before(end),
+            Self::PieceTree(_) => None,
+        }
+    }
+
+    /// 后端原生 `O(log N)` 换行计数（仅自带换行摘要树的 Rope 后端返回 `Some`）。
+    #[inline]
+    pub(in crate::buffer) fn native_count_newlines(
+        &self,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+    ) -> Option<usize> {
+        match self {
+            Self::Rope(storage) => Some(storage.count_newlines_in_range(from, limit)),
+            Self::Gap(_) | Self::PieceTree(_) => None,
+        }
+    }
+
+    /// 后端原生 `O(log N)` 前向第 `n` 个换行定位（仅 Rope 返回 `Some`）。
+    #[inline]
+    pub(in crate::buffer) fn native_nth_newline(
+        &self,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+        n: usize,
+    ) -> Option<(EmacsBytePos, usize)> {
+        match self {
+            Self::Rope(storage) => Some(storage.nth_newline_in_range(from, limit, n)),
+            Self::Gap(_) | Self::PieceTree(_) => None,
+        }
+    }
+
+    /// 后端原生 `O(log N)` 后向回退 `n` 行定位（仅 Rope 返回 `Some`）。
+    #[inline]
+    pub(in crate::buffer) fn native_lines_backward(
+        &self,
+        from: EmacsBytePos,
+        floor: EmacsBytePos,
+        n: usize,
+    ) -> Option<(EmacsBytePos, usize)> {
+        match self {
+            Self::Rope(storage) => Some(storage.lines_backward_in_range(from, floor, n)),
+            Self::Gap(_) | Self::PieceTree(_) => None,
+        }
+    }
+
+    /// 后端原生 `O(log N)` 下一个换行查找（仅 Rope 返回 `Some`）。
+    #[inline]
+    pub(in crate::buffer) fn native_next_newline(
+        &self,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+    ) -> Option<Option<EmacsBytePos>> {
+        match self {
+            Self::Rope(storage) => Some(storage.next_newline_in_range(from, limit)),
+            Self::Gap(_) | Self::PieceTree(_) => None,
+        }
+    }
+
+    /// 后端原生 `O(log N)` 上一个换行查找（仅 Rope 返回 `Some`）。
+    #[inline]
+    pub(in crate::buffer) fn native_prev_newline(
+        &self,
+        from: EmacsBytePos,
+        floor: EmacsBytePos,
+    ) -> Option<Option<EmacsBytePos>> {
+        match self {
+            Self::Rope(storage) => Some(storage.prev_newline_in_range(from, floor)),
+            Self::Gap(_) | Self::PieceTree(_) => None,
         }
     }
 

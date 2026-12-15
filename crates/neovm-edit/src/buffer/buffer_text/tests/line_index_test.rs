@@ -669,3 +669,196 @@ fn shared_storage_shares_one_index() {
         indirect.check_line_index_for_test().unwrap();
     });
 }
+
+/// 生产模式下 Rope 后端自带 B+ 树换行摘要，应直接以 O(log N) 服务全部行查询，
+/// 无需构建外挂 `TextLineIndex`，且快照立刻可用、与逐字节扫描模型完全一致。
+#[test]
+fn rope_native_line_queries_match_scan_without_building_external_index() {
+    crate::test_utils::init_test_tracing();
+    let prod_cfg = TextLineIndexConfig::with_mode(TextLineIndexMode::On);
+    with_text_line_index_config(prod_cfg, || {
+        let mut rng = Rng::new(0x5EED_CAFE);
+        let mut initial = String::new();
+        for i in 0..450 {
+            if i % 40 == 0 {
+                initial.push_str("\n\n");
+            } else if i % 25 == 0 {
+                // 长无换行段跨越多个叶子，验证零换行子树跳过
+                initial.push_str(&"x".repeat(3000));
+                initial.push('\n');
+            } else {
+                initial.push_str(&format!("line-{i:04}: 你好 Neomacs\n"));
+            }
+        }
+        let mut text = BufferText::from_str_with_backend_kind(
+            &initial,
+            ImplementedBufferTextBackendKind::ROPE,
+        );
+
+        // 先做一轮随机插删改，制造叶内 Gap 分布于不同位置
+        for _ in 0..40 {
+            let bytes = all_bytes(&text);
+            let marks = boundaries(&bytes, true);
+            let a = marks[rng.below(marks.len())];
+            let b = marks[rng.below(marks.len())];
+            let range = emacs_byte_range(a.min(b), a.max(b));
+            match rng.below(3) {
+                0 => {
+                    let s = if rng.below(2) == 0 { "插入\n行\n" } else { "abc" };
+                    insert_storage_string(&mut text, range.start(), s);
+                }
+                1 => {
+                    let del_end = (range.start().get() + 64).min(bytes.len());
+                    let mut aligned = del_end;
+                    while aligned > range.start().get()
+                        && !crate::buffer::text::is_emacs_char_boundary(&bytes, aligned, true)
+                    {
+                        aligned -= 1;
+                    }
+                    delete_emacs_byte_range(
+                        &mut text,
+                        emacs_byte_range(range.start().get(), aligned),
+                    );
+                }
+                _ => {
+                    insert_storage_string(&mut text, range.end(), "\n");
+                }
+            }
+        }
+
+        let snapshot = text.clone();
+        let bytes = all_bytes(&text);
+        let total = bytes.len();
+
+        for target in [&text, &snapshot] {
+            for _ in 0..80 {
+                let a = rng.below(total + 1);
+                let b = rng.below(total + 1);
+                let (lo, hi) = (a.min(b), a.max(b));
+                let lo_p = emacs_byte_pos(lo);
+                let hi_p = emacs_byte_pos(hi);
+
+                // 1) count_newlines_emacs_byte & indexed_newline_count
+                let expected_cnt = model_count(&bytes, lo, hi, LineEnd::Newline);
+                assert_eq!(target.count_newlines_emacs_byte(lo_p, hi_p), expected_cnt);
+                if lo < hi {
+                    assert_eq!(
+                        target.indexed_newline_count(lo_p, hi_p, LineIndexBuild::ExistingOnly),
+                        Some(expected_cnt)
+                    );
+                }
+
+                // 2) nth_newline_emacs_byte
+                let n = 1 + rng.below(250);
+                let (exp_pos, exp_crossed) = model_nth(&bytes, lo, hi, n);
+                assert_eq!(
+                    target.nth_newline_emacs_byte(lo_p, hi_p, n),
+                    (emacs_byte_pos(exp_pos), exp_crossed)
+                );
+
+                // 3) lines_backward_emacs_byte
+                let (exp_bpos, exp_bmoved) = model_backward(&bytes, hi, lo, n);
+                assert_eq!(
+                    target.lines_backward_emacs_byte(hi_p, lo_p, n),
+                    Some((emacs_byte_pos(exp_bpos), exp_bmoved))
+                );
+
+                // 4) next_newline_emacs_byte
+                let exp_next = bytes[lo..hi]
+                    .iter()
+                    .position(|&c| c == b'\n')
+                    .map(|off| emacs_byte_pos(lo + off));
+                assert_eq!(target.next_newline_emacs_byte(lo_p, hi_p), exp_next);
+
+                // 5) prev_newline_emacs_byte
+                let exp_prev = bytes[lo..hi]
+                    .iter()
+                    .rposition(|&c| c == b'\n')
+                    .map(|off| emacs_byte_pos(lo + off));
+                assert_eq!(target.prev_newline_emacs_byte(hi_p, lo_p), exp_prev);
+            }
+            assert!(
+                !target.has_line_index_for_test(),
+                "Rope must answer all \\n queries natively without building external TextLineIndex"
+            );
+        }
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_rope_native_line_queries_vs_gap() {
+    use std::time::Instant;
+    let prod_cfg = TextLineIndexConfig::with_mode(TextLineIndexMode::On);
+    with_text_line_index_config(prod_cfg, || {
+        let unit = "fn layout_row_sample(idx: usize) -> &'static str { \"你好 Neomacs\" }\n";
+        let src = unit.repeat(28_000); // ~2 MiB, 28,000 行
+        let rope =
+            BufferText::from_str_with_backend_kind(&src, ImplementedBufferTextBackendKind::ROPE);
+        let gap = BufferText::from_str_with_backend_kind(
+            &src,
+            ImplementedBufferTextBackendKind::GAP_BUFFER,
+        );
+        let end = rope.emacs_byte_end_pos();
+
+        // 1) 冷态首查 + 200 次大跨度行号计数与前/后翻行（Gap 需先构建外挂 TextLineIndex，Rope 直接 O(log N)）
+        let t0 = Instant::now();
+        let mut acc_r = 0usize;
+        for i in 0..200 {
+            let p = emacs_byte_pos((i * 9_137) % end.get());
+            acc_r += rope.count_newlines_emacs_byte(EmacsBytePos::ZERO, p);
+            acc_r += rope.nth_newline_emacs_byte(EmacsBytePos::ZERO, end, 1000 + i * 50).0.get();
+            acc_r += rope
+                .lines_backward_emacs_byte(end, EmacsBytePos::ZERO, 1000 + i * 50)
+                .unwrap()
+                .0
+                .get();
+        }
+        let rope_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        let mut acc_g = 0usize;
+        for i in 0..200 {
+            let p = emacs_byte_pos((i * 9_137) % end.get());
+            acc_g += gap.count_newlines_emacs_byte(EmacsBytePos::ZERO, p);
+            acc_g += gap.nth_newline_emacs_byte(EmacsBytePos::ZERO, end, 1000 + i * 50).0.get();
+            acc_g += gap
+                .lines_backward_emacs_byte(end, EmacsBytePos::ZERO, 1000 + i * 50)
+                .unwrap()
+                .0
+                .get();
+        }
+        let gap_us = t0.elapsed().as_micros();
+        assert_eq!(acc_r, acc_g);
+        assert!(!rope.has_line_index_for_test());
+
+        // 2) 1 MiB 单行无换行文件 `prev_newline_emacs_byte`（Rope O(log N) 跳过全树，Gap 需扫描 1 MiB）
+        let long_line = "a".repeat(1024 * 1024);
+        let rope_ll = BufferText::from_str_with_backend_kind(
+            &long_line,
+            ImplementedBufferTextBackendKind::ROPE,
+        );
+        let gap_ll = BufferText::from_str_with_backend_kind(
+            &long_line,
+            ImplementedBufferTextBackendKind::GAP_BUFFER,
+        );
+        let end_ll = rope_ll.emacs_byte_end_pos();
+
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            assert_eq!(rope_ll.prev_newline_emacs_byte(end_ll, EmacsBytePos::ZERO), None);
+        }
+        let rope_ll_us = t0.elapsed().as_micros();
+
+        let t0 = Instant::now();
+        for _ in 0..50 {
+            assert_eq!(gap_ll.prev_newline_emacs_byte(end_ll, EmacsBytePos::ZERO), None);
+        }
+        let gap_ll_us = t0.elapsed().as_micros();
+
+        eprintln!(
+            "[bench line_queries 2MiB] 200x(count+fwd+bwd): rope={rope_us}us gap={gap_us}us | \
+             1MiB single-line prev_nl(50x): rope={rope_ll_us}us gap={gap_ll_us}us"
+        );
+    });
+}
