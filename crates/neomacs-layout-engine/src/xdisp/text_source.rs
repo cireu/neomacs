@@ -7,6 +7,7 @@
 //!    在无事件区间内热循环零查表高速扫描。
 
 use neomacs_display_protocol::types::{Color, ImageId, XwidgetId};
+use neovm_core::buffer::{Buffer, SharedRopeSnapshot};
 use std::sync::Arc;
 
 /// 缓冲区或字符串的显式文本编码模式。
@@ -123,13 +124,22 @@ pub const fn is_raw_byte_code(code: u32, encoding: TextEncoding) -> Option<u8> {
     }
 }
 
+/// `SharedTextSnapshot` 的底层只读存储介质。
+#[derive(Clone, Debug)]
+enum SharedTextBacking {
+    /// 紧凑字节切片（适用于单元测试、合成字符串或离线夹具）。
+    Bytes(Arc<[u8]>),
+    /// 永久锁定的 Chunked B+ Rope 持久化 CoW 快照（`O(1)` 递增 `Arc` 引用计数，0 字节文本拷贝）。
+    Rope(SharedRopeSnapshot),
+}
+
 /// 跨线程零拷贝只读文本快照（由 Chunked Rope `Arc` 或不可变字节切片支撑）。
 ///
 /// 布局工作线程持有此句柄期间，主线程的 Process Filter / Elisp 可以随时 CoW 修改原 Buffer，
 /// 双方完全无锁、零撕裂。
 #[derive(Clone, Debug)]
 pub struct SharedTextSnapshot {
-    bytes: Arc<[u8]>,
+    backing: SharedTextBacking,
     encoding: TextEncoding,
     begv: TextPos,
     zv: TextPos,
@@ -142,7 +152,7 @@ impl SharedTextSnapshot {
         let total_chars = count_chars(&bytes, encoding);
         let zv = TextPos::new(total_chars, bytes.len());
         Self {
-            bytes,
+            backing: SharedTextBacking::Bytes(bytes),
             encoding,
             begv: TextPos::ZERO,
             zv,
@@ -154,12 +164,50 @@ impl SharedTextSnapshot {
         let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
         let zv = TextPos::new(text.chars().count(), bytes.len());
         Self {
-            bytes,
+            backing: SharedTextBacking::Bytes(bytes),
             encoding: TextEncoding::Multibyte,
             begv: TextPos::ZERO,
             zv,
             content_epoch,
         }
+    }
+
+    /// 从 Chunked B+ Rope 拍取 `O(1)` 零拷贝跨线程快照（仅递增根 `Arc` 引用计数）。
+    #[inline]
+    pub fn from_rope(
+        rope: SharedRopeSnapshot,
+        begv: TextPos,
+        zv: TextPos,
+        content_epoch: u64,
+    ) -> Self {
+        let encoding = if rope.is_multibyte() {
+            TextEncoding::Multibyte
+        } else {
+            TextEncoding::Unibyte
+        };
+        Self {
+            backing: SharedTextBacking::Rope(rope),
+            encoding,
+            begv,
+            zv,
+            content_epoch,
+        }
+    }
+
+    /// 直接从活体 Emacs [`Buffer`] 拍取 `O(1)` 零拷贝快照（保留 narrowing 与 `modified_tick`）。
+    pub fn from_buffer(buffer: &Buffer) -> Self {
+        let rope = buffer.shared_rope_snapshot();
+        let begv_byte = buffer.point_min_emacs_byte_pos().get();
+        let zv_byte = buffer.point_max_emacs_byte_pos().get();
+        let begv_char = buffer.point_min_char_pos().get();
+        let zv_char = buffer.point_max_char_pos().get();
+        let epoch = buffer.modified_tick().max(0) as u64;
+        Self::from_rope(
+            rope,
+            TextPos::new(begv_char, begv_byte),
+            TextPos::new(zv_char, zv_byte),
+            epoch,
+        )
     }
 
     /// 设置 narrowing 可访问边界 `[begv, zv]`。
@@ -190,8 +238,8 @@ impl SharedTextSnapshot {
     }
 
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+    pub fn is_zero_copy_rope(&self) -> bool {
+        matches!(self.backing, SharedTextBacking::Rope(_))
     }
 
     #[inline]
@@ -199,77 +247,130 @@ impl SharedTextSnapshot {
         if pos.bytepos >= self.zv.bytepos || pos.charpos >= self.zv.charpos {
             return None;
         }
-        decode_one_char(&self.bytes, pos.bytepos, self.encoding)
+        match &self.backing {
+            SharedTextBacking::Bytes(bytes) => decode_one_char(bytes, pos.bytepos, self.encoding),
+            SharedTextBacking::Rope(rope) => {
+                let b0 = rope.byte_at(pos.bytepos)?;
+                match self.encoding {
+                    TextEncoding::Unibyte => Some((b0 as u32, 1)),
+                    TextEncoding::Multibyte => {
+                        if b0 < 0x80 {
+                            return Some((b0 as u32, 1));
+                        }
+                        let mut small = Vec::with_capacity(4);
+                        let end = (pos.bytepos + 4).min(self.zv.bytepos);
+                        rope.copy_byte_range(pos.bytepos, end, &mut small);
+                        decode_one_char(&small, 0, TextEncoding::Multibyte)
+                    }
+                }
+            }
+        }
     }
 
-    /// 按字符位置查找对应的精确 `TextPos`（Unibyte O(1)，Multibyte 按需推进）。
+    /// 按字符位置查找对应的精确 `TextPos`（Unibyte O(1)，Rope Multibyte O(log N)）。
     pub fn text_pos_at_char(&self, target_charpos: usize) -> TextPos {
         let clamped = target_charpos.clamp(self.begv.charpos, self.zv.charpos);
         if self.encoding == TextEncoding::Unibyte {
             return TextPos::new(clamped, clamped);
         }
-        let mut pos = self.begv;
-        while pos.charpos < clamped && pos.bytepos < self.zv.bytepos {
-            if let Some((_, len)) = decode_one_char(&self.bytes, pos.bytepos, self.encoding) {
-                pos = pos.advance(1, len);
-            } else {
-                break;
+        match &self.backing {
+            SharedTextBacking::Rope(rope) => TextPos::new(clamped, rope.char_to_byte(clamped)),
+            SharedTextBacking::Bytes(bytes) => {
+                let mut pos = self.begv;
+                while pos.charpos < clamped && pos.bytepos < self.zv.bytepos {
+                    if let Some((_, len)) = decode_one_char(bytes, pos.bytepos, self.encoding) {
+                        pos = pos.advance(1, len);
+                    } else {
+                        break;
+                    }
+                }
+                pos
             }
         }
-        pos
     }
 
     /// 快速跳到当前行尾 `\n` 之后的下一逻辑行起点（尊重 `encoding` 与 `zv` 边界）。
     ///
-    /// 对应 GNU `reseat_at_next_visible_line_start` 的底层文本前进原语，
-    /// 对超长截断行直接走 `memchr`，不会逐字形空转，且严格保持 `(charpos, bytepos)` 同步。
+    /// Rope 后端直接走 B+ 树 `O(log N)` 原生换行索引，绝不扫描中间字节。
     pub fn find_next_line_start(&self, from: TextPos) -> (TextPos, bool) {
         if from.bytepos >= self.zv.bytepos {
             return (self.zv, false);
         }
-        let slice = &self.bytes[from.bytepos..self.zv.bytepos];
-        if let Some(nl_off) = memchr::memchr(b'\n', slice) {
-            let span_bytes = nl_off + 1;
-            let span_chars = match self.encoding {
-                TextEncoding::Unibyte => span_bytes,
-                TextEncoding::Multibyte => {
-                    let prefix = &slice[..span_bytes];
-                    if prefix.is_ascii() {
-                        span_bytes
-                    } else {
-                        count_chars(prefix, TextEncoding::Multibyte)
-                    }
+        match &self.backing {
+            SharedTextBacking::Rope(rope) => {
+                if let Some(nl_byte) = rope.next_newline(from.bytepos, self.zv.bytepos) {
+                    let next_byte = (nl_byte + 1).min(self.zv.bytepos);
+                    let next_char = match self.encoding {
+                        TextEncoding::Unibyte => next_byte,
+                        TextEncoding::Multibyte => rope.byte_to_char(next_byte),
+                    };
+                    (TextPos::new(next_char, next_byte), true)
+                } else {
+                    (self.zv, false)
                 }
-            };
-            (from.advance(span_chars, span_bytes), true)
-        } else {
-            (self.zv, false)
+            }
+            SharedTextBacking::Bytes(bytes) => {
+                let slice = &bytes[from.bytepos..self.zv.bytepos];
+                if let Some(nl_off) = memchr::memchr(b'\n', slice) {
+                    let span_bytes = nl_off + 1;
+                    let span_chars = match self.encoding {
+                        TextEncoding::Unibyte => span_bytes,
+                        TextEncoding::Multibyte => {
+                            let prefix = &slice[..span_bytes];
+                            if prefix.is_ascii() {
+                                span_bytes
+                            } else {
+                                count_chars(prefix, TextEncoding::Multibyte)
+                            }
+                        }
+                    };
+                    (from.advance(span_chars, span_bytes), true)
+                } else {
+                    (self.zv, false)
+                }
+            }
         }
     }
 
-    /// 向前查找包含 `from` 的逻辑行起点（尊重 `begv` 边界）。
+    /// 向前查找包含 `from` 的逻辑行起点（尊重 `begv` 边界，Rope 走 `O(log N)` 原生索引）。
     pub fn find_line_start_before(&self, from: TextPos) -> TextPos {
         if from.bytepos <= self.begv.bytepos {
             return self.begv;
         }
-        let slice = &self.bytes[self.begv.bytepos..from.bytepos];
-        if let Some(nl_off) = memchr::memrchr(b'\n', slice) {
-            let line_start_byte = self.begv.bytepos + nl_off + 1;
-            let back_bytes = from.bytepos - line_start_byte;
-            let back_chars = match self.encoding {
-                TextEncoding::Unibyte => back_bytes,
-                TextEncoding::Multibyte => {
-                    let tail = &self.bytes[line_start_byte..from.bytepos];
-                    if tail.is_ascii() {
-                        back_bytes
-                    } else {
-                        count_chars(tail, TextEncoding::Multibyte)
-                    }
+        match &self.backing {
+            SharedTextBacking::Rope(rope) => {
+                if let Some(nl_byte) = rope.prev_newline(from.bytepos, self.begv.bytepos) {
+                    let line_start_byte = nl_byte + 1;
+                    let line_start_char = match self.encoding {
+                        TextEncoding::Unibyte => line_start_byte,
+                        TextEncoding::Multibyte => rope.byte_to_char(line_start_byte),
+                    };
+                    TextPos::new(line_start_char, line_start_byte)
+                } else {
+                    self.begv
                 }
-            };
-            TextPos::new(from.charpos.saturating_sub(back_chars), line_start_byte)
-        } else {
-            self.begv
+            }
+            SharedTextBacking::Bytes(bytes) => {
+                let slice = &bytes[self.begv.bytepos..from.bytepos];
+                if let Some(nl_off) = memchr::memrchr(b'\n', slice) {
+                    let line_start_byte = self.begv.bytepos + nl_off + 1;
+                    let back_bytes = from.bytepos - line_start_byte;
+                    let back_chars = match self.encoding {
+                        TextEncoding::Unibyte => back_bytes,
+                        TextEncoding::Multibyte => {
+                            let tail = &bytes[line_start_byte..from.bytepos];
+                            if tail.is_ascii() {
+                                back_bytes
+                            } else {
+                                count_chars(tail, TextEncoding::Multibyte)
+                            }
+                        }
+                    };
+                    TextPos::new(from.charpos.saturating_sub(back_chars), line_start_byte)
+                } else {
+                    self.begv
+                }
+            }
         }
     }
 }

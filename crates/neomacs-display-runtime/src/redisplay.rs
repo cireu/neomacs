@@ -194,6 +194,10 @@ pub struct RedisplayRuntime {
     /// aborted), published when the attempt ends. A read while InPass must not
     /// touch the moved engine.
     last_layout_stats: RefCell<Option<neomacs_layout_engine::incremental_layout::LayoutStats>>,
+    /// 可选后台 `xdisp` 异步多核布局旁路（由环境变量 `NEOMACS_ASYNC_XDISP=1` 激活），
+    /// 在 `prepare_frame` 时以 `O(1)` Chunked Rope CoW 快照投递选中窗口并收集异步排版/合帧/复用遥测。
+    async_xdisp: RefCell<Option<neomacs_layout_engine::xdisp::AsyncRedisplayScheduler>>,
+    async_xdisp_frames: Cell<u64>,
 }
 
 /// One frontend redisplay call's watch over busy refusals on its thread.
@@ -563,6 +567,94 @@ impl RedisplayRuntime {
             font_sizing: Cell::new(FontSizing::native_gui()),
             display_identity: RefCell::new(None),
             last_layout_stats: RefCell::new(None),
+            async_xdisp: RefCell::new(None),
+            async_xdisp_frames: Cell::new(0),
+        }
+    }
+
+    /// 当设置 `NEOMACS_ASYNC_XDISP=1` 时，对当前帧选中窗口执行 `O(1)` Chunked Rope CoW 快照
+    /// 并投递至后台 `AsyncLayoutPool`（零阻塞，不改变同步帧语义，供并发压测与遥测验证）。
+    fn maybe_mirror_async_xdisp(&self, evaluator: &Context, frame_id: FrameId) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("NEOMACS_ASYNC_XDISP")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false)
+        });
+        if !enabled {
+            return;
+        }
+        let Some(frame) = evaluator.frame_manager().get(frame_id) else {
+            return;
+        };
+        let win_id = frame.selected_window;
+        let Some(win) = frame.find_window(win_id) else {
+            return;
+        };
+        let Some(buf_id) = win.buffer_id() else {
+            return;
+        };
+        let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
+            return;
+        };
+        let bounds = win.bounds();
+        let rect = neomacs_display_protocol::types::Rect::new(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+        );
+        let start_char = win
+            .window_start()
+            .map(|p| p.to_one_based_usize().saturating_sub(1))
+            .unwrap_or(0);
+        let point_char = buf.point_char_pos().get();
+        let tick = buf.modified_tick();
+        let params = neomacs_layout_engine::xdisp::WindowLayoutParams {
+            text_area_width: bounds.width.max(64.0),
+            text_area_height: bounds.height.max(32.0),
+            ..Default::default()
+        };
+        let dirty = neomacs_layout_engine::xdisp::BufferDirtyWindow {
+            buffer_id: buf.id().0,
+            modified_tick: tick,
+            chars_modified_tick: tick,
+            overlay_modified_tick: 0,
+            beg_unchanged_chars: 0,
+            end_unchanged_chars: 0,
+            char_delta: 0,
+            byte_delta: 0,
+        };
+        let mut slot = self.async_xdisp.borrow_mut();
+        let sched = slot.get_or_insert_with(neomacs_layout_engine::xdisp::AsyncRedisplayScheduler::new);
+        let seq = self.async_xdisp_frames.get().wrapping_add(1);
+        self.async_xdisp_frames.set(seq);
+        let (_epoch, snap_ns) = sched.submit_buffer_async(
+            buf,
+            win_id.0,
+            seq,
+            neomacs_layout_engine::xdisp::DisplayPropertySnapshot::default(),
+            params,
+            start_char,
+            point_char,
+            rect,
+            dirty,
+        );
+        let stats = sched.pool().stats();
+        if seq == 1 || seq % 5 == 0 {
+            eprintln!(
+                "[neomacs-async-xdisp] frame={} win={} buf={} snap_us={:.2} submitted={} coalesced={} completed={} rows_reused={} rows_rebuilt={} window_id_hits={}",
+                seq,
+                win_id.0,
+                buf.id().0,
+                snap_ns as f64 / 1000.0,
+                stats.jobs_submitted,
+                stats.jobs_coalesced,
+                stats.jobs_completed,
+                stats.total_rows_reused,
+                stats.total_rows_rebuilt,
+                stats.window_id_fast_path_hits
+            );
         }
     }
 
@@ -748,6 +840,7 @@ impl RedisplayRuntime {
         // The whole attempt owns the engine by value; the authority publishes
         // only the completed seed/statistics. A second attempt while InPass
         // returns None (GNU's redisplaying_p no-op).
+        self.maybe_mirror_async_xdisp(evaluator, frame_id);
         let (attempt, selected_window_chrome_generated) = self.with_engine(|engine| {
             let attempt = match purpose {
                 FrameLayoutPurpose::Redisplay => {

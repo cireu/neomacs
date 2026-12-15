@@ -10,6 +10,7 @@
 pub mod async_pool;
 pub mod iterator;
 pub mod row_builder;
+pub mod scheduler;
 pub mod text_source;
 pub mod window_matrix;
 
@@ -21,6 +22,7 @@ pub use iterator::{
     MoveLineResult, MoveToMask, StepStatus, WindowLayoutParams,
 };
 pub use row_builder::{BuildRowOutcome, XdispGlyph, XdispRow, display_line};
+pub use scheduler::{AsyncRedisplayScheduler, CooperativeRunReport};
 pub use text_source::{
     DisplayPos, DisplayPropertySnapshot, DisplaySpec, OverlayRecord, PropertyRun, ResolvedStyle,
     SharedTextSnapshot, TextEncoding, TextPos,
