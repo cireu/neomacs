@@ -88,6 +88,8 @@ wayland-live-tests = []
 # without Accessibility/TCC permissions). Off by default so production builds
 # ship zero test-control endpoints or polling threads.
 gui-test-control = ["neomacs-display-protocol/gui-test-control"]
+# 全链路帧对齐时序剖析器
+timeline-profiler = ["neomacs-display-protocol/timeline-profiler"]
 
 # Native video remains opt-in at this crate boundary. Linux production builds
 # enable it through neomacs's `cargo xtask fresh-build` pipeline.

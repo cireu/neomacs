@@ -1,0 +1,901 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Neomacs Frame-Aligned Timeline Profiler</title>
+<style>
+:root {
+  --bg: #0b0f17;
+  --panel: #111827;
+  --panel-alt: #172033;
+  --border: #243049;
+  --text: #e5e7eb;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --green: #10b981;
+  --amber: #f59e0b;
+  --orange: #f97316;
+  --red: #ef4444;
+  --purple: #8b5cf6;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-sans); font-size: 12px; overflow: hidden; user-select: none; }
+#app { display: flex; flex-direction: column; width: 100vw; height: 100vh; }
+header {
+  background: var(--panel); border-bottom: 1px solid var(--border); padding: 7px 12px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+}
+.brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.brand h1 { font-size: 14px; font-weight: 700; color: #f8fafc; letter-spacing: 0.2px; }
+.badge { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 4px; padding: 2px 7px; font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+.badge b { color: #f1f5f9; font-weight: 600; }
+.badge.warn b { color: var(--amber); }
+.badge.bad b { color: var(--red); }
+.kpis { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.controls label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; font-size: 11px; }
+.controls input[type="text"] {
+  background: #090d14; border: 1px solid var(--border); color: var(--text);
+  border-radius: 4px; padding: 4px 8px; width: 185px; font-size: 11px; font-family: var(--font-mono);
+}
+.controls input[type="text"]:focus { outline: none; border-color: var(--accent); }
+button {
+  background: var(--panel-alt); border: 1px solid var(--border); color: var(--text);
+  border-radius: 4px; padding: 4px 9px; font-size: 11px; cursor: pointer; transition: 0.12s;
+}
+button:hover { border-color: var(--accent); color: #fff; }
+button.primary { background: #0369a1; border-color: #0284c7; color: #fff; }
+#minimap-wrap { height: 52px; background: #0d131f; border-bottom: 1px solid var(--border); position: relative; flex-shrink: 0; }
+#minimap { width: 100%; height: 100%; display: block; cursor: ew-resize; }
+#timeline-scroll { flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; position: relative; background: var(--bg); }
+#timeline-canvas { display: block; width: 100%; cursor: grab; }
+#timeline-canvas:active { cursor: grabbing; }
+#resizer { height: 5px; background: var(--panel); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); cursor: ns-resize; flex-shrink: 0; }
+#resizer:hover { background: var(--accent); }
+#inspector { height: 285px; background: var(--panel); display: flex; flex-direction: column; flex-shrink: 0; }
+.tabs { display: flex; align-items: center; justify-content: space-between; background: #0d1320; border-bottom: 1px solid var(--border); padding: 0 10px; height: 30px; flex-shrink: 0; }
+.tab-btns { display: flex; gap: 2px; height: 100%; }
+.tab-btn { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); padding: 0 12px; font-size: 11.5px; font-weight: 600; height: 100%; }
+.tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); background: rgba(56,189,248,0.07); }
+#sel-summary { font-family: var(--font-mono); font-size: 11px; color: var(--accent); }
+.tab-body { flex: 1; overflow: hidden; display: none; position: relative; }
+.tab-body.active { display: flex; }
+#frame-detail { padding: 10px 14px; overflow-y: auto; width: 100%; display: flex; gap: 16px; }
+.f-card { background: #0c121e; border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; flex: 1; min-width: 280px; }
+.f-card h3 { font-size: 12px; color: #f8fafc; margin-bottom: 8px; display: flex; justify-content: space-between; }
+.wf-row { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; font-family: var(--font-mono); font-size: 11px; }
+.wf-label { width: 160px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-bar-bg { flex: 1; height: 13px; background: #162033; border-radius: 3px; position: relative; overflow: hidden; }
+.wf-bar { height: 100%; border-radius: 2px; }
+.wf-val { width: 82px; text-align: right; color: #e2e8f0; }
+.split-pane { display: flex; width: 100%; height: 100%; }
+.agg-flame-wrap { flex: 1.5; height: 100%; position: relative; border-right: 1px solid var(--border); background: #090d15; overflow: hidden; }
+.agg-canvas { width: 100%; height: 100%; display: block; cursor: pointer; }
+.top-table-wrap { flex: 1; height: 100%; overflow-y: auto; background: #0d1320; }
+table.hot { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 11px; }
+table.hot th { position: sticky; top: 0; background: #151e30; color: var(--muted); text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); font-weight: 600; }
+table.hot td { padding: 4px 8px; border-bottom: 1px solid #182235; color: #cbd5e1; }
+table.hot tr:hover td { background: #172338; color: #fff; }
+table.hot td.num { text-align: right; white-space: nowrap; }
+.sym-cell { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sub-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+#tooltip {
+  position: fixed; pointer-events: none; z-index: 9999; display: none;
+  background: rgba(11, 15, 25, 0.96); border: 1px solid #3b4d6b; border-radius: 6px;
+  padding: 8px 10px; box-shadow: 0 8px 24px rgba(0,0,0,0.65); max-width: 460px;
+  font-size: 11.5px; line-height: 1.45; color: #f1f5f9;
+}
+#tooltip .tt-title { font-family: var(--font-mono); font-weight: 700; color: #38bdf8; word-break: break-all; margin-bottom: 3px; }
+#tooltip .tt-loc { font-family: var(--font-mono); font-size: 10.5px; color: #94a3b8; margin-bottom: 4px; }
+#tooltip .tt-grid { display: grid; grid-template-columns: auto auto; gap: 2px 12px; font-family: var(--font-mono); font-size: 11px; }
+#tooltip .tt-grid span:nth-child(odd) { color: #94a3b8; }
+#tooltip .tt-grid span:nth-child(even) { text-align: right; color: #f8fafc; }
+.legend { display: flex; gap: 8px; align-items: center; font-size: 10.5px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <h1>Neomacs Timeline Profiler</h1>
+      <div class="kpis" id="kpi-bar"></div>
+    </div>
+    <div class="controls">
+      <div class="legend">
+        <span><i class="sub-dot" style="background:#f59e0b"></i>JIT</span>
+        <span><i class="sub-dot" style="background:#8b5cf6"></i>VM/GC</span>
+        <span><i class="sub-dot" style="background:#10b981"></i>Layout</span>
+        <span><i class="sub-dot" style="background:#f97316"></i>Render/Wgpu</span>
+        <span><i class="sub-dot" style="background:#0ea5e9"></i>Display</span>
+        <span><i class="sub-dot" style="background:#64748b"></i>OS/GPU-Drv</span>
+      </div>
+      <label><input type="checkbox" id="chk-frame-grid" checked> 帧对齐线</label>
+      <label><input type="checkbox" id="chk-offcpu" checked> Off-CPU 等待栈</label>
+      <input type="text" id="search-input" placeholder="搜索函数 / Span / 文件...">
+      <button id="btn-slowest" title="定位并聚焦最慢的一帧">定位最慢帧</button>
+      <button id="btn-reset" title="重置缩放与选区 (双击画布)">全局视图</button>
+      <button id="btn-perfetto" class="primary" title="导出 Chrome Trace JSON 可拖入 ui.perfetto.dev">导出 Perfetto JSON</button>
+    </div>
+  </header>
+  <div id="minimap-wrap"><canvas id="minimap"></canvas></div>
+  <div id="timeline-scroll"><canvas id="timeline-canvas"></canvas></div>
+  <div id="resizer"></div>
+  <div id="inspector">
+    <div class="tabs">
+      <div class="tab-btns">
+        <button class="tab-btn active" data-tab="tab-frame">帧全链路因果拆解 (Frame Waterfall)</button>
+        <button class="tab-btn" data-tab="tab-cpu">选区聚合 CPU 火焰图 & 热点</button>
+        <button class="tab-btn" data-tab="tab-mem">选区 Native 内存分配火焰图 & Span 分配榜</button>
+      </div>
+      <div id="sel-summary">滚轮缩放 | 拖拽平移 | Shift+拖拽框选时间窗 | 点击顶部帧块高亮跨线程因果链</div>
+    </div>
+    <div class="tab-body active" id="tab-frame"><div id="frame-detail"></div></div>
+    <div class="tab-body" id="tab-cpu">
+      <div class="split-pane">
+        <div class="agg-flame-wrap"><canvas class="agg-canvas" id="cpu-agg-canvas"></canvas></div>
+        <div class="top-table-wrap"><table class="hot"><thead><tr><th>函数 (Subsystem)</th><th class="num">Self</th><th class="num">Total</th><th class="num">位置</th></tr></thead><tbody id="cpu-hot-tbody"></tbody></table></div>
+      </div>
+    </div>
+    <div class="tab-body" id="tab-mem">
+      <div class="split-pane">
+        <div class="agg-flame-wrap"><canvas class="agg-canvas" id="mem-agg-canvas"></canvas></div>
+        <div class="top-table-wrap"><table class="hot"><thead><tr><th>Span / 分配热点</th><th class="num">总分配</th><th class="num">净留存</th><th class="num">次数</th></tr></thead><tbody id="mem-hot-tbody"></tbody></table></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="tooltip"></div>
+<script id="prof-data" type="application/json">__NEOMACS_TIMELINE_JSON_PAYLOAD__</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById('prof-data').textContent);
+  const M = DATA.meta;
+  const SYMS = DATA.symbols || [];
+  const FRAMES = DATA.frames || [];
+  const METRICS = DATA.metrics || [];
+  const GC_EVENTS = DATA.gc_events || [];
+  const SPANS = DATA.spans || [];
+  const CPU_RAW = DATA.cpu_intervals || [];
+  const ALLOCS = DATA.alloc_samples || [];
+  const THREADS = DATA.threads || [];
+
+  const totalDurUs = Math.max(1000, M.duration_us || 1000);
+  const LABEL_GUTTER = 148;
+
+  const SUB_COLORS = {
+    jit: '#f59e0b', vm_gc: '#8b5cf6', layout: '#10b981',
+    render: '#f97316', display: '#0ea5e9', app: '#6366f1', system: '#64748b'
+  };
+  const SPAN_COLORS = {
+    eval: '#8b5cf6', gc: '#ec4899', jit_compile: '#f59e0b', layout: '#10b981',
+    prepare: '#06b6d4', render: '#f97316', gpu: '#eab308', io: '#64748b'
+  };
+
+  const fmtUs = (us) => {
+    if (us == null) return '-';
+    const abs = Math.abs(us);
+    if (abs >= 1e6) return (us / 1e6).toFixed(2) + ' s';
+    if (abs >= 1e3) return (us / 1e3).toFixed(2) + ' ms';
+    return Math.round(us) + ' us';
+  };
+  const fmtBytes = (b) => {
+    if (b == null) return '-';
+    const sign = b < 0 ? '-' : '';
+    const v = Math.abs(b);
+    if (v >= 1073741824) return sign + (v / 1073741824).toFixed(2) + ' GB';
+    if (v >= 1048576) return sign + (v / 1048576).toFixed(2) + ' MB';
+    if (v >= 1024) return sign + (v / 1024).toFixed(1) + ' KB';
+    return sign + v + ' B';
+  };
+  const esc = (s) => String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  const kpiBar = document.getElementById('kpi-bar');
+  const jankCls = M.jank_16ms_frames > 0 ? (M.jank_33ms_frames > 0 ? 'bad' : 'warn') : '';
+  kpiBar.innerHTML = [
+    `<span class="badge">时长 <b>${fmtUs(M.duration_us)}</b></span>`,
+    `<span class="badge">帧数 <b>${M.total_frames}</b> (${M.avg_fps.toFixed(1)} fps)</span>`,
+    `<span class="badge ${jankCls}">掉帧(&gt;16.7ms) <b>${M.jank_16ms_frames}</b> / &gt;33ms <b>${M.jank_33ms_frames}</b></span>`,
+    `<span class="badge">Frame CPU P50/P95/Max <b>${fmtUs(M.frame_cpu_p50_us)} / ${fmtUs(M.frame_cpu_p95_us)} / ${fmtUs(M.frame_cpu_max_us)}</b></span>`,
+    `<span class="badge">E2E P95/Max <b>${fmtUs(M.frame_e2e_p95_us)} / ${fmtUs(M.frame_e2e_max_us)}</b></span>`,
+    `<span class="badge">峰值 RSS <b>${fmtBytes(M.peak_rss_bytes)}</b></span>`,
+    `<span class="badge">Rust 堆峰值/总分配 <b>${fmtBytes(M.peak_rust_live_bytes)} / ${fmtBytes(M.total_rust_alloc_bytes)}</b></span>`,
+    `<span class="badge">GC <b>${M.gc_count} 次 (${fmtUs(M.gc_total_us)})</b></span>`,
+    `<span class="badge">CPU 采样 <b>${M.on_cpu_samples}/${M.cpu_total_samples}</b> @${M.sample_hz}Hz</span>`,
+  ].join('');
+
+  const spansByTid = new Map();
+  for (const sp of SPANS) {
+    if (!spansByTid.has(sp.tid)) spansByTid.set(sp.tid, []);
+    spansByTid.get(sp.tid).push(sp);
+  }
+  const rawCpuByTid = new Map();
+  for (const iv of CPU_RAW) {
+    if (!rawCpuByTid.has(iv.tid)) rawCpuByTid.set(iv.tid, []);
+    rawCpuByTid.get(iv.tid).push(iv);
+  }
+
+  // 在每一层 depth 上将相邻同符号采样区间水平合并为连续时序火焰条
+  const flameRowsByTid = new Map();
+  for (const th of THREADS) {
+    const list = (rawCpuByTid.get(th.tid) || []).slice().sort((a, b) => a.s - b.s);
+    const rows = [];
+    const maxGap = Math.max(4000, Math.round(2500000 / Math.max(50, M.sample_hz || 500)));
+    for (const iv of list) {
+      const st = iv.stack;
+      for (let d = 0; d < st.length; d++) {
+        if (!rows[d]) rows[d] = [];
+        const row = rows[d];
+        const sym = st[d];
+        const prev = row.length > 0 ? row[row.length - 1] : null;
+        if (prev && prev.sym === sym && prev.on_cpu === iv.on_cpu && (iv.s - prev.e) <= maxGap) {
+          prev.e = Math.max(prev.e, iv.e);
+          prev.samples += iv.n;
+        } else {
+          row.push({ s: iv.s, e: Math.max(iv.s + 100, iv.e), sym, on_cpu: iv.on_cpu, samples: iv.n });
+        }
+      }
+    }
+    flameRowsByTid.set(th.tid, rows);
+  }
+
+  let viewStart = 0, viewEnd = totalDurUs;
+  let selStart = 0, selEnd = totalDurUs;
+  let selectedFrame = null;
+  let hoverUs = null;
+  let searchQuery = '';
+  let showFrameGrid = true;
+  let showOffCpu = true;
+  const collapsedTids = new Set();
+
+  if (FRAMES.length > 0) {
+    let worst = FRAMES[0];
+    for (const f of FRAMES) if (f.total_cpu_us > worst.total_cpu_us) worst = f;
+    selectedFrame = worst;
+  }
+
+  const minimapCanvas = document.getElementById('minimap');
+  const mainCanvas = document.getElementById('timeline-canvas');
+  const scrollWrap = document.getElementById('timeline-scroll');
+  const tooltip = document.getElementById('tooltip');
+
+  function timeToX(us, width) {
+    const plotW = Math.max(10, width - LABEL_GUTTER);
+    return LABEL_GUTTER + ((us - viewStart) / Math.max(1, viewEnd - viewStart)) * plotW;
+  }
+  function xToTime(x, width) {
+    const plotW = Math.max(10, width - LABEL_GUTTER);
+    return viewStart + ((x - LABEL_GUTTER) / plotW) * (viewEnd - viewStart);
+  }
+
+  let layoutTracks = [];
+  function computeTrackLayout() {
+    const tracks = [];
+    let y = 24;
+    tracks.push({ kind: 'frames', title: 'Render Frames', y, h: 32 }); y += 32;
+    tracks.push({ kind: 'cpu_curve', title: 'CPU Usage (%)', y, h: 64 }); y += 64;
+    tracks.push({ kind: 'mem_curve', title: 'Memory & GC', y, h: 74 }); y += 74;
+    for (const th of THREADS) {
+      const collapsed = collapsedTids.has(th.tid);
+      tracks.push({ kind: 'thread_hdr', title: `${th.role} (tid:${th.tid})`, tid: th.tid, collapsed, y, h: 22, thread: th });
+      y += 22;
+      if (!collapsed) {
+        const spList = spansByTid.get(th.tid) || [];
+        if (spList.length > 0) {
+          const maxD = Math.min(12, (th.span_max_depth || 0) + 1);
+          const sh = Math.max(22, maxD * 17 + 6);
+          tracks.push({ kind: 'spans', title: '  Stage Spans', tid: th.tid, y, h: sh, spans: spList });
+          y += sh;
+        }
+        const fRows = flameRowsByTid.get(th.tid) || [];
+        if (fRows.length > 0) {
+          const fh = Math.max(36, Math.min(36, fRows.length) * 15 + 8);
+          tracks.push({ kind: 'flame', title: '  CPU Flame Chart', tid: th.tid, y, h: fh, rows: fRows });
+          y += fh;
+        }
+      }
+    }
+    layoutTracks = tracks;
+    return Math.max(y + 20, scrollWrap.clientHeight);
+  }
+
+  function frameColor(f) {
+    const e2e = f.e2e_us || f.total_cpu_us;
+    const cpu = f.total_cpu_us;
+    const ref = Math.max(cpu, Math.min(e2e, cpu + f.present_us + f.q_lp_us + f.q_pr_us));
+    if (ref > 33333 || e2e > 50000) return '#ef4444';
+    if (ref > 16667 || e2e > 25000) return '#f97316';
+    if (ref > 8000) return '#f59e0b';
+    return '#10b981';
+  }
+  function frameStartUs(f) {
+    let s = f.render_start_us;
+    if (f.prepare_start_us != null && f.prepare_start_us < s) s = f.prepare_start_us;
+    if (f.layout_start_us != null && f.layout_start_us < s) s = f.layout_start_us;
+    return s;
+  }
+  function matchesSearch(text) {
+    return searchQuery ? String(text || '').toLowerCase().includes(searchQuery) : false;
+  }
+
+  function drawMinimap() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = minimapCanvas.clientWidth, h = minimapCanvas.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    minimapCanvas.width = Math.round(w * dpr); minimapCanvas.height = Math.round(h * dpr);
+    const ctx = minimapCanvas.getContext('2d');
+    ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
+    const plotW = Math.max(10, w - LABEL_GUTTER);
+    ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, LABEL_GUTTER, h);
+    ctx.fillStyle = '#94a3b8'; ctx.font = '600 11px sans-serif'; ctx.fillText('Overview Map', 10, 21);
+    ctx.font = '10px monospace'; ctx.fillStyle = '#64748b'; ctx.fillText(fmtUs(totalDurUs), 10, 37);
+
+    if (METRICS.length > 1) {
+      let maxRss = 1;
+      for (const m of METRICS) if (m.rss_bytes > maxRss) maxRss = m.rss_bytes;
+      ctx.beginPath(); ctx.moveTo(LABEL_GUTTER, h);
+      for (const m of METRICS) {
+        ctx.lineTo(LABEL_GUTTER + (m.t_us / totalDurUs) * plotW, h - 4 - (m.rss_bytes / maxRss) * (h - 12));
+      }
+      ctx.lineTo(LABEL_GUTTER + plotW, h); ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)'; ctx.fill();
+    }
+    for (const f of FRAMES) {
+      const s = frameStartUs(f);
+      const x1 = LABEL_GUTTER + (s / totalDurUs) * plotW;
+      const x2 = LABEL_GUTTER + (f.present_end_us / totalDurUs) * plotW;
+      const bh = Math.min(h - 6, Math.max(4, (f.total_cpu_us / 33333) * (h - 8)));
+      ctx.fillStyle = frameColor(f);
+      ctx.fillRect(x1, h - bh - 2, Math.max(1.5, x2 - x1), bh);
+    }
+    ctx.fillStyle = '#ec4899';
+    for (const g of GC_EVENTS) ctx.fillRect(LABEL_GUTTER + (g.start_us / totalDurUs) * plotW, 0, 2, 8);
+    const vx1 = LABEL_GUTTER + (viewStart / totalDurUs) * plotW;
+    const vx2 = LABEL_GUTTER + (viewEnd / totalDurUs) * plotW;
+    ctx.fillStyle = 'rgba(5, 8, 14, 0.62)';
+    ctx.fillRect(LABEL_GUTTER, 0, Math.max(0, vx1 - LABEL_GUTTER), h);
+    ctx.fillRect(vx2, 0, Math.max(0, LABEL_GUTTER + plotW - vx2), h);
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 1.5;
+    ctx.strokeRect(vx1, 1, Math.max(3, vx2 - vx1), h - 2);
+  }
+
+  let hitRegions = [];
+  function drawTimeline() {
+    const totalH = computeTrackLayout();
+    const dpr = window.devicePixelRatio || 1;
+    const w = scrollWrap.clientWidth || window.innerWidth;
+    mainCanvas.style.height = totalH + 'px';
+    mainCanvas.width = Math.round(w * dpr); mainCanvas.height = Math.round(totalH * dpr);
+    const ctx = mainCanvas.getContext('2d');
+    ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, totalH);
+    hitRegions = [];
+    const plotW = Math.max(10, w - LABEL_GUTTER);
+    const dur = Math.max(1, viewEnd - viewStart);
+
+    if (selStart > 0 || selEnd < totalDurUs) {
+      const sx1 = Math.max(LABEL_GUTTER, timeToX(selStart, w)), sx2 = Math.min(w, timeToX(selEnd, w));
+      if (sx2 > sx1) { ctx.fillStyle = 'rgba(56, 189, 248, 0.06)'; ctx.fillRect(sx1, 24, sx2 - sx1, totalH - 24); }
+    }
+    if (selectedFrame) {
+      const fx1 = Math.max(LABEL_GUTTER, timeToX(frameStartUs(selectedFrame), w));
+      const fx2 = Math.min(w, timeToX(selectedFrame.present_end_us, w));
+      if (fx2 > fx1) {
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.09)'; ctx.fillRect(fx1, 24, Math.max(2, fx2 - fx1), totalH - 24);
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)'; ctx.lineWidth = 1; ctx.strokeRect(fx1, 24, Math.max(2, fx2 - fx1), totalH - 24);
+      }
+    }
+    if (showFrameGrid && FRAMES.length > 0) {
+      const pxPerFrameAvg = plotW / Math.max(1, (FRAMES.length * dur) / totalDurUs);
+      const stride = pxPerFrameAvg < 4 ? Math.ceil(4 / Math.max(0.2, pxPerFrameAvg)) : 1;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.13)'; ctx.lineWidth = 1; ctx.beginPath();
+      for (let i = 0; i < FRAMES.length; i += stride) {
+        const f = FRAMES[i];
+        if (f.present_end_us < viewStart || f.present_end_us > viewEnd) continue;
+        const x = Math.round(timeToX(f.present_end_us, w)) + 0.5;
+        ctx.moveTo(x, 24); ctx.lineTo(x, totalH);
+      }
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, w, 24);
+    ctx.strokeStyle = '#243049'; ctx.beginPath(); ctx.moveTo(0, 23.5); ctx.lineTo(w, 23.5); ctx.stroke();
+    const rawStep = dur / Math.max(4, Math.floor(plotW / 110));
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStep))));
+    let step = mag;
+    if (rawStep / mag > 5) step = mag * 10; else if (rawStep / mag > 2) step = mag * 5; else if (rawStep / mag > 1) step = mag * 2;
+    ctx.fillStyle = '#94a3b8'; ctx.font = '10px monospace';
+    for (let t = Math.ceil(viewStart / step) * step; t <= viewEnd; t += step) {
+      const x = timeToX(t, w);
+      ctx.strokeStyle = '#334155'; ctx.beginPath(); ctx.moveTo(x, 16); ctx.lineTo(x, 24); ctx.stroke();
+      ctx.fillText(fmtUs(t), x + 3, 13);
+    }
+    for (const tr of layoutTracks) {
+      ctx.strokeStyle = '#1e293b'; ctx.beginPath(); ctx.moveTo(0, tr.y + tr.h + 0.5); ctx.lineTo(w, tr.y + tr.h + 0.5); ctx.stroke();
+      ctx.save(); ctx.beginPath(); ctx.rect(LABEL_GUTTER, tr.y, plotW, tr.h); ctx.clip();
+
+      if (tr.kind === 'frames') {
+        for (const f of FRAMES) {
+          const s = frameStartUs(f), e = f.present_end_us;
+          if (e < viewStart || s > viewEnd) continue;
+          const x1 = Math.max(LABEL_GUTTER, timeToX(s, w)), x2 = Math.min(w, timeToX(e, w));
+          const bw = Math.max(2, x2 - x1 - 1);
+          const isSel = selectedFrame && selectedFrame.seq === f.seq;
+          ctx.fillStyle = frameColor(f); ctx.globalAlpha = isSel ? 1.0 : 0.82;
+          ctx.fillRect(x1, tr.y + 4, bw, tr.h - 8); ctx.globalAlpha = 1.0;
+          if (isSel) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.strokeRect(x1, tr.y + 4, bw, tr.h - 8); }
+          if (bw > 34) { ctx.fillStyle = '#090d16'; ctx.font = 'bold 10px monospace'; ctx.fillText(`#${f.seq} ${fmtUs(f.total_cpu_us)}`, x1 + 3, tr.y + 19); }
+          hitRegions.push({ x: x1, y: tr.y + 4, w: bw, h: tr.h - 8, kind: 'frame', data: f });
+        }
+      } else if (tr.kind === 'cpu_curve' && METRICS.length > 0) {
+        let maxCpu = 100;
+        for (const m of METRICS) if (m.t_us >= viewStart && m.t_us <= viewEnd) maxCpu = Math.max(maxCpu, m.proc_cpu_pct, m.eval_cpu_pct, m.render_cpu_pct);
+        const drawLine = (key, color, fillAlpha) => {
+          ctx.beginPath(); let started = false, firstX = LABEL_GUTTER, lastX = LABEL_GUTTER;
+          for (const m of METRICS) {
+            if (m.t_us < viewStart - step || m.t_us > viewEnd + step) continue;
+            const x = timeToX(m.t_us, w), y = tr.y + tr.h - 4 - (Math.min(maxCpu, m[key]) / maxCpu) * (tr.h - 10);
+            if (!started) { ctx.moveTo(x, y); firstX = x; started = true; } else ctx.lineTo(x, y);
+            lastX = x;
+          }
+          if (!started) return;
+          ctx.strokeStyle = color; ctx.lineWidth = 1.4; ctx.stroke();
+          if (fillAlpha) { ctx.lineTo(lastX, tr.y + tr.h - 2); ctx.lineTo(firstX, tr.y + tr.h - 2); ctx.closePath(); ctx.fillStyle = fillAlpha; ctx.fill(); }
+        };
+        drawLine('proc_cpu_pct', '#38bdf8', 'rgba(56,189,248,0.10)');
+        drawLine('eval_cpu_pct', '#a78bfa', null);
+        drawLine('render_cpu_pct', '#fb923c', null);
+        ctx.fillStyle = '#64748b'; ctx.font = '9.5px monospace';
+        ctx.fillText(`max ${Math.round(maxCpu)}% | 青:Total 紫:Eval 橙:Render`, LABEL_GUTTER + 6, tr.y + 11);
+      } else if (tr.kind === 'mem_curve') {
+        for (const g of GC_EVENTS) {
+          if (g.end_us < viewStart || g.start_us > viewEnd) continue;
+          const gx1 = timeToX(g.start_us, w), gw = Math.max(3, timeToX(g.end_us, w) - gx1);
+          ctx.fillStyle = 'rgba(236, 72, 153, 0.35)'; ctx.fillRect(gx1, tr.y, gw, tr.h);
+          hitRegions.push({ x: gx1, y: tr.y, w: gw, h: tr.h, kind: 'gc', data: g });
+        }
+        if (METRICS.length > 0) {
+          let maxMem = 1048576;
+          for (const m of METRICS) maxMem = Math.max(maxMem, m.rss_bytes, m.rust_live_bytes, m.lisp_live_bytes);
+          const drawMem = (key, color, dash) => {
+            ctx.beginPath(); ctx.setLineDash(dash || []); let started = false;
+            for (const m of METRICS) {
+              if (m.t_us < viewStart - step || m.t_us > viewEnd + step) continue;
+              const x = timeToX(m.t_us, w), y = tr.y + tr.h - 5 - (m[key] / maxMem) * (tr.h - 14);
+              if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+            }
+            ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+          };
+          drawMem('rss_bytes', '#38bdf8'); drawMem('rust_live_bytes', '#10b981'); drawMem('lisp_live_bytes', '#f59e0b', [4, 3]);
+          ctx.fillStyle = '#64748b'; ctx.font = '9.5px monospace';
+          ctx.fillText(`peak ${fmtBytes(maxMem)} | 蓝:RSS 绿:Rust堆 金虚:Lisp堆 粉带:GC`, LABEL_GUTTER + 6, tr.y + 11);
+        }
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.75)';
+        for (const a of ALLOCS) {
+          if (a.t < viewStart || a.t > viewEnd) continue;
+          ctx.fillRect(timeToX(a.t, w) - 1, tr.y + tr.h - 6, 2, 5);
+        }
+      } else if (tr.kind === 'thread_hdr') {
+        ctx.fillStyle = '#141d2f'; ctx.fillRect(LABEL_GUTTER, tr.y, plotW, tr.h);
+        if (selectedFrame) {
+          const role = tr.thread.role;
+          let cs = null, ce = null, tag = '';
+          if (role.includes('eval') && selectedFrame.layout_start_us != null) { cs = selectedFrame.layout_start_us; ce = selectedFrame.layout_end_us; tag = `Layout pres=${selectedFrame.pres_id}`; }
+          else if (role.includes('prepare') && selectedFrame.prepare_start_us != null) { cs = selectedFrame.prepare_start_us; ce = selectedFrame.prepare_end_us; tag = `Prepare pres=${selectedFrame.pres_id}`; }
+          else if (role.includes('render')) { cs = selectedFrame.render_start_us; ce = selectedFrame.present_end_us; tag = `Render #${selectedFrame.seq}`; }
+          if (cs != null && ce != null && ce >= viewStart && cs <= viewEnd) {
+            const cx1 = timeToX(cs, w), cx2 = timeToX(ce, w);
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.45)'; ctx.fillRect(cx1, tr.y + 2, Math.max(3, cx2 - cx1), tr.h - 4);
+            ctx.fillStyle = '#fde68a'; ctx.font = '10px monospace'; ctx.fillText(tag, Math.max(LABEL_GUTTER + 4, cx1 + 4), tr.y + 14);
+          }
+        }
+      } else if (tr.kind === 'spans') {
+        ctx.font = '10px monospace';
+        for (const sp of tr.spans) {
+          if (sp.e < viewStart || sp.s > viewEnd) continue;
+          const x1 = Math.max(LABEL_GUTTER, timeToX(sp.s, w)), x2 = Math.min(w, timeToX(sp.e, w)), bw = Math.max(1.5, x2 - x1);
+          const sy = tr.y + 3 + (sp.depth % 12) * 17;
+          const isPresMatch = selectedFrame && sp.pres > 0 && sp.pres === selectedFrame.pres_id;
+          const isHit = matchesSearch(sp.label) || matchesSearch(sp.detail);
+          ctx.fillStyle = isHit ? '#f43f5e' : (SPAN_COLORS[sp.cat] || '#3b82f6');
+          ctx.globalAlpha = (searchQuery && !isHit) ? 0.25 : 0.88;
+          ctx.fillRect(x1, sy, bw, 15); ctx.globalAlpha = 1.0;
+          if (isPresMatch || isHit) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.2; ctx.strokeRect(x1, sy, bw, 15); }
+          if (bw > 28) {
+            ctx.fillStyle = '#070b12';
+            const txt = sp.label + (sp.alloc_b >= 32768 ? ` [+${fmtBytes(sp.alloc_b)}]` : '');
+            const maxC = Math.floor((bw - 4) / 6.2);
+            if (maxC > 2) ctx.fillText(txt.slice(0, maxC), x1 + 3, sy + 11);
+          }
+          if (bw >= 2) hitRegions.push({ x: x1, y: sy, w: bw, h: 15, kind: 'span', data: sp });
+        }
+      } else if (tr.kind === 'flame') {
+        ctx.font = '10px monospace';
+        const maxRows = Math.min(36, tr.rows.length);
+        for (let d = 0; d < maxRows; d++) {
+          const row = tr.rows[d]; if (!row) continue;
+          const ry = tr.y + 3 + d * 15;
+          for (const bar of row) {
+            if (bar.e < viewStart || bar.s > viewEnd || (!showOffCpu && !bar.on_cpu)) continue;
+            const x1 = Math.max(LABEL_GUTTER, timeToX(bar.s, w)), x2 = Math.min(w, timeToX(bar.e, w)), bw = x2 - x1;
+            if (bw < 0.6) continue;
+            const sym = SYMS[bar.sym] || { name: '?', location: '', subsystem: 'system' };
+            const isHit = matchesSearch(sym.name) || matchesSearch(sym.location);
+            ctx.fillStyle = isHit ? '#f43f5e' : (SUB_COLORS[sym.subsystem] || '#64748b');
+            let alpha = bar.on_cpu ? 0.90 : 0.30;
+            if (searchQuery && !isHit) alpha *= 0.28;
+            ctx.globalAlpha = alpha; ctx.fillRect(x1, ry, Math.max(1, bw - 0.4), 13.5); ctx.globalAlpha = 1.0;
+            if (bw > 32) {
+              ctx.fillStyle = bar.on_cpu ? '#080c14' : '#cbd5e1';
+              const maxC = Math.floor((bw - 4) / 6.1);
+              if (maxC > 2) ctx.fillText(sym.name.slice(0, maxC), x1 + 3, ry + 10.5);
+            }
+            if (bw >= 1.5) hitRegions.push({ x: x1, y: ry, w: bw, h: 13.5, kind: 'cpu_bar', data: bar, sym });
+          }
+        }
+      }
+      ctx.restore();
+      ctx.fillStyle = tr.kind === 'thread_hdr' ? '#172238' : '#0f1624';
+      ctx.fillRect(0, tr.y, LABEL_GUTTER - 1, tr.h);
+      ctx.strokeStyle = '#243049'; ctx.beginPath(); ctx.moveTo(LABEL_GUTTER - 0.5, tr.y); ctx.lineTo(LABEL_GUTTER - 0.5, tr.y + tr.h); ctx.stroke();
+      ctx.fillStyle = tr.kind === 'thread_hdr' ? '#e2e8f0' : '#94a3b8';
+      ctx.font = tr.kind === 'thread_hdr' ? '600 11px sans-serif' : '11px sans-serif';
+      const prefix = tr.kind === 'thread_hdr' ? (tr.collapsed ? '▶ ' : '▼ ') : '';
+      ctx.fillText((prefix + tr.title).slice(0, 22), 8, tr.y + Math.min(16, tr.h / 2 + 4));
+      if (tr.kind === 'thread_hdr') hitRegions.push({ x: 0, y: tr.y, w: LABEL_GUTTER, h: tr.h, kind: 'toggle_tid', tid: tr.tid });
+    }
+    if (hoverUs != null && hoverUs >= viewStart && hoverUs <= viewEnd) {
+      const hx = Math.round(timeToX(hoverUs, w)) + 0.5;
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)'; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, 0); ctx.lineTo(hx, totalH); ctx.stroke(); ctx.setLineDash([]);
+    }
+  }
+  function renderFrameInspector() {
+    const container = document.getElementById('frame-detail');
+    let f = selectedFrame;
+    if (!f && FRAMES.length > 0) {
+      for (const cand of FRAMES) {
+        if (cand.present_end_us >= selStart && frameStartUs(cand) <= selEnd) {
+          if (!f || cand.total_cpu_us > f.total_cpu_us) f = cand;
+        }
+      }
+      if (!f) f = FRAMES[0];
+    }
+    if (!f) {
+      container.innerHTML = '<div class="f-card"><h3>本次运行未记录到 GUI 渲染帧（如为 Batch 模式，请切换至「选区聚合 CPU 火焰图」或「内存分配」标签查看底层耗时）</h3></div>';
+      return;
+    }
+    const refTotal = Math.max(1, f.e2e_us || f.total_cpu_us);
+    const stages = [
+      ['Layout Total (Eval)', f.layout_us, '#10b981'],
+      ['  ├─ walk_windows (xdisp)', f.walk_us, '#34d399'],
+      ['  ├─ fontify (jit-lock)', f.fontify_us, '#059669'],
+      ['  ├─ fonts_pre / finish', f.fonts_pre_us + f.finish_fonts_us, '#6ee7b7'],
+      ['  └─ chrome / phase_a / commit', f.gui_chrome_us + f.phase_a_us + f.commit_us, '#a7f3d0'],
+      ['Queue Layout → Prepare', f.q_lp_us, '#64748b'],
+      ['Prepare Scene IR', f.prep_us, '#06b6d4'],
+      ['Queue Prepare → Render', f.q_pr_us, '#64748b'],
+      ['Swapchain Acquire (VSync)', f.acquire_us, '#475569'],
+      ['Scene Compile & Atlas', f.compile_us, '#f97316'],
+      ['  └─ Atlas Raster + Upload', f.atlas_raster_us + f.atlas_upload_us, '#fb923c'],
+      ['Instance Pack & Upload', f.pack_upload_us, '#f59e0b'],
+      ['Encode & Queue::submit', f.encode_submit_us, '#eab308'],
+      ['Chrome & Surface Present', f.chrome_us + f.present_us, '#ec4899'],
+    ];
+    let bottleneck = '帧预算健康 (<16.7ms)';
+    if (f.acquire_us > f.total_cpu_us * 2 && f.total_cpu_us < 8000) {
+      bottleneck = `主要等待 Swapchain/VSync (${fmtUs(f.acquire_us)})，实际 CPU 仅 ${fmtUs(f.total_cpu_us)}`;
+    } else if (f.layout_us >= f.render_cpu_us && f.layout_us > 8000) {
+      bottleneck = `瓶颈在 Eval 排版 Layout (${fmtUs(f.layout_us)}，walk=${fmtUs(f.walk_us)}, fontify=${fmtUs(f.fontify_us)})`;
+    } else if (f.render_cpu_us > 8000) {
+      bottleneck = `瓶颈在 Wgpu 渲染线程 (${fmtUs(f.render_cpu_us)}，atlas misses=${f.atlas_misses}, draws=${f.draw_calls})`;
+    } else if (f.present_us > 10000) {
+      bottleneck = `Surface::present 阻塞 (${fmtUs(f.present_us)})`;
+    }
+    container.innerHTML = `
+      <div class="f-card" style="flex:1.6">
+        <h3><span>Frame #${f.seq} (pres=${f.pres_id}, path=${esc(f.mode)})</span><span style="color:#38bdf8">CPU: ${fmtUs(f.total_cpu_us)} | E2E: ${fmtUs(f.e2e_us)}</span></h3>
+        ${stages.filter(s => s[1] > 0 || !s[0].startsWith('  ')).map(([name, val, col]) => {
+          const pct = Math.min(100, (val / refTotal) * 100);
+          return `<div class="wf-row"><span class="wf-label" title="${esc(name)}">${esc(name)}</span><div class="wf-bar-bg"><div class="wf-bar" style="width:${pct.toFixed(1)}%;background:${col}"></div></div><span class="wf-val">${fmtUs(val)}</span></div>`;
+        }).join('')}
+      </div>
+      <div class="f-card" style="flex:1">
+        <h3><span>帧诊断与内存对齐状态</span><span style="color:#f59e0b">${esc(f.reasons || 'redisplay')}</span></h3>
+        <div style="color:#fde68a;margin-bottom:10px;font-size:11.5px;line-height:1.5">⚡ ${esc(bottleneck)}</div>
+        <div class="wf-row"><span class="wf-label">帧生命周期区间</span><span class="wf-val" style="width:auto">${fmtUs(frameStartUs(f))} → ${fmtUs(f.present_end_us)}</span></div>
+        <div class="wf-row"><span class="wf-label">重算行 / 复用行 / 重试</span><span class="wf-val" style="width:auto">${f.relaid_rows} / ${f.reused_rows} (retry:${f.retries})</span></div>
+        <div class="wf-row"><span class="wf-label">Atlas Miss / DrawCalls</span><span class="wf-val" style="width:auto">${f.atlas_misses} / ${f.draw_calls}</span></div>
+        <div class="wf-row"><span class="wf-label">上屏 OS 物理内存 RSS</span><span class="wf-val" style="width:auto">${fmtBytes(f.rss_bytes)}</span></div>
+        <div class="wf-row"><span class="wf-label">上屏 Rust Native 净堆</span><span class="wf-val" style="width:auto">${fmtBytes(f.rust_live_bytes)}</span></div>
+        <div class="wf-row"><span class="wf-label">上屏 Lisp GC 存活堆</span><span class="wf-val" style="width:auto">${fmtBytes(f.lisp_live_bytes)}</span></div>
+      </div>`;
+  }
+
+  function buildAggTree(items) {
+    const root = { sym: -1, name: 'Window Total', sub: 'app', total: 0, self: 0, children: new Map() };
+    for (const it of items) {
+      if (!it.stack || !it.stack.length || it.weight <= 0) continue;
+      root.total += it.weight;
+      let cur = root;
+      for (let i = 0; i < it.stack.length; i++) {
+        const sIdx = it.stack[i];
+        let child = cur.children.get(sIdx);
+        if (!child) {
+          const sm = SYMS[sIdx] || { name: '?', location: '', subsystem: 'system' };
+          child = { sym: sIdx, name: sm.name, loc: sm.location, sub: sm.subsystem, total: 0, self: 0, children: new Map() };
+          cur.children.set(sIdx, child);
+        }
+        child.total += it.weight;
+        if (i === it.stack.length - 1) child.self += it.weight;
+        cur = child;
+      }
+    }
+    return root;
+  }
+
+  function drawAggFlame(canvas, root, unitFmt) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (w <= 0 || h <= 0) return [];
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
+    if (root.total <= 0) {
+      ctx.fillStyle = '#64748b'; ctx.font = '12px sans-serif';
+      ctx.fillText('当前选定时间窗口内无采样栈记录', 18, 28);
+      return [];
+    }
+    const boxes = [], rowH = 16;
+    ctx.font = '10.5px monospace';
+    function walk(node, depth, xStart, xSpan) {
+      const y = h - (depth + 1) * (rowH + 1) - 4;
+      if (y < -rowH || xSpan < 0.8) return;
+      if (depth > 0) {
+        const isHit = matchesSearch(node.name) || matchesSearch(node.loc || '');
+        ctx.fillStyle = isHit ? '#f43f5e' : (SUB_COLORS[node.sub] || '#64748b');
+        ctx.globalAlpha = (searchQuery && !isHit) ? 0.3 : 0.9;
+        ctx.fillRect(xStart, y, Math.max(1, xSpan - 0.6), rowH); ctx.globalAlpha = 1.0;
+        if (xSpan > 34) {
+          ctx.fillStyle = '#070b12';
+          const maxC = Math.floor((xSpan - 5) / 6.3);
+          if (maxC > 2) ctx.fillText(node.name.slice(0, maxC), xStart + 3, y + 11.5);
+        }
+        boxes.push({ x: xStart, y, w: xSpan, h: rowH, node, totalRoot: root.total, fmt: unitFmt });
+      }
+      const kids = Array.from(node.children.values()).sort((a, b) => b.total - a.total);
+      let cx = xStart;
+      for (const k of kids) {
+        const kw = (k.total / root.total) * (w - 12);
+        walk(k, depth + 1, cx, kw); cx += kw;
+      }
+    }
+    walk(root, 0, 6, w - 12);
+    return boxes;
+  }
+
+  let cpuAggBoxes = [], memAggBoxes = [];
+  function renderWindowAggregates() {
+    const w0 = selStart, w1 = selEnd;
+    document.getElementById('sel-summary').textContent =
+      `分析区间: [${fmtUs(w0)} .. ${fmtUs(w1)}] (跨度 ${fmtUs(w1 - w0)})${selectedFrame ? ' | 聚焦 Frame #' + selectedFrame.seq : ''}`;
+    const cpuItems = [], selfMap = new Map(), totalMap = new Map();
+    let totalSamples = 0;
+    for (const iv of CPU_RAW) {
+      if (iv.e < w0 || iv.s > w1 || (!showOffCpu && !iv.on_cpu)) continue;
+      const overlap = Math.max(0, Math.min(iv.e, w1) - Math.max(iv.s, w0));
+      const weight = Math.max(1, Math.round(iv.n * (overlap / Math.max(1, iv.e - iv.s))));
+      cpuItems.push({ stack: iv.stack, weight });
+      totalSamples += weight;
+      const seen = new Set();
+      for (let i = 0; i < iv.stack.length; i++) {
+        const s = iv.stack[i];
+        if (!seen.has(s)) { seen.add(s); totalMap.set(s, (totalMap.get(s) || 0) + weight); }
+        if (i === iv.stack.length - 1) selfMap.set(s, (selfMap.get(s) || 0) + weight);
+      }
+    }
+    cpuAggBoxes = drawAggFlame(document.getElementById('cpu-agg-canvas'), buildAggTree(cpuItems), v => `${v} samples`);
+    const hotRows = Array.from(totalMap.keys()).map(s => ({ s, self: selfMap.get(s) || 0, tot: totalMap.get(s) || 0 })).sort((a, b) => b.self - a.self || b.tot - a.tot).slice(0, 40);
+    document.getElementById('cpu-hot-tbody').innerHTML = hotRows.map(r => {
+      const sm = SYMS[r.s] || { name: '?', location: '', subsystem: 'system' };
+      const sp = totalSamples > 0 ? ((r.self / totalSamples) * 100).toFixed(1) : '0.0';
+      const tp = totalSamples > 0 ? ((r.tot / totalSamples) * 100).toFixed(1) : '0.0';
+      return `<tr><td class="sym-cell" title="${esc(sm.name)}"><i class="sub-dot" style="background:${SUB_COLORS[sm.subsystem] || '#64748b'}"></i>${esc(sm.name)}</td><td class="num">${sp}% (${r.self})</td><td class="num">${tp}%</td><td class="sym-cell" title="${esc(sm.location)}">${esc(sm.location || '-')}</td></tr>`;
+    }).join('') || '<tr><td colspan="4" style="color:#64748b;padding:12px">选区内无 CPU 采样记录</td></tr>';
+
+    const memItems = [];
+    for (const a of ALLOCS) if (a.t >= w0 && a.t <= w1) memItems.push({ stack: a.stack, weight: a.bytes });
+    memAggBoxes = drawAggFlame(document.getElementById('mem-agg-canvas'), buildAggTree(memItems), fmtBytes);
+    const spanAllocMap = new Map();
+    for (const sp of SPANS) {
+      if (sp.e < w0 || sp.s > w1 || sp.alloc_b <= 0) continue;
+      const cur = spanAllocMap.get(sp.label) || { label: sp.label, cat: sp.cat, gross: 0, net: 0, count: 0 };
+      cur.gross += sp.alloc_b; cur.net += sp.net_b; cur.count += sp.alloc_n;
+      spanAllocMap.set(sp.label, cur);
+    }
+    const memRows = Array.from(spanAllocMap.values()).sort((a, b) => b.gross - a.gross).slice(0, 40);
+    document.getElementById('mem-hot-tbody').innerHTML = memRows.map(r =>
+      `<tr><td class="sym-cell" title="${esc(r.label)}"><i class="sub-dot" style="background:${SPAN_COLORS[r.cat] || '#10b981'}"></i>${esc(r.label)}</td><td class="num">${fmtBytes(r.gross)}</td><td class="num">${fmtBytes(r.net)}</td><td class="num">${r.count}</td></tr>`
+    ).join('') || '<tr><td colspan="4" style="color:#64748b;padding:12px">选区内无 Span 内存分配增量记录</td></tr>';
+  }
+
+  function redrawAll() { drawMinimap(); drawTimeline(); renderFrameInspector(); renderWindowAggregates(); }
+
+  function showTooltip(ev, html) {
+    tooltip.innerHTML = html; tooltip.style.display = 'block';
+    const pad = 14, rect = tooltip.getBoundingClientRect();
+    let lx = ev.clientX + pad, ly = ev.clientY + pad;
+    if (lx + rect.width > window.innerWidth - 8) lx = ev.clientX - rect.width - pad;
+    if (ly + rect.height > window.innerHeight - 8) ly = ev.clientY - rect.height - pad;
+    tooltip.style.left = Math.max(4, lx) + 'px'; tooltip.style.top = Math.max(4, ly) + 'px';
+  }
+  const hideTooltip = () => { tooltip.style.display = 'none'; };
+
+  let dragMode = null, dragStartX = 0, dragViewStart = 0, dragViewEnd = 0, movedPx = 0;
+  mainCanvas.addEventListener('wheel', (ev) => {
+    if (Math.abs(ev.deltaY) < Math.abs(ev.deltaX)) return;
+    ev.preventDefault();
+    const rect = mainCanvas.getBoundingClientRect();
+    const mx = Math.max(LABEL_GUTTER, ev.clientX - rect.left);
+    const anchor = xToTime(mx, mainCanvas.clientWidth);
+    const factor = ev.deltaY < 0 ? 0.80 : 1.25;
+    const newDur = Math.min(totalDurUs, Math.max(200, (viewEnd - viewStart) * factor));
+    const ratio = (anchor - viewStart) / Math.max(1, viewEnd - viewStart);
+    viewStart = Math.max(0, anchor - ratio * newDur);
+    viewEnd = Math.min(totalDurUs, viewStart + newDur);
+    if (viewEnd - viewStart < newDur) viewStart = Math.max(0, viewEnd - newDur);
+    drawMinimap(); drawTimeline();
+  }, { passive: false });
+
+  mainCanvas.addEventListener('mousedown', (ev) => {
+    const mx = ev.clientX - mainCanvas.getBoundingClientRect().left;
+    dragStartX = mx; movedPx = 0;
+    if (mx < LABEL_GUTTER) return;
+    if (ev.shiftKey) {
+      dragMode = 'select';
+      const t = Math.max(0, Math.min(totalDurUs, xToTime(mx, mainCanvas.clientWidth)));
+      selStart = t; selEnd = t;
+    } else {
+      dragMode = 'pan'; dragViewStart = viewStart; dragViewEnd = viewEnd;
+    }
+  });
+
+  window.addEventListener('mousemove', (ev) => {
+    const rect = mainCanvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+    if (dragMode === 'pan') {
+      movedPx += Math.abs(mx - dragStartX);
+      const plotW = Math.max(10, mainCanvas.clientWidth - LABEL_GUTTER), dur = dragViewEnd - dragViewStart;
+      const dt = -((mx - dragStartX) / plotW) * dur;
+      viewStart = Math.max(0, Math.min(totalDurUs - dur, dragViewStart + dt)); viewEnd = viewStart + dur;
+      drawMinimap(); drawTimeline(); return;
+    }
+    if (dragMode === 'select') {
+      movedPx += Math.abs(mx - dragStartX);
+      const t0 = Math.max(0, Math.min(totalDurUs, xToTime(dragStartX, mainCanvas.clientWidth)));
+      const t1 = Math.max(0, Math.min(totalDurUs, xToTime(mx, mainCanvas.clientWidth)));
+      selStart = Math.min(t0, t1); selEnd = Math.max(t0 + 10, t1); selectedFrame = null;
+      drawTimeline(); return;
+    }
+    if (ev.target === mainCanvas && mx >= 0 && my >= 0 && my <= rect.height) {
+      hoverUs = mx >= LABEL_GUTTER ? xToTime(mx, mainCanvas.clientWidth) : null;
+      drawTimeline();
+      let hit = null;
+      for (let i = hitRegions.length - 1; i >= 0; i--) {
+        const r = hitRegions[i];
+        if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) { hit = r; break; }
+      }
+      if (hit && hit.kind === 'frame') {
+        const f = hit.data;
+        showTooltip(ev, `<div class="tt-title">Frame #${f.seq} (PresId: ${f.pres_id})</div><div class="tt-loc">${esc(f.mode)} | ${esc(f.reasons || 'redisplay')}</div><div class="tt-grid"><span>CPU / E2E:</span><span>${fmtUs(f.total_cpu_us)} / ${fmtUs(f.e2e_us)}</span><span>Layout / Render CPU:</span><span>${fmtUs(f.layout_us)} / ${fmtUs(f.render_cpu_us)}</span><span>Acquire / Present:</span><span>${fmtUs(f.acquire_us)} / ${fmtUs(f.present_us)}</span><span>Rows Relaid / Reused:</span><span>${f.relaid_rows} / ${f.reused_rows}</span><span>RSS / Rust Heap:</span><span>${fmtBytes(f.rss_bytes)} / ${fmtBytes(f.rust_live_bytes)}</span></div>`);
+      } else if (hit && hit.kind === 'span') {
+        const sp = hit.data;
+        showTooltip(ev, `<div class="tt-title">[${esc(sp.cat)}] ${esc(sp.label)}</div>${sp.detail ? `<div class="tt-loc">${esc(sp.detail)}</div>` : ''}<div class="tt-grid"><span>时间区间:</span><span>${fmtUs(sp.s)} → ${fmtUs(sp.e)} (${fmtUs(sp.e - sp.s)})</span>${sp.pres ? `<span>PresId:</span><span>#${sp.pres}</span>` : ''}<span>Native 分配:</span><span>${fmtBytes(sp.alloc_b)} (${sp.alloc_n} 次)</span><span>Native 净留存:</span><span>${fmtBytes(sp.net_b)}</span></div>`);
+      } else if (hit && hit.kind === 'cpu_bar') {
+        const b = hit.data, sm = hit.sym;
+        showTooltip(ev, `<div class="tt-title">${esc(sm.name)}</div><div class="tt-loc">${esc(sm.location || sm.subsystem)}</div><div class="tt-grid"><span>状态:</span><span>${b.on_cpu ? 'On-CPU 活跃执行' : 'Off-CPU 等待阻塞'} (${esc(sm.subsystem)})</span><span>连续区间:</span><span>${fmtUs(b.s)} → ${fmtUs(b.e)} (${fmtUs(b.e - b.s)})</span><span>采样计数:</span><span>${b.samples} samples</span></div>`);
+      } else if (hit && hit.kind === 'gc') {
+        const g = hit.data;
+        showTooltip(ev, `<div class="tt-title">Lisp GC #${g.collections}</div><div class="tt-grid"><span>暂停耗时:</span><span>${fmtUs(g.end_us - g.start_us)}</span><span>回收后存活:</span><span>${fmtBytes(g.live_bytes)}</span></div>`);
+      } else hideTooltip();
+    } else if (ev.target !== document.getElementById('cpu-agg-canvas') && ev.target !== document.getElementById('mem-agg-canvas')) hideTooltip();
+  });
+
+  window.addEventListener('mouseup', (ev) => {
+    if (dragMode === 'select') { dragMode = null; renderFrameInspector(); renderWindowAggregates(); return; }
+    if (dragMode === 'pan') dragMode = null;
+    if (ev.target === mainCanvas && movedPx < 5) {
+      const rect = mainCanvas.getBoundingClientRect(), mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+      for (let i = hitRegions.length - 1; i >= 0; i--) {
+        const r = hitRegions[i];
+        if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) {
+          if (r.kind === 'toggle_tid') {
+            if (collapsedTids.has(r.tid)) collapsedTids.delete(r.tid); else collapsedTids.add(r.tid);
+            drawTimeline();
+          } else if (r.kind === 'frame') {
+            selectedFrame = r.data; selStart = frameStartUs(r.data); selEnd = Math.max(selStart + 10, r.data.present_end_us);
+            redrawAll();
+          }
+          break;
+        }
+      }
+    }
+  });
+
+  mainCanvas.addEventListener('dblclick', () => { viewStart = 0; viewEnd = totalDurUs; selStart = 0; selEnd = totalDurUs; redrawAll(); });
+  minimapCanvas.addEventListener('mousedown', (ev) => {
+    const mx = Math.max(LABEL_GUTTER, ev.clientX - minimapCanvas.getBoundingClientRect().left);
+    const center = ((mx - LABEL_GUTTER) / Math.max(10, minimapCanvas.clientWidth - LABEL_GUTTER)) * totalDurUs;
+    const dur = viewEnd - viewStart;
+    viewStart = Math.max(0, Math.min(totalDurUs - dur, center - dur / 2)); viewEnd = viewStart + dur;
+    drawMinimap(); drawTimeline();
+  });
+
+  function bindAggHover(canvas, getBoxes) {
+    canvas.addEventListener('mousemove', (ev) => {
+      const rect = canvas.getBoundingClientRect(), mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+      let hit = null;
+      for (const b of getBoxes()) if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) { hit = b; break; }
+      if (hit) {
+        const pct = ((hit.node.total / Math.max(1, hit.totalRoot)) * 100).toFixed(1);
+        const spct = ((hit.node.self / Math.max(1, hit.totalRoot)) * 100).toFixed(1);
+        showTooltip(ev, `<div class="tt-title">${esc(hit.node.name)}</div><div class="tt-loc">${esc(hit.node.loc || hit.node.sub)}</div><div class="tt-grid"><span>Total:</span><span>${hit.fmt(hit.node.total)} (${pct}%)</span><span>Self:</span><span>${hit.fmt(hit.node.self)} (${spct}%)</span></div>`);
+      } else hideTooltip();
+    });
+  }
+  bindAggHover(document.getElementById('cpu-agg-canvas'), () => cpuAggBoxes);
+  bindAggHover(document.getElementById('mem-agg-canvas'), () => memAggBoxes);
+
+  document.getElementById('chk-frame-grid').addEventListener('change', e => { showFrameGrid = e.target.checked; drawTimeline(); });
+  document.getElementById('chk-offcpu').addEventListener('change', e => { showOffCpu = e.target.checked; redrawAll(); });
+  document.getElementById('search-input').addEventListener('input', e => { searchQuery = e.target.value.trim().toLowerCase(); redrawAll(); });
+  document.getElementById('btn-reset').addEventListener('click', () => { viewStart = 0; viewEnd = totalDurUs; selStart = 0; selEnd = totalDurUs; redrawAll(); });
+  document.getElementById('btn-slowest').addEventListener('click', () => {
+    if (!FRAMES.length) return;
+    let worst = FRAMES[0];
+    for (const f of FRAMES) if (f.total_cpu_us > worst.total_cpu_us) worst = f;
+    selectedFrame = worst;
+    const fs = frameStartUs(worst), fe = worst.present_end_us, pad = Math.max(5000, (fe - fs) * 2);
+    viewStart = Math.max(0, fs - pad); viewEnd = Math.min(totalDurUs, fe + pad);
+    selStart = fs; selEnd = Math.max(fs + 10, fe); redrawAll();
+  });
+  for (const btn of document.querySelectorAll('.tab-btn')) {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.tab-body').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active'); document.getElementById(btn.dataset.tab).classList.add('active');
+      renderWindowAggregates();
+    });
+  }
+  let resizing = false;
+  document.getElementById('resizer').addEventListener('mousedown', () => { resizing = true; });
+  window.addEventListener('mousemove', (ev) => {
+    if (!resizing) return;
+    document.getElementById('inspector').style.height = Math.max(140, Math.min(window.innerHeight - 180, window.innerHeight - ev.clientY)) + 'px';
+    redrawAll();
+  });
+  window.addEventListener('mouseup', () => { resizing = false; });
+
+  document.getElementById('btn-perfetto').addEventListener('click', () => {
+    const traceEvents = [];
+    for (const th of THREADS) traceEvents.push({ ph: 'M', pid: M.pid, tid: th.tid, name: 'thread_name', args: { name: th.role } });
+    for (const f of FRAMES) {
+      const fs = frameStartUs(f);
+      traceEvents.push({ ph: 'X', pid: M.pid, tid: 0, cat: 'frame', name: `Frame #${f.seq} (pres=${f.pres_id})`, ts: fs, dur: Math.max(1, f.present_end_us - fs), args: f });
+    }
+    for (const sp of SPANS) traceEvents.push({ ph: 'X', pid: M.pid, tid: sp.tid, cat: sp.cat, name: sp.label, ts: sp.s, dur: Math.max(1, sp.e - sp.s), args: { pres: sp.pres, alloc_b: sp.alloc_b, net_b: sp.net_b, detail: sp.detail } });
+    for (const m of METRICS) {
+      traceEvents.push({ ph: 'C', pid: M.pid, tid: 0, name: 'Memory (MB)', ts: m.t_us, args: { rss_mb: +(m.rss_bytes / 1048576).toFixed(2), rust_live_mb: +(m.rust_live_bytes / 1048576).toFixed(2), lisp_live_mb: +(m.lisp_live_bytes / 1048576).toFixed(2) } });
+      traceEvents.push({ ph: 'C', pid: M.pid, tid: 0, name: 'CPU (%)', ts: m.t_us, args: { proc_cpu: +m.proc_cpu_pct.toFixed(1), eval_cpu: +m.eval_cpu_pct.toFixed(1), render_cpu: +m.render_cpu_pct.toFixed(1) } });
+    }
+    const blob = new Blob([JSON.stringify({ traceEvents })], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `neomacs-perfetto-${M.pid}.json`; a.click();
+  });
+
+  window.addEventListener('resize', redrawAll);
+  requestAnimationFrame(redrawAll);
+})();
+</script>
+</body>
+</html>

@@ -6,6 +6,7 @@
 //! diagnostics thread reads them lock-free — mirroring the `frame_stats`
 //! pattern in the display runtime (readers `pub`, the writer `pub(crate)`).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COLLECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -63,3 +64,25 @@ pub fn snapshot() -> GcStatsSnapshot {
 #[cfg(test)]
 #[path = "tests/gc_stats_test.rs"]
 mod tests;
+
+
+/// GC 周期完成通知回调签名：`(elapsed_us, collections, live_bytes, total_allocated_bytes)`。
+pub type GcCycleHook = fn(u64, u64, u64, u64);
+
+static GC_CYCLE_HOOK: OnceLock<GcCycleHook> = OnceLock::new();
+
+/// 注册进程级 GC 周期完成观察回调（供 `timeline-profiler` 在冷路径记录 GC 暂停区间）。
+pub fn set_gc_cycle_hook(hook: GcCycleHook) {
+    let _ = GC_CYCLE_HOOK.set(hook);
+}
+
+pub(crate) fn notify_gc_cycle(elapsed_us: u64, snap: GcStatsSnapshot) {
+    if let Some(hook) = GC_CYCLE_HOOK.get() {
+        hook(
+            elapsed_us,
+            snap.collections,
+            snap.live_bytes,
+            snap.total_allocated_bytes,
+        );
+    }
+}

@@ -16,6 +16,21 @@ use std::sync::OnceLock;
 
 use super::perf_map::LabelTier;
 
+/// JIT 机器码完成安装通知回调：`(entry_addr, code_len, tier_name, label)`。
+pub type JitSymbolHook = fn(usize, usize, &str, &str);
+
+static JIT_SYMBOL_HOOK: OnceLock<JitSymbolHook> = OnceLock::new();
+
+/// 注册 JIT 动态函数地址区间观察回调（供 `timeline-profiler` 离线解析 JIT 调用栈）。
+pub fn set_symbol_hook(hook: JitSymbolHook) {
+    let _ = JIT_SYMBOL_HOOK.set(hook);
+}
+
+#[inline]
+pub(crate) fn has_symbol_hook() -> bool {
+    JIT_SYMBOL_HOOK.get().is_some()
+}
+
 /// The disassembly of the function just defined on this thread, waiting for
 /// its wrapper to learn the finalized address. A backend on another thread
 /// hands it over with [`take_stashed`] / [`restash`] (`jit::bg`).
@@ -107,6 +122,17 @@ pub(crate) fn flush(info: &AsmLeafInfo<'_>) {
     let Some(pending) = PENDING.with(|p| p.borrow_mut().take()) else {
         return;
     };
+    if !info.entry.is_null()
+        && let Some(hook) = JIT_SYMBOL_HOOK.get()
+    {
+        let tier_str = match info.tier {
+            LabelTier::Baseline => "baseline",
+            LabelTier::Mir => "mir",
+            LabelTier::Opt => "opt",
+            LabelTier::Osr(_) => "osr",
+        };
+        hook(info.entry as usize, pending.size, tier_str, info.entry_name);
+    }
     let Some(path) = dump_path() else {
         return;
     };

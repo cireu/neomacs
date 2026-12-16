@@ -4976,6 +4976,7 @@ fn run_gui_main_thread(
     bootstrap_display: BootstrapDisplayConfig,
     font_observer: neomacs_display_runtime::font_defaults::FontDefaultsObserver,
 ) {
+    neomacs_display_protocol::timeline_profiler::register_current_thread("render-wgpu");
     let daemon_args = startup
         .daemon
         .as_ref()
@@ -5087,6 +5088,7 @@ fn run_gui_main_thread(
         }
     };
 
+    neomacs_display_protocol::timeline_profiler::shutdown_and_export();
     if evaluator_exit.restart {
         if let Some(args) = &daemon_args {
             daemon::restart(args);
@@ -5389,6 +5391,7 @@ fn run_gui_evaluator_worker(
     #[cfg(feature = "neo-term")] shared_terminals: SharedTerminals,
     render_waker: GuiEventLoopWaker,
 ) -> EvaluatorExit {
+    neomacs_display_protocol::timeline_profiler::register_current_thread("eval-vm");
     let mut evaluator = create_startup_evaluator_for_mode(mode, &startup);
     evaluator.setup_thread_locals();
     if let Some(options) = &startup.daemon {
@@ -7056,6 +7059,28 @@ fn register_workspace_carrier_tls() {
     }
 }
 
+
+/// 启动帧对齐全链路时序剖析器（需编译开启 `--features timeline-profiler` 且设置 `NEOMACS_PROF_OUT`）。
+fn init_timeline_profiler() {
+    use neomacs_display_protocol::timeline_profiler::{self, LispGcStatus};
+    timeline_profiler::init_from_env();
+    if !timeline_profiler::is_enabled() {
+        return;
+    }
+    timeline_profiler::register_current_thread("eval-vm");
+    timeline_profiler::set_lisp_gc_provider(|| {
+        let g = neovm_core::emacs_core::gc_stats::snapshot();
+        LispGcStatus {
+            collections: g.collections,
+            live_bytes: g.live_bytes,
+            total_allocated_bytes: g.total_allocated_bytes,
+        }
+    });
+    neovm_core::emacs_core::gc_stats::set_gc_cycle_hook(timeline_profiler::record_gc_cycle);
+    #[cfg(feature = "jit")]
+    neovm_core::emacs_core::jit::stats::set_jit_symbol_hook(timeline_profiler::register_jit_code);
+}
+
 fn main() {
     // SAFETY: first statement at process entry before any runtime threads are
     // spawned (required by `std::env::set_var` in macOS bundle init).
@@ -7081,12 +7106,14 @@ fn main() {
     // `bootstrap-neomacs` and `neomacs-temacs` are byte copies of this binary
     // and so run this line too -- they must, because `fresh-build` drives them
     // across a tree whose `.elc` are mid-recompile.
+    init_timeline_profiler();
     neovm_core::emacs_core::load::announce_shipped_editor_process();
     // SAFETY: still single-threaded at process entry; no threads exist before
     // `run` performs its early env/fork initialization.
     unsafe {
         run(runtime_mode_from_argv(std::env::args()));
     }
+    neomacs_display_protocol::timeline_profiler::shutdown_and_export();
 }
 
 // ---------------------------------------------------------------------------

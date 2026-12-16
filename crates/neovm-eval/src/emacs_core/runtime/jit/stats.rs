@@ -903,6 +903,7 @@ pub(crate) fn naming_enabled() -> bool {
             || super::dump_knob_path("NEOVM_JIT_DUMP_CLIF").is_some()
             || std::env::var_os("NEOVM_JIT_CODE_FUNCTION").is_some()
             || asm_dump::dump_requested_by_env()
+            || asm_dump::has_symbol_hook()
     })
 }
 
@@ -1230,4 +1231,9 @@ pub(crate) fn carrier_tls_fingerprint(h: &mut u64) {
     neovm_value::tls_fingerprint::mix(h, LOOP_MARK.with(|slot| slot.borrow().is_some() as u64));
     neovm_value::tls_fingerprint::mix(h, MIR_BAIL_REASONS.with(|slot| slot.borrow().len() as u64));
     neovm_value::tls_fingerprint::mix_debug(h, STATS.with(|slot| slot.get()));
+}
+
+/// 注册 JIT 代码区间符号钩子，用于外部时序剖析器解析动态机器码调用栈。
+pub fn set_jit_symbol_hook(hook: asm_dump::JitSymbolHook) {
+    asm_dump::set_symbol_hook(hook);
 }

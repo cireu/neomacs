@@ -335,7 +335,7 @@ fn config() -> Option<&'static TraceConfig> {
 /// 零开销检查是否启用全链路耗时打点（`NEOMACS_RENDER_DEBUG=log/hud` 或 `NEOMACS_SLOW_FRAME_MS`）。
 #[inline(always)]
 pub fn is_enabled() -> bool {
-    config().is_some()
+    config().is_some() || crate::timeline_profiler::is_enabled()
 }
 
 fn state() -> &'static Mutex<TraceState> {
@@ -683,14 +683,32 @@ pub fn peek_pre_render(pres: PresentationId) -> PreRenderTimingSnapshot {
 
 #[inline]
 pub fn record_render(pres: PresentationId, timing: RenderFrameTiming) -> Option<FrameTimingSummary> {
-    let cfg = config()?;
+    let cfg_opt = config();
+    let prof_on = crate::timeline_profiler::is_enabled();
+    if cfg_opt.is_none() && !prof_on {
+        return None;
+    }
+    let slot = {
+        let Ok(mut st) = state().lock() else {
+            return None;
+        };
+        st.take_slot(pres.get()).unwrap_or_default()
+    };
+    if prof_on {
+        crate::timeline_profiler::record_aligned_frame(
+            pres.get(),
+            slot.layout,
+            slot.prepare,
+            &timing,
+        );
+    }
+    let cfg = cfg_opt?;
     if timing.suppress_log {
         return None;
     }
     let Ok(mut st) = state().lock() else {
         return None;
     };
-    let slot = st.take_slot(pres.get()).unwrap_or_default();
     let summary = compute_timing_summary(slot.layout, slot.prepare, &timing);
     let l = slot.layout.unwrap_or_default();
     let p = slot.prepare.unwrap_or_default();
