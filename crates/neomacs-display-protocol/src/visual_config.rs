@@ -135,7 +135,8 @@ impl Default for ScrollTransitionConfig {
 pub struct VisualConfig {
     /// The large shader-effect catalog remains a focused renderer type.  Serde
     /// flattening exposes it beside the behavioral configs in the registry.
-    #[serde(flatten)]
+    #[cfg_attr(feature = "shader-effects", serde(flatten))]
+    #[cfg_attr(not(feature = "shader-effects"), serde(skip))]
     pub effects: EffectsConfig,
     pub cursor_blink: CursorBlinkConfig,
     pub cursor_motion: CursorMotionConfig,
@@ -436,5 +437,35 @@ impl VisualConfig {
             "child_frame_resize" => Ok(self.child_frame_resize.get_effect_values()),
             _ => self.effects.effect_values_typed(effect),
         }
+    }
+}
+
+impl VisualConfig {
+    /// 在协议 crate 内部以非泛型方式编码 JSON 载荷并校验无损往返，避免在 `neovm-eval` 中发生跨 crate 单态化。
+    pub fn encode_wire_json(&self) -> Result<Vec<u8>, String> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|error| format!("host reply encoding failed: {error}"))?;
+        let exact = serde_json::from_slice::<Self>(&bytes).is_ok_and(|back| {
+            #[cfg(feature = "shader-effects")]
+            {
+                back == *self
+            }
+            #[cfg(not(feature = "shader-effects"))]
+            {
+                let mut expected = self.clone();
+                expected.effects = EffectsConfig::default();
+                back == expected
+            }
+        });
+        if !exact {
+            return Err("host reply holds a value the encoding cannot carry exactly".to_owned());
+        }
+        Ok(bytes)
+    }
+
+    /// 在协议 crate 内部以非泛型方式解码 JSON 载荷。
+    pub fn decode_wire_json(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes)
+            .map_err(|error| format!("host reply decoding failed: {error}"))
     }
 }

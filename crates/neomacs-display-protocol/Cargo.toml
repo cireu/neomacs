@@ -13,6 +13,8 @@ neo-term = []
 gui-test-control = []
 # 全链路帧对齐 CPU/内存时序火焰图剖析器
 timeline-profiler = ["dep:neomacs-allocator"]
+# 启用 149 种装饰 Shader 特效配置的全量 Serde 派生与平铺持久化（默认关闭以规避巨型单态化）
+shader-effects = []
 
 [dependencies]
 neomacs-allocator = { workspace = true, optional = true, features = ["profiling"] }

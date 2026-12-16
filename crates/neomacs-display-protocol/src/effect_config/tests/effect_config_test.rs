@@ -50,6 +50,7 @@ fn cursor_color_cycle_rate_round_trips_through_the_effect_registry() {
     );
 }
 
+#[cfg(feature = "shader-effects")]
 #[test]
 fn cursor_color_cycle_opt_out_survives_updates_and_reset_restores_default_on() {
     let defaults = VisualConfig::default();

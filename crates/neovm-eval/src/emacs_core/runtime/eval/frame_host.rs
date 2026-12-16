@@ -270,8 +270,10 @@ pub(crate) fn perform_frame_host(
             host.release_opening_gui_frame_claim(OpeningGuiFrameToken::new(token));
             Ok(())
         }
-        FrameHostRequest::SetVisualConfig(encoded) => crate::host_effect::encoded::decode(&encoded)
-            .and_then(|config| host.set_visual_config(config)),
+        FrameHostRequest::SetVisualConfig(encoded) => {
+            neomacs_display_protocol::VisualConfig::decode_wire_json(encoded.encoded_bytes())
+                .and_then(|config| host.set_visual_config(config))
+        }
         FrameHostRequest::SetScrollIndicators(enabled) => host.set_scroll_indicators(enabled),
         FrameHostRequest::SetExtraSpacing {
             line_spacing_bits,
@@ -379,7 +381,10 @@ pub fn set_title_request(
 pub fn set_visual_config_request(
     config: &neomacs_display_protocol::VisualConfig,
 ) -> Result<FrameHostRequest, String> {
-    crate::host_effect::encoded::encode(config).map(FrameHostRequest::SetVisualConfig)
+    config
+        .encode_wire_json()
+        .map(crate::host_effect::contracts::Encoded::from_encoded_bytes)
+        .map(FrameHostRequest::SetVisualConfig)
 }
 
 /// Scroll-indicator toggle as a host request (S3b.1 class 7b).

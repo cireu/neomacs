@@ -2315,6 +2315,7 @@ pub struct FrameDisplayState {
     /// Cursor entries.
     pub cursors: Vec<CursorItem>,
     /// Per-window cursor effect profiles.
+    #[cfg_attr(not(feature = "shader-effects"), serde(skip))]
     pub cursor_effects_by_window: HashMap<DisplayWindowId, EffectsConfig>,
     /// Scroll bars.
     pub scroll_bars: Vec<ScrollBarItem>,

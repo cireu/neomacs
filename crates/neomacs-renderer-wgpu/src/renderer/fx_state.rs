@@ -589,6 +589,9 @@ impl RendererFrameEffects {
     /// exists before drawing). It is the union of the per-category predicates
     /// below, which the scheduler also uses to attribute the demand.
     pub fn needs_redraw(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         self.cursor_effects_active()
             || self.window_effects_active()
             || self.text_effects_active()
@@ -600,6 +603,9 @@ impl RendererFrameEffects {
     /// Cursor-attached animations (wake, trail, magnetism, comet, particles,
     /// ghost, lightning, pendulum, sonar, sparkle, metronome).
     pub fn cursor_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         self.fx.cursor_wake.started.is_some()
             || !self.fx.cursor_trail.positions.is_empty()
             || !self.fx.cursor_magnetism.entries.is_empty()
@@ -616,6 +622,9 @@ impl RendererFrameEffects {
     /// Window/border/chrome animations (window fade, title fade, border
     /// transition, mode-line fade, animated borders, edge glow).
     pub fn window_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         self.fx.has_animated_borders
             || !self.fx.window_fade.active.is_empty()
             || !self.fx.title_fade.active.is_empty()
@@ -627,6 +636,9 @@ impl RendererFrameEffects {
     /// Text animations (typing ripple, line insert/delete slide, text fade-in,
     /// typing heat map).
     pub fn text_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         !self.fx.typing_ripple.active.is_empty()
             || !self.fx.line_anim.active.is_empty()
             || !self.fx.text_fade.active.is_empty()
@@ -635,6 +647,9 @@ impl RendererFrameEffects {
 
     /// Scroll animations (line-spacing slide, velocity fade, momentum).
     pub fn scroll_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         !self.fx.scroll_spacing.active.is_empty()
             || !self.fx.scroll_velocity.fades.is_empty()
             || !self.fx.scroll_momentum.active.is_empty()
@@ -644,6 +659,9 @@ impl RendererFrameEffects {
     /// shockwave, bubble, firework, snowflake, rain, ripple wave, resize
     /// padding).
     pub fn decorative_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         !self.fx.matrix_rain.columns.is_empty()
             || !self.fx.lightning_bolt.segments.is_empty()
             || self.fx.ripple_ring.start.is_some()
@@ -658,10 +676,16 @@ impl RendererFrameEffects {
 
     /// Short-lived interaction effects (click halo, edge snap, error pulse).
     pub fn transient_effects_active(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         self.has_transient_effects()
     }
 
     pub fn has_transient_effects(&self) -> bool {
+        if !cfg!(any(test, feature = "shader-effects")) {
+            return false;
+        }
         !self.fx.click_halo.halos.is_empty()
             || !self.fx.edge_snap.snaps.is_empty()
             || self.fx.error_pulse.started.is_some()
