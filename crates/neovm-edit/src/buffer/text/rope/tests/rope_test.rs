@@ -927,3 +927,102 @@ fn rope_leaf_cache_matches_uncached_rope_across_multibyte_gaps_and_leaves() {
     cache.clear();
     assert_eq!(rope.root_counts_for_test(), (1, 0));
 }
+
+#[test]
+fn rope_leaf_cache_newline_and_copy_fast_paths_match_uncached_rope() {
+    // 构造含空行、短行、长跨叶行、多字节中文与多处叶内微 gap 的多叶 Rope
+    let mut text = String::new();
+    text.push_str("\n首行中文\n");
+    for i in 0..80 {
+        if i % 17 == 0 {
+            // 超长跨叶单行（无换行），专门覆盖本叶未命中时的跨叶回退路径
+            text.push_str(&"长行内容-".repeat(260));
+            text.push('\n');
+        } else {
+            text.push_str(&format!("第{i:03}行: alpha-{i:03} 中文测试\n"));
+        }
+    }
+    text.push_str("尾部无换行");
+
+    let mut rope = Rope::from_str(&text);
+    // 在若干叶内部制造微 gap（包含含 \n 与不含 \n 的插入）
+    for off in [12usize, 1800, 4100, 7500] {
+        let mut pos = off.min(rope.len());
+        while pos > 0
+            && rope
+                .emacs_byte_at_pos(EmacsBytePos::new(pos))
+                .is_some_and(|b| (b & 0xC0) == 0x80)
+        {
+            pos -= 1;
+        }
+        insert_rope_str(&mut rope, pos, "中\n插");
+    }
+    rope.assert_invariants();
+
+    let total = rope.len();
+    let cache = super::RopeLeafCache::default();
+    let mut cached_out = Vec::new();
+    let mut raw_out = Vec::new();
+
+    // 确定性伪随机抽样 + 关键边界（0 / total / 跨叶 / 单叶 / 空区间）
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) as usize
+    };
+    let mut pairs = vec![
+        (0, 0),
+        (0, 1),
+        (0, total),
+        (total, total),
+        (total.saturating_sub(1), total),
+        (1, 200),
+        (2040, 2060),
+    ];
+    for _ in 0..350 {
+        let a = next_u() % (total + 1);
+        let b = next_u() % (total + 1);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        pairs.push((lo, hi));
+        // 附加单行/短窗样本（高概率落在单叶内）
+        let short_hi = (lo + (next_u() % 180)).min(total);
+        pairs.push((lo, short_hi));
+    }
+
+    for (lo, hi) in pairs {
+        let from = EmacsBytePos::new(lo);
+        let limit = EmacsBytePos::new(hi);
+        assert_eq!(
+            cache.next_newline_in_range(&rope, from, limit),
+            rope.next_newline_in_range(from, limit),
+            "next_newline({lo}, {hi})"
+        );
+        assert_eq!(
+            cache.prev_newline_in_range(&rope, limit, from),
+            rope.prev_newline_in_range(limit, from),
+            "prev_newline({hi}, {lo})"
+        );
+        assert_eq!(
+            cache.nth_newline_in_range(&rope, from, limit, 1),
+            rope.nth_newline_in_range(from, limit, 1),
+            "nth_newline(1, {lo}, {hi})"
+        );
+        assert_eq!(
+            cache.nth_newline_in_range(&rope, from, limit, 3),
+            rope.nth_newline_in_range(from, limit, 3),
+            "nth_newline(3, {lo}, {hi})"
+        );
+        assert_eq!(
+            cache.count_newlines_in_range(&rope, from, limit),
+            rope.count_newlines_in_range(from, limit),
+            "count_newlines({lo}, {hi})"
+        );
+        // 故意先塞入脏数据验证 out.clear() 语义
+        cached_out.extend_from_slice(b"STALE");
+        raw_out.extend_from_slice(b"STALE");
+        let range = EmacsByteRange::new(from, limit);
+        cache.copy_emacs_byte_range_to(&rope, range, &mut cached_out);
+        rope.copy_emacs_byte_range_to(range, &mut raw_out);
+        assert_eq!(cached_out, raw_out, "copy_range({lo}, {hi})");
+    }
+}

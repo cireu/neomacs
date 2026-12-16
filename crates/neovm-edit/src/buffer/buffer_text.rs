@@ -874,10 +874,10 @@ impl BufferText {
     pub fn copy_emacs_byte_range_to(&self, range: EmacsByteRange, out: &mut Vec<u8>) {
         #[cfg(test)]
         TEXT_BYTES_COPIED.with(|count| count.set(count.get() + range.len().get()));
-        self.storage
-            .borrow()
-            .rope
-            .copy_emacs_byte_range_to(range, out);
+        let storage = self.storage.borrow();
+        storage
+            .leaf_cache
+            .copy_emacs_byte_range_to(&storage.rope, range, out);
     }
 
     pub(crate) fn for_each_emacs_byte_range_chunk<E>(
@@ -902,7 +902,7 @@ impl BufferText {
         .is_ok()
     }
 
-    /// `O(log N)` 查找 `[from, limit)` 内第一个 `\n` 的字节偏移。
+    /// `O(log N)` 查找 `[from, limit)` 内第一个 `\n` 的字节偏移（命中热叶时 `O(1)` 零下降）。
     pub(crate) fn next_newline_emacs_byte(
         &self,
         from: EmacsBytePos,
@@ -915,7 +915,9 @@ impl BufferText {
         if from >= limit {
             return None;
         }
-        storage.rope.next_newline_in_range(from, limit)
+        storage
+            .leaf_cache
+            .next_newline_in_range(&storage.rope, from, limit)
     }
 
     /// `O(log N)` 返回 `[from, limit)` 内第 `n` 个 `\n` 之后的位置与实际跨越的行数。
@@ -933,7 +935,9 @@ impl BufferText {
         if n == 0 || from >= limit {
             return (from, 0);
         }
-        storage.rope.nth_newline_in_range(from, limit, n)
+        storage
+            .leaf_cache
+            .nth_newline_in_range(&storage.rope, from, limit, n)
     }
 
     /// `O(log N)` 对应 `forward-line -n`：在 `[floor, from]` 内回退最多 `n` 行。
@@ -954,7 +958,7 @@ impl BufferText {
         Some(storage.rope.lines_backward_in_range(from, floor, n))
     }
 
-    /// `O(log N)` 查找 `[floor, from)` 内最后一个 `\n` 的字节偏移。
+    /// `O(log N)` 查找 `[floor, from)` 内最后一个 `\n` 的字节偏移（命中热叶时 `O(1)` 零下降）。
     #[doc(hidden)]
     pub fn prev_newline_emacs_byte(
         &self,
@@ -968,7 +972,9 @@ impl BufferText {
         if from <= floor {
             return None;
         }
-        storage.rope.prev_newline_in_range(from, floor)
+        storage
+            .leaf_cache
+            .prev_newline_in_range(&storage.rope, from, floor)
     }
 
     /// `O(log N)` 统计 `[from, limit)` 内的 `\n` 数量。
@@ -977,7 +983,7 @@ impl BufferText {
         self.count_line_ends_emacs_byte(from, limit, LineEnd::Newline)
     }
 
-    /// 统计 `[from, limit)` 内的行尾符数量（`\n` 走 Rope 原生 `O(log N)`；`\r` selective-display 逐片 SIMD 扫描）。
+    /// 统计 `[from, limit)` 内的行尾符数量（`\n` 走热叶/Rope 原生路径；`\r` selective-display 逐片 SIMD 扫描）。
     pub(crate) fn count_line_ends_emacs_byte(
         &self,
         from: EmacsBytePos,
@@ -992,7 +998,9 @@ impl BufferText {
             return 0;
         }
         match line_end {
-            LineEnd::Newline => storage.rope.count_newlines_in_range(from, limit),
+            LineEnd::Newline => storage
+                .leaf_cache
+                .count_newlines_in_range(&storage.rope, from, limit),
             LineEnd::NewlineOrCarriageReturn => {
                 let mut count = 0usize;
                 let _ = storage.rope.for_each_emacs_byte_range_chunk(

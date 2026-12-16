@@ -557,6 +557,89 @@ impl LeafGapChunk {
         }
     }
 
+    /// 统计本叶逻辑范围 `[local_from, local_limit)` 内的 `\n` 数量。
+    #[inline]
+    fn count_newlines_local(&self, local_from: usize, local_limit: usize) -> usize {
+        if local_from >= local_limit || self.newlines == 0 {
+            return 0;
+        }
+        if local_from == 0 && local_limit >= self.byte_len() {
+            return self.newlines as usize;
+        }
+        let gs = self.gs();
+        if local_limit <= gs {
+            count_newlines(&self.buf[local_from..local_limit])
+        } else if local_from >= gs {
+            count_newlines(&self.back()[local_from - gs..local_limit - gs])
+        } else {
+            count_newlines(&self.buf[local_from..gs])
+                + count_newlines(&self.back()[..local_limit - gs])
+        }
+    }
+
+    /// 在本叶逻辑范围 `[local_from, local_limit)` 内正向查找第一个 `\n`。
+    #[inline]
+    fn next_newline_local(&self, local_from: usize, local_limit: usize) -> Option<usize> {
+        if local_from >= local_limit || self.newlines == 0 {
+            return None;
+        }
+        let gs = self.gs();
+        if local_from < gs {
+            let front_end = local_limit.min(gs);
+            if let Some(off) = memchr::memchr(b'\n', &self.buf[local_from..front_end]) {
+                return Some(local_from + off);
+            }
+        }
+        if local_limit > gs {
+            let back_start = local_from.saturating_sub(gs);
+            let back_end = local_limit - gs;
+            if let Some(off) = memchr::memchr(b'\n', &self.back()[back_start..back_end]) {
+                return Some(gs + back_start + off);
+            }
+        }
+        None
+    }
+
+    /// 在本叶逻辑范围 `[local_floor, local_from)` 内反向查找最后一个 `\n`。
+    #[inline]
+    fn prev_newline_local(&self, local_from: usize, local_floor: usize) -> Option<usize> {
+        if local_from <= local_floor || self.newlines == 0 {
+            return None;
+        }
+        let gs = self.gs();
+        if local_from > gs {
+            let back_start = local_floor.saturating_sub(gs);
+            let back_end = local_from - gs;
+            if let Some(off) = memchr::memrchr(b'\n', &self.back()[back_start..back_end]) {
+                return Some(gs + back_start + off);
+            }
+        }
+        if local_floor < gs {
+            let front_end = local_from.min(gs);
+            if let Some(off) = memchr::memrchr(b'\n', &self.buf[local_floor..front_end]) {
+                return Some(local_floor + off);
+            }
+        }
+        None
+    }
+
+    /// 将本叶逻辑范围 `[local_start, local_end)` 的字节追加复制到 `out`。
+    #[inline]
+    fn copy_local_range_to(&self, local_start: usize, local_end: usize, out: &mut Vec<u8>) {
+        if local_start >= local_end {
+            return;
+        }
+        let gs = self.gs();
+        if local_end <= gs {
+            out.extend_from_slice(&self.buf[local_start..local_end]);
+        } else if local_start >= gs {
+            out.extend_from_slice(&self.back()[local_start - gs..local_end - gs]);
+        } else {
+            out.extend_from_slice(&self.buf[local_start..gs]);
+            out.extend_from_slice(&self.back()[..local_end - gs]);
+        }
+    }
+
     /// 返回本叶内第 `ordinal_1based` 个 `\n`（1-based）的逻辑字节偏移。
     fn nth_newline_local(&self, ordinal_1based: usize) -> Option<usize> {
         if ordinal_1based == 0 || ordinal_1based > self.newlines as usize {
@@ -2357,6 +2440,175 @@ impl RopeLeafCache {
                 .leaf_ref(rope)
                 .char_code_and_len_at(local, rope.multibyte),
         )
+    }
+
+    /// 单叶零下降快路径：正向查找 `[from, limit)` 内第一个 `\n`。
+    /// 命中热叶时直接用 SIMD `memchr` 扫描当前叶，避免原路径两次 B+ 树下降；
+    /// 若本叶未命中且 `limit` 超过本叶末尾，再从本叶右边界回退到全局 Rope 树查找。
+    #[inline]
+    pub(in crate::buffer) fn next_newline_in_range(
+        &self,
+        rope: &Rope,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+    ) -> Option<EmacsBytePos> {
+        let from_u = from.get();
+        let limit_u = limit.get();
+        if from_u >= limit_u || rope.summary().newlines == 0 {
+            return None;
+        }
+        let leaf_end = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.contains_byte(from_u) {
+                inner.populate_at_byte(rope.root.as_ref()?, from_u);
+            }
+            let local_from = from_u - inner.leaf_byte_start;
+            let local_limit = limit_u.min(inner.leaf_byte_end) - inner.leaf_byte_start;
+            if let Some(local_nl) = inner
+                .leaf_ref(rope)
+                .next_newline_local(local_from, local_limit)
+            {
+                return Some(EmacsBytePos::new(inner.leaf_byte_start + local_nl));
+            }
+            if limit_u <= inner.leaf_byte_end {
+                return None;
+            }
+            inner.leaf_byte_end
+        };
+        rope.next_newline_in_range(EmacsBytePos::new(leaf_end), limit)
+    }
+
+    /// 单叶零下降快路径：反向查找 `[floor, from)` 内最后一个 `\n`。
+    /// 命中热叶时直接用 SIMD `memrchr` 逆扫，避免两次 B+ 树下降；
+    /// 跨叶未命中时从本叶左边界回退到全局 Rope 树查找。
+    #[inline]
+    pub(in crate::buffer) fn prev_newline_in_range(
+        &self,
+        rope: &Rope,
+        from: EmacsBytePos,
+        floor: EmacsBytePos,
+    ) -> Option<EmacsBytePos> {
+        let from_u = from.get();
+        let floor_u = floor.get();
+        if from_u <= floor_u || rope.summary().newlines == 0 {
+            return None;
+        }
+        let probe = from_u - 1;
+        let leaf_start = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.contains_byte(probe) {
+                inner.populate_at_byte(rope.root.as_ref()?, probe);
+            }
+            let local_from = from_u - inner.leaf_byte_start;
+            let local_floor = floor_u.saturating_sub(inner.leaf_byte_start);
+            if let Some(local_nl) = inner
+                .leaf_ref(rope)
+                .prev_newline_local(local_from, local_floor)
+            {
+                return Some(EmacsBytePos::new(inner.leaf_byte_start + local_nl));
+            }
+            if floor_u >= inner.leaf_byte_start {
+                return None;
+            }
+            inner.leaf_byte_start
+        };
+        rope.prev_newline_in_range(EmacsBytePos::new(leaf_start), floor)
+    }
+
+    /// 热点单步换行快路径：`n == 1`（如 `forward-line 1` / `line-end-position`）直接复用
+    /// [`Self::next_newline_in_range`]，免去两次树下降；`n > 1` 走全局 B+ 树 `O(log N)`。
+    #[inline]
+    pub(in crate::buffer) fn nth_newline_in_range(
+        &self,
+        rope: &Rope,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+        n: usize,
+    ) -> (EmacsBytePos, usize) {
+        if n == 0 || from >= limit || rope.summary().newlines == 0 {
+            return (from, 0);
+        }
+        if n == 1 {
+            return match self.next_newline_in_range(rope, from, limit) {
+                Some(at) => (EmacsBytePos::new(at.get() + 1), 1),
+                None => (from, 0),
+            };
+        }
+        rope.nth_newline_in_range(from, limit, n)
+    }
+
+    /// 单叶零下降快路径：统计 `[from, limit)` 内的 `\n` 数量。
+    #[inline]
+    pub(in crate::buffer) fn count_newlines_in_range(
+        &self,
+        rope: &Rope,
+        from: EmacsBytePos,
+        limit: EmacsBytePos,
+    ) -> usize {
+        let from_u = from.get();
+        let limit_u = limit.get();
+        if from_u >= limit_u || rope.summary().newlines == 0 {
+            return 0;
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.contains_byte(from_u)
+                && let Some(root) = rope.root.as_ref()
+            {
+                inner.populate_at_byte(root, from_u);
+            }
+            if inner.contains_byte(from_u) && limit_u <= inner.leaf_byte_end {
+                let local_from = from_u - inner.leaf_byte_start;
+                let local_limit = limit_u - inner.leaf_byte_start;
+                return inner
+                    .leaf_ref(rope)
+                    .count_newlines_local(local_from, local_limit);
+            }
+        }
+        rope.count_newlines_in_range(from, limit)
+    }
+
+    /// 单叶零下降快路径：提取整行或单页内子区间（如 `buffer-substring-no-properties`）时直接从热叶复制。
+    #[inline]
+    pub(in crate::buffer) fn copy_emacs_byte_range_to(
+        &self,
+        rope: &Rope,
+        range: EmacsByteRange,
+        out: &mut Vec<u8>,
+    ) {
+        let start = range.start().get();
+        let end = range.end().get();
+        assert!(
+            start <= end,
+            "copy_emacs_bytes_to: start ({start}) > end ({end})"
+        );
+        assert!(
+            end <= rope.len(),
+            "copy_emacs_bytes_to: end ({end}) > emacs len ({})",
+            rope.len()
+        );
+        out.clear();
+        if start == end {
+            return;
+        }
+        out.reserve(end - start);
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.contains_byte(start)
+                && let Some(root) = rope.root.as_ref()
+            {
+                inner.populate_at_byte(root, start);
+            }
+            if inner.contains_byte(start) && end <= inner.leaf_byte_end {
+                let local_start = start - inner.leaf_byte_start;
+                let local_end = end - inner.leaf_byte_start;
+                inner
+                    .leaf_ref(rope)
+                    .copy_local_range_to(local_start, local_end, out);
+                return;
+            }
+        }
+        rope.copy_emacs_byte_range_to(range, out);
     }
 }
 
