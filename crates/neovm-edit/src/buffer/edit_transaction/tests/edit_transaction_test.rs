@@ -378,11 +378,7 @@ fn raw_multibyte_slot_flip_preserves_unified_z_and_buffer_size() {
 fn raw_unibyte_probe_insertion_matches_gnu_accounting_across_backends() {
     crate::test_utils::init_test_tracing();
     let mb_slot = crate::buffer::buffer::BUFFER_SLOT_ENABLE_MULTIBYTE_CHARACTERS.index();
-    for backend in [
-        crate::buffer::BufferTextBackendKind::GapBuffer,
-        crate::buffer::BufferTextBackendKind::Rope,
-        crate::buffer::BufferTextBackendKind::PieceTree,
-    ] {
+    for backend in crate::buffer::BufferTextBackendKind::implemented_variants() {
         let mut buffers = BufferManager::new();
         buffers.set_default_text_backend_kind(backend.implemented().unwrap());
         let id = buffers.create_buffer(&format!("raw-probe-insert-{backend:?}"));

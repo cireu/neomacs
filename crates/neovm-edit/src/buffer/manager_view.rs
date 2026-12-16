@@ -41,7 +41,7 @@ use super::overlay::OverlayModificationHook;
 use super::position::{
     CharLen, CharPos0, CharRange, EmacsBytePos, EmacsByteRange, LispCharPos1, TextPositionAnchor,
 };
-use super::text::backend::ImplementedBufferTextBackendKind;
+use super::text::ImplementedBufferTextBackendKind;
 use super::text_props::CasingPropertyMode;
 use super::undo::undo_list_boundary;
 use super::{CasifyExpansion, CasifyStorageShape, TextEditRange, TextExtent, TextTransposition};

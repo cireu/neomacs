@@ -1,4 +1,3 @@
-pub(in crate::buffer) mod backend;
 #[cfg(not(any(test, feature = "test-support")))]
 mod edit;
 #[cfg(any(test, feature = "test-support"))]
@@ -7,6 +6,7 @@ mod emacs_bytes;
 mod kind;
 mod layout;
 mod metrics;
+pub mod rope;
 mod snapshot;
 
 #[cfg(not(any(test, feature = "test-support")))]
@@ -14,9 +14,9 @@ pub(in crate::buffer) use edit::TextExtentDelta;
 #[cfg(any(test, feature = "test-support"))]
 pub use edit::TextExtentDelta;
 pub use edit::{TextChange, TextEditRange, TextExtent};
-#[cfg(not(feature = "test-support"))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use edit::{TextInsertion, TextReplacement, TextTransposition};
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub use edit::{TextInsertion, TextReplacement, TextTransposition};
 #[cfg(feature = "test-support")]
 pub use emacs_bytes::emacs_char_to_byte_in_slice;
@@ -29,7 +29,6 @@ pub(in crate::buffer) use emacs_bytes::{
 pub(in crate::buffer) use emacs_bytes::{
     emacs_byte_to_char_in_slice, is_emacs_char_boundary, storage_string_to_emacs_buffer_bytes,
 };
-pub use backend::SharedRopeSnapshot;
 pub use kind::BufferTextBackendKind;
 #[doc(hidden)]
 pub use kind::ImplementedBufferTextBackendKind;
@@ -37,9 +36,11 @@ pub use kind::ImplementedBufferTextBackendKind;
 pub(in crate::buffer) use layout::GapCompatState;
 #[cfg(any(test, feature = "test-support"))]
 pub use layout::GapCompatState;
-#[cfg(test)]
-pub(in crate::buffer) use layout::{GapDebugLayout, TextBackendDebugLayout};
+pub(in crate::buffer) use layout::{GAP_BYTES_DFL, GAP_BYTES_MIN};
 pub use metrics::TextMetrics;
+pub(crate) use rope::{BUF_BYTES_MAX, Rope};
+pub(in crate::buffer) use rope::RopeLeafCache;
+pub use rope::{RopeByteReader, RopeCursor, SharedRopeSnapshot};
 #[doc(hidden)]
 pub use snapshot::BufferTextBytesSnapshot;
 

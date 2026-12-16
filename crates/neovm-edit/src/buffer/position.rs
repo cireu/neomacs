@@ -29,7 +29,7 @@ pub(in crate::buffer) struct CharDelta(isize);
 /// A 1-based character position read from a live buffer (point, BEGV, ZV).
 ///
 /// A buffer never holds more than
-/// [`BUF_BYTES_MAX`](super::gap_buffer::BUF_BYTES_MAX) bytes, so this position
+/// [`BUF_BYTES_MAX`](super::text::BUF_BYTES_MAX) bytes, so this position
 /// is at most `MOST_POSITIVE_FIXNUM` and becomes a fixnum without a range
 /// check, as GNU's `make_fixnum (PT)` does. Only buffer accessors build it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -437,7 +437,7 @@ impl BufferLispPos {
     /// `pos` must be a position of a live buffer, so at most its character
     /// count and therefore at most `BUF_BYTES_MAX`.
     pub(in crate::buffer) fn of_live_buffer(pos: CharPos0) -> Self {
-        debug_assert!(pos.get() <= super::gap_buffer::BUF_BYTES_MAX);
+        debug_assert!(pos.get() <= super::text::BUF_BYTES_MAX);
         Self(pos.to_lisp())
     }
 }
@@ -451,7 +451,7 @@ impl From<BufferLispPos> for neovm_value::tagged::value::Fixnum {
 }
 
 const _: () = assert!(
-    super::gap_buffer::BUF_BYTES_MAX as i64 + 1
+    super::text::BUF_BYTES_MAX as i64 + 1
         == neovm_value::tagged::value::TaggedValue::MOST_POSITIVE_FIXNUM
 );
 static_assertions::assert_impl_all!(BufferLispPos: Send, Sync);

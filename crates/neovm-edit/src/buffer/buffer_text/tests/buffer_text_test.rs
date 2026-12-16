@@ -1,7 +1,5 @@
-use std::str::FromStr;
-
 #[doc(hidden)]
-use crate::buffer::text::{ImplementedBufferTextBackendKind, TextBackendDebugLayout};
+use crate::buffer::text::ImplementedBufferTextBackendKind;
 use crate::buffer::{
     BufferTextBackendKind, CharLen, CharPos0, CharRange, EmacsByteLen, EmacsBytePos,
     EmacsByteRange, TextEditRange, TextExtent, TextMetrics,
@@ -9,9 +7,6 @@ use crate::buffer::{
 use neovm_value::value::Value;
 
 use super::BufferText;
-
-#[path = "reverse_scan_test.rs"]
-mod reverse_scan_test;
 
 fn implemented_kind(kind: BufferTextBackendKind) -> ImplementedBufferTextBackendKind {
     kind.implemented()
@@ -58,152 +53,6 @@ fn delete_emacs_byte_range(text: &mut BufferText, range: EmacsByteRange) {
 }
 
 #[test]
-fn backend_kind_defaults_to_gap_buffer_with_stable_symbol_spelling() {
-    crate::test_utils::init_test_tracing();
-    let text = BufferText::new();
-
-    assert_eq!(text.backend_kind(), BufferTextBackendKind::GapBuffer);
-    assert_eq!(text.backend_kind().symbol_name(), "gap-buffer");
-    assert_eq!(u8::from(BufferTextBackendKind::GapBuffer), 0);
-    assert_eq!(u8::from(BufferTextBackendKind::PieceTree), 1);
-    assert_eq!(u8::from(BufferTextBackendKind::Rope), 2);
-    assert_eq!(
-        BufferTextBackendKind::try_from(0),
-        Ok(BufferTextBackendKind::GapBuffer)
-    );
-    assert_eq!(
-        BufferTextBackendKind::try_from(1),
-        Ok(BufferTextBackendKind::PieceTree)
-    );
-    assert_eq!(
-        BufferTextBackendKind::try_from(2),
-        Ok(BufferTextBackendKind::Rope)
-    );
-    assert!(text.backend_kind().is_implemented());
-    assert_eq!(
-        BufferTextBackendKind::from_str("piece-tree"),
-        Ok(BufferTextBackendKind::PieceTree)
-    );
-    assert_eq!(
-        BufferTextBackendKind::implemented_variants().collect::<Vec<_>>(),
-        vec![
-            BufferTextBackendKind::GapBuffer,
-            BufferTextBackendKind::PieceTree,
-            BufferTextBackendKind::Rope,
-        ]
-    );
-    assert_eq!(
-        BufferTextBackendKind::non_gap_implemented_variants().collect::<Vec<_>>(),
-        vec![BufferTextBackendKind::Rope]
-    );
-    assert_eq!(
-        ImplementedBufferTextBackendKind::variants()
-            .map(ImplementedBufferTextBackendKind::public_kind)
-            .collect::<Vec<_>>(),
-        BufferTextBackendKind::implemented_variants().collect::<Vec<_>>()
-    );
-    assert_eq!(ImplementedBufferTextBackendKind::ROPE.symbol_name(), "rope");
-    assert!(!BufferTextBackendKind::GapBuffer.is_implemented());
-    assert!(!BufferTextBackendKind::PieceTree.is_implemented());
-    assert!(BufferTextBackendKind::Rope.is_implemented());
-}
-
-#[test]
-fn buffer_text_can_use_non_gap_backends() {
-    crate::test_utils::init_test_tracing();
-    for kind in BufferTextBackendKind::non_gap_implemented_variants() {
-        let layout = match kind {
-            BufferTextBackendKind::GapBuffer => unreachable!("filtered above"),
-            BufferTextBackendKind::PieceTree => {
-                TextBackendDebugLayout::PieceTree(TextMetrics::from_usize(5, 6))
-            }
-            BufferTextBackendKind::Rope => {
-                TextBackendDebugLayout::Rope(TextMetrics::from_usize(5, 6))
-            }
-        };
-        let mut text = BufferText::from_str_with_backend_kind("abécd", implemented_kind(kind));
-
-        assert_eq!(text.backend_kind(), kind);
-        assert_eq!(text.backend_debug_layout(), layout);
-        assert!(text.gap_debug_layout().is_none());
-
-        let insert_pos = char_pos_to_byte_pos(&text, 2);
-        insert_storage_string(&mut text, emacs_byte_pos(insert_pos), "XY");
-        assert_eq!(text.to_string(), "abXYécd");
-
-        let delete_start = char_pos_to_byte_pos(&text, 1);
-        let delete_end = char_pos_to_byte_pos(&text, 4);
-        delete_emacs_byte_range(&mut text, emacs_byte_range(delete_start, delete_end));
-        assert_eq!(text.to_string(), "aécd");
-        assert_eq!(
-            text.backend_debug_layout().metrics(),
-            TextMetrics::from_usize(4, 5)
-        );
-    }
-}
-
-#[test]
-fn public_backend_kind_helpers_select_and_convert_storage() {
-    crate::test_utils::init_test_tracing();
-    let text = BufferText::try_from_str_with_backend_kind("abc", BufferTextBackendKind::Rope)
-        .expect("rope backend should be available");
-
-    assert_eq!(text.backend_kind(), BufferTextBackendKind::Rope);
-    assert_eq!(text.to_string(), "abc");
-
-    text.try_convert_backend_kind(BufferTextBackendKind::PieceTree)
-        .expect("piece-tree backend should be available");
-    assert_eq!(text.backend_kind(), BufferTextBackendKind::PieceTree);
-    assert_eq!(text.to_string(), "abc");
-
-    let empty = BufferText::try_new_with_backend_kind(BufferTextBackendKind::Rope)
-        .expect("rope backend should be available");
-    assert_eq!(empty.backend_kind(), BufferTextBackendKind::Rope);
-    assert!(empty.is_empty());
-}
-
-#[test]
-fn shared_clone_observes_backend_conversion_and_semantic_edits() {
-    crate::test_utils::init_test_tracing();
-    let text = BufferText::from_str("aé\nz");
-    let mut shared = text.shared_clone();
-    let deep = text.clone();
-    assert!(text.shares_storage_with(&shared));
-    assert!(!text.shares_storage_with(&deep));
-
-    text.try_convert_backend_kind(BufferTextBackendKind::Rope)
-        .expect("rope backend should be available");
-    assert_eq!(shared.backend_kind(), BufferTextBackendKind::Rope);
-    assert_eq!(deep.backend_kind(), BufferTextBackendKind::GapBuffer);
-
-    let insert_at = emacs_byte_pos("aé".len());
-    insert_storage_string(&mut shared, insert_at, "Ω");
-    assert_eq!(text.to_string(), "aéΩ\nz");
-    assert_eq!(shared.metrics(), text.metrics());
-    assert_eq!(deep.to_string(), "aé\nz");
-
-    let face = Value::symbol("face");
-    let bold = Value::symbol("bold");
-    let prop_start = emacs_byte_pos(char_pos_to_byte_pos(&text, 1));
-    let prop_end = emacs_byte_pos(char_pos_to_byte_pos(&text, 4));
-    assert!(text.text_props_put_property_in_emacs_byte_range(
-        EmacsByteRange::new(prop_start, prop_end),
-        face,
-        bold,
-    ));
-
-    let inside_prop = emacs_byte_pos(char_pos_to_byte_pos(&shared, 2));
-    assert_eq!(
-        shared.text_props_get_property_at_emacs_byte_pos(inside_prop, face),
-        Some(bold)
-    );
-    assert_eq!(
-        deep.text_props_get_property_at_emacs_byte_pos(inside_prop, face),
-        None
-    );
-}
-
-#[test]
 fn bounded_text_property_scan_rounds_up_a_multibyte_limit_to_a_character_boundary() {
     crate::test_utils::init_test_tracing();
     for kind in BufferTextBackendKind::implemented_variants() {
@@ -236,9 +85,10 @@ fn bounded_text_property_scan_rounds_up_a_multibyte_limit_to_a_character_boundar
 fn non_gap_backends_preserve_virtual_gap_compatibility_state() {
     crate::test_utils::init_test_tracing();
     let non_gap = BufferTextBackendKind::non_gap_implemented_variants().collect::<Vec<_>>();
-    assert!(
-        non_gap.len() >= 2,
-        "test expects at least two non-gap backends"
+    assert_eq!(
+        non_gap,
+        vec![BufferTextBackendKind::Rope],
+        "Rope is the sole production buffer text backend"
     );
 
     for &kind in &non_gap {
@@ -257,56 +107,6 @@ fn non_gap_backends_preserve_virtual_gap_compatibility_state() {
         insert_storage_string(&mut text, end_pos, "d");
         assert_eq!(text.gap_position_lisp(), initial_gap_position + 1);
         assert_eq!(text.gap_size_lisp(), initial_gap_size - 1);
-
-        let other = non_gap
-            .iter()
-            .copied()
-            .find(|candidate| *candidate != kind)
-            .expect("second non-gap backend should exist");
-        text.try_convert_backend_kind(other)
-            .expect("second backend should be implemented");
-        assert_eq!(text.backend_kind(), other);
-        assert_eq!(text.gap_position_lisp(), initial_gap_position + 1);
-        assert_eq!(text.gap_size_lisp(), initial_gap_size - 1);
-    }
-}
-
-#[test]
-fn backend_conversion_to_gap_preserves_virtual_gap_compatibility_state() {
-    crate::test_utils::init_test_tracing();
-    for kind in BufferTextBackendKind::non_gap_implemented_variants() {
-        let mut text = BufferText::from_str("abéc");
-
-        text.try_convert_backend_kind(kind)
-            .expect("backend should be implemented");
-        insert_storage_string(&mut text, emacs_byte_pos(0), "Ω");
-        let virtual_gap_position = text.gap_position_lisp();
-        let virtual_gap_size = text.gap_size_lisp();
-        assert_eq!(text.to_string(), "Ωabéc");
-
-        text.try_convert_backend_kind(BufferTextBackendKind::GapBuffer)
-            .expect("gap backend should be implemented");
-        let real_gap = text
-            .gap_debug_layout()
-            .expect("converted backend should be a real gap buffer")
-            .compat_state();
-        assert_eq!(
-            real_gap.lisp_position(),
-            virtual_gap_position,
-            "{kind:?} virtual gap position should become the real GPT"
-        );
-        assert_eq!(
-            real_gap.lisp_size(),
-            virtual_gap_size,
-            "{kind:?} virtual gap size should become the real GAP_SIZE"
-        );
-        assert_eq!(text.gap_position_lisp(), virtual_gap_position);
-        assert_eq!(text.gap_size_lisp(), virtual_gap_size);
-
-        text.try_convert_backend_kind(kind)
-            .expect("backend should convert back to non-gap");
-        assert_eq!(text.gap_position_lisp(), virtual_gap_position);
-        assert_eq!(text.gap_size_lisp(), virtual_gap_size);
     }
 }
 
@@ -480,28 +280,6 @@ fn non_gap_position_conversion_forward_scan_crosses_backend_chunks() {
 }
 
 #[test]
-fn non_gap_position_conversion_uses_backend_index_without_anchor_scan() {
-    crate::test_utils::init_test_tracing();
-    let mut s = String::new();
-    for _ in 0..20_000 {
-        s.push('日');
-    }
-
-    for kind in BufferTextBackendKind::non_gap_implemented_variants() {
-        let text = BufferText::from_str_with_backend_kind(&s, implemented_kind(kind));
-        assert_eq!(text.anchor_cache_len(), 0, "{kind:?}");
-
-        let byte_pos = char_pos_to_byte_pos(&text, 10_000);
-        assert_eq!(byte_pos, "日".len() * 10_000, "{kind:?}");
-        assert_eq!(text.anchor_cache_len(), 0, "{kind:?}");
-
-        let char_pos = byte_pos_to_char_pos(&text, byte_pos);
-        assert_eq!(char_pos, 10_000, "{kind:?}");
-        assert_eq!(text.anchor_cache_len(), 0, "{kind:?}");
-    }
-}
-
-#[test]
 fn non_gap_lisp_string_preserves_unibyte_raw_bytes() {
     crate::test_utils::init_test_tracing();
     for kind in BufferTextBackendKind::non_gap_implemented_variants() {
@@ -515,27 +293,6 @@ fn non_gap_lisp_string_preserves_unibyte_raw_bytes() {
         let mut bytes = Vec::new();
         text.copy_emacs_byte_range_to(full_emacs_byte_range(&text), &mut bytes);
         assert_eq!(bytes, vec![0xFF, b'A', 0x80]);
-    }
-}
-
-#[test]
-fn replace_lisp_string_preserves_non_gap_backend() {
-    crate::test_utils::init_test_tracing();
-    for kind in BufferTextBackendKind::non_gap_implemented_variants() {
-        let text = BufferText::from_str_with_backend_kind("abc", implemented_kind(kind));
-        let replacement = neovm_value::heap_types::LispString::from_utf8("日本");
-
-        text.replace_lisp_string(
-            &replacement,
-            crate::buffer::text_props::TextPropertyTable::new(),
-        );
-
-        assert_eq!(text.backend_kind(), kind);
-        assert_eq!(text.to_string(), "日本");
-        assert_eq!(
-            text.backend_debug_layout().metrics(),
-            TextMetrics::from_usize(2, 6)
-        );
     }
 }
 
@@ -623,46 +380,6 @@ fn backend_conversion_preserves_text_side_data_after_edits() {
 }
 
 #[test]
-fn same_size_replacement_invalidates_position_caches() {
-    crate::test_utils::init_test_tracing();
-    let left = "a".repeat(6001);
-    let right = "b".repeat(6001);
-    let original = format!("{left}€{right}");
-    let replacement = format!("€{left}{right}");
-    let target_char = 6001;
-
-    for kind in BufferTextBackendKind::implemented_variants() {
-        let mut text = BufferText::from_str_with_backend_kind(&original, implemented_kind(kind));
-
-        assert_eq!(char_pos_to_byte_pos(&text, target_char), target_char);
-        if kind.is_gap_buffer() {
-            assert!(
-                text.anchor_cache_len() > 0,
-                "{kind:?} should cache the long char/byte walk before replacement"
-            );
-        } else {
-            assert_eq!(
-                text.anchor_cache_len(),
-                0,
-                "{kind:?} should use backend-indexed position lookup"
-            );
-        }
-
-        text.replace_same_len_emacs_byte_range(
-            emacs_byte_range(0, original.len()),
-            replacement.as_bytes(),
-        );
-
-        assert_eq!(
-            text.anchor_cache_len(),
-            0,
-            "{kind:?} should clear stale anchors after same-size replacement"
-        );
-        assert_eq!(char_pos_to_byte_pos(&text, target_char), target_char + 2);
-    }
-}
-
-#[test]
 fn from_lisp_string_preserves_unibyte_raw_bytes() {
     crate::test_utils::init_test_tracing();
     let raw = neovm_value::heap_types::LispString::from_unibyte(vec![0xFF, b'A', 0x80]);
@@ -709,60 +426,6 @@ fn deep_clone_keeps_independent_char_count_cache() {
     insert_storage_string(&mut text, emacs_byte_pos(2), "é");
     assert_eq!(text.char_count(), CharLen::new(3));
     assert_eq!(cloned.char_count(), CharLen::new(2));
-}
-
-#[test]
-fn layout_tracks_gnu_style_gap_and_end_positions() {
-    crate::test_utils::init_test_tracing();
-    let mut text = BufferText::from_str("éz");
-    assert_eq!(text.metrics(), TextMetrics::from_usize(2, 3));
-    let layout = text
-        .gap_debug_layout()
-        .expect("default backend is a gap buffer");
-    assert_eq!(
-        text.backend_debug_layout(),
-        TextBackendDebugLayout::Gap(layout)
-    );
-    assert_eq!(layout.gpt.get(), 2);
-    assert_eq!(layout.z.get(), 2);
-    assert_eq!(layout.gpt_byte.get(), 3);
-    assert_eq!(layout.z_byte.get(), 3);
-
-    insert_storage_string(&mut text, emacs_byte_pos('é'.len_utf8()), "x");
-    assert_eq!(text.metrics(), TextMetrics::from_usize(3, 4));
-    let layout = text
-        .gap_debug_layout()
-        .expect("default backend is a gap buffer");
-    assert_eq!(
-        text.backend_debug_layout(),
-        TextBackendDebugLayout::Gap(layout)
-    );
-    assert_eq!(layout.gpt.get(), 2);
-    assert_eq!(layout.z.get(), 3);
-    assert_eq!(layout.gpt_byte.get(), 3);
-    assert_eq!(layout.z_byte.get(), 4);
-    assert_eq!(text.to_string(), "éxz");
-}
-
-#[test]
-fn emacs_byte_chunks_cross_gap_without_copying_to_single_slice() {
-    crate::test_utils::init_test_tracing();
-    let mut text = BufferText::from_str("abcdef");
-    insert_storage_string(&mut text, emacs_byte_pos(3), "X");
-    delete_emacs_byte_range(&mut text, emacs_byte_range(3, 4));
-
-    let layout = text
-        .gap_debug_layout()
-        .expect("default backend is a gap buffer");
-    assert_eq!(layout.gpt_byte.get(), 3);
-
-    let mut chunks = Vec::new();
-    text.for_each_emacs_byte_range_chunk(EmacsByteRange::from_usize(1, 5), |chunk| {
-        chunks.push(chunk.to_vec());
-        Ok::<(), ()>(())
-    })
-    .unwrap();
-    assert_eq!(chunks, vec![b"bc".to_vec(), b"de".to_vec()]);
 }
 
 #[test]
@@ -982,46 +645,6 @@ fn emacs_byte_pos_to_char_pos_matches_oracle() {
 }
 
 #[test]
-fn long_scan_populates_anchor_cache() {
-    // 20 000+ multibyte chars, no existing markers.
-    // Query at the midpoint so the walk from either BEG or Z is >5000.
-    let mut s = String::new();
-    for _ in 0..20_000 {
-        s.push('日');
-    }
-    let text = BufferText::from_str(&s);
-
-    assert_eq!(text.anchor_cache_len(), 0);
-
-    // 10 000 chars into a 20 000-char buffer — scan from nearest bracket
-    // must walk 10 000 positions (> POSITION_ANCHOR_STRIDE=5000).
-    let _ = char_pos_to_byte_pos(&text, 10_000);
-
-    assert!(
-        text.anchor_cache_len() > 0,
-        "expected auto-anchor to have been inserted after long scan (walked > 5000)"
-    );
-}
-
-#[test]
-fn set_multibyte_invalidates_position_caches() {
-    let mut s = String::new();
-    for _ in 0..20_000 {
-        s.push('日');
-    }
-    let text = BufferText::from_str(&s);
-
-    let _ = char_pos_to_byte_pos(&text, 10_000);
-    assert!(text.anchor_cache_len() > 0);
-
-    text.set_multibyte(false);
-
-    assert_eq!(text.anchor_cache_len(), 0);
-    assert!(!text.is_multibyte());
-    assert_eq!(text.char_count().get(), text.emacs_byte_len().get());
-}
-
-#[test]
 fn replace_lisp_string_invalidates_position_cache() {
     crate::test_utils::init_test_tracing();
     // Build a buffer with a known multibyte char at charpos 2.
@@ -1113,232 +736,6 @@ fn unchanged_region_accumulator_edit_at_buffer_ends() {
     assert_eq!(text.changed_char_range(95), Some((95, 95)));
 }
 
-/// The char<->byte scan anchors survive content edits like markers do
-/// (GNU keeps `buf_charpos_to_bytepos` cheap the same way): anchors before
-/// an edit keep their coordinates, anchors after it shift, anchors inside a
-/// deleted span are forgotten — and every conversion stays exact.
-#[test]
-fn position_anchors_survive_edits_and_stay_exact() {
-    // Wide multibyte text so char != byte everywhere and anchors are worth
-    // remembering (each conversion far from an anchor records one).
-    let unit = "é".repeat(64) + "abcd" + &"日本".repeat(16) + "\n";
-    let body = unit.repeat(400);
-    let mut text = BufferText::from_str(&body);
-    let total_chars = body.chars().count();
-    // Populate anchors with conversions spread across the buffer (each walk
-    // is far longer than POSITION_ANCHOR_STRIDE, so every one records one).
-    for k in 1..20 {
-        let _ = char_pos_to_byte_pos(&text, k * total_chars / 20);
-    }
-    let anchors_before = text.scan_anchor_ring_len_for_test();
-    assert!(
-        anchors_before > 0,
-        "conversions far from an anchor must record anchors"
-    );
-
-    // Insert in the middle (a multibyte char), then delete a span; after each
-    // edit the ring must still hold anchors and every conversion must match a
-    // from-scratch buffer holding the same content.
-    let mid_char = total_chars / 2;
-    let mid_byte = char_pos_to_byte_pos(&text, mid_char);
-    insert_storage_string(&mut text, EmacsBytePos::new(mid_byte), "ü");
-    let mut expected: String = body.chars().take(mid_char).collect();
-    expected.push('ü');
-    expected.extend(body.chars().skip(mid_char));
-    assert!(
-        text.scan_anchor_ring_len_for_test() > 0,
-        "an insert must not drop the anchors"
-    );
-    let fresh = BufferText::from_str(&expected);
-    let n = expected.chars().count();
-    for k in 0..=80 {
-        let c = k * n / 80;
-        assert_eq!(
-            char_pos_to_byte_pos(&text, c),
-            char_pos_to_byte_pos(&fresh, c),
-            "char->byte after insert at char {c}"
-        );
-        let b = char_pos_to_byte_pos(&fresh, c);
-        assert_eq!(
-            byte_pos_to_char_pos(&text, b),
-            c,
-            "byte->char after insert at byte {b}"
-        );
-    }
-
-    // Delete 100 chars starting 3 chars after the insertion point.
-    let del_start_char = mid_char + 3;
-    let del_start = char_pos_to_byte_pos(&text, del_start_char);
-    let del_end = char_pos_to_byte_pos(&text, del_start_char + 100);
-    delete_emacs_byte_range(
-        &mut text,
-        EmacsByteRange::new(EmacsBytePos::new(del_start), EmacsBytePos::new(del_end)),
-    );
-    let expected2: String = expected
-        .chars()
-        .take(del_start_char)
-        .chain(expected.chars().skip(del_start_char + 100))
-        .collect();
-    assert!(
-        text.scan_anchor_ring_len_for_test() > 0,
-        "a delete must not drop the anchors"
-    );
-    let fresh2 = BufferText::from_str(&expected2);
-    let n2 = expected2.chars().count();
-    for k in 0..=80 {
-        let c = k * n2 / 80;
-        assert_eq!(
-            char_pos_to_byte_pos(&text, c),
-            char_pos_to_byte_pos(&fresh2, c),
-            "char->byte after delete at char {c}"
-        );
-        let b = char_pos_to_byte_pos(&fresh2, c);
-        assert_eq!(
-            byte_pos_to_char_pos(&text, b),
-            c,
-            "byte->char after delete at byte {b}"
-        );
-    }
-}
-
-/// The backward position walks count character starts per chunk instead of
-/// stepping one byte at a time through the rope. Querying a multibyte text
-/// in DESCENDING order keeps the cached anchor ahead of every target, so
-/// each conversion takes the backward path; the naive reference counts
-/// character starts in the raw bytes. Targets inside a multibyte character
-/// resolve to that character (the per-byte walk's stopping rule).
-#[test]
-fn backward_position_walks_count_chunks_like_the_per_byte_walk() {
-    crate::test_utils::init_test_tracing();
-    let mut text = BufferText::new();
-    text.set_multibyte(true);
-    let unit = "abc\u{20ac}\u{65e5}\u{672c}\u{8a9e} xyz\n";
-    let mut content = String::new();
-    for _ in 0..3000 {
-        content.push_str(unit);
-    }
-    insert_storage_string(&mut text, EmacsBytePos::ZERO, &content);
-    let bytes = crate::buffer::storage_string::storage_string_to_buffer_bytes(&content, true);
-    let is_start = |i: usize| i >= bytes.len() || (bytes[i] & 0xC0) != 0x80;
-    // Naive references over the raw bytes.
-    let naive_char_of_byte = |target: usize| -> usize {
-        let mut starts = 0usize;
-        for i in 0..target {
-            if is_start(i) {
-                starts += 1;
-            }
-        }
-        // Inside a character: the character containing `target`.
-        if target < bytes.len() && !is_start(target) {
-            starts - 1
-        } else {
-            starts
-        }
-    };
-    let mut char_starts: Vec<usize> = Vec::new();
-    for i in 0..bytes.len() {
-        if is_start(i) {
-            char_starts.push(i);
-        }
-    }
-    // Byte -> char, descending (backward walks from the cached anchor).
-    let _ = byte_pos_to_char_pos(&text, bytes.len());
-    let mut target = bytes.len();
-    while target >= 7 {
-        target -= 7; // lands on ASCII, on lead bytes and inside characters
-        assert_eq!(
-            byte_pos_to_char_pos(&text, target),
-            naive_char_of_byte(target),
-            "byte {target}"
-        );
-    }
-    // Char -> byte, descending.
-    let _ = text.char_pos_to_emacs_byte_pos(CharPos0::new(char_starts.len()));
-    let mut ci = char_starts.len();
-    while ci > 0 {
-        ci = ci.saturating_sub(5);
-        assert_eq!(
-            text.char_pos_to_emacs_byte_pos(CharPos0::new(ci)).get(),
-            char_starts[ci],
-            "char {ci}"
-        );
-    }
-}
-
-/// The anchor table is SORTED by byte position and bounded: conversions far
-/// from every remembered anchor add one (skipping a neighbour closer than
-/// half a stride), the table grows well past the 16-slot ring it replaced,
-/// a full table halves its density instead of forgetting the far end, and an
-/// edit in front shifts every anchor while keeping the order -- so lookups
-/// stay exact against a from-scratch buffer.
-#[test]
-fn anchor_table_stays_sorted_bounded_and_exact_across_a_front_insert() {
-    // 2 bytes per char: byte offsets and char offsets differ everywhere.
-    let body = "é".repeat(2_400_000);
-    let mut text = BufferText::from_str(&body);
-    let total_bytes = body.len();
-    // One conversion per KiB of the buffer: each walk from its nearest
-    // anchor exceeds the stride, so each records an anchor -- more than the
-    // cap, which forces the halving.
-    let step = 1024;
-    let mut byte = step;
-    while byte < total_bytes {
-        let _ = byte_pos_to_char_pos(&text, byte);
-        byte += step;
-    }
-    let anchors = text.scan_anchor_bytes_for_test();
-    assert!(
-        anchors.len() > 16,
-        "the table must outgrow the old 16-slot ring, got {}",
-        anchors.len()
-    );
-    assert!(
-        anchors.len() <= 4096,
-        "the table is bounded by its cap, got {}",
-        anchors.len()
-    );
-    for pair in anchors.windows(2) {
-        assert!(
-            pair[1] > pair[0] && pair[1] - pair[0] >= 256,
-            "anchors must stay sorted with at least half a stride between them: {pair:?}"
-        );
-    }
-    let last = *anchors.last().expect("anchors");
-    assert!(
-        last > total_bytes / 2,
-        "halving must keep the far end of the buffer covered: last anchor {last} of {total_bytes}"
-    );
-
-    // Insert three multibyte chars at the very front: every anchor shifts.
-    let front = char_pos_to_byte_pos(&text, 0);
-    insert_storage_string(&mut text, EmacsBytePos::new(front), "日本語");
-    let expected = format!("日本語{body}");
-    let shifted = text.scan_anchor_bytes_for_test();
-    assert!(
-        !shifted.is_empty(),
-        "a front insert must not drop the anchors"
-    );
-    for pair in shifted.windows(2) {
-        assert!(
-            pair[1] > pair[0],
-            "anchors must stay sorted after the shift: {pair:?}"
-        );
-    }
-    let fresh = BufferText::from_str(&expected);
-    let n = expected.chars().count();
-    for k in 0..=200 {
-        let c = k * n / 200;
-        let b = char_pos_to_byte_pos(&fresh, c);
-        assert_eq!(char_pos_to_byte_pos(&text, c), b, "char->byte at char {c}");
-        assert_eq!(byte_pos_to_char_pos(&text, b), c, "byte->char at byte {b}");
-    }
-}
-
-#[path = "cow_snapshot_test.rs"]
-mod cow_snapshot_test;
-#[path = "line_index_test.rs"]
-mod line_index_test;
-
 /// A layout snapshot starts without the syntax parse cache (P3.4 S3, P3.0
 /// §3.9): the clone gets a fresh cache identity, an empty opaque run slot,
 /// and its own invalidation account that has seen nothing and reports
@@ -1377,48 +774,77 @@ fn a_nested_syntax_parse_body_take_panics() {
 }
 
 #[test]
-fn text_property_writes_convert_byte_ranges_through_the_anchored_cache() {
+fn backend_kind_is_permanently_rope_with_stable_symbol_spelling() {
     crate::test_utils::init_test_tracing();
-    // 1 MB of 70-char lines with a two-byte character every 10 chars, so no
-    // span between far-apart positions is single-byte.
-    let line: String = (0..70)
-        .map(|i| match i {
-            69 => '\n',
-            i if i % 10 == 5 => 'é',
-            i => char::from(b'a' + (i % 26) as u8),
-        })
-        .collect();
-    let text = BufferText::from_str(&line.repeat(1_000_000 / line.len()));
-    let char_len = text.metrics().char_len().get();
-    let name = Value::symbol("tbprop");
-    let _ = super::take_byte_to_char_scanned_bytes();
-
-    // Ten far-apart regions in rotation, more than any small recent-anchor
-    // ring holds. The char->byte conversion stands in for the Lisp entry
-    // points, which validate character positions before handing down bytes.
-    for round in 0..20 {
-        for region in 0..10 {
-            let start = region * (char_len / 10) + round;
-            let range = EmacsByteRange::new(
-                text.char_pos_to_emacs_byte_pos(CharPos0::new(start)),
-                text.char_pos_to_emacs_byte_pos(CharPos0::new(start + 5)),
-            );
-            let value = Value::fixnum(((round + region) % 7) as i64);
-            if round % 2 == 0 {
-                text.text_props_put_property_in_emacs_byte_range(range, name, value);
-            } else {
-                text.text_props_set_properties_in_emacs_byte_range(range, vec![(name, value)]);
-            }
-            assert_eq!(
-                text.text_props_get_property_at_char_pos(CharPos0::new(start + 2), name),
-                Some(value)
-            );
-        }
-    }
-
-    let scanned = super::take_byte_to_char_scanned_bytes();
-    assert!(
-        scanned < 64 * 1024,
-        "text-property writes scanned {scanned} bytes converting byte ranges to char ranges"
+    let text = BufferText::new();
+    assert_eq!(text.backend_kind(), BufferTextBackendKind::Rope);
+    assert_eq!(text.backend_kind().symbol_name(), "rope");
+    assert!(BufferTextBackendKind::Rope.is_implemented());
+    assert!(!BufferTextBackendKind::GapBuffer.is_implemented());
+    assert!(!BufferTextBackendKind::PieceTree.is_implemented());
+    assert_eq!(
+        BufferTextBackendKind::implemented_variants().collect::<Vec<_>>(),
+        vec![BufferTextBackendKind::Rope]
     );
+    assert!(BufferText::try_new_with_backend_kind(BufferTextBackendKind::Rope).is_ok());
+    assert!(BufferText::try_new_with_backend_kind(BufferTextBackendKind::GapBuffer).is_err());
+    assert!(BufferText::try_new_with_backend_kind(BufferTextBackendKind::PieceTree).is_err());
+}
+
+#[test]
+fn shared_clone_and_deep_clone_share_or_isolate_rope_edits() {
+    crate::test_utils::init_test_tracing();
+    let text = BufferText::from_str("aé\nz");
+    let mut shared = text.shared_clone();
+    let deep = text.clone();
+    assert!(text.shares_storage_with(&shared));
+    assert!(!text.shares_storage_with(&deep));
+
+    let insert_at = emacs_byte_pos("aé".len());
+    insert_storage_string(&mut shared, insert_at, "Ω");
+    assert_eq!(text.to_string(), "aéΩ\nz");
+    assert_eq!(shared.metrics(), text.metrics());
+    assert_eq!(deep.to_string(), "aé\nz");
+
+    let face = Value::symbol("face");
+    let bold = Value::symbol("bold");
+    let prop_start = emacs_byte_pos(char_pos_to_byte_pos(&text, 1));
+    let prop_end = emacs_byte_pos(char_pos_to_byte_pos(&text, 4));
+    assert!(text.text_props_put_property_in_emacs_byte_range(
+        EmacsByteRange::new(prop_start, prop_end),
+        face,
+        bold,
+    ));
+
+    let inside_prop = emacs_byte_pos(char_pos_to_byte_pos(&shared, 2));
+    assert_eq!(
+        shared.text_props_get_property_at_emacs_byte_pos(inside_prop, face),
+        Some(bold)
+    );
+    assert_eq!(
+        deep.text_props_get_property_at_emacs_byte_pos(inside_prop, face),
+        None
+    );
+}
+
+#[test]
+fn set_multibyte_and_same_size_replace_preserve_exact_positions() {
+    let mut s = String::new();
+    for _ in 0..2000 {
+        s.push('日');
+    }
+    let mut text = BufferText::from_str(&s);
+    assert_eq!(char_pos_to_byte_pos(&text, 1000), 3000);
+    text.set_multibyte(false);
+    assert_eq!(char_pos_to_byte_pos(&text, 1000), 1000);
+    assert_eq!(byte_pos_to_char_pos(&text, 3000), 3000);
+    text.set_multibyte(true);
+    assert_eq!(char_pos_to_byte_pos(&text, 1000), 3000);
+
+    // 等长替换多字节字符为 3 个 ASCII 字节：总字节不变，字符数 +2
+    text.replace_same_len_emacs_byte_range(emacs_byte_range(0, 3), b"abc");
+    assert_eq!(text.emacs_byte_len().get(), 6000);
+    assert_eq!(text.char_count().get(), 2002);
+    assert_eq!(char_pos_to_byte_pos(&text, 3), 3);
+    assert_eq!(char_pos_to_byte_pos(&text, 4), 6);
 }

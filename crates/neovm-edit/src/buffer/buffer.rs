@@ -12,7 +12,7 @@ mod buffer_list_cursor;
 
 use buffer_list_cursor::{BufferListCursor, BufferListLinks, BufferOrderChange};
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -35,6 +35,9 @@ use super::position::{
 pub use super::text::BufferTextBytesSnapshot;
 #[doc(hidden)]
 pub use super::text::{BufferTextBackendKind, ImplementedBufferTextBackendKind};
+use super::text::{
+    Rope, RopeByteReader, RopeCursor, RopeLeafCache, SharedRopeSnapshot, TextMetrics,
+};
 // Phase 10F: BufferLocals is gone. Per-buffer Lisp bindings now live
 // in `Buffer::local_var_alist` (for LOCALIZED), `Buffer::slots[]`
 // (for FORWARDED BUFFER_OBJFWD), and `Buffer::keymap` / the
@@ -1967,37 +1970,21 @@ pub struct BufferStateMarkers {
 
 /// Whether a line count may build the text line index when none exists.
 ///
-/// The index is a whole-buffer structure: building it costs a pass over the
-/// text. A query decides both halves of that trade-off: whether the question
-/// is one of the index's own line queries (a count the redisplay or Lisp will
-/// ask again) or a one-off region scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LineIndexBuild {
-    /// Serve the count only from an index that already exists; otherwise
-    /// `None`, and the caller scans the range.
-    ///
-    /// A count over a changed region is proportional to the change, not to
-    /// the buffer: GNU counts it with `find_newline` over the changed area
-    /// (src/search.c:675), and its newline cache (src/search.c:595) only ever
-    /// covers regions something scanned. Such a count must never turn into a
-    /// whole-buffer build.
-    ExistingOnly,
-    /// Build the index when the text and the queried range are large enough:
-    /// a repeated line query the index is about to serve again (the
-    /// line-number gutter, `line-number-at-pos`, a long `forward-line`).
-    IfLarge,
-}
-
-/// Read-only snapshot of buffer text for layout and rendering.
+/// 面向布局与渲染的轻量不可变文本快照（零 `RefCell`、零堆分配构建）。
 ///
-/// A snapshot is intentionally separate from [`BufferText`]: callers can read
-/// text and text properties, but cannot observe or mutate the concrete text
-/// backend. `BufferText::Clone` isolates mutations, sharing immutable text
-/// and properties copy-on-write. Lisp property values remain evaluator-owned;
-/// this is not an input type for a background row worker.
+/// 直接持有不可变 `Rope`（仅 1 次 `Arc::clone`）与 `Rc<TextPropertyTable>`（仅 1 次 `Rc::clone`），
+/// 彻底摆脱旧 `BufferText::clone()` 对整个 `BufferTextStorage` / `HashSet` 的冗余克隆。
+/// 文本属性含 Lisp `Value`，仍归属求值线程，不跨线程传递；若需跨线程传纯文本，请调用
+/// [`Self::shared_rope_snapshot`]。
 #[derive(Clone)]
 pub struct BufferTextSnapshot {
-    text: BufferText,
+    rope: Rope,
+    leaf_cache: RopeLeafCache,
+    metrics: TextMetrics,
+    text_props: Rc<TextPropertyTable>,
+    syntax_run_memo: Cell<[(CharPos0, CharPos0); 4]>,
+    syntax_run_memo_cursor: Cell<usize>,
+    verified_fontified_span: Cell<(usize, usize)>,
 }
 
 /// Weak identity of the immutable property table held by a text snapshot.
@@ -2027,131 +2014,247 @@ impl TextPropertyRoots {
 }
 
 impl BufferTextSnapshot {
+    fn from_buffer_text(text: &BufferText) -> Self {
+        let (rope, text_props) = text.snapshot_parts();
+        let metrics = rope.metrics();
+        Self {
+            rope,
+            leaf_cache: RopeLeafCache::default(),
+            metrics,
+            text_props,
+            syntax_run_memo: Cell::new([(CharPos0::ZERO, CharPos0::ZERO); 4]),
+            syntax_run_memo_cursor: Cell::new(0),
+            verified_fontified_span: Cell::new((0, 0)),
+        }
+    }
+
+    /// `O(1)` 导出跨线程 `Send + Sync` 的纯文本 [`SharedRopeSnapshot`]。
+    #[inline]
+    pub fn shared_rope_snapshot(&self) -> SharedRopeSnapshot {
+        self.rope.shared_snapshot()
+    }
+
+    /// 构造指向快照文本的轻量栈上游标。
+    #[inline]
+    pub fn cursor(&self) -> RopeCursor<'_> {
+        self.rope.cursor()
+    }
+
+    /// 构造覆盖 `range` 的零拷贝流式字节读取器。
+    #[inline]
+    pub fn byte_reader(&self, range: EmacsByteRange) -> RopeByteReader {
+        self.shared_rope_snapshot()
+            .byte_reader(range.start().get(), range.end().get())
+    }
+
     /// O(1) weak registration input for the evaluator's native GC lease.
     /// The snapshot itself remains the strong owner of its interval table.
     pub fn text_property_roots(&self) -> TextPropertyRoots {
         TextPropertyRoots {
-            table: self.text.weak_text_property_table(),
+            table: Rc::downgrade(&self.text_props),
         }
     }
 
+    #[inline]
     pub fn is_multibyte(&self) -> bool {
-        self.text.is_multibyte()
+        self.rope.is_multibyte()
     }
 
+    #[inline]
     pub fn emacs_byte_len(&self) -> EmacsByteLen {
-        self.text.emacs_byte_len()
+        self.metrics.emacs_byte_len()
     }
 
+    #[inline]
+    pub fn char_count(&self) -> CharLen {
+        self.metrics.char_len()
+    }
+
+    #[inline]
     pub fn char_pos_to_emacs_byte_pos(&self, charpos: CharPos0) -> EmacsBytePos {
-        self.text.char_pos_to_emacs_byte_pos(charpos)
+        if self.metrics.char_len().get() == self.metrics.emacs_byte_len().get() {
+            return if charpos >= self.metrics.char_end() {
+                self.metrics.emacs_byte_end()
+            } else {
+                EmacsBytePos::new(charpos.get())
+            };
+        }
+        if charpos >= self.metrics.char_end() {
+            return self.metrics.emacs_byte_end();
+        }
+        self.leaf_cache
+            .char_pos_to_emacs_byte_pos(&self.rope, charpos)
     }
 
+    #[inline]
     pub fn emacs_byte_pos_to_char_pos(&self, bytepos: EmacsBytePos) -> CharPos0 {
-        self.text.emacs_byte_pos_to_char_pos(bytepos)
+        if self.metrics.char_len().get() == self.metrics.emacs_byte_len().get() {
+            return if bytepos >= self.metrics.emacs_byte_end() {
+                self.metrics.char_end()
+            } else {
+                CharPos0::new(bytepos.get())
+            };
+        }
+        if bytepos >= self.metrics.emacs_byte_end() {
+            return self.metrics.char_end();
+        }
+        self.leaf_cache
+            .emacs_byte_pos_to_char_pos(&self.rope, bytepos)
     }
 
+    #[inline]
     pub fn copy_emacs_byte_range_to(&self, range: EmacsByteRange, out: &mut Vec<u8>) {
-        self.text.copy_emacs_byte_range_to(range, out);
+        self.rope.copy_emacs_byte_range_to(range, out);
     }
 
+    #[inline]
     pub fn try_for_each_emacs_byte_range_chunk<E>(
         &self,
         range: EmacsByteRange,
         f: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.text.for_each_emacs_byte_range_chunk(range, f)
+        self.rope.for_each_emacs_byte_range_chunk(range, f)
     }
 
+    #[inline]
     pub fn emacs_byte_at_pos(&self, pos: EmacsBytePos) -> Option<u8> {
-        self.text.emacs_byte_at_pos(pos)
+        self.leaf_cache.emacs_byte_at_pos(&self.rope, pos)
     }
 
-    /// `\n`s in RANGE from the text line index the snapshot shares with its
-    /// buffer, or `None` when the index does not serve this count and the
-    /// caller scans.  See [`BufferText::indexed_newline_count`]. BUILD says
-    /// whether a missing index may be built for this query.
-    pub fn indexed_newline_count(
-        &self,
-        range: EmacsByteRange,
-        build: LineIndexBuild,
-    ) -> Option<usize> {
-        self.text
-            .indexed_newline_count(range.start(), range.end(), build)
+    /// `O(log N)` 统计 `range` 内的 `\n` 个数（直接走 Rope B+ 树换行摘要）。
+    #[inline]
+    pub fn count_newlines_emacs_byte(&self, range: EmacsByteRange) -> usize {
+        let total = self.metrics.emacs_byte_end();
+        let from = range.start().min(total);
+        let limit = range.end().min(total);
+        if from >= limit {
+            return 0;
+        }
+        self.rope.count_newlines_in_range(from, limit)
     }
 
-    /// Position past the `n`th `\n` in `[from, limit)`, and how many were
-    /// crossed, in one traversal.  See [`BufferText::nth_newline_emacs_byte`].
+    /// `O(log N)` 返回 `[from, limit)` 内第 `n` 个 `\n` 之后的位置与跨越行数。
+    #[inline]
     pub fn nth_newline_emacs_byte(
         &self,
         from: EmacsBytePos,
         limit: EmacsBytePos,
         n: usize,
     ) -> (EmacsBytePos, usize) {
-        self.text.nth_newline_emacs_byte(from, limit, n)
+        let total = self.metrics.emacs_byte_end();
+        let from = from.min(total);
+        let limit = limit.min(total);
+        if n == 0 || from >= limit {
+            return (from, 0);
+        }
+        self.rope.nth_newline_in_range(from, limit, n)
     }
 
-    /// Last `\n` in logical emacs-byte range `[floor, from)`, scanned in
-    /// place.  See [`BufferText::prev_newline_emacs_byte`].
+    /// `O(log N)` 查找 `[floor, from)` 内最后一个 `\n` 的字节偏移。
+    #[inline]
     pub fn prev_newline_emacs_byte(
         &self,
         from: EmacsBytePos,
         floor: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
-        self.text.prev_newline_emacs_byte(from, floor)
+        let total = self.metrics.emacs_byte_end();
+        let from = from.min(total);
+        let floor = floor.min(total);
+        if from <= floor {
+            return None;
+        }
+        self.rope.prev_newline_in_range(from, floor)
     }
 
     /// Constant-time absence proof over the complete, unprojected property table.
+    #[inline]
     pub fn text_props_is_empty(&self) -> bool {
-        self.text.text_props_is_empty()
+        self.text_props.is_empty()
     }
 
-    /// GNU `buffer_intervals (buffer) != NULL`: the interval tree exists,
-    /// even if every property has been removed. `current_column` dispatches
-    /// on this state (`src/indent.c:365-370`).
+    /// GNU `buffer_intervals (buffer) != NULL`.
+    #[inline]
     pub fn text_props_tree_present(&self) -> bool {
-        self.text.text_props_tree_present()
+        self.text_props.interval_tree_present()
     }
 
     pub fn is_verified_fontified_in_char_range(&self, range: CharRange) -> bool {
-        self.text.is_verified_fontified_in_char_range(range)
+        let start = range.start().get();
+        let end = range.end().get();
+        if start >= end {
+            return true;
+        }
+        let (s, e) = self.verified_fontified_span.get();
+        s < e && s <= start && end <= e
     }
 
     pub fn record_verified_fontified_char_range(&self, range: CharRange) {
-        self.text.record_verified_fontified_char_range(range);
+        let start = range.start().get();
+        let end = range.end().get();
+        if start >= end {
+            return;
+        }
+        let (ps, pe) = self.verified_fontified_span.get();
+        let next = if ps < pe && start <= pe && ps <= end {
+            (ps.min(start), pe.max(end))
+        } else {
+            (start, end)
+        };
+        self.verified_fontified_span.set(next);
     }
 
+    #[inline]
     pub fn text_prop_at_emacs_byte_pos(&self, pos: EmacsBytePos, name: Value) -> Option<Value> {
-        self.text
-            .text_props_get_property_at_emacs_byte_pos(pos, name)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props.get_property_at_char_pos(char_pos, name)
     }
 
     pub fn next_text_prop_change_after_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
-        self.text.text_props_next_change_after_emacs_byte_pos(pos)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props
+            .next_property_change_after_char_pos(char_pos)
+            .map(|next| self.char_pos_to_emacs_byte_pos(next))
     }
 
     pub fn next_text_prop_boundary_after_emacs_byte_pos(
         &self,
         pos: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
-        self.text
-            .text_props_next_interval_boundary_after_emacs_byte_pos(pos)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props
+            .next_interval_boundary_after_char_pos(char_pos)
+            .map(|next| self.char_pos_to_emacs_byte_pos(next))
     }
 
+    #[inline]
     pub fn text_props_has_property_anywhere(&self, name: Value) -> bool {
-        self.text.text_props_has_property_anywhere(name)
+        self.text_props.has_property_anywhere(name)
     }
 
     pub fn syntax_prop_free_run_end_at_char_pos(&self, pos: CharPos0, cap: CharPos0) -> CharPos0 {
-        self.text.syntax_prop_free_run_end_at_char_pos(pos, cap)
+        let memo = self.syntax_run_memo.get();
+        for (start, end) in memo {
+            if start < end && pos >= start && pos < end {
+                return end.min(cap);
+            }
+        }
+        let end = self.text_props.syntax_prop_free_run_end(pos, cap);
+        if end > pos {
+            let mut next_memo = memo;
+            let slot = self.syntax_run_memo_cursor.get() % next_memo.len();
+            next_memo[slot] = (pos, end);
+            self.syntax_run_memo.set(next_memo);
+            self.syntax_run_memo_cursor.set(slot + 1);
+        }
+        end
     }
 
-    /// See [`buffer_text::BufferText::previous_syntax_prop_state_run_start_at_char_pos`].
+    #[inline]
     pub fn previous_syntax_prop_state_run_start_at_char_pos(&self, pos: CharPos0) -> CharPos0 {
-        self.text
+        self.text_props
             .previous_syntax_prop_state_run_start_at_char_pos(pos)
     }
 
@@ -2160,8 +2263,12 @@ impl BufferTextSnapshot {
         pos: EmacsBytePos,
         keys: &[Value],
     ) -> Option<EmacsBytePos> {
-        self.text
-            .next_watched_property_state_change_after_emacs_byte_pos(pos, keys)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        let cap = self.metrics.char_end();
+        let next = self
+            .text_props
+            .next_watched_property_state_change(char_pos, cap, keys);
+        (next < cap).then(|| self.char_pos_to_emacs_byte_pos(next))
     }
 
     pub fn previous_watched_property_state_change_before_emacs_byte_pos(
@@ -2169,8 +2276,10 @@ impl BufferTextSnapshot {
         pos: EmacsBytePos,
         keys: &[Value],
     ) -> Option<EmacsBytePos> {
-        self.text
-            .previous_watched_property_state_change_before_emacs_byte_pos(pos, keys)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props
+            .previous_watched_property_state_change_before_char_pos(char_pos, keys)
+            .map(|prev| self.char_pos_to_emacs_byte_pos(prev))
     }
 
     pub fn next_single_text_prop_change_after_emacs_byte_pos(
@@ -2178,20 +2287,28 @@ impl BufferTextSnapshot {
         pos: EmacsBytePos,
         name: Value,
     ) -> Option<EmacsBytePos> {
-        self.text
-            .text_props_next_single_change_after_emacs_byte_pos(pos, name)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props
+            .next_single_property_change_after_char_pos(char_pos, name)
+            .map(|next| self.char_pos_to_emacs_byte_pos(next))
     }
 
-    /// Display-engine bounded variant; see
-    /// [`BufferText::text_props_next_single_change_after_emacs_byte_pos_bounded`].
     pub fn next_single_text_prop_change_after_emacs_byte_pos_bounded(
         &self,
         pos: EmacsBytePos,
         name: Value,
         limit: EmacsBytePos,
     ) -> Option<EmacsBytePos> {
-        self.text
-            .text_props_next_single_change_after_emacs_byte_pos_bounded(pos, name, limit)
+        let end = self.metrics.emacs_byte_end();
+        let mut limit = limit.min(end);
+        while limit < end && (self.rope.byte_at_emacs_byte_pos(limit) & 0xC0) == 0x80 {
+            limit = EmacsBytePos::new(limit.get() + 1);
+        }
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        let limit_char = self.emacs_byte_pos_to_char_pos(limit);
+        self.text_props
+            .next_single_property_change_after_char_pos_bounded(char_pos, name, limit_char)
+            .map(|next| self.char_pos_to_emacs_byte_pos(next))
     }
 
     pub fn previous_single_text_prop_change_before_emacs_byte_pos(
@@ -2199,8 +2316,10 @@ impl BufferTextSnapshot {
         pos: EmacsBytePos,
         name: Value,
     ) -> Option<EmacsBytePos> {
-        self.text
-            .text_props_previous_single_change_before_emacs_byte_pos(pos, name)
+        let char_pos = self.emacs_byte_pos_to_char_pos(pos);
+        self.text_props
+            .previous_single_property_change_before_char_pos(char_pos, name)
+            .map(|prev| self.char_pos_to_emacs_byte_pos(prev))
     }
 
     pub fn single_text_prop_unclipped_char_range(
@@ -2209,8 +2328,28 @@ impl BufferTextSnapshot {
         name: Value,
         max_len: Option<usize>,
     ) -> Option<(Value, CharPos0, CharPos0)> {
-        self.text
-            .text_props_single_property_unclipped_char_range(pos, name, max_len)
+        let value = self.text_props.get_property_at_char_pos(pos, name)?;
+        if value.is_nil() {
+            return None;
+        }
+        let start = self
+            .text_props
+            .previous_single_property_change_before_char_pos(pos, name)
+            .unwrap_or(CharPos0::ZERO);
+        let end = match max_len {
+            Some(len) => {
+                let limit = start
+                    .add_len(CharLen::new(len.saturating_add(1)))
+                    .max(pos.add_len(CharLen::new(1)));
+                self.text_props
+                    .next_single_property_change_after_char_pos_bounded(pos, name, limit)
+            }
+            None => self
+                .text_props
+                .next_single_property_change_after_char_pos(pos, name),
+        }
+        .unwrap_or_else(|| self.metrics.char_end());
+        Some((value, start, end))
     }
 }
 
@@ -3714,10 +3853,15 @@ impl Buffer {
         self.text.full_text_string()
     }
 
+    #[inline]
     pub fn text_snapshot(&self) -> BufferTextSnapshot {
-        BufferTextSnapshot {
-            text: self.text.clone(),
-        }
+        BufferTextSnapshot::from_buffer_text(&self.text)
+    }
+
+    /// 构造覆盖 `range` 的零拷贝 `Read + BufRead` 流式字节读取器（脱离 `&Buffer` 借用）。
+    #[inline]
+    pub fn byte_reader(&self, range: EmacsByteRange) -> RopeByteReader {
+        self.text.byte_reader(self.clamped_emacs_byte_range(range))
     }
 
     pub fn text_backend_kind(&self) -> BufferTextBackendKind {
@@ -3745,14 +3889,6 @@ impl Buffer {
     /// lead #1052); the `text` field is `pub(crate)` in every arm.
     pub(crate) fn char_pos_to_emacs_byte_pos_for_test(&self, char_pos: CharPos0) -> EmacsBytePos {
         self.text.char_pos_to_emacs_byte_pos(char_pos)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    /// Copied anchor-storage snapshot through the live text (VIS read arm,
-    /// lead #1052); a plain `(lisp, emacs)` tuple, never a storage borrow.
-    pub(crate) fn anchor_storage_snapshot_for_test(&self) -> (usize, usize) {
-        self.text.anchor_storage_snapshot()
     }
 
     /// Test-support raw write for `BufferText::set_modified_tick`; the
@@ -4701,27 +4837,10 @@ impl Buffer {
             .for_each_emacs_byte_range_chunk(self.clamped_emacs_byte_range(range), f)
     }
 
-    #[doc(hidden)]
-    pub fn has_contiguous_emacs_byte_range(&self, range: EmacsByteRange) -> bool {
-        self.text
-            .has_contiguous_emacs_byte_range(self.clamped_emacs_byte_range(range))
-    }
-
-    /// See [`BufferText::try_make_emacs_byte_range_contiguous`].
-    #[doc(hidden)]
-    pub fn try_make_emacs_byte_range_contiguous(&self, range: EmacsByteRange) -> bool {
-        self.text
-            .try_make_emacs_byte_range_contiguous(self.clamped_emacs_byte_range(range))
-    }
-
-    #[doc(hidden)]
-    pub fn with_contiguous_emacs_byte_range<R>(
-        &self,
-        range: EmacsByteRange,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Option<R> {
-        self.text
-            .with_contiguous_emacs_byte_range(self.clamped_emacs_byte_range(range), f)
+    /// 直接从 Rope 叶子切片读取 `pos` 处的 Emacs 字符码点与字节宽度（零拷贝、无需连续区间）。
+    #[inline]
+    pub fn char_code_and_len_at_emacs_byte_pos(&self, pos: EmacsBytePos) -> Option<(u32, usize)> {
+        self.text.char_code_and_len_at_emacs_byte_pos(pos)
     }
 
     /// First `\n` in logical emacs-byte range `[from, limit)`, scanned in
@@ -4746,15 +4865,8 @@ impl Buffer {
         self.text.nth_newline_emacs_byte(from, limit, n)
     }
 
-    /// Whether this buffer's text holds a line index now (tests).
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn has_line_index_for_test(&self) -> bool {
-        self.text.has_line_index_for_test()
-    }
-
-    /// `forward-line -N`'s motion from the text line index, or `None` to
-    /// walk back line by line.  See [`BufferText::lines_backward_emacs_byte`].
+    /// `forward-line -N`'s motion from the Rope newline summary.
+    /// See [`BufferText::lines_backward_emacs_byte`].
     #[doc(hidden)]
     pub fn lines_backward_emacs_byte(
         &self,
@@ -4763,19 +4875,6 @@ impl Buffer {
         n: usize,
     ) -> Option<(EmacsBytePos, usize)> {
         self.text.lines_backward_emacs_byte(from, floor, n)
-    }
-
-    /// `\n`s in RANGE from the text line index, or `None` when the index
-    /// does not serve this count and the caller scans.  See
-    /// [`BufferText::indexed_newline_count`]. BUILD says whether a missing
-    /// index may be built for this query.
-    pub fn indexed_newline_count(
-        &self,
-        range: EmacsByteRange,
-        build: LineIndexBuild,
-    ) -> Option<usize> {
-        self.text
-            .indexed_newline_count(range.start(), range.end(), build)
     }
 
     /// Last `\n` in logical emacs-byte range `[floor, from)`, scanned in

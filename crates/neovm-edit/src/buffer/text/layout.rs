@@ -1,5 +1,12 @@
-use crate::buffer::position::{CharLen, CharPos0, EmacsByteLen, EmacsBytePos};
-use crate::buffer::text::TextMetrics;
+//! GNU `gap-position` / `gap-size` 兼容状态（纯轻量 16 字节模拟，不依赖物理 Gap Buffer）。
+
+use crate::buffer::position::{CharPos0, EmacsByteLen};
+
+/// 对齐 GNU Emacs `GAP_BYTES_DFL`（`src/buffer.h:205`）。
+pub(in crate::buffer) const GAP_BYTES_DFL: usize = 2000;
+
+/// 对齐 GNU Emacs `GAP_BYTES_MIN`（`src/buffer.h`）。
+pub(in crate::buffer) const GAP_BYTES_MIN: usize = 20;
 
 #[cfg(not(any(test, feature = "test-support")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,58 +54,5 @@ impl GapCompatState {
             pos: self.pos,
             byte_len,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-pub(in crate::buffer) struct GapDebugLayout {
-    pub(in crate::buffer) gpt: CharPos0,
-    pub(in crate::buffer) z: CharPos0,
-    pub(in crate::buffer) gpt_byte: EmacsBytePos,
-    pub(in crate::buffer) z_byte: EmacsBytePos,
-    pub(in crate::buffer) gap_byte_len: EmacsByteLen,
-}
-
-impl GapDebugLayout {
-    #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-    pub(in crate::buffer) const fn compat_state(self) -> GapCompatState {
-        GapCompatState::new(self.gpt, self.gap_byte_len)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-pub(in crate::buffer) enum TextBackendDebugLayout {
-    Gap(GapDebugLayout),
-    PieceTree(TextMetrics),
-    Rope(TextMetrics),
-}
-
-impl TextBackendDebugLayout {
-    #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-    pub(in crate::buffer) fn metrics(self) -> TextMetrics {
-        match self {
-            Self::Gap(layout) => TextMetrics::from_lengths(
-                CharLen::new(layout.z.get()),
-                EmacsByteLen::new(layout.z_byte.get()),
-            ),
-            Self::PieceTree(metrics) => metrics,
-            Self::Rope(metrics) => metrics,
-        }
-    }
-
-    #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
-    pub(in crate::buffer) fn gap(self) -> Option<GapDebugLayout> {
-        match self {
-            Self::Gap(layout) => Some(layout),
-            Self::PieceTree(_) | Self::Rope(_) => None,
-        }
-    }
-}
-
-impl Default for TextBackendDebugLayout {
-    fn default() -> Self {
-        Self::Gap(GapDebugLayout::default())
     }
 }

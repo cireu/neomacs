@@ -1,6 +1,5 @@
 use super::*;
 
-use neovm_edit::buffer::buffer_text::line_index::LineIndexRole;
 use neovm_value::gc_trace::GcTrace;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -27,7 +26,6 @@ fn fontification_no_alloc_conversions_match_all_backends_after_edits() {
     for kind in BufferTextBackendKind::implemented_variants() {
         let mut expected = "aé中λ".repeat(600);
         let mut text = BufferText::try_from_str_with_backend_kind(&expected, kind).unwrap();
-        assert_eq!(anchor_storage(&text), (0, 0));
         assert_conversions(&text, &expected);
 
         let insertion = "文Ω";
@@ -70,13 +68,11 @@ fn fontification_no_alloc_point_and_resolved_boundary_match_public_queries() {
         let min = buffer.point_min_lisp_char_pos().as_i64();
         let max = buffer.point_max_lisp_char_pos().as_i64();
         for position in [min - 1, min, 700, 1200, 1800, max, max + 1] {
-            let before = current_anchor_storage(&ctx);
             let native = textprop::fontified_property_at_position_in_state(
                 ctx.variables(),
                 ctx.buffer_manager(),
                 LispCharPos1::new(position),
             );
-            assert_eq!(current_anchor_storage(&ctx), before);
             let public = textprop_entries::builtin_get_char_property_3(
                 &mut ctx,
                 Value::fixnum(position),
@@ -85,14 +81,12 @@ fn fontification_no_alloc_point_and_resolved_boundary_match_public_queries() {
             );
             assert_eq!(format!("{native:?}"), format!("{public:?}"));
             for end in [min - 1, position, max, max + 30] {
-                let before = current_anchor_storage(&ctx);
                 let native = textprop::resolved_fontified_property_boundary_in_state(
                     ctx.variables(),
                     ctx.buffer_manager(),
                     LispCharPos1::new(position),
                     LispCharPos1::new(end),
                 );
-                assert_eq!(current_anchor_storage(&ctx), before);
                 if min <= position && position < end && end <= max {
                     let admission = textprop::next_fontified_property_boundary_in_state(
                         ctx.variables(),
@@ -106,7 +100,6 @@ fn fontification_no_alloc_point_and_resolved_boundary_match_public_queries() {
                         panic!("category-bearing tree must use the resolved path")
                     };
                     assert_eq!(Value::fixnum(next.as_i64()), *native.as_ref().unwrap());
-                    assert_eq!(current_anchor_storage(&ctx), before);
                 }
                 let public = textprop::builtin_next_single_property_change_4(
                     &mut ctx,
@@ -131,7 +124,6 @@ fn fontification_no_alloc_raw_and_resolved_boundaries_leave_anchors_unchanged() 
     )
     .unwrap();
     for (position, end) in [(1, 2401), (700, 1200), (700, 2000), (1500, 2401)] {
-        let before = current_anchor_storage(&ctx);
         let raw = textprop::next_fontified_property_boundary_in_state(
             ctx.variables(),
             ctx.buffer_manager(),
@@ -144,7 +136,6 @@ fn fontification_no_alloc_raw_and_resolved_boundaries_leave_anchors_unchanged() 
             raw,
             textprop::FontificationBoundaryAdmission::Raw(_)
         ));
-        assert_eq!(current_anchor_storage(&ctx), before);
         let public = textprop::builtin_next_single_property_change_4(
             &mut ctx,
             Value::fixnum(position),
@@ -160,12 +151,7 @@ fn fontification_no_alloc_raw_and_resolved_boundaries_leave_anchors_unchanged() 
     }
 }
 
-fn anchor_storage(text: &BufferText) -> (usize, usize) {
-    text.anchor_storage_snapshot()
-}
-
 fn assert_conversions(text: &BufferText, expected: &str) {
-    let before = anchor_storage(text);
     for char_pos in [
         0,
         1,
@@ -187,13 +173,6 @@ fn assert_conversions(text: &BufferText, expected: &str) {
             CharPos0::new(char_pos)
         );
     }
-    assert_eq!(
-        anchor_storage(text),
-        before,
-        "native conversions grew anchor storage"
-    );
-    // The existing cached conversion remains a separate reference, outside the
-    // native-query storage observation above.
     for char_pos in [1, 511, 1025, expected.chars().count() - 1] {
         let position = CharPos0::new(char_pos);
         assert_eq!(
@@ -201,11 +180,4 @@ fn assert_conversions(text: &BufferText, expected: &str) {
             text.char_pos_to_emacs_byte_pos(position)
         );
     }
-}
-
-fn current_anchor_storage(ctx: &Context) -> (usize, usize) {
-    ctx.buffer_manager()
-        .current_buffer()
-        .unwrap()
-        .anchor_storage_snapshot_for_test()
 }

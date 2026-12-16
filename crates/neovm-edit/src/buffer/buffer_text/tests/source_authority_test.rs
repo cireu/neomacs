@@ -15,7 +15,7 @@ fn authority_and_short_lease_do_not_retain_inner_cow_owners() {
         let (bytes_before, props_before) = {
             let storage = buffer.text.storage.borrow();
             (
-                Rc::as_ptr(&storage.backend),
+                storage.rope.root_ptr_for_test(),
                 Rc::as_ptr(&storage.text_props),
             )
         };
@@ -47,7 +47,7 @@ fn authority_and_short_lease_do_not_retain_inner_cow_owners() {
         );
         assert_eq!(inner_counts(buffer), (1, 0, 1, 0));
         let storage = buffer.text.storage.borrow();
-        assert_eq!(Rc::as_ptr(&storage.backend), bytes_before);
+        assert_eq!(storage.rope.root_ptr_for_test(), bytes_before);
         assert_eq!(Rc::as_ptr(&storage.text_props), props_before);
         drop(storage);
         assert!(
@@ -82,10 +82,10 @@ fn kill_releases_old_text_and_properties_while_authority_survives() {
     let authority = buffer.capture_motion_source_authority().unwrap();
     // Test-only observers: these are never retained by production authority,
     // and the source is killed rather than mutated while they are present.
-    let (bytes, properties) = {
+    let (bytes_dropped, properties) = {
         let storage = buffer.text.storage.borrow();
         (
-            Rc::downgrade(&storage.backend),
+            storage.rope.root_is_dropped_probe_for_test(),
             Rc::downgrade(&storage.text_props),
         )
     };
@@ -96,7 +96,7 @@ fn kill_releases_old_text_and_properties_while_authority_survives() {
         unsafe { authority.validate(buffers.get_dead(id).unwrap()) }.is_none()
     );
     assert!(authority.owner.upgrade().is_none());
-    assert!(bytes.upgrade().is_none());
+    assert!(bytes_dropped());
     assert!(properties.upgrade().is_none());
     let replacement = buffers.create_buffer("source-authority");
     buffers.get_mut(replacement).unwrap().insert("abc\n");
@@ -557,9 +557,10 @@ fn fixture(text: &str) -> (BufferManager, BufferId) {
 
 fn inner_counts(buffer: &Buffer) -> (usize, usize, usize, usize) {
     let storage = buffer.text.storage.borrow();
+    let (rope_strong, rope_weak) = storage.rope.root_counts_for_test();
     (
-        Rc::strong_count(&storage.backend),
-        Rc::weak_count(&storage.backend),
+        rope_strong,
+        rope_weak,
         Rc::strong_count(&storage.text_props),
         Rc::weak_count(&storage.text_props),
     )

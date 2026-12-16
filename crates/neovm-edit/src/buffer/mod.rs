@@ -19,10 +19,6 @@ pub mod syntax_cache;
 pub mod syntax_class;
 #[doc(hidden)]
 pub use edit_transaction::{CasifyExpansion, CasifyStorageShape};
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) mod gap_buffer;
-#[cfg(any(test, feature = "test-support"))]
-pub mod gap_buffer;
 mod marker_data;
 pub mod overlay;
 mod overlay_bplus;
@@ -31,18 +27,13 @@ mod overlay_order;
 pub mod position;
 pub mod shared;
 pub mod text;
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) mod text_index;
-#[cfg(any(test, feature = "test-support"))]
-pub mod text_index;
 pub mod text_props;
-pub mod text_snapshot;
 pub mod undo;
 pub mod visited_file_modtime;
 
 pub use buffer::{
     Buffer, BufferId, BufferManager, BufferRecording, BufferSwitch, BufferTextSnapshot,
-    InsertionType, LineIndexBuild, MarkerRef, RawUnibyteCodingProbeGuard, RawUnibyteProbeHost,
+    InsertionType, MarkerRef, RawUnibyteCodingProbeGuard, RawUnibyteProbeHost,
     SavedRestrictionState, TextPropertyRoots,
 };
 #[cfg(feature = "test-support")]
@@ -72,7 +63,10 @@ pub use position::{
 };
 pub use shared::{SavedPointBeforeCommand, SharedUndoState};
 pub use text::TextMetrics;
-pub use text::{BufferTextBackendKind, SharedRopeSnapshot, TextChange, TextEditRange, TextExtent};
+pub use text::{
+    BufferTextBackendKind, RopeByteReader, RopeCursor, SharedRopeSnapshot, TextChange,
+    TextEditRange, TextExtent,
+};
 #[cfg(not(feature = "test-support"))]
 pub(crate) use text::{TextInsertion, TextReplacement, TextTransposition};
 #[cfg(feature = "test-support")]
