@@ -47,3 +47,15 @@ rustflags = [
 # environment variable still replaces them.
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-Ctarget-feature=+crt-static"]
+
+# Windows MinGW (GNU) 交叉/本地构建：默认启用多线程 LLD 链接器并链接 UCRT。
+# 置于 target 配置块而非环境变量 RUSTFLAGS，可与上方 x86_64 的
+# `-Cllvm-args=-align-all-functions=6` 自动合并，避免命令行漏传标志击穿编译缓存。
+# 注：Debian/Ubuntu 交叉编译环境下需确保 `/usr/bin/x86_64-w64-mingw32-ld.lld` 指向 `ld.lld`。
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = [
+    "-Clink-arg=-fuse-ld=lld",
+    "-Clink-arg=-fno-use-linker-plugin",
+    "-Clink-arg=-lucrtbase",
+]
