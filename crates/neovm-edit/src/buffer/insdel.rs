@@ -12,8 +12,7 @@ use crate::buffer::edit_transaction::{
     SharedTextEditOutcome, TranspositionAnchorPolicy, TranspositionStoragePlan,
     convert_lisp_string_for_buffer_mode,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::buffer::position::EmacsByteLen;
+use crate::buffer::position::{CharLen, EmacsByteLen};
 use crate::buffer::{
     CharRange, EmacsBytePos, EmacsByteRange, TextEditRange, TextExtent, TextInsertion,
     TextReplacement, TextTransposition,
@@ -115,6 +114,31 @@ impl Buffer {
             InsertMarkerPlacement::BeforeMarkers,
             InsertMarkerAdjustment::ByInsertionType,
         )
+    }
+
+    /// 将已量测字符数的纯文本 Emacs 字节切片直接插入当前点位（零中间 `LispString`/`Vec` 分配）。
+    pub(crate) fn insert_measured_emacs_bytes(
+        &mut self,
+        bytes: &[u8],
+        char_len: CharLen,
+        marker_placement: InsertMarkerPlacement,
+    ) -> TextInsertion {
+        if bytes.is_empty() {
+            return TextInsertion::at_anchor(self.point_anchor(), TextExtent::ZERO);
+        }
+        let extent = TextExtent::new(char_len, EmacsByteLen::new(bytes.len()));
+        debug_assert_eq!(
+            extent,
+            TextExtent::from_emacs_bytes(bytes, self.get_multibyte()),
+            "insert_measured_emacs_bytes: caller char_len must match payload bytes"
+        );
+        let plan = InsertTextPlan::for_measured_plain_bytes(
+            extent,
+            self.point_anchor(),
+            marker_placement,
+            InsertMarkerAdjustment::ByInsertionType,
+        );
+        self.execute_insert_text_plan(bytes, plan)
     }
 
     /// GNU-equivalent replace path: insert `text` at point but do NOT
@@ -492,6 +516,32 @@ impl BufferManager {
                 insertion,
                 InsertMarkerPlacement::BeforeMarkers,
             );
+            Some(SharedTextEditOutcome::edited(
+                (),
+                SharedTextEditMetadata::Insert(edit),
+            ))
+        })
+    }
+
+    /// 将已量测字符数的纯文本 Emacs 字节切片直接插入指定 buffer（同步间接 buffer，零中间堆分配）。
+    pub fn insert_measured_emacs_bytes_into_buffer(
+        &mut self,
+        id: BufferId,
+        bytes: &[u8],
+        char_len: CharLen,
+        before_markers: bool,
+    ) -> Option<()> {
+        if bytes.is_empty() {
+            return Some(());
+        }
+        let marker_placement = if before_markers {
+            InsertMarkerPlacement::BeforeMarkers
+        } else {
+            InsertMarkerPlacement::AfterMarkers
+        };
+        self.execute_shared_text_edit(id, |buffer| {
+            let insertion = buffer.insert_measured_emacs_bytes(bytes, char_len, marker_placement);
+            let edit = MeasuredInsertEdit::by_insertion_type(insertion, marker_placement);
             Some(SharedTextEditOutcome::edited(
                 (),
                 SharedTextEditMetadata::Insert(edit),

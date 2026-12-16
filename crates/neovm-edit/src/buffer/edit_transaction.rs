@@ -1734,6 +1734,22 @@ impl InsertTextPlan {
         )
     }
 
+    /// 针对已知 `(chars, bytes)` 范围的纯文本字节切片直接构造插入计划（免去重新扫描字符数和构造临时 `LispString`）。
+    pub(in crate::buffer) fn for_measured_plain_bytes(
+        extent: TextExtent,
+        anchor: TextPositionAnchor,
+        marker_placement: InsertMarkerPlacement,
+        marker_adjustment: InsertMarkerAdjustment,
+    ) -> Self {
+        Self::for_extent(
+            extent,
+            TextPropertyTable::new(),
+            anchor,
+            marker_placement,
+            marker_adjustment,
+        )
+    }
+
     fn for_extent(
         extent: TextExtent,
         text_properties: TextPropertyTable,
