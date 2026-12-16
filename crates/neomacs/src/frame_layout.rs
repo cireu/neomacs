@@ -181,6 +181,11 @@ pub fn layout_frame_display_state(
     frame_id: FrameId,
     purpose: FrameLayoutPurpose,
 ) -> Option<PreparedFrameDisplay> {
+    let _prof_layout = neomacs_display_protocol::timeline_profiler::enter_span(
+        neomacs_display_protocol::timeline_profiler::SpanCategory::Layout,
+        "layout_frame_alloc",
+        0,
+    );
     ensure_display_runtime(evaluator);
     let runtime = display_runtime(evaluator)?;
     runtime.prepare_frame(evaluator, frame_id, purpose)

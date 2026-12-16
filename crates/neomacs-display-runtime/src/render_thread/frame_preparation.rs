@@ -44,6 +44,11 @@ impl PreparedFrame {
         let t0 = neomacs_display_protocol::slow_frame_trace::is_enabled()
             .then(std::time::Instant::now);
         let pres = queued.state.presentation();
+        let _prof_prep = neomacs_display_protocol::timeline_profiler::enter_span(
+            neomacs_display_protocol::timeline_profiler::SpanCategory::Prepare,
+            "prepare_frame_alloc",
+            pres.get(),
+        );
         let skipped = queued.skipped_predecessor;
         let is_root_frame = queued.state.state().frame_placement.parent().is_none();
         let dump_glyphs = super::frame_ingest::dump_frame_glyphs_mode().is_some();
@@ -147,6 +152,7 @@ impl FramePreparation {
         std::thread::Builder::new()
             .name("neomacs-frame-prepare".into())
             .spawn(move || {
+                neomacs_display_protocol::timeline_profiler::register_current_thread("frame-prepare");
                 let mut row_reuse = RowSceneReuseCache::new();
                 loop {
                     if stopped.try_recv().is_ok() {

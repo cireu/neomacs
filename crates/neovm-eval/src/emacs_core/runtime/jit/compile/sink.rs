@@ -123,7 +123,7 @@ pub(crate) fn define_with_context<M: LeafModule>(
     let codegen_phase = enter_phase(CompilePhase::Codegen);
     module.define_leaf_function(fid, ctx)?;
     drop(codegen_phase);
-    if disasm {
+    if disasm || stats::asm_dump::has_symbol_hook() {
         stats::asm_dump::stash(ctx);
     }
     Ok(())

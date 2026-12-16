@@ -3885,6 +3885,7 @@ dependencies = [
 name = "neomacs-allocator"
 version = "0.0.22"
 dependencies = [
+ "libc",
  "mimalloc",
  "tikv-jemallocator",
 ]
@@ -3910,6 +3911,8 @@ name = "neomacs-display-protocol"
 version = "0.0.22"
 dependencies = [
  "bitflags 2.13.1",
+ "libc",
+ "neomacs-allocator",
  "neomacs-infra",
  "neovm-display-identity",
  "num_enum",

@@ -11,8 +11,11 @@ description = "Shared display protocol types for Neomacs layout/render/runtime"
 default = []
 neo-term = []
 gui-test-control = []
+# 全链路帧对齐 CPU/内存时序火焰图剖析器
+timeline-profiler = ["dep:neomacs-allocator"]
 
 [dependencies]
+neomacs-allocator = { workspace = true, optional = true, features = ["profiling"] }
 neovm-display-identity.workspace = true
 static_assertions.workspace = true
 rustc-hash.workspace = true
@@ -30,3 +33,6 @@ proptest.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

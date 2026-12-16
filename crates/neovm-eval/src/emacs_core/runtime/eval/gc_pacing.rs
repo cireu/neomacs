@@ -842,14 +842,16 @@ impl Context {
         // here, once per GC cycle, so the diagnostics thread never touches the
         // heap; values between collections are the last post-sweep reading.
         let counts = self.tagged_heap.memory_use_counts_snapshot();
-        crate::emacs_core::gc_stats::publish(crate::emacs_core::gc_stats::GcStatsSnapshot {
+        let gc_snap = crate::emacs_core::gc_stats::GcStatsSnapshot {
             collections: self.gc_count,
             live_bytes: self.tagged_heap.live_bytes() as u64,
             total_allocated_bytes: self.tagged_heap.total_allocated_bytes(),
             cons_cells: counts[0],
             vector_cells: counts[2],
             strings: counts[6],
-        });
+        };
+        crate::emacs_core::gc_stats::publish(gc_snap);
+        crate::emacs_core::gc_stats::notify_gc_cycle(elapsed.as_micros() as u64, gc_snap);
     }
 
     /// Set the GC threshold. Use usize::MAX to effectively disable GC.

@@ -42,8 +42,14 @@ impl RenderApp {
     ) -> SubmissionResult {
         if self.lifecycle_flags.is_shutting_down() {
             neomacs_display_protocol::slow_frame_trace::flush_summary();
+            neomacs_display_protocol::timeline_profiler::shutdown_and_export();
             return SubmissionResult::Skipped;
         }
+        let _prof_render = neomacs_display_protocol::timeline_profiler::enter_span(
+            neomacs_display_protocol::timeline_profiler::SpanCategory::Render,
+            "render_frame_alloc",
+            0,
+        );
         self.prepare_frame_state_for_render();
         self.refresh_frame_opacity();
 

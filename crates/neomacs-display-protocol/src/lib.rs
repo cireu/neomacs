@@ -116,3 +116,4 @@ pub mod render_debug;
 pub mod scene_backend;
 pub mod scene_ir;
 pub mod slow_frame_trace;
+pub mod timeline_profiler;
