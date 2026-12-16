@@ -1237,8 +1237,7 @@ impl LayoutBufferView for LayoutBufferSnapshot {
     }
 
     fn layout_indexed_newline_count(&self, range: EmacsByteRange) -> Option<usize> {
-        self.text_snapshot
-            .indexed_newline_count(range, neovm_core::buffer::LineIndexBuild::IfLarge)
+        Some(self.text_snapshot.count_newlines_emacs_byte(range))
     }
 
     fn layout_nth_newline_emacs_byte(

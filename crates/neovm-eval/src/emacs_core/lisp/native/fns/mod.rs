@@ -955,18 +955,14 @@ pub fn builtin_buffer_hash(eval: &mut super::eval::Context, args: Vec<Value>) ->
 
     // GNU Emacs accepts killed buffer objects and hashes as empty content.
     //
-    // GNU Fbuffer_hash (fns.c) hashes BUF_BEG_BYTE..BUF_Z_BYTE — the whole
-    // buffer, *ignoring narrowing* (unlike md5/secure-hash, which use the
-    // accessible region). Use the full byte range here.
-    let text = eval
-        .edit
-        .buffers
-        .get(buffer_id)
-        .map(|buf| buf.buffer_substring_bytes_range(buf.full_emacs_byte_range()))
-        .unwrap_or_default();
-
+    // GNU Fbuffer_hash (fns.c) hashes BUF_BEG_BYTE..BUF_Z_BYTE — 零拷贝逐片流式喂入 SHA-1。
     let mut hasher = Sha1::new();
-    hasher.update(&text);
+    if let Some(buf) = eval.edit.buffers.get(buffer_id) {
+        let _ = buf.try_for_each_emacs_byte_range_chunk(buf.full_emacs_byte_range(), |chunk| {
+            hasher.update(chunk);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
     Ok(Value::string(bytes_to_hex(&hasher.finalize())))
 }
 

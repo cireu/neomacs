@@ -7027,8 +7027,8 @@ impl LayoutEngine {
             crate::neovm_bridge::take_snapshot_work();
         self.layout_stats.buffer_snapshots_built = snapshots;
         self.layout_stats.composition_bytes_scanned = composition_bytes;
-        self.layout_stats.buffer_text_cow_copies =
-            neovm_core::buffer::text_snapshot::take_buffer_text_cow_copies();
+        // 持久化 Rope 原生路径 CoW，整块缓冲区拷贝次数恒为 0。
+        self.layout_stats.buffer_text_cow_copies = 0;
         self.layout_stats.reused_chrome_rows = reused_chrome;
         self.layout_stats.chrome_memo_hits =
             crate::incremental_layout::chrome_memo::take_chrome_memo_hits();
@@ -8354,7 +8354,7 @@ impl LayoutEngine {
         current: &RetainedWindowKey,
         evaluator: &neovm_core::emacs_core::Context,
     ) -> bool {
-        use neovm_core::buffer::{BufferId, CharPos0, EmacsByteRange, LineIndexBuild};
+        use neovm_core::buffer::{BufferId, CharPos0, EmacsByteRange};
         let Some(buffer) = evaluator.buffer_manager().get(BufferId(current.buffer_id)) else {
             return false;
         };
@@ -8375,19 +8375,7 @@ impl LayoutEngine {
             .filter(|row| row.enabled && !RetainedWindowMatrix::is_chrome_role(row.role))
             .count()
             / 2;
-        // An estimate that only picks an optimization: an existing index may
-        // answer it, but it must not build one (the bounded scan below is the
-        // documented fallback).
-        if let Some(lines) = buffer.indexed_newline_count(range, LineIndexBuild::ExistingOnly) {
-            return lines <= limit;
-        }
-        let mut lines = 0;
-        buffer
-            .try_for_each_emacs_byte_range_chunk(range, |chunk| {
-                lines += chunk.iter().filter(|byte| **byte == b'\n').count();
-                if lines > limit { Err(()) } else { Ok(()) }
-            })
-            .is_ok()
+        buffer.count_newlines_emacs_byte(range.start(), range.end()) <= limit
     }
 
     /// Source newlines in a dirty span, the mirror of GNU `find_newline` over
@@ -8403,26 +8391,12 @@ impl LayoutEngine {
         dirty_start: i64,
         dirty_end: i64,
     ) -> usize {
-        use neovm_core::buffer::{CharPos0, EmacsByteRange, LineIndexBuild};
+        use neovm_core::buffer::{CharPos0, EmacsByteRange};
         let start = CharPos0::new(dirty_start.max(0) as usize);
         let end = CharPos0::new(dirty_end.max(0) as usize);
         let from = buffer.char_pos_to_emacs_byte_pos_clamped(start);
         let to = buffer.char_pos_to_emacs_byte_pos_clamped(end.max(start));
-        let range = EmacsByteRange::new(from, to);
-        // This is a scan of the CHANGED region, so its cost is the edit's,
-        // never the buffer's: an existing index may answer it, but it must
-        // not build one. GNU counts the same newlines with `find_newline`
-        // over the changed area (src/search.c:675), whose newline cache only
-        // covers regions something scanned (src/search.c:595).
-        if let Some(count) = buffer.indexed_newline_count(range, LineIndexBuild::ExistingOnly) {
-            return count;
-        }
-        let mut count = 0;
-        let _ = buffer.try_for_each_emacs_byte_range_chunk(range, |chunk| {
-            count += memchr::memchr_iter(b'\n', chunk).count();
-            Ok::<(), std::convert::Infallible>(())
-        });
-        count
+        buffer.count_newlines_emacs_byte(from, to)
     }
 
     /// Phase 3: if this window's previous-frame matrix can be reused after a

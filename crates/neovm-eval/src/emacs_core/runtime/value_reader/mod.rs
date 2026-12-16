@@ -4191,30 +4191,7 @@ impl<'a> Reader<'a> {
             return Some((emacs_char::unibyte_to_char(byte), 1));
         }
 
-        let available = (self.limit - pos).min(emacs_char::MAX_MULTIBYTE_LENGTH);
-
-        // Fast path: decode straight from a contiguous byte slice, like GNU's
-        // `string_char_and_length (BUF_BYTE_ADDRESS (...))`.  Only when the
-        // char's bytes straddle a gap / piece boundary does this yield None,
-        // and we fall back to assembling them one byte at a time.  `available`
-        // never exceeds the buffer length (it is clamped to `limit <= total`),
-        // so both paths read identical bytes.
-        let range =
-            EmacsByteRange::from_start_len(EmacsBytePos::new(pos), EmacsByteLen::new(available));
-        let range_start = range.start();
-        let (code, width) = match input
-            .with_contiguous_emacs_byte_range(range, emacs_char::string_char)
-        {
-            Some((c, n)) => (c.code(), n),
-            None => {
-                let mut tmp = [0u8; emacs_char::MAX_MULTIBYTE_LENGTH];
-                for (idx, slot) in tmp[..available].iter_mut().enumerate() {
-                    *slot = input.emacs_byte_at_pos(range_start.add_len(EmacsByteLen::new(idx)))?;
-                }
-                let (c, n) = emacs_char::string_char(&tmp[..available]);
-                (c.code(), n)
-            }
-        };
+        let (code, width) = input.char_code_and_len_at_emacs_byte_pos(EmacsBytePos::new(pos))?;
         if pos + width > self.limit {
             return None;
         }
