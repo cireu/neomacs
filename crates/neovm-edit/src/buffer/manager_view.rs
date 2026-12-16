@@ -563,6 +563,18 @@ impl<'a> BufferManagerMut<'a> {
     }
 
     #[inline]
+    pub fn insert_measured_emacs_bytes_into_buffer(
+        &mut self,
+        id: BufferId,
+        bytes: &[u8],
+        char_len: crate::buffer::CharLen,
+        before_markers: bool,
+    ) -> Option<()> {
+        self.manager
+            .insert_measured_emacs_bytes_into_buffer(id, bytes, char_len, before_markers)
+    }
+
+    #[inline]
     pub fn delete_buffer_emacs_byte_range(
         &mut self,
         id: BufferId,
