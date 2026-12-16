@@ -671,6 +671,26 @@ pub fn init_standard_errors(obarray: &mut Obarray) {
         "Lisp nesting exceeds `max-lisp-eval-depth'",
         &["recursion-error"],
     );
+
+    // 1-Shot Delimited Continuation 控制流错误层级（全部继承自 `error`）。
+    register_simple(
+        obarray,
+        "continuation-already-resumed",
+        "Continuation has already been resumed",
+        &["error"],
+    );
+    register_simple(
+        obarray,
+        "continuation-barrier-violation",
+        "Cannot suspend continuation across barrier",
+        &["error"],
+    );
+    register_simple(
+        obarray,
+        "no-continuation-prompt",
+        "No active continuation prompt for tag",
+        &["error"],
+    );
 }
 
 /// Helper: register a single error with explicit parents.

@@ -194,6 +194,16 @@ crate::emacs_core::subr::define_subrs! {
         |ctx, fixed_arg_0| neovm_internal_panic(ctx, ::std::vec![fixed_arg_0]),
         FixedMin1::Zero,
     )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "neovm--closure-parts",
+        crate::emacs_core::eval::meta_stack::builtin_neovm_closure_parts,
+        FixedMin1::One,
+    )),
+    crate::emacs_core::subr::world_subr!(SubrSpec::fixed2(
+        "neovm--with-specbinds",
+        crate::emacs_core::eval::meta_stack::builtin_neovm_with_specbinds,
+        FixedMin2::Two,
+    )),
     crate::emacs_core::subr::world_subr!(SubrSpec::new(
         "neovm-abort-to-prompt",
         NativeFn::ContextSlice(crate::emacs_core::eval::meta_stack::builtin_neovm_abort_to_prompt),

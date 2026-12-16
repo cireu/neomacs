@@ -259,6 +259,21 @@ threads and retain the legacy JIT unchanged.\n\
 \n\
 (fn FUNCTION &optional NAME BUFFER-DISPOSITION)",
 ), (
+    "neovm--closure-parts",
+    "Destructure an interpreted closure or lambda list OBJECT.
+Return a list (ARGLIST BODY ENV) when OBJECT is an interpreted closure
+object or a `(lambda ...)' / `(closure ...)' form, or nil otherwise.
+
+(fn OBJECT)",
+), (
+    "neovm--with-specbinds",
+    "Dynamically bind each (SYMBOL . VALUE) pair in BINDINGS via `specbind'
+and call THUNK with zero arguments, restoring all bindings on exit.
+In the bytecode VM, executes in a flattened frame compatible with 1-shot
+delimited continuations.
+
+(fn BINDINGS THUNK)",
+), (
     "neovm-abort-to-prompt",
     "Abort execution to the nearest enclosing prompt matching PROMPT-TAG.
 Runs `unwind-protect' cleanups along the way and crosses continuation barriers.
