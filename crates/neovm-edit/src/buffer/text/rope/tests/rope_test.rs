@@ -1,13 +1,131 @@
 use super::*;
-use crate::buffer::gap_buffer::GapBuffer;
 use proptest::prelude::*;
+use std::io::{BufRead, Read};
+
+/// 仅用于单测对拍的极简扁平参考模型，彻底解耦旧 `FlatTextModel`。
+#[derive(Clone)]
+struct FlatTextModel {
+    bytes: Vec<u8>,
+    multibyte: bool,
+}
+
+impl FlatTextModel {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            multibyte: true,
+        }
+    }
+
+    fn from_str(text: &str) -> Self {
+        let decoded = crate::buffer::text::storage_string_to_emacs_buffer_bytes(text);
+        Self {
+            bytes: decoded.bytes().to_vec(),
+            multibyte: decoded.multibyte(),
+        }
+    }
+
+    fn from_emacs_bytes(bytes: &[u8], multibyte: bool) -> Self {
+        Self {
+            bytes: bytes.to_vec(),
+            multibyte,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn char_count(&self) -> usize {
+        emacs_char_count_bytes(&self.bytes, self.multibyte).get()
+    }
+
+    fn set_multibyte(&mut self, multibyte: bool) {
+        self.multibyte = multibyte;
+    }
+
+    fn copy_emacs_byte_range_to(&self, range: EmacsByteRange, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.bytes[range.start().get()..range.end().get()]);
+    }
+
+    fn emacs_byte_pos_to_char_pos(&self, byte_pos: EmacsBytePos) -> CharPos0 {
+        let p = byte_pos.get();
+        if !self.multibyte {
+            CharPos0::new(p)
+        } else {
+            CharPos0::new(neovm_value::emacs_char::byte_to_char_pos(&self.bytes, p))
+        }
+    }
+
+    fn char_pos_to_emacs_byte_pos(&self, char_pos: CharPos0) -> EmacsBytePos {
+        let c = char_pos.get();
+        if !self.multibyte {
+            EmacsBytePos::new(c.min(self.bytes.len()))
+        } else {
+            EmacsBytePos::new(emacs_char_to_byte_in_slice(&self.bytes, c, true))
+        }
+    }
+
+    fn byte_at_emacs_byte_pos(&self, pos: EmacsBytePos) -> u8 {
+        self.bytes[pos.get()]
+    }
+
+    fn emacs_byte_at_pos(&self, pos: EmacsBytePos) -> Option<u8> {
+        self.bytes.get(pos.get()).copied()
+    }
+
+    fn char_code_at_emacs_byte_pos(&self, pos: EmacsBytePos) -> Option<u32> {
+        let p = pos.get();
+        if p >= self.bytes.len() {
+            return None;
+        }
+        if !self.multibyte {
+            return Some(self.bytes[p] as u32);
+        }
+        Some(neovm_value::emacs_char::string_char(&self.bytes[p..]).0.code())
+    }
+
+    fn insert_storage_string_at_emacs_byte_pos(&mut self, pos: EmacsBytePos, text: &str) {
+        let bytes = crate::buffer::storage_string::storage_string_to_buffer_bytes(text, self.multibyte);
+        let p = pos.get();
+        self.bytes.splice(p..p, bytes);
+    }
+
+    fn insert_emacs_bytes_at_emacs_byte_pos_with_char_len(
+        &mut self,
+        pos: EmacsBytePos,
+        bytes: &[u8],
+        _nchars: CharLen,
+    ) {
+        let p = pos.get();
+        self.bytes.splice(p..p, bytes.iter().copied());
+    }
+
+    fn delete_emacs_byte_range_with_char_len(&mut self, range: EmacsByteRange, _nchars: CharLen) {
+        self.bytes.drain(range.start().get()..range.end().get());
+    }
+
+    fn replace_same_len_emacs_byte_range(&mut self, range: EmacsByteRange, replacement: &[u8]) {
+        self.bytes[range.start().get()..range.end().get()].copy_from_slice(replacement);
+    }
+}
+
+impl std::fmt::Display for FlatTextModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&neovm_value::emacs_char::emacs_bytes_to_lossy_string(
+            &self.bytes,
+            self.multibyte,
+        ))
+    }
+}
 
 fn byte_range(start: usize, end: usize) -> EmacsByteRange {
     assert!(start <= end);
     EmacsByteRange::from_start_len(EmacsBytePos::new(start), EmacsByteLen::new(end - start))
 }
 
-fn assert_matches_gap(rope: &RopeTextBackend, gap: &GapBuffer) {
+fn assert_matches_gap(rope: &Rope, gap: &FlatTextModel) {
     rope.assert_invariants();
     assert_eq!(rope.len(), gap.len());
     assert_eq!(rope.metrics().chars_usize(), gap.char_count());
@@ -44,33 +162,33 @@ fn assert_matches_gap(rope: &RopeTextBackend, gap: &GapBuffer) {
     }
 }
 
-fn gap_byte_to_char(gap: &GapBuffer, byte_pos: usize) -> usize {
+fn gap_byte_to_char(gap: &FlatTextModel, byte_pos: usize) -> usize {
     gap.emacs_byte_pos_to_char_pos(EmacsBytePos::new(byte_pos))
         .get()
 }
 
-fn gap_char_to_byte(gap: &GapBuffer, char_pos: usize) -> usize {
+fn gap_char_to_byte(gap: &FlatTextModel, char_pos: usize) -> usize {
     gap.char_pos_to_emacs_byte_pos(CharPos0::new(char_pos))
         .get()
 }
 
-fn gap_byte_at(gap: &GapBuffer, byte_pos: usize) -> u8 {
+fn gap_byte_at(gap: &FlatTextModel, byte_pos: usize) -> u8 {
     gap.byte_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn gap_emacs_byte_at(gap: &GapBuffer, byte_pos: usize) -> Option<u8> {
+fn gap_emacs_byte_at(gap: &FlatTextModel, byte_pos: usize) -> Option<u8> {
     gap.emacs_byte_at_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn gap_char_code_at(gap: &GapBuffer, byte_pos: usize) -> Option<u32> {
+fn gap_char_code_at(gap: &FlatTextModel, byte_pos: usize) -> Option<u32> {
     gap.char_code_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn insert_gap_str(gap: &mut GapBuffer, byte_pos: usize, text: &str) {
+fn insert_gap_str(gap: &mut FlatTextModel, byte_pos: usize, text: &str) {
     gap.insert_storage_string_at_emacs_byte_pos(EmacsBytePos::new(byte_pos), text);
 }
 
-fn insert_gap_bytes_both(gap: &mut GapBuffer, byte_pos: usize, bytes: &[u8], nchars: usize) {
+fn insert_gap_bytes_both(gap: &mut FlatTextModel, byte_pos: usize, bytes: &[u8], nchars: usize) {
     gap.insert_emacs_bytes_at_emacs_byte_pos_with_char_len(
         EmacsBytePos::new(byte_pos),
         bytes,
@@ -78,47 +196,47 @@ fn insert_gap_bytes_both(gap: &mut GapBuffer, byte_pos: usize, bytes: &[u8], nch
     );
 }
 
-fn delete_gap_range_both(gap: &mut GapBuffer, start: usize, end: usize, nchars: usize) {
+fn delete_gap_range_both(gap: &mut FlatTextModel, start: usize, end: usize, nchars: usize) {
     gap.delete_emacs_byte_range_with_char_len(
         byte_range(start, end),
         crate::buffer::CharLen::new(nchars),
     );
 }
 
-fn replace_gap_same_len(gap: &mut GapBuffer, start: usize, end: usize, replacement: &[u8]) {
+fn replace_gap_same_len(gap: &mut FlatTextModel, start: usize, end: usize, replacement: &[u8]) {
     gap.replace_same_len_emacs_byte_range(byte_range(start, end), replacement);
 }
 
-fn rope_byte_to_char(rope: &RopeTextBackend, byte_pos: usize) -> usize {
+fn rope_byte_to_char(rope: &Rope, byte_pos: usize) -> usize {
     rope.emacs_byte_pos_to_char_pos(EmacsBytePos::new(byte_pos))
         .get()
 }
 
-fn rope_char_to_byte(rope: &RopeTextBackend, char_pos: usize) -> usize {
+fn rope_char_to_byte(rope: &Rope, char_pos: usize) -> usize {
     rope.char_pos_to_emacs_byte_pos(CharPos0::new(char_pos))
         .get()
 }
 
-fn rope_byte_at(rope: &RopeTextBackend, byte_pos: usize) -> u8 {
+fn rope_byte_at(rope: &Rope, byte_pos: usize) -> u8 {
     rope.byte_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn rope_emacs_byte_at(rope: &RopeTextBackend, byte_pos: usize) -> Option<u8> {
+fn rope_emacs_byte_at(rope: &Rope, byte_pos: usize) -> Option<u8> {
     rope.emacs_byte_at_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn rope_char_code_at(rope: &RopeTextBackend, byte_pos: usize) -> Option<u32> {
+fn rope_char_code_at(rope: &Rope, byte_pos: usize) -> Option<u32> {
     rope.char_code_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
 }
 
-fn insert_rope_str(rope: &mut RopeTextBackend, byte_pos: usize, text: &str) {
+fn insert_rope_str(rope: &mut Rope, byte_pos: usize, text: &str) {
     let bytes = crate::buffer::storage_string::storage_string_to_buffer_bytes(text, rope.multibyte);
     let extent = TextExtent::from_emacs_bytes(&bytes, rope.multibyte);
     rope.insert_measured_emacs_bytes(EmacsBytePos::new(byte_pos), &bytes, extent);
 }
 
 fn insert_rope_bytes_both(
-    rope: &mut RopeTextBackend,
+    rope: &mut Rope,
     byte_pos: usize,
     bytes: &[u8],
     nchars: usize,
@@ -130,7 +248,7 @@ fn insert_rope_bytes_both(
     );
 }
 
-fn delete_rope_range_both(rope: &mut RopeTextBackend, start: usize, end: usize, nchars: usize) {
+fn delete_rope_range_both(rope: &mut Rope, start: usize, end: usize, nchars: usize) {
     let start_char = rope_byte_to_char(rope, start);
     rope.delete_measured_range(TextEditRange::from_usize(
         start,
@@ -140,7 +258,7 @@ fn delete_rope_range_both(rope: &mut RopeTextBackend, start: usize, end: usize, 
     ));
 }
 
-fn replace_rope_same_len(rope: &mut RopeTextBackend, start: usize, end: usize, replacement: &[u8]) {
+fn replace_rope_same_len(rope: &mut Rope, start: usize, end: usize, replacement: &[u8]) {
     let range = byte_range(start, end);
     let edit_range = TextEditRange::new(
         range,
@@ -195,11 +313,7 @@ fn sample_unibyte_insert(seed: u8) -> Vec<u8> {
 
 #[test]
 fn rope_reports_metrics_and_layout() {
-    let backend = RopeTextBackend::from_str("éz");
-    assert_eq!(
-        backend.debug_layout(),
-        TextBackendDebugLayout::Rope(TextMetrics::from_usize(2, 3))
-    );
+    let backend = Rope::from_str("éz");
     assert_eq!(rope_char_to_byte(&backend, 1), "é".len());
     assert_eq!(rope_byte_to_char(&backend, "é".len()), 1);
 }
@@ -207,7 +321,7 @@ fn rope_reports_metrics_and_layout() {
 #[test]
 fn rope_large_initial_text_uses_multiple_chunks_and_preserves_text() {
     let text = "a".repeat(MAX_LEAF_BYTES.get() * 2 + 17);
-    let backend = RopeTextBackend::from_str(&text);
+    let backend = Rope::from_str(&text);
     backend.assert_invariants();
     let mut chunks = Vec::new();
     backend
@@ -225,7 +339,7 @@ fn rope_large_initial_text_uses_multiple_chunks_and_preserves_text() {
 
 #[test]
 fn rope_coalesces_adjacent_small_chunks_after_edits() {
-    let mut backend = RopeTextBackend::from_str("abcdef");
+    let mut backend = Rope::from_str("abcdef");
     insert_rope_str(&mut backend, 3, "XY");
     assert_eq!(backend.debug_chunk_lengths(), vec![8]);
 
@@ -237,8 +351,8 @@ fn rope_coalesces_adjacent_small_chunks_after_edits() {
 
 #[test]
 fn rope_insert_delete_and_replace_match_gap_buffer() {
-    let mut rope = RopeTextBackend::from_str("abécd日本");
-    let mut gap = GapBuffer::from_str("abécd日本");
+    let mut rope = Rope::from_str("abécd日本");
+    let mut gap = FlatTextModel::from_str("abécd日本");
     assert_matches_gap(&rope, &gap);
 
     let pos = rope_char_to_byte(&rope, 2);
@@ -263,7 +377,7 @@ fn rope_insert_delete_and_replace_match_gap_buffer() {
 #[test]
 fn rope_unibyte_raw_bytes_round_trip() {
     let raw = vec![0xFF, b'A', 0x80];
-    let mut backend = RopeTextBackend::from_emacs_bytes(&raw, false);
+    let mut backend = Rope::from_emacs_bytes(&raw, false);
     insert_rope_bytes_both(&mut backend, 1, b"\n", 1);
 
     assert!(!backend.is_multibyte());
@@ -282,8 +396,8 @@ proptest! {
     fn rope_random_edit_sequences_match_gap_buffer(
         ops in prop::collection::vec((0u8..3, 0usize..200, 0usize..200, 0u8..32), 0..80)
     ) {
-        let mut rope = RopeTextBackend::from_str("abécd日本");
-        let mut gap = GapBuffer::from_str("abécd日本");
+        let mut rope = Rope::from_str("abécd日本");
+        let mut gap = FlatTextModel::from_str("abécd日本");
         assert_matches_gap(&rope, &gap);
 
         for (kind, a, b, seed) in ops {
@@ -330,8 +444,8 @@ proptest! {
         ops in prop::collection::vec((0u8..3, 0usize..200, 0usize..200, any::<u8>()), 0..80)
     ) {
         let initial = vec![0xFF, b'A', 0x80, b'\n', b'Z'];
-        let mut rope = RopeTextBackend::from_emacs_bytes(&initial, false);
-        let mut gap = GapBuffer::from_emacs_bytes(&initial, false);
+        let mut rope = Rope::from_emacs_bytes(&initial, false);
+        let mut gap = FlatTextModel::from_emacs_bytes(&initial, false);
         assert_matches_gap(&rope, &gap);
 
         for (kind, a, b, seed) in ops {
@@ -374,7 +488,7 @@ fn rope_cow_snapshot_shares_nodes_and_isolates_mutations() {
     for i in 0..2500 {
         initial.push_str(&format!("line {i:04}: 你好 Neomacs B+ Rope 🚀\n"));
     }
-    let mut live = RopeTextBackend::from_str(&initial);
+    let mut live = Rope::from_str(&initial);
     live.assert_invariants();
     assert!(
         live.debug_height() >= 2,
@@ -405,8 +519,8 @@ fn rope_cow_snapshot_shares_nodes_and_isolates_mutations() {
 
 #[test]
 fn rope_leaf_gap_in_place_typing_backspace_and_delete_preserve_leaf() {
-    let mut rope = RopeTextBackend::from_str("hello world");
-    let mut gap = GapBuffer::from_str("hello world");
+    let mut rope = Rope::from_str("hello world");
+    let mut gap = FlatTextModel::from_str("hello world");
     assert_eq!(rope.debug_chunk_lengths(), vec![11]);
 
     // 在中间连续打字 200 次、退格 50 次、Delete 30 次、原地替换
@@ -447,7 +561,7 @@ fn rope_leaf_gap_in_place_typing_backspace_and_delete_preserve_leaf() {
 fn rope_contiguous_windows_cover_full_buffer_forward_and_backward() {
     // 构造多叶并在叶中执行编辑，制造叶内 Gap 处于开头、中间、末尾的混合状态
     let base = "abcde中文\n".repeat(600); // > 6 KiB，跨越多个叶子
-    let mut rope = RopeTextBackend::from_str(&base);
+    let mut rope = Rope::from_str(&base);
     let mid = rope_char_to_byte(&rope, 900);
     insert_rope_str(&mut rope, mid, "INSERT_MID\n");
     let head_del_end = rope_char_to_byte(&rope, 5);
@@ -499,8 +613,8 @@ fn rope_large_multi_level_edits_and_leaf_splits_match_gap_buffer() {
     for i in 0..1600 {
         text.push_str(&format!("row-{i:04}: αβγδ日本🙂\n"));
     }
-    let mut rope = RopeTextBackend::from_str(&text);
-    let mut gap = GapBuffer::from_str(&text);
+    let mut rope = Rope::from_str(&text);
+    let mut gap = FlatTextModel::from_str(&text);
     rope.assert_invariants();
     assert!(rope.debug_height() >= 2);
 
@@ -543,7 +657,7 @@ fn rope_large_multi_level_edits_and_leaf_splits_match_gap_buffer() {
 
 #[test]
 fn rope_raw_unibyte_preserves_additive_char_accounting() {
-    let mut rope = RopeTextBackend::from_str("ab中文cd");
+    let mut rope = Rope::from_str("ab中文cd");
     let insert_pos = rope_char_to_byte(&rope, 3);
     let raw = [0xFFu8, 0x80, 0xFE];
     rope.insert_measured_raw_unibyte_bytes(
@@ -559,94 +673,257 @@ fn rope_raw_unibyte_preserves_additive_char_accounting() {
     assert_eq!(rope.metrics().chars_usize(), 6 + 3 + 1);
 }
 
+
 #[test]
-#[ignore]
-fn bench_chunked_rope_vs_gap_buffer() {
-    use std::time::Instant;
-
-    // 2 MiB 含中文与换行的真实源码规模 buffer
-    let unit = "fn sample_layout_row(idx: usize) -> &'static str { \"你好世界 Neomacs\" }\n";
-    let text = unit.repeat(28_000); // ~2 MiB
-    let mut rope = RopeTextBackend::from_str(&text);
-    let mut gap = GapBuffer::from_str(&text);
-
-    // 场景 1：远距离交替编辑（开头/中间/结尾各打字，模拟多窗口/远距跳转编辑）
-    let t0 = Instant::now();
-    for i in 0..400 {
-        let total_c = rope.metrics().chars_usize();
-        let ch = match i % 3 {
-            0 => 16,
-            1 => total_c / 2,
-            _ => total_c - 16,
+fn rope_cursor_sequential_and_random_access_across_leaves() {
+    // 构造跨越多片 2 KiB 叶子的中英文混排 + 换行文本，并触发叶内微 Gap
+    let mut rope = Rope::new();
+    let mut flat = Vec::new();
+    for i in 0..300 {
+        let line = if i % 3 == 0 {
+            format!("line-{i:04}: pure ascii text for fast path check\n")
+        } else {
+            format!("行-{i:04}: 中文与ASCII混合内容 alpha beta\n")
         };
-        let bp = rope_char_to_byte(&rope, ch);
-        insert_rope_str(&mut rope, bp, "x");
+        let end = rope.len();
+        insert_rope_str(&mut rope, end, &line);
+        flat.extend_from_slice(line.as_bytes());
     }
-    let rope_jump_us = t0.elapsed().as_micros();
+    // 在中间位置再执行几次编辑，制造活跃叶内 micro-gap
+    let mid = rope_char_to_byte(&rope, rope.metrics().chars_usize() / 2);
+    insert_rope_str(&mut rope, mid, "INSERTED_IN_GAP_中文\n");
+    flat.splice(mid..mid, "INSERTED_IN_GAP_中文\n".as_bytes().iter().copied());
+    rope.assert_invariants();
 
-    let t0 = Instant::now();
-    for i in 0..400 {
-        let total_c = gap.char_count();
-        let ch = match i % 3 {
-            0 => 16,
-            1 => total_c / 2,
-            _ => total_c - 16,
-        };
-        let bp = gap_char_to_byte(&gap, ch);
-        insert_gap_str(&mut gap, bp, "x");
-    }
-    let gap_jump_us = t0.elapsed().as_micros();
+    let snap = rope.shared_snapshot();
+    let mut cur = snap.cursor();
 
-    // 场景 2：单点连续打字 + 退格 20,000 次（测叶内小 Gap 热路径）
-    let mid_r = rope_char_to_byte(&rope, rope.metrics().chars_usize() / 2);
-    let t0 = Instant::now();
-    let mut p = mid_r;
-    for _ in 0..10_000 {
-        insert_rope_str(&mut rope, p, "a");
-        p += 1;
+    // 1. 正向逐片遍历拼出全文
+    let mut rebuilt_fwd = Vec::with_capacity(flat.len());
+    let mut pos = 0;
+    while pos < snap.len_bytes() {
+        let chunk = cur.chunk_from(pos);
+        assert!(!chunk.is_empty());
+        rebuilt_fwd.extend_from_slice(chunk);
+        pos += chunk.len();
     }
-    for _ in 0..10_000 {
-        delete_rope_range_both(&mut rope, p - 1, p, 1);
-        p -= 1;
-    }
-    let rope_type_us = t0.elapsed().as_micros();
+    assert_eq!(rebuilt_fwd, flat);
 
-    let mid_g = gap_char_to_byte(&gap, gap.char_count() / 2);
-    let t0 = Instant::now();
-    let mut pg = mid_g;
-    for _ in 0..10_000 {
-        insert_gap_str(&mut gap, pg, "a");
-        pg += 1;
+    // 2. 反向逐片遍历拼出全文
+    let mut slices_rev = Vec::new();
+    let mut hi = snap.len_bytes();
+    while hi > 0 {
+        let (start, chunk) = cur.chunk_before(hi);
+        assert!(start < hi && chunk.len() == hi - start);
+        slices_rev.push(chunk.to_vec());
+        hi = start;
     }
-    for _ in 0..10_000 {
-        delete_gap_range_both(&mut gap, pg - 1, pg, 1);
-        pg -= 1;
+    let mut rebuilt_rev = Vec::with_capacity(flat.len());
+    for s in slices_rev.into_iter().rev() {
+        rebuilt_rev.extend_from_slice(&s);
     }
-    let gap_type_us = t0.elapsed().as_micros();
+    assert_eq!(rebuilt_rev, flat);
 
-    // 场景 3：拍 100 次快照 + 每次快照后写 1 字（测 Arc CoW vs 整块拷贝）
-    let t0 = Instant::now();
-    let mut snaps_r = Vec::with_capacity(100);
-    for _ in 0..100 {
-        snaps_r.push(rope.clone());
-        insert_rope_str(&mut rope, p, "b");
-        p += 1;
+    // 3. 游标 byte_to_char / char_to_byte / newlines_before 与 Rope 严格一致
+    for step in (0..=flat.len()).step_by(97) {
+        assert_eq!(cur.byte_to_char(step), snap.byte_to_char(step));
+        assert_eq!(cur.newlines_before(step), snap.count_newlines(0, step));
     }
-    let rope_cow_us = t0.elapsed().as_micros();
-
-    let t0 = Instant::now();
-    let mut snaps_g = Vec::with_capacity(100);
-    for _ in 0..100 {
-        snaps_g.push(gap.clone());
-        insert_gap_str(&mut gap, pg, "b");
-        pg += 1;
+    for ch in (0..=snap.len_chars()).step_by(73) {
+        assert_eq!(cur.char_to_byte(ch), snap.char_to_byte(ch));
     }
-    let gap_cow_us = t0.elapsed().as_micros();
+}
 
-    eprintln!(
-        "[bench 2MiB] jump_edits(400): rope={rope_jump_us}us gap={gap_jump_us}us | \
-         local_type+bs(20k): rope={rope_type_us}us gap={gap_type_us}us | \
-         cow_snapshot+edit(100): rope={rope_cow_us}us gap={gap_cow_us}us"
+#[test]
+fn rope_cursor_literal_search_forward_and_backward_across_leaf_boundaries() {
+    let mut text = "a".repeat(2040);
+    text.push_str("NEEDLE_CROSS_LEAF_1");
+    text.push_str(&"b".repeat(2040));
+    text.push_str("NEEDLE_CROSS_LEAF_1");
+    text.push_str(&"c".repeat(100));
+    let mut rope = Rope::from_str(&text);
+    // 在第一个匹配内部插入再删除形成叶内 gap 边界
+    let mid = 2045;
+    insert_rope_str(&mut rope, mid, "XYZ");
+    delete_rope_range_both(&mut rope, mid, mid + 3, 3);
+    rope.assert_invariants();
+
+    let snap = rope.shared_snapshot();
+    let bytes = snap.to_bytes();
+    let needle = b"NEEDLE_CROSS_LEAF_1";
+    let expected_first = bytes.windows(needle.len()).position(|w| w == needle);
+    let expected_last = bytes.windows(needle.len()).rposition(|w| w == needle);
+
+    assert_eq!(snap.find_bytes_forward(0, bytes.len(), needle), expected_first);
+    assert_eq!(snap.find_bytes_backward(0, bytes.len(), needle), expected_last);
+    // 跳过第一个匹配再向前搜，应命中第二个
+    let after_first = expected_first.unwrap() + 1;
+    assert_eq!(
+        snap.find_bytes_forward(after_first, bytes.len(), needle),
+        expected_last
     );
-    assert_eq!(snaps_r.len(), snaps_g.len());
+    // 在两个匹配之间向后搜，应命中第一个
+    let before_last_end = expected_last.unwrap() + needle.len() - 1;
+    assert_eq!(
+        snap.find_bytes_backward(0, before_last_end, needle),
+        expected_first
+    );
+    // 超长（跨 2 片以上叶子）字面量搜索
+    let long_needle = &bytes[1800..4200];
+    assert_eq!(
+        snap.find_bytes_forward(0, bytes.len(), long_needle),
+        Some(1800)
+    );
+    assert_eq!(
+        snap.find_bytes_backward(0, bytes.len(), long_needle),
+        Some(1800)
+    );
+}
+
+#[test]
+fn rope_byte_reader_read_and_bufread_concurrent_cow() {
+    let mut initial = String::new();
+    for i in 0..400 {
+        initial.push_str(&format!("row-{i:04}: 你好 Neomacs RopeByteReader\n"));
+    }
+    let expected = initial.as_bytes().to_vec();
+    let mut rope = Rope::from_str(&initial);
+    let snap = rope.shared_snapshot();
+
+    // 后台线程通过 Read 与 BufRead 读取快照区间，主线程同步高频修改原 Rope
+    let reader_snap = snap.clone();
+    let expected_clone = expected.clone();
+    let t = std::thread::spawn(move || {
+        let mut r1 = reader_snap.byte_reader(0, expected_clone.len());
+        let mut got = Vec::new();
+        r1.read_to_end(&mut got).unwrap();
+        assert_eq!(got, expected_clone);
+
+        // 局部区间 + 逐行 BufRead
+        let slice_start = 1500;
+        let slice_end = expected_clone.len() - 1500;
+        let mut r2 = reader_snap.byte_reader(slice_start, slice_end);
+        let mut collected = Vec::new();
+        loop {
+            let buf = r2.fill_buf().unwrap();
+            if buf.is_empty() {
+                break;
+            }
+            let n = buf.len();
+            collected.extend_from_slice(buf);
+            r2.consume(n);
+        }
+        assert_eq!(collected, expected_clone[slice_start..slice_end]);
+    });
+
+    for i in 0..200 {
+        let end = rope.len();
+        insert_rope_str(&mut rope, end, &format!("tail-{i}\n"));
+    }
+    t.join().unwrap();
+    assert_eq!(rope.newline_count(), 600);
+}
+
+#[test]
+fn rope_lenient_byte_to_char_handles_continuation_bytes() {
+    // "a中b" -> bytes: [b'a', 0xE4, 0xB8, 0xAD, b'b']
+    let rope = Rope::from_str("a中b");
+    assert_eq!(rope_byte_to_char(&rope, 0), 0);
+    assert_eq!(rope_byte_to_char(&rope, 1), 1);
+    // 续字节偏移不 panic，返回与 emacs_char::byte_to_char_pos 一致的前导字节计数
+    assert_eq!(rope_byte_to_char(&rope, 2), 2);
+    assert_eq!(rope_byte_to_char(&rope, 3), 2);
+    assert_eq!(rope_byte_to_char(&rope, 4), 2);
+    assert_eq!(rope_byte_to_char(&rope, 5), 3);
+}
+
+#[test]
+fn rope_leaf_cache_matches_uncached_rope_across_multibyte_gaps_and_leaves() {
+    // 1. 单叶多字节：校验不增加根节点 Arc 强引用计数，且正/反/续字节与无缓存结果完全一致
+    let mut single = Rope::from_str("前缀中文abc后缀测试🎯结束");
+    insert_rope_str(&mut single, "前缀中文".len(), "插入");
+    let single_cache = super::RopeLeafCache::default();
+    for c in 0..=single.metrics().char_len().get() {
+        assert_eq!(
+            single_cache.char_pos_to_emacs_byte_pos(&single, CharPos0::new(c)),
+            single.char_pos_to_emacs_byte_pos(CharPos0::new(c))
+        );
+    }
+    for c in (0..=single.metrics().char_len().get()).rev() {
+        assert_eq!(
+            single_cache.char_pos_to_emacs_byte_pos(&single, CharPos0::new(c)),
+            single.char_pos_to_emacs_byte_pos(CharPos0::new(c))
+        );
+    }
+    for b in 0..=single.len() {
+        assert_eq!(
+            single_cache.emacs_byte_pos_to_char_pos(&single, EmacsBytePos::new(b)),
+            single.emacs_byte_pos_to_char_pos(EmacsBytePos::new(b))
+        );
+    }
+    assert_eq!(single.root_counts_for_test(), (1, 0));
+
+    // 2. 多叶中英文混排 + 多处叶内微 gap：正/反/跨叶跳查 + 逐字节/逐字符读取全匹配
+    let mut text = String::new();
+    for i in 0..160 {
+        text.push_str(&format!("行{i:03}：中文测试-alpha-{i:03}🎯end\n"));
+    }
+    let mut rope = Rope::from_str(&text);
+    for off in [900usize, 2600, 5100] {
+        let mut aligned = off.min(rope.len());
+        while aligned > 0
+            && rope
+                .emacs_byte_at_pos(EmacsBytePos::new(aligned))
+                .is_some_and(|b| (b & 0xC0) == 0x80)
+        {
+            aligned -= 1;
+        }
+        insert_rope_str(&mut rope, aligned, "插");
+    }
+    let mut cache = super::RopeLeafCache::default();
+    let total_chars = rope.metrics().char_len().get();
+    let total_bytes = rope.len();
+    for c in 0..=total_chars {
+        let got = cache.char_pos_to_emacs_byte_pos(&rope, CharPos0::new(c));
+        let exp = rope.char_pos_to_emacs_byte_pos(CharPos0::new(c));
+        assert_eq!(got, exp, "fwd char_to_byte({c})");
+        if c < total_chars {
+            assert_eq!(
+                cache.char_code_and_len_at_emacs_byte_pos(&rope, got),
+                rope.char_code_and_len_at_emacs_byte_pos(got),
+                "char_code_and_len({c})"
+            );
+        }
+    }
+    for c in (0..=total_chars).rev() {
+        assert_eq!(
+            cache.char_pos_to_emacs_byte_pos(&rope, CharPos0::new(c)),
+            rope.char_pos_to_emacs_byte_pos(CharPos0::new(c)),
+            "rev char_to_byte({c})"
+        );
+    }
+    for b in 0..=total_bytes {
+        assert_eq!(
+            cache.emacs_byte_pos_to_char_pos(&rope, EmacsBytePos::new(b)),
+            rope.emacs_byte_pos_to_char_pos(EmacsBytePos::new(b)),
+            "fwd byte_to_char({b})"
+        );
+        if b < total_bytes {
+            assert_eq!(
+                cache.emacs_byte_at_pos(&rope, EmacsBytePos::new(b)),
+                rope.emacs_byte_at_pos(EmacsBytePos::new(b)),
+                "byte_at({b})"
+            );
+        }
+    }
+    for b in (0..=total_bytes).rev() {
+        assert_eq!(
+            cache.emacs_byte_pos_to_char_pos(&rope, EmacsBytePos::new(b)),
+            rope.emacs_byte_pos_to_char_pos(EmacsBytePos::new(b)),
+            "rev byte_to_char({b})"
+        );
+    }
+    // 写入前 clear 后校验根节点引用计数仍为 1
+    cache.clear();
+    assert_eq!(rope.root_counts_for_test(), (1, 0));
 }

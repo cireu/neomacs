@@ -59,7 +59,7 @@ fn the_last_position_of_a_maximal_buffer_is_most_positive_fixnum() {
     use neovm_value::tagged::value::{Fixnum, TaggedValue};
     let first = BufferLispPos::of_live_buffer(CharPos0::ZERO);
     let last =
-        BufferLispPos::of_live_buffer(CharPos0::new(super::super::gap_buffer::BUF_BYTES_MAX));
+        BufferLispPos::of_live_buffer(CharPos0::new(super::super::text::BUF_BYTES_MAX));
     assert_eq!(i64::from(Fixnum::from(first)), 1);
     assert_eq!(
         i64::from(Fixnum::from(last)),

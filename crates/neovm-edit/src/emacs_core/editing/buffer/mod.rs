@@ -1108,19 +1108,20 @@ fn resolve_buffer_designator_in_manager(
     }
 }
 
-fn checked_buffer_slice_for_char_region_in_manager(
+/// 校验区间边界并返回不可变 `SharedRopeSnapshot` 与字节范围，供零拷贝 `compare-buffer-substrings` 使用。
+fn checked_buffer_rope_range_in_manager(
     buffers: &BufferManager,
     buffer_id: Option<BufferId>,
     start: LispCharPos1,
     end: LispCharPos1,
     start_arg: Value,
     end_arg: Value,
-) -> Result<neovm_value::heap_types::LispString, Flow> {
+) -> Result<Option<(crate::buffer::SharedRopeSnapshot, usize, usize)>, Flow> {
     let Some(buffer_id) = buffer_id else {
-        return Ok(neovm_value::heap_types::LispString::from_utf8(""));
+        return Ok(None);
     };
     let Some(buf) = buffers.get(buffer_id) else {
-        return Ok(neovm_value::heap_types::LispString::from_utf8(""));
+        return Ok(None);
     };
 
     let point_min = buf.point_min_lisp_char_pos().as_i64();
@@ -1136,12 +1137,12 @@ fn checked_buffer_slice_for_char_region_in_manager(
         ));
     }
 
-    // Issue #131: return the byte-faithful buffer substring as a `LispString`
-    // so `compare-buffer-substrings` can compare real Emacs characters (eight-bit
-    // and PUA glyphs stay distinct) instead of routing through a lossy/storage
-    // Rust string.
     let byte_range = accessible_lisp_range_to_byte_range(buf, start, end);
-    Ok(buf.buffer_substring_lisp_string_range(byte_range))
+    Ok(Some((
+        buf.shared_rope_snapshot(),
+        byte_range.start().get(),
+        byte_range.end().get(),
+    )))
 }
 
 fn checked_buffer_substring_for_char_region_in_manager(
@@ -1188,42 +1189,51 @@ fn checked_buffer_substring_for_char_region_in_manager(
     Ok(buffer_slice_value_range_with_chars(buf, byte_range, chars))
 }
 
-fn compare_buffer_substring_strings(
-    left: &neovm_value::heap_types::LispString,
-    right: &neovm_value::heap_types::LispString,
+/// 通过双 `RopeCursor` 零拷贝、首差异即短路地逐字符比较两个缓冲区区间。
+fn compare_buffer_rope_ranges(
+    left: Option<(crate::buffer::SharedRopeSnapshot, usize, usize)>,
+    right: Option<(crate::buffer::SharedRopeSnapshot, usize, usize)>,
     fold: impl Fn(u32) -> u32,
 ) -> i64 {
-    // Issue #131: compare the two substrings character-by-character over their
-    // exact Emacs bytes (GNU `Fcompare_buffer_substrings` returns the 1-based
-    // char index of the first difference). Eight-bit raw bytes and Private-Use
-    // glyphs stay distinct because each Emacs char is decoded faithfully.
-    let left_bytes = left.as_bytes();
-    let right_bytes = right.as_bytes();
-    let mut lp = 0usize;
-    let mut rp = 0usize;
-    let mut pos = 1i64;
+    #[inline]
+    fn next_char(
+        cursor: &mut crate::buffer::RopeCursor<'_>,
+        pos: &mut usize,
+        end: usize,
+        multibyte: bool,
+    ) -> Option<u32> {
+        if *pos >= end {
+            return None;
+        }
+        if !multibyte {
+            let b = cursor.byte_at(*pos)?;
+            *pos += 1;
+            return Some(neovm_value::emacs_char::unibyte_to_char(b));
+        }
+        let (code, len) = cursor.char_code_and_len_at(*pos)?;
+        *pos += len.max(1);
+        Some(code)
+    }
 
+    let (left_mb, mut lp, left_end) = left
+        .as_ref()
+        .map_or((true, 0, 0), |(s, a, b)| (s.is_multibyte(), *a, *b));
+    let (right_mb, mut rp, right_end) = right
+        .as_ref()
+        .map_or((true, 0, 0), |(s, a, b)| (s.is_multibyte(), *a, *b));
+    let mut left_cur = left.as_ref().map(|(s, a, _)| s.cursor_at_byte(*a));
+    let mut right_cur = right.as_ref().map(|(s, a, _)| s.cursor_at_byte(*a));
+
+    let mut pos = 1i64;
     loop {
-        match (lp < left_bytes.len(), rp < right_bytes.len()) {
-            (true, true) => {
-                let (a_code, a_len) = if left.is_multibyte() {
-                    let (c, n) = neovm_value::emacs_char::string_char(&left_bytes[lp..]);
-                    (c.code(), n)
-                } else {
-                    (neovm_value::emacs_char::unibyte_to_char(left_bytes[lp]), 1)
-                };
-                let (b_code, b_len) = if right.is_multibyte() {
-                    let (c, n) = neovm_value::emacs_char::string_char(&right_bytes[rp..]);
-                    (c.code(), n)
-                } else {
-                    (neovm_value::emacs_char::unibyte_to_char(right_bytes[rp]), 1)
-                };
-                lp += a_len;
-                rp += b_len;
-                // GNU editfns.c:1860-1867 applies the same current canonical
-                // table to both characters. Equal source codes therefore
-                // remain equal; this callback-free comparison need not look
-                // them up, even when an installed table changes their case.
+        let a_opt = left_cur
+            .as_mut()
+            .and_then(|c| next_char(c, &mut lp, left_end, left_mb));
+        let b_opt = right_cur
+            .as_mut()
+            .and_then(|c| next_char(c, &mut rp, right_end, right_mb));
+        match (a_opt, b_opt) {
+            (Some(a_code), Some(b_code)) => {
                 if a_code != b_code {
                     let a = fold(a_code);
                     let b = fold(b_code);
@@ -1233,9 +1243,9 @@ fn compare_buffer_substring_strings(
                 }
                 pos += 1;
             }
-            (true, false) => return pos,
-            (false, true) => return -pos,
-            (false, false) => return 0,
+            (Some(_), None) => return pos,
+            (None, Some(_)) => return -pos,
+            (None, None) => return 0,
         }
     }
 }
@@ -1253,18 +1263,17 @@ pub fn builtin_buffer_line_statistics(
         resolve_buffer_designator_allow_nil_current_in_manager(buffers, &args[0])?
     };
 
-    let text = buffer_id
-        .and_then(|id| {
-            buffers.get(id).map(|buf| {
-                let mut bytes = Vec::new();
-                // GNU Fbuffer_line_statistics scans BUF_BEG..BUF_Z, ignoring narrowing.
-                buf.copy_emacs_byte_range_to(buf.full_emacs_byte_range(), &mut bytes);
-                bytes
-            })
-        })
-        .unwrap_or_default();
+    let Some(buf) = buffer_id.and_then(|id| buffers.get(id)) else {
+        return Ok(Value::list(vec![
+            Value::fixnum(0),
+            Value::fixnum(0),
+            Value::make_float(0.0),
+        ]));
+    };
 
-    if text.is_empty() {
+    // GNU Fbuffer_line_statistics scans BUF_BEG..BUF_Z, ignoring narrowing — 零拷贝逐片 SIMD 统计。
+    let full = buf.full_emacs_byte_range();
+    if full.is_empty() {
         return Ok(Value::list(vec![
             Value::fixnum(0),
             Value::fixnum(0),
@@ -1275,21 +1284,28 @@ pub fn builtin_buffer_line_statistics(
     let mut line_count = 0usize;
     let mut max_len = 0usize;
     let mut mean = 0.0f64;
-    let mut start = 0usize;
-    while start < text.len() {
-        if let Some(rel_nl) = text[start..].iter().position(|&b| b == b'\n') {
-            let width = rel_nl;
+    let mut cur_width = 0usize;
+    let mut ended_with_newline = false;
+    let _ = buf.try_for_each_emacs_byte_range_chunk(full, |chunk| {
+        let mut off = 0usize;
+        for nl in memchr::memchr_iter(b'\n', chunk) {
+            let width = cur_width + (nl - off);
             line_count += 1;
             max_len = max_len.max(width);
             mean += (width as f64 - mean) / line_count as f64;
-            start += rel_nl + 1;
-        } else {
-            let width = text.len() - start;
-            line_count += 1;
-            max_len = max_len.max(width);
-            mean += (width as f64 - mean) / line_count as f64;
-            break;
+            cur_width = 0;
+            off = nl + 1;
         }
+        cur_width += chunk.len() - off;
+        if let Some(&last) = chunk.last() {
+            ended_with_newline = last == b'\n';
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    if !ended_with_newline {
+        line_count += 1;
+        max_len = max_len.max(cur_width);
+        mean += (cur_width as f64 - mean) / line_count as f64;
     }
 
     if line_count == 0 {
@@ -1685,7 +1701,7 @@ fn compare_buffer_substrings_with_translation(
     let (right_start, right_end) =
         resolve_lisp_range_with_buffer_defaults(buffers, right_buffer, &args[4], &args[5])?;
 
-    let left = checked_buffer_slice_for_char_region_in_manager(
+    let left = checked_buffer_rope_range_in_manager(
         buffers,
         left_buffer,
         left_start,
@@ -1693,7 +1709,7 @@ fn compare_buffer_substrings_with_translation(
         args[1],
         args[2],
     )?;
-    let right = checked_buffer_slice_for_char_region_in_manager(
+    let right = checked_buffer_rope_range_in_manager(
         buffers,
         right_buffer,
         right_start,
@@ -1701,9 +1717,7 @@ fn compare_buffer_substrings_with_translation(
         args[4],
         args[5],
     )?;
-    Ok(Value::fixnum(compare_buffer_substring_strings(
-        &left, &right, fold,
-    )))
+    Ok(Value::fixnum(compare_buffer_rope_ranges(left, right, fold)))
 }
 
 /// Extract two fixnums from a cons cell (CAR . CDR).
@@ -2053,16 +2067,21 @@ fn current_buffer_has_newline_between_positions(
     let Some(current_id) = buffers.current_buffer_id() else {
         return Err(signal("error", vec![Value::string("No current buffer")]));
     };
-    let text = checked_buffer_slice_for_char_region_in_manager(
+    let start_pos = left.min(right);
+    let end_pos = left.max(right);
+    let Some((snap, start_byte, end_byte)) = checked_buffer_rope_range_in_manager(
         buffers,
         Some(current_id),
-        LispCharPos1::new(left.min(right)),
-        LispCharPos1::new(left.max(right)),
-        Value::fixnum(left.min(right)),
-        Value::fixnum(left.max(right)),
-    )?;
-    // A newline is the single ASCII byte 0x0A in Emacs' internal encoding.
-    Ok(text.as_bytes().contains(&b'\n'))
+        LispCharPos1::new(start_pos),
+        LispCharPos1::new(end_pos),
+        Value::fixnum(start_pos),
+        Value::fixnum(end_pos),
+    )?
+    else {
+        return Ok(false);
+    };
+    // Emacs 内部编码中换行符始终是单字节 ASCII 0x0A；利用 Rope 叶子换行计数 O(log N) 零拷贝判断。
+    Ok(snap.next_newline(start_byte, end_byte).is_some())
 }
 
 fn resolve_field_position_in_buffers(

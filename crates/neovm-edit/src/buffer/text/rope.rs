@@ -14,14 +14,26 @@
 use std::fmt;
 use std::sync::Arc;
 
+mod cursor;
+pub use cursor::{RopeByteReader, RopeCursor};
+
 use crate::buffer::position::{CharLen, CharPos0, EmacsByteLen, EmacsBytePos, EmacsByteRange};
-#[cfg(test)]
-use crate::buffer::text::TextBackendDebugLayout;
 use crate::buffer::text::{
     BufferTextBytesSnapshot, TextEditRange, TextExtent, TextMetrics, TextReplacement,
     emacs_byte_to_char_in_slice, emacs_char_count_bytes, emacs_char_to_byte_in_slice,
     is_emacs_char_boundary,
 };
+
+/// GNU `BUF_BYTES_MAX`（`src/buffer.h:195-200`）：单个缓冲区字节数上限，
+/// 保证任何 1-based 缓冲区位置均可无溢出表示为 fixnum。
+pub(crate) const BUF_BYTES_MAX: usize =
+    (neovm_value::tagged::value::TaggedValue::MOST_POSITIVE_FIXNUM - 1) as usize;
+
+/// 校验文本总字节数不超过 [`BUF_BYTES_MAX`]。
+#[inline]
+pub(crate) fn assert_within_buffer_limit(len: usize) {
+    assert!(len <= BUF_BYTES_MAX, "Maximum buffer size exceeded");
+}
 
 /// 单片叶子最大逻辑字节数（2 KiB，完全装入 L1d 缓存）。
 const MAX_LEAF_BYTES: EmacsByteLen = EmacsByteLen::new(2048);
@@ -62,6 +74,125 @@ impl NodeSummary {
     #[inline]
     const fn to_text_metrics(self) -> TextMetrics {
         TextMetrics::from_lengths(CharLen::new(self.chars), EmacsByteLen::new(self.bytes))
+    }
+}
+
+/// 从切片内合法字符边界向前步进 1 个 Emacs 字符（ASCII 1 字节，多字节跳续字节）。
+#[inline(always)]
+fn advance_one_char_in_slice(slice: &[u8], mut pos: usize) -> usize {
+    if pos >= slice.len() {
+        return slice.len();
+    }
+    let b = slice[pos];
+    pos += 1;
+    if b >= 0x80 {
+        while pos < slice.len() && (slice[pos] & 0xC0) == 0x80 {
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// 从切片内合法字符边界 `pos` 向后退 `count` 个 Emacs 字符，返回对应字节偏移。
+#[inline]
+fn walk_chars_backward_in_slice(slice: &[u8], mut pos: usize, mut count: usize) -> usize {
+    while count > 0 && pos > 0 {
+        pos -= 1;
+        while pos > 0 && (slice[pos] & 0xC0) == 0x80 {
+            pos -= 1;
+        }
+        count -= 1;
+    }
+    pos
+}
+
+/// 在多字节半叶切片内借助 `{起点, 终点, 锚点}` 最近点进行 `char -> byte` 换算。
+#[inline]
+fn char_to_byte_in_half(
+    slice: &[u8],
+    half_chars: usize,
+    target_char: usize,
+    anchor: Option<(usize, usize)>,
+) -> usize {
+    if target_char == 0 {
+        return 0;
+    }
+    if target_char >= half_chars {
+        return slice.len();
+    }
+    let dist_start = target_char;
+    let dist_end = half_chars - target_char;
+    if let Some((ab, ac)) = anchor {
+        let dist_anchor = target_char.abs_diff(ac);
+        if dist_anchor <= dist_start && dist_anchor <= dist_end {
+            return if target_char == ac {
+                ab
+            } else if target_char > ac {
+                let delta = target_char - ac;
+                if delta <= 4 {
+                    let mut p = ab;
+                    for _ in 0..delta {
+                        p = advance_one_char_in_slice(slice, p);
+                    }
+                    p
+                } else {
+                    ab + emacs_char_to_byte_in_slice(&slice[ab..], delta, true)
+                }
+            } else {
+                walk_chars_backward_in_slice(slice, ab, ac - target_char)
+            };
+        }
+    }
+    if dist_start <= dist_end {
+        if dist_start <= 4 {
+            let mut p = 0;
+            for _ in 0..dist_start {
+                p = advance_one_char_in_slice(slice, p);
+            }
+            p
+        } else {
+            emacs_char_to_byte_in_slice(slice, target_char, true)
+        }
+    } else {
+        walk_chars_backward_in_slice(slice, slice.len(), dist_end)
+    }
+}
+
+/// 在多字节半叶切片内借助 `{起点, 终点, 锚点}` 最近点进行宽容 `byte -> char` 换算（兼容续字节）。
+#[inline]
+fn byte_to_char_in_half(
+    slice: &[u8],
+    half_chars: usize,
+    target_byte: usize,
+    anchor: Option<(usize, usize)>,
+) -> usize {
+    if target_byte == 0 {
+        return 0;
+    }
+    if target_byte >= slice.len() {
+        return half_chars;
+    }
+    let dist_start = target_byte;
+    let dist_end = slice.len() - target_byte;
+    if let Some((ab, ac)) = anchor {
+        let dist_anchor = target_byte.abs_diff(ab);
+        if dist_anchor <= dist_start && dist_anchor <= dist_end {
+            return if target_byte == ab {
+                ac
+            } else if target_byte > ab {
+                let sub = &slice[ab..target_byte];
+                ac + neovm_value::emacs_char::byte_to_char_pos(sub, sub.len())
+            } else {
+                let sub = &slice[target_byte..ab];
+                ac - neovm_value::emacs_char::byte_to_char_pos(sub, sub.len())
+            };
+        }
+    }
+    if dist_start <= dist_end {
+        neovm_value::emacs_char::byte_to_char_pos(slice, target_byte)
+    } else {
+        let sub = &slice[target_byte..];
+        half_chars - neovm_value::emacs_char::byte_to_char_pos(sub, sub.len())
     }
 }
 
@@ -187,22 +318,6 @@ impl LeafGapChunk {
     }
 
     #[inline]
-    fn contiguous_slice(&self, local_start: usize, local_end: usize) -> Option<&[u8]> {
-        if local_start == local_end {
-            return Some(&[]);
-        }
-        let gs = self.gs();
-        if local_end <= gs {
-            Some(&self.buf[local_start..local_end])
-        } else if local_start >= gs {
-            let off = self.ge() - gs;
-            Some(&self.buf[local_start + off..local_end + off])
-        } else {
-            None
-        }
-    }
-
-    #[inline]
     fn contiguous_window_at(&self, leaf_base: usize, local: usize) -> (usize, *const u8, usize) {
         let gs = self.gs();
         if local < gs {
@@ -267,8 +382,34 @@ impl LeafGapChunk {
         }
     }
 
+    /// 返回自叶内 `local` 起的最大连续物理切片（不跨叶内 Gap）。
+    #[inline]
+    fn slice_from(&self, local: usize) -> &[u8] {
+        let gs = self.gs();
+        if local < gs {
+            &self.buf[local..gs]
+        } else {
+            let ge = self.ge();
+            &self.buf[ge + (local - gs)..]
+        }
+    }
+
+    /// 返回严格止于 `local_end`（不含）前的最大连续物理切片 `(leaf_local_start, slice)`。
+    #[inline]
+    fn slice_before(&self, local_end: usize) -> (usize, &[u8]) {
+        debug_assert!(local_end > 0 && local_end <= self.byte_len());
+        let gs = self.gs();
+        if local_end <= gs {
+            (0, &self.buf[..local_end])
+        } else {
+            let ge = self.ge();
+            (gs, &self.buf[ge..ge + (local_end - gs)])
+        }
+    }
+
+    /// 严格校验字符边界的叶内 `byte -> char` 换算（自带纯 ASCII 叶/半段 O(1) 快路径）。
     fn byte_to_char(&self, local: usize, multibyte: bool) -> usize {
-        if !multibyte || self.raw_unibyte {
+        if !multibyte || self.raw_unibyte || self.byte_len() == self.chars as usize {
             return local;
         }
         let gs = self.gs();
@@ -279,29 +420,125 @@ impl LeafGapChunk {
             return self.chars as usize;
         }
         if local < gs {
+            if gs == self.gap_chars as usize {
+                return local;
+            }
             emacs_byte_to_char_in_slice(self.front(), local, true, "rope byte boundary")
         } else {
+            let back = self.back();
+            let back_chars = (self.chars - self.gap_chars) as usize;
+            if back.len() == back_chars {
+                return self.gap_chars as usize + (local - gs);
+            }
             self.gap_chars as usize
-                + emacs_byte_to_char_in_slice(self.back(), local - gs, true, "rope byte boundary")
+                + emacs_byte_to_char_in_slice(back, local - gs, true, "rope byte boundary")
         }
     }
 
-    fn char_to_byte(&self, local_char: usize, multibyte: bool) -> usize {
-        if !multibyte || self.raw_unibyte {
+    /// 宽容叶内 `byte -> char` 换算（兼容续字节偏移，与 GNU `buf_bytepos_to_charpos` 一致，
+    /// 支持可选叶内锚点实现正/反向 O(Δ) 步进，并自带纯 ASCII 叶/半段 O(1) 快路径）。
+    #[inline]
+    fn byte_to_char_from_anchor(
+        &self,
+        local: usize,
+        anchor: Option<(usize, usize)>,
+        multibyte: bool,
+    ) -> usize {
+        if !multibyte || self.raw_unibyte || self.byte_len() == self.chars as usize {
+            return local;
+        }
+        let gs = self.gs();
+        let gc = self.gap_chars as usize;
+        if local == 0 {
+            return 0;
+        }
+        if local == gs {
+            return gc;
+        }
+        if local == self.byte_len() {
+            return self.chars as usize;
+        }
+        if local < gs {
+            if gs == gc {
+                return local;
+            }
+            let half_anchor = anchor.filter(|&(ab, _)| ab <= gs);
+            byte_to_char_in_half(self.front(), gc, local, half_anchor)
+        } else {
+            let back = self.back();
+            let back_chars = (self.chars - self.gap_chars) as usize;
+            if back.len() == back_chars {
+                return gc + (local - gs);
+            }
+            let half_anchor = anchor
+                .filter(|&(ab, _)| ab >= gs)
+                .map(|(ab, ac)| (ab - gs, ac - gc));
+            gc + byte_to_char_in_half(back, back_chars, local - gs, half_anchor)
+        }
+    }
+
+    fn byte_to_char_lenient(&self, local: usize, multibyte: bool) -> usize {
+        self.byte_to_char_from_anchor(local, None, multibyte)
+    }
+
+    /// 叶内 `char -> byte` 换算（支持可选叶内锚点实现正/反向 O(Δ) 步进，并自带纯 ASCII 叶/半段 O(1) 快路径）。
+    #[inline]
+    fn char_to_byte_from_anchor(
+        &self,
+        local_char: usize,
+        anchor: Option<(usize, usize)>,
+        multibyte: bool,
+    ) -> usize {
+        if !multibyte || self.raw_unibyte || self.byte_len() == self.chars as usize {
             return local_char;
         }
         let gc = self.gap_chars as usize;
+        let gs = self.gs();
+        if local_char == 0 {
+            return 0;
+        }
         if local_char == gc {
-            return self.gs();
+            return gs;
         }
         if local_char == self.chars as usize {
             return self.byte_len();
         }
         if local_char < gc {
-            emacs_char_to_byte_in_slice(self.front(), local_char, true)
+            if gs == gc {
+                return local_char;
+            }
+            let half_anchor = anchor.filter(|&(_, ac)| ac <= gc);
+            char_to_byte_in_half(self.front(), gc, local_char, half_anchor)
         } else {
-            self.gs() + emacs_char_to_byte_in_slice(self.back(), local_char - gc, true)
+            let back = self.back();
+            let back_chars = (self.chars - self.gap_chars) as usize;
+            if back.len() == back_chars {
+                return gs + (local_char - gc);
+            }
+            let half_anchor = anchor
+                .filter(|&(_, ac)| ac >= gc)
+                .map(|(ab, ac)| (ab - gs, ac - gc));
+            gs + char_to_byte_in_half(back, back_chars, local_char - gc, half_anchor)
         }
+    }
+
+    fn char_to_byte(&self, local_char: usize, multibyte: bool) -> usize {
+        self.char_to_byte_from_anchor(local_char, None, multibyte)
+    }
+
+    /// 读取叶内 `local` 处完整 Emacs 字符码点与字节长度（不跨叶/Gap）。
+    #[inline]
+    fn char_code_and_len_at(&self, local: usize, multibyte: bool) -> (u32, usize) {
+        if !multibyte || self.raw_unibyte {
+            return (self.byte_at(local) as u32, 1);
+        }
+        let slice = self.slice_from(local);
+        let b0 = slice[0];
+        if b0 < 0x80 {
+            return (b0 as u32, 1);
+        }
+        let (ch, len) = neovm_value::emacs_char::string_char(slice);
+        (ch.code(), len)
     }
 
     /// 统计本叶逻辑范围 `[0, local)` 内的 `\n` 数量。
@@ -862,12 +1099,12 @@ impl RopeNode {
 
 /// 持久化 Chunked B+ Rope 文本存储后端。
 #[derive(Clone)]
-pub(in crate::buffer) struct RopeTextBackend {
+pub(crate) struct Rope {
     root: Option<Arc<RopeNode>>,
     multibyte: bool,
 }
 
-impl RopeTextBackend {
+impl Rope {
     pub(in crate::buffer) fn new() -> Self {
         Self {
             root: None,
@@ -881,20 +1118,37 @@ impl RopeTextBackend {
     }
 
     pub(in crate::buffer) fn from_emacs_bytes(bytes: &[u8], multibyte: bool) -> Self {
+        assert_within_buffer_limit(bytes.len());
         Self {
             root: build_tree_from_bytes(bytes, multibyte, false),
             multibyte,
         }
     }
 
+    /// 构造指向本 Rope 的轻量游标（栈上路径栈，零堆分配）。
+    #[inline]
+    pub(crate) fn cursor(&self) -> RopeCursor<'_> {
+        RopeCursor::new(self)
+    }
+
+    /// 构造并定位到 `byte_pos` 的轻量游标。
+    #[inline]
+    pub(crate) fn cursor_at_byte(&self, byte_pos: usize) -> RopeCursor<'_> {
+        let mut cursor = RopeCursor::new(self);
+        cursor.seek_byte(byte_pos);
+        cursor
+    }
+
+    /// O(1) 拍取跨线程 `Send + Sync` 的不可变 Rope 快照（仅递增根 `Arc` 计数）。
+    #[inline]
+    pub(crate) fn shared_snapshot(&self) -> SharedRopeSnapshot {
+        SharedRopeSnapshot { rope: self.clone() }
+    }
+
     pub(in crate::buffer) fn from_snapshot(snapshot: BufferTextBytesSnapshot) -> Self {
         Self::from_emacs_bytes(snapshot.bytes(), snapshot.is_multibyte())
     }
 
-    #[cfg(test)]
-    pub(in crate::buffer) fn debug_layout(&self) -> TextBackendDebugLayout {
-        TextBackendDebugLayout::Rope(self.metrics())
-    }
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn len(&self) -> usize {
@@ -1084,6 +1338,19 @@ impl RopeTextBackend {
         Some(leaf.char_code_at(local, self.multibyte))
     }
 
+    /// 读取逻辑字节位置 `pos` 处的 Emacs 字符码点与字节宽度（直接从叶子切片解码，无需连续区间借用）。
+    pub(in crate::buffer) fn char_code_and_len_at_emacs_byte_pos(
+        &self,
+        pos: EmacsBytePos,
+    ) -> Option<(u32, usize)> {
+        let pos_usize = pos.get();
+        if pos_usize >= self.len() {
+            return None;
+        }
+        let (leaf, local) = find_leaf_at_byte(self.root.as_ref()?, pos_usize);
+        Some(leaf.char_code_and_len_at(local, self.multibyte))
+    }
+
     /// 返回包含逻辑字节 `pos` 的叶内连续物理切片窗口 `(logical_start, ptr, len)`。
     pub(in crate::buffer) fn contiguous_window_at(
         &self,
@@ -1127,11 +1394,29 @@ impl RopeTextBackend {
         if !self.multibyte {
             return CharPos0::new(byte_pos);
         }
-        CharPos0::new(byte_to_char_in_node(
+        CharPos0::new(byte_to_char_in_node_lenient(
             self.root.as_ref().unwrap(),
             byte_pos,
             self.multibyte,
         ))
+    }
+
+    /// 校验 `byte_pos` 位于合法 Emacs 字符边界上（严格模式，供写入/解码前置校验）。
+    pub(in crate::buffer) fn assert_char_boundary(&self, byte_pos: EmacsBytePos) {
+        let pos = byte_pos.get();
+        let len = self.len();
+        assert!(
+            pos <= len,
+            "rope byte boundary: byte_pos ({pos}) > len ({len})"
+        );
+        if !self.multibyte || pos == 0 || pos == len {
+            return;
+        }
+        let (leaf, local) = find_leaf_at_byte(self.root.as_ref().unwrap(), pos);
+        assert!(
+            leaf.is_char_boundary(local, true),
+            "rope byte boundary: byte_pos ({pos}) is not an Emacs character boundary"
+        );
     }
 
     pub(in crate::buffer) fn char_pos_to_emacs_byte_pos(&self, char_pos: CharPos0) -> EmacsBytePos {
@@ -1223,45 +1508,6 @@ impl RopeTextBackend {
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub fn has_contiguous_emacs_byte_range(&self, range: EmacsByteRange) -> bool {
-        let start = range.start().get();
-        let end = range.end().get();
-        assert!(
-            start <= end,
-            "has_contiguous_emacs_bytes: start ({start}) > end ({end})"
-        );
-        assert!(
-            end <= self.len(),
-            "has_contiguous_emacs_bytes: end ({end}) > emacs len ({})",
-            self.len()
-        );
-        start == end || self.contiguous_slice(start, end).is_some()
-    }
-
-    #[doc(hidden)]
-    pub fn with_contiguous_emacs_byte_range<R>(
-        &self,
-        range: EmacsByteRange,
-        f: impl FnOnce(&[u8]) -> R,
-    ) -> Option<R> {
-        let start = range.start().get();
-        let end = range.end().get();
-        assert!(
-            start <= end,
-            "with_contiguous_emacs_bytes: start ({start}) > end ({end})"
-        );
-        assert!(
-            end <= self.len(),
-            "with_contiguous_emacs_bytes: end ({end}) > emacs len ({})",
-            self.len()
-        );
-        if start == end {
-            return Some(f(&[]));
-        }
-        self.contiguous_slice(start, end).map(f)
-    }
-
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(in crate::buffer) fn insert_measured_emacs_bytes(
         &mut self,
@@ -1279,6 +1525,7 @@ impl RopeTextBackend {
         if bytes.is_empty() {
             return;
         }
+        assert_within_buffer_limit(self.len().saturating_add(bytes.len()));
         debug_assert_eq!(
             extent.emacs_bytes().get(),
             bytes.len(),
@@ -1319,7 +1566,7 @@ impl RopeTextBackend {
         }
 
         // 通用大块粘贴/raw-unibyte 边界路径
-        self.emacs_byte_pos_to_char_pos(byte_pos);
+        self.assert_char_boundary(byte_pos);
         let insertion = build_tree_from_bytes(bytes, self.multibyte, false);
         let root = self.root.take();
         let (left, right) = split_tree_at_byte(root, pos, self.multibyte);
@@ -1343,6 +1590,7 @@ impl RopeTextBackend {
         if bytes.is_empty() {
             return;
         }
+        assert_within_buffer_limit(self.len().saturating_add(bytes.len()));
         debug_assert_eq!(
             extent.emacs_bytes().get(),
             bytes.len(),
@@ -1353,7 +1601,7 @@ impl RopeTextBackend {
             emacs_char_count_bytes(bytes, false),
             "insert_emacs_bytes_both: caller-supplied nchars mismatches actual"
         );
-        self.emacs_byte_pos_to_char_pos(byte_pos);
+        self.assert_char_boundary(byte_pos);
 
         // 保持与 GNU `insert_1_both` 加性字符数一致：raw-unibyte 块不与 multibyte 邻居合并
         let insertion = build_tree_from_bytes(bytes, false, true);
@@ -1443,8 +1691,10 @@ impl RopeTextBackend {
             emacs_char_count_bytes(bytes, self.multibyte),
             "replace_range_both: caller-supplied new char count mismatches actual"
         );
-        self.emacs_byte_pos_to_char_pos(old_range.byte_start());
-        self.emacs_byte_pos_to_char_pos(old_range.byte_end());
+        let new_total = (self.len() - (end - start)).saturating_add(bytes.len());
+        assert_within_buffer_limit(new_total);
+        self.assert_char_boundary(old_range.byte_start());
+        self.assert_char_boundary(old_range.byte_end());
 
         // 热路径：同叶原地替换
         if let Some(root) = self.root.as_mut() {
@@ -1547,14 +1797,6 @@ impl RopeTextBackend {
             .unwrap_or(NodeSummary::ZERO)
     }
 
-    fn contiguous_slice(&self, start: usize, end: usize) -> Option<&[u8]> {
-        if start == end {
-            return Some(&[]);
-        }
-        let root = self.root.as_ref()?;
-        contiguous_slice_in_node(root, start, end)
-    }
-
     #[cfg(test)]
     fn debug_chunk_lengths(&self) -> Vec<usize> {
         let mut lengths = Vec::new();
@@ -1570,6 +1812,26 @@ impl RopeTextBackend {
     }
 
     #[cfg(test)]
+    pub(in crate::buffer) fn root_ptr_for_test(&self) -> usize {
+        self.root
+            .as_ref()
+            .map_or(0, |r| Arc::as_ptr(r) as usize)
+    }
+
+    #[cfg(test)]
+    pub(in crate::buffer) fn root_counts_for_test(&self) -> (usize, usize) {
+        self.root
+            .as_ref()
+            .map_or((0, 0), |r| (Arc::strong_count(r), Arc::weak_count(r)))
+    }
+
+    #[cfg(test)]
+    pub(in crate::buffer) fn root_is_dropped_probe_for_test(&self) -> Box<dyn Fn() -> bool> {
+        let weak = self.root.as_ref().map(Arc::downgrade);
+        Box::new(move || weak.as_ref().is_none_or(|w| w.upgrade().is_none()))
+    }
+
+    #[cfg(test)]
     fn assert_invariants(&self) {
         let Some(root) = self.root.as_ref() else {
             return;
@@ -1579,7 +1841,7 @@ impl RopeTextBackend {
     }
 }
 
-impl fmt::Display for RopeTextBackend {
+impl fmt::Display for Rope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.text_emacs_byte_range(EmacsByteRange::new(
             EmacsBytePos::ZERO,
@@ -1588,10 +1850,10 @@ impl fmt::Display for RopeTextBackend {
     }
 }
 
-impl fmt::Debug for RopeTextBackend {
+impl fmt::Debug for Rope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.summary();
-        f.debug_struct("RopeTextBackend")
+        f.debug_struct("Rope")
             .field("bytes", &s.bytes)
             .field("chars", &s.chars)
             .field("newlines", &s.newlines)
@@ -1600,10 +1862,595 @@ impl fmt::Debug for RopeTextBackend {
             .finish()
     }
 }
+impl Default for Rope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 跨线程 `Send + Sync` 的 `O(1)` 不可变 Chunked B+ Rope 快照。
+///
+/// 底层仅递增 B+ 树根 `Arc` 引用计数（零字节拷贝）；主线程后续对 Buffer 的任何编辑均通过
+/// 路径复制 CoW 完成，绝不影响已发布给正则、语法、Tree-sitter、IO 或后台布局线程的快照视图。
+#[derive(Clone)]
+pub struct SharedRopeSnapshot {
+    pub(crate) rope: Rope,
+}
+
+static_assertions::assert_impl_all!(SharedRopeSnapshot: Send, Sync, Clone);
+
+impl fmt::Debug for SharedRopeSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = self.rope.metrics();
+        f.debug_struct("SharedRopeSnapshot")
+            .field("bytes", &m.emacs_byte_len().get())
+            .field("chars", &m.char_len().get())
+            .field("multibyte", &self.rope.is_multibyte())
+            .finish()
+    }
+}
+
+impl SharedRopeSnapshot {
+    #[inline]
+    pub(crate) fn from_rope(rope: Rope) -> Self {
+        Self { rope }
+    }
+
+    #[inline]
+    pub(crate) fn as_rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// 构造指向本快照的游标（栈上路径栈，零堆分配，叶内 `O(1)`、跨叶均摊 `O(1)`）。
+    #[inline]
+    pub fn cursor(&self) -> RopeCursor<'_> {
+        self.rope.cursor()
+    }
+
+    /// 构造并定位到 `byte_pos` 的游标。
+    #[inline]
+    pub fn cursor_at_byte(&self, byte_pos: usize) -> RopeCursor<'_> {
+        self.rope.cursor_at_byte(byte_pos)
+    }
+
+    /// 构造覆盖逻辑字节区间 `[start, end)` 的零拷贝 `Read + BufRead` 流式读取器。
+    #[inline]
+    pub fn byte_reader(&self, start: usize, end: usize) -> RopeByteReader {
+        RopeByteReader::new(self.clone(), start, end)
+    }
+
+    /// 逻辑字节总长度（Emacs 内部字节表示）。
+    #[inline]
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len()
+    }
+
+    /// 逻辑字符总数。
+    #[inline]
+    pub fn len_chars(&self) -> usize {
+        self.rope.metrics().char_len().get()
+    }
+
+    /// 是否为空文本。
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rope.is_empty()
+    }
+
+    /// 文本度量摘要（字符数 + Emacs 字节数）。
+    #[inline]
+    pub fn metrics(&self) -> TextMetrics {
+        self.rope.metrics()
+    }
+
+    /// 是否为多字节编码缓冲区。
+    #[inline]
+    pub fn is_multibyte(&self) -> bool {
+        self.rope.is_multibyte()
+    }
+
+    /// 读取指定 0-based Emacs 字节位置处的单字节。
+    #[inline]
+    pub fn byte_at(&self, byte_pos: usize) -> Option<u8> {
+        self.rope.emacs_byte_at_pos(EmacsBytePos::new(byte_pos))
+    }
+
+    /// 读取指定 0-based Emacs 字节位置处的 Emacs 字符码点。
+    #[inline]
+    pub fn char_code_at_byte(&self, byte_pos: usize) -> Option<u32> {
+        self.rope.char_code_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
+    }
+
+    /// 读取指定 0-based Emacs 字节位置处的 Emacs 字符码点与字节宽度。
+    #[inline]
+    pub fn char_code_and_len_at_byte(&self, byte_pos: usize) -> Option<(u32, usize)> {
+        self.rope
+            .char_code_and_len_at_emacs_byte_pos(EmacsBytePos::new(byte_pos))
+    }
+
+    /// 0-based 字节位置转 0-based 字符位置（`O(log N)`，纯 ASCII 叶 `O(1)`）。
+    #[inline]
+    pub fn byte_to_char(&self, byte_pos: usize) -> usize {
+        self.rope
+            .emacs_byte_pos_to_char_pos(EmacsBytePos::new(byte_pos))
+            .get()
+    }
+
+    /// 0-based 字符位置转 0-based 字节位置（`O(log N)`，纯 ASCII 叶 `O(1)`）。
+    #[inline]
+    pub fn char_to_byte(&self, char_pos: usize) -> usize {
+        self.rope
+            .char_pos_to_emacs_byte_pos(CharPos0::new(char_pos))
+            .get()
+    }
+
+    /// 拷贝 `[start..end)` 范围的原始 Emacs 字节到 `out`。
+    #[inline]
+    pub fn copy_byte_range(&self, start: usize, end: usize, out: &mut Vec<u8>) {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            out.clear();
+            return;
+        }
+        let range = EmacsByteRange::from_start_len(
+            EmacsBytePos::new(start),
+            EmacsByteLen::new(len),
+        );
+        self.rope.copy_emacs_byte_range_to(range, out);
+    }
+
+    /// 零拷贝逐片遍历 `[start..end)` 范围内的物理字节切片。
+    #[inline]
+    pub fn for_each_byte_chunk<E>(
+        &self,
+        start: usize,
+        end: usize,
+        f: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let len = end.saturating_sub(start);
+        if len == 0 {
+            return Ok(());
+        }
+        let range = EmacsByteRange::from_start_len(
+            EmacsBytePos::new(start),
+            EmacsByteLen::new(len),
+        );
+        self.rope.for_each_emacs_byte_range_chunk(range, f)
+    }
+
+    /// `O(log N)` 统计 `[from..limit)` 内的换行符数量。
+    #[inline]
+    pub fn count_newlines(&self, from: usize, limit: usize) -> usize {
+        self.rope
+            .count_newlines_in_range(EmacsBytePos::new(from), EmacsBytePos::new(limit))
+    }
+
+    /// `O(log N)` 返回 `[from..limit)` 内第 `n` 个 `\n` 之后的位置与实际跨越的行数。
+    #[inline]
+    pub fn nth_newline(&self, from: usize, limit: usize, n: usize) -> (usize, usize) {
+        let (pos, crossed) =
+            self.rope
+                .nth_newline_in_range(EmacsBytePos::new(from), EmacsBytePos::new(limit), n);
+        (pos.get(), crossed)
+    }
+
+    /// `O(log N)` 回退最多 `n` 行（对应 `forward-line -n`）。
+    #[inline]
+    pub fn lines_backward(&self, from: usize, floor: usize, n: usize) -> (usize, usize) {
+        let (pos, moved) =
+            self.rope
+                .lines_backward_in_range(EmacsBytePos::new(from), EmacsBytePos::new(floor), n);
+        (pos.get(), moved)
+    }
+
+    /// `O(log N)` 查找 `[from..limit)` 内的下一个换行符字节位置。
+    #[inline]
+    pub fn next_newline(&self, from: usize, limit: usize) -> Option<usize> {
+        self.rope
+            .next_newline_in_range(EmacsBytePos::new(from), EmacsBytePos::new(limit))
+            .map(EmacsBytePos::get)
+    }
+
+    /// `O(log N)` 查找 `[floor..from)` 内的上一个换行符字节位置。
+    #[inline]
+    pub fn prev_newline(&self, from: usize, floor: usize) -> Option<usize> {
+        self.rope
+            .prev_newline_in_range(EmacsBytePos::new(from), EmacsBytePos::new(floor))
+            .map(EmacsBytePos::get)
+    }
+
+    /// 零拷贝在 `[start..limit)` 内正向搜索字面量字节串。
+    #[inline]
+    pub fn find_bytes_forward(&self, start: usize, limit: usize, needle: &[u8]) -> Option<usize> {
+        self.cursor().find_bytes_forward(start, limit, needle)
+    }
+
+    /// 零拷贝在 `[floor..end)` 内反向搜索字面量字节串。
+    #[inline]
+    pub fn find_bytes_backward(&self, floor: usize, end: usize, needle: &[u8]) -> Option<usize> {
+        self.cursor().find_bytes_backward(floor, end, needle)
+    }
+
+    /// 导出全部字节（便于诊断与测试校验）。
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.rope.dump_text()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// 单叶热游标缓存（面向 BufferTextStorage 与 BufferTextSnapshot 的 O(1) 定位与读字节）
+// ---------------------------------------------------------------------------
+
+/// 面向 `!Sync` 的 `BufferTextStorage` 与 `BufferTextSnapshot` 的单叶热游标缓存。
+///
+/// - 多叶树时缓存当前命中的 `RopeNode::Leaf` 强引用与其全局 `(byte, char)` 起止范围；
+///   单叶树时 `leaf` 恒为 `None`（直接借用 `rope.root`，不增加根节点强引用计数）。
+/// - 同时维护叶内最近一次合法字符边界锚点 `(anchor_local_byte, anchor_local_char)`，
+///   使顺序或邻近的 `char ↔ byte` 换算及逐字节/逐字符读取全线收敛为 `O(1)`。
+/// - `BufferTextStorage::rope_mut()` 在每次写入前自动调用 [`Self::clear`]，确保原地微 gap
+///   编辑时热叶子 `Arc::strong_count` 仍为 1，绝不触发多余 CoW 拷贝。
+#[derive(Default)]
+pub(in crate::buffer) struct RopeLeafCache {
+    inner: std::cell::RefCell<RopeLeafCacheInner>,
+}
+
+impl std::fmt::Debug for RopeLeafCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RopeLeafCache").finish_non_exhaustive()
+    }
+}
+
+impl Clone for RopeLeafCache {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default)]
+struct RopeLeafCacheInner {
+    /// 仅当 `rope.root` 为 `Internal` 时缓存叶子 `Arc`；单叶树时恒为 `None`。
+    leaf: Option<Arc<RopeNode>>,
+    leaf_byte_start: usize,
+    leaf_byte_end: usize,
+    leaf_char_start: usize,
+    leaf_char_end: usize,
+    anchor_local_byte: usize,
+    anchor_local_char: usize,
+    has_anchor: bool,
+}
+
+impl RopeLeafCacheInner {
+    #[inline(always)]
+    fn is_valid(&self) -> bool {
+        self.leaf_byte_end > self.leaf_byte_start
+    }
+
+    #[inline(always)]
+    fn is_pure_ascii(&self) -> bool {
+        (self.leaf_byte_end - self.leaf_byte_start) == (self.leaf_char_end - self.leaf_char_start)
+    }
+
+    #[inline(always)]
+    fn contains_byte(&self, b: usize) -> bool {
+        self.is_valid() && b >= self.leaf_byte_start && b < self.leaf_byte_end
+    }
+
+    #[inline(always)]
+    fn contains_char(&self, c: usize) -> bool {
+        self.is_valid() && c >= self.leaf_char_start && c < self.leaf_char_end
+    }
+
+    #[inline(always)]
+    fn leaf_ref<'a>(&'a self, rope: &'a Rope) -> &'a LeafGapChunk {
+        match self.leaf.as_deref() {
+            Some(RopeNode::Leaf(leaf)) => leaf,
+            None => match rope.root.as_deref() {
+                Some(RopeNode::Leaf(leaf)) => leaf,
+                _ => unreachable!("single-leaf RopeLeafCache entry expects Leaf root"),
+            },
+            _ => unreachable!("RopeLeafCache always caches a Leaf node"),
+        }
+    }
+
+    #[inline]
+    fn populate_at_byte(&mut self, root: &Arc<RopeNode>, byte_pos: usize) {
+        let (leaf_arc, bs, be, cs, ce) = find_leaf_arc_with_metrics_at_byte(root, byte_pos);
+        self.leaf = leaf_arc;
+        self.leaf_byte_start = bs;
+        self.leaf_byte_end = be;
+        self.leaf_char_start = cs;
+        self.leaf_char_end = ce;
+        self.has_anchor = false;
+    }
+
+    #[inline]
+    fn populate_at_char(&mut self, root: &Arc<RopeNode>, char_pos: usize) {
+        let (leaf_arc, bs, be, cs, ce) = find_leaf_arc_with_metrics_at_char(root, char_pos);
+        self.leaf = leaf_arc;
+        self.leaf_byte_start = bs;
+        self.leaf_byte_end = be;
+        self.leaf_char_start = cs;
+        self.leaf_char_end = ce;
+        self.has_anchor = false;
+    }
+}
+
+impl RopeLeafCache {
+    /// 写入前立即清空缓存，释放持有的叶子 `Arc` 引用并复位锚点。
+    #[inline(always)]
+    pub(in crate::buffer) fn clear(&mut self) {
+        let inner = self.inner.get_mut();
+        inner.leaf = None;
+        inner.leaf_byte_start = 0;
+        inner.leaf_byte_end = 0;
+        inner.leaf_char_start = 0;
+        inner.leaf_char_end = 0;
+        inner.anchor_local_byte = 0;
+        inner.anchor_local_char = 0;
+        inner.has_anchor = false;
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn char_pos_to_emacs_byte_pos(
+        &self,
+        rope: &Rope,
+        char_pos: CharPos0,
+    ) -> EmacsBytePos {
+        let c = char_pos.get();
+        let summary = rope.summary();
+        if c >= summary.chars {
+            if c > summary.chars {
+                tracing::debug!(
+                    "rope char_to_byte: char_pos ({c}) exceeds char_count ({}), clamping",
+                    summary.chars
+                );
+            }
+            return EmacsBytePos::new(summary.bytes);
+        }
+        if c == 0 {
+            return EmacsBytePos::ZERO;
+        }
+        if !rope.multibyte || summary.bytes == summary.chars {
+            return EmacsBytePos::new(c);
+        }
+        let mut inner = self.inner.borrow_mut();
+        if inner.is_valid() && c == inner.leaf_char_end {
+            return EmacsBytePos::new(inner.leaf_byte_end);
+        }
+        if !inner.contains_char(c) {
+            inner.populate_at_char(rope.root.as_ref().unwrap(), c);
+        }
+        if inner.is_pure_ascii() {
+            return EmacsBytePos::new(inner.leaf_byte_start + (c - inner.leaf_char_start));
+        }
+        let local_char = c - inner.leaf_char_start;
+        let anchor = inner
+            .has_anchor
+            .then_some((inner.anchor_local_byte, inner.anchor_local_char));
+        let local_byte = inner
+            .leaf_ref(rope)
+            .char_to_byte_from_anchor(local_char, anchor, true);
+        inner.anchor_local_byte = local_byte;
+        inner.anchor_local_char = local_char;
+        inner.has_anchor = true;
+        EmacsBytePos::new(inner.leaf_byte_start + local_byte)
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn emacs_byte_pos_to_char_pos(
+        &self,
+        rope: &Rope,
+        byte_pos: EmacsBytePos,
+    ) -> CharPos0 {
+        let b = byte_pos.get();
+        let summary = rope.summary();
+        assert!(
+            b <= summary.bytes,
+            "byte_to_char: byte_pos ({b}) > len ({})",
+            summary.bytes
+        );
+        if b == 0 {
+            return CharPos0::ZERO;
+        }
+        if b == summary.bytes {
+            return CharPos0::new(summary.chars);
+        }
+        if !rope.multibyte || summary.bytes == summary.chars {
+            return CharPos0::new(b);
+        }
+        let mut inner = self.inner.borrow_mut();
+        if inner.is_valid() && b == inner.leaf_byte_end {
+            return CharPos0::new(inner.leaf_char_end);
+        }
+        if !inner.contains_byte(b) {
+            inner.populate_at_byte(rope.root.as_ref().unwrap(), b);
+        }
+        if inner.is_pure_ascii() {
+            return CharPos0::new(inner.leaf_char_start + (b - inner.leaf_byte_start));
+        }
+        let local_byte = b - inner.leaf_byte_start;
+        let anchor = inner
+            .has_anchor
+            .then_some((inner.anchor_local_byte, inner.anchor_local_char));
+        let (local_char, is_boundary) = {
+            let leaf = inner.leaf_ref(rope);
+            let lc = leaf.byte_to_char_from_anchor(local_byte, anchor, true);
+            (lc, leaf.is_char_boundary(local_byte, true))
+        };
+        if is_boundary {
+            inner.anchor_local_byte = local_byte;
+            inner.anchor_local_char = local_char;
+            inner.has_anchor = true;
+        }
+        CharPos0::new(inner.leaf_char_start + local_char)
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn emacs_byte_at_pos(
+        &self,
+        rope: &Rope,
+        pos: EmacsBytePos,
+    ) -> Option<u8> {
+        let b = pos.get();
+        if b >= rope.len() {
+            return None;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner.contains_byte(b) {
+            inner.populate_at_byte(rope.root.as_ref()?, b);
+        }
+        let local = b - inner.leaf_byte_start;
+        Some(inner.leaf_ref(rope).byte_at(local))
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn char_code_at_emacs_byte_pos(
+        &self,
+        rope: &Rope,
+        pos: EmacsBytePos,
+    ) -> Option<u32> {
+        let b = pos.get();
+        if b >= rope.len() {
+            return None;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner.contains_byte(b) {
+            inner.populate_at_byte(rope.root.as_ref()?, b);
+        }
+        let local = b - inner.leaf_byte_start;
+        Some(inner.leaf_ref(rope).char_code_at(local, rope.multibyte))
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn char_at_emacs_byte_pos(
+        &self,
+        rope: &Rope,
+        pos: EmacsBytePos,
+    ) -> Option<char> {
+        let code = self.char_code_at_emacs_byte_pos(rope, pos)?;
+        if rope.multibyte {
+            char::from_u32(code)
+        } else {
+            char::from_u32(code & 0xFF)
+        }
+    }
+
+    #[inline]
+    pub(in crate::buffer) fn char_code_and_len_at_emacs_byte_pos(
+        &self,
+        rope: &Rope,
+        pos: EmacsBytePos,
+    ) -> Option<(u32, usize)> {
+        let b = pos.get();
+        if b >= rope.len() {
+            return None;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !inner.contains_byte(b) {
+            inner.populate_at_byte(rope.root.as_ref()?, b);
+        }
+        let local = b - inner.leaf_byte_start;
+        Some(
+            inner
+                .leaf_ref(rope)
+                .char_code_and_len_at(local, rope.multibyte),
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // B+ 树查询原语
 // ---------------------------------------------------------------------------
+
+/// 单趟树下降定位包含 `byte_pos` 的叶子及其全局 `(byte, char)` 起止范围。
+/// 若根节点本身即叶子，返回的 `Option<Arc<RopeNode>>` 为 `None`（避免增加根强引用计数）。
+fn find_leaf_arc_with_metrics_at_byte(
+    root: &Arc<RopeNode>,
+    mut byte_pos: usize,
+) -> (Option<Arc<RopeNode>>, usize, usize, usize, usize) {
+    if let RopeNode::Leaf(leaf) = root.as_ref() {
+        return (None, 0, leaf.byte_len(), 0, leaf.chars as usize);
+    }
+    let mut node = root;
+    let mut byte_acc = 0usize;
+    let mut char_acc = 0usize;
+    loop {
+        match node.as_ref() {
+            RopeNode::Leaf(leaf) => {
+                return (
+                    Some(Arc::clone(node)),
+                    byte_acc,
+                    byte_acc + leaf.byte_len(),
+                    char_acc,
+                    char_acc + leaf.chars as usize,
+                );
+            }
+            RopeNode::Internal(internal) => {
+                let n = internal.len();
+                let mut offset = 0usize;
+                for i in 0..n {
+                    let b = internal.child_bytes[i];
+                    let end = offset + b;
+                    if byte_pos < end || i + 1 == n {
+                        byte_acc += offset;
+                        byte_pos -= offset;
+                        node = internal.child(i);
+                        break;
+                    }
+                    offset = end;
+                    char_acc += internal.child_chars[i];
+                }
+            }
+        }
+    }
+}
+
+/// 单趟树下降定位严格包含 `char_pos`（`leaf_char_start <= char_pos < leaf_char_end`）的叶子。
+/// 若根节点本身即叶子，返回的 `Option<Arc<RopeNode>>` 为 `None`（避免增加根强引用计数）。
+fn find_leaf_arc_with_metrics_at_char(
+    root: &Arc<RopeNode>,
+    mut char_pos: usize,
+) -> (Option<Arc<RopeNode>>, usize, usize, usize, usize) {
+    if let RopeNode::Leaf(leaf) = root.as_ref() {
+        return (None, 0, leaf.byte_len(), 0, leaf.chars as usize);
+    }
+    let mut node = root;
+    let mut byte_acc = 0usize;
+    let mut char_acc = 0usize;
+    loop {
+        match node.as_ref() {
+            RopeNode::Leaf(leaf) => {
+                return (
+                    Some(Arc::clone(node)),
+                    byte_acc,
+                    byte_acc + leaf.byte_len(),
+                    char_acc,
+                    char_acc + leaf.chars as usize,
+                );
+            }
+            RopeNode::Internal(internal) => {
+                let n = internal.len();
+                let mut byte_off = 0usize;
+                let mut char_off = 0usize;
+                for i in 0..n {
+                    let c = internal.child_chars[i];
+                    let end_c = char_off + c;
+                    if char_pos < end_c || i + 1 == n {
+                        byte_acc += byte_off;
+                        char_acc += char_off;
+                        char_pos -= char_off;
+                        node = internal.child(i);
+                        break;
+                    }
+                    byte_off += internal.child_bytes[i];
+                    char_off = end_c;
+                }
+            }
+        }
+    }
+}
 
 fn find_leaf_at_byte(mut node: &RopeNode, mut byte_pos: usize) -> (&LeafGapChunk, usize) {
     loop {
@@ -1611,6 +2458,25 @@ fn find_leaf_at_byte(mut node: &RopeNode, mut byte_pos: usize) -> (&LeafGapChunk
             RopeNode::Leaf(leaf) => return (leaf, byte_pos),
             RopeNode::Internal(internal) => {
                 let (idx, offset) = internal.locate_byte(byte_pos, false);
+                byte_pos -= offset;
+                node = internal.child(idx);
+            }
+        }
+    }
+}
+
+/// 返回包含 `byte_pos` 的叶子 `Arc` 与该叶在整棵树中的起始字节偏移（供 `RopeByteReader` 零 `unsafe` 持有当前叶）。
+fn find_leaf_arc_with_base_at_byte(
+    mut node: &Arc<RopeNode>,
+    mut byte_pos: usize,
+) -> (Arc<RopeNode>, usize) {
+    let mut base = 0usize;
+    loop {
+        match node.as_ref() {
+            RopeNode::Leaf(_) => return (Arc::clone(node), base),
+            RopeNode::Internal(internal) => {
+                let (idx, offset) = internal.locate_byte(byte_pos, false);
+                base += offset;
                 byte_pos -= offset;
                 node = internal.child(idx);
             }
@@ -1636,12 +2502,12 @@ fn find_leaf_with_base_at_byte(
     }
 }
 
-fn byte_to_char_in_node(mut node: &RopeNode, mut byte_pos: usize, multibyte: bool) -> usize {
+fn byte_to_char_in_node_lenient(mut node: &RopeNode, mut byte_pos: usize, multibyte: bool) -> usize {
     let mut char_acc = 0usize;
     loop {
         match node {
             RopeNode::Leaf(leaf) => {
-                return char_acc + leaf.byte_to_char(byte_pos, multibyte);
+                return char_acc + leaf.byte_to_char_lenient(byte_pos, multibyte);
             }
             RopeNode::Internal(internal) => {
                 let n = internal.len();
@@ -1765,24 +2631,6 @@ fn for_each_range_in_node<E>(
                 }
             }
             Ok(())
-        }
-    }
-}
-
-fn contiguous_slice_in_node(mut node: &RopeNode, mut start: usize, mut end: usize) -> Option<&[u8]> {
-    loop {
-        match node {
-            RopeNode::Leaf(leaf) => return leaf.contiguous_slice(start, end),
-            RopeNode::Internal(internal) => {
-                let (idx, offset) = internal.locate_byte(start, false);
-                let child_end = offset + internal.child_bytes[idx];
-                if end > child_end {
-                    return None;
-                }
-                start -= offset;
-                end -= offset;
-                node = internal.child(idx);
-            }
         }
     }
 }

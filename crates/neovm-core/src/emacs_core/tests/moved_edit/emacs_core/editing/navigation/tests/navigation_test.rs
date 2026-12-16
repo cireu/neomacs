@@ -1163,9 +1163,6 @@ fn test_ob() -> neovm_value::symbol::Obarray {
 #[path = "line_index_rng.rs"]
 pub(crate) mod line_index_rng;
 
-#[path = "line_index_test.rs"]
-mod line_index;
-
 #[path = "selective_display_gnu_test.rs"]
 mod selective_display_gnu;
 
