@@ -2104,7 +2104,8 @@ impl BufferTextSnapshot {
 
     #[inline]
     pub fn copy_emacs_byte_range_to(&self, range: EmacsByteRange, out: &mut Vec<u8>) {
-        self.rope.copy_emacs_byte_range_to(range, out);
+        self.leaf_cache
+            .copy_emacs_byte_range_to(&self.rope, range, out);
     }
 
     #[inline]
@@ -2121,7 +2122,7 @@ impl BufferTextSnapshot {
         self.leaf_cache.emacs_byte_at_pos(&self.rope, pos)
     }
 
-    /// `O(log N)` 统计 `range` 内的 `\n` 个数（直接走 Rope B+ 树换行摘要）。
+    /// `O(log N)` 统计 `range` 内的 `\n` 个数（命中热叶时零下降直接扫描）。
     #[inline]
     pub fn count_newlines_emacs_byte(&self, range: EmacsByteRange) -> usize {
         let total = self.metrics.emacs_byte_end();
@@ -2130,10 +2131,11 @@ impl BufferTextSnapshot {
         if from >= limit {
             return 0;
         }
-        self.rope.count_newlines_in_range(from, limit)
+        self.leaf_cache
+            .count_newlines_in_range(&self.rope, from, limit)
     }
 
-    /// `O(log N)` 返回 `[from, limit)` 内第 `n` 个 `\n` 之后的位置与跨越行数。
+    /// `O(log N)` 返回 `[from, limit)` 内第 `n` 个 `\n` 之后的位置与跨越行数（`n == 1` 走热叶快路径）。
     #[inline]
     pub fn nth_newline_emacs_byte(
         &self,
@@ -2147,10 +2149,11 @@ impl BufferTextSnapshot {
         if n == 0 || from >= limit {
             return (from, 0);
         }
-        self.rope.nth_newline_in_range(from, limit, n)
+        self.leaf_cache
+            .nth_newline_in_range(&self.rope, from, limit, n)
     }
 
-    /// `O(log N)` 查找 `[floor, from)` 内最后一个 `\n` 的字节偏移。
+    /// `O(log N)` 查找 `[floor, from)` 内最后一个 `\n` 的字节偏移（命中热叶时零下降逆扫）。
     #[inline]
     pub fn prev_newline_emacs_byte(
         &self,
@@ -2163,7 +2166,8 @@ impl BufferTextSnapshot {
         if from <= floor {
             return None;
         }
-        self.rope.prev_newline_in_range(from, floor)
+        self.leaf_cache
+            .prev_newline_in_range(&self.rope, from, floor)
     }
 
     /// Constant-time absence proof over the complete, unprojected property table.
