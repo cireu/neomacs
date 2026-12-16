@@ -678,71 +678,90 @@ pub(crate) struct LiteralPrefilter {
 }
 
 impl LiteralPrefilter {
-    /// Preserve the contiguous prefilter's candidate order across a storage
-    /// split. Any crossing needle starts at most `max_needle_len - 1`
-    /// bytes before it and ends at most that far after it.
+    /// 跨任意分片（单段、双段 Gap 或多叶 Rope）保持与连续切片完全一致的候选顺序。
+    /// 任一跨片匹配最多始于切分点前 `max_needle_len - 1` 字节且止于切分点后同距离内。
     fn find<H: Haystack + ?Sized>(&self, text: &H, start: usize, end: usize) -> Option<Span> {
-        let (first, second) = text.chunks(start, end);
+        if start >= end {
+            return None;
+        }
         let shift = |span: Span, base: usize| Span {
             start: base + span.start,
             end: base + span.end,
         };
-        let left = self
-            .pf
-            .find(
-                first,
-                Span {
-                    start: 0,
-                    end: first.len(),
-                },
-            )
-            .map(|span| shift(span, start));
-        if second.is_empty() {
-            return left;
-        }
+        let earlier = |a: Option<Span>, b: Option<Span>| match (a, b) {
+            (Some(x), Some(y)) => Some(if x.start <= y.start { x } else { y }),
+            (x, y) => x.or(y),
+        };
         let overlap = self.pf.max_needle_len().saturating_sub(1);
         // build_literal_prefilter caps every needle at 64 bytes.
         debug_assert!(overlap < 64);
-        let split = start + first.len();
-        let before = first.len().min(overlap);
-        let after = second.len().min(overlap);
-        if left.is_some_and(|hit| hit.start < split - before) {
-            return left;
+
+        let mut pos = start;
+        let mut carried: Option<Span> = None;
+        let mut seam = [0u8; 126];
+        while pos < end {
+            let chunk = text.next_chunk(pos, end);
+            if chunk.is_empty() {
+                break;
+            }
+            let split = pos + chunk.len();
+            let in_chunk = self
+                .pf
+                .find(
+                    chunk,
+                    Span {
+                        start: 0,
+                        end: chunk.len(),
+                    },
+                )
+                .map(|span| shift(span, pos));
+            let mut best = earlier(in_chunk, carried);
+            if split >= end {
+                return best;
+            }
+            if overlap == 0 {
+                if best.is_some_and(|hit| hit.start < split) {
+                    return best;
+                }
+                carried = best;
+                pos = split;
+                continue;
+            }
+            let seam_lo = split.saturating_sub(overlap).max(start);
+            if best.is_some_and(|hit| hit.start < seam_lo) {
+                return best;
+            }
+            let seam_hi = (split + overlap).min(end);
+            let seam_len = seam_hi - seam_lo;
+            debug_assert!(seam_len <= seam.len());
+            let mut filled = 0usize;
+            while filled < seam_len {
+                let piece = text.next_chunk(seam_lo + filled, seam_hi);
+                if piece.is_empty() {
+                    break;
+                }
+                let take = piece.len().min(seam_len - filled);
+                seam[filled..filled + take].copy_from_slice(&piece[..take]);
+                filled += take;
+            }
+            let crossing = self
+                .pf
+                .find(
+                    &seam[..filled],
+                    Span {
+                        start: 0,
+                        end: filled,
+                    },
+                )
+                .map(|span| shift(span, seam_lo));
+            best = earlier(best, crossing);
+            if best.is_some_and(|hit| hit.start < split) {
+                return best;
+            }
+            carried = best;
+            pos = split;
         }
-        let mut seam = [0; 126];
-        seam[..before].copy_from_slice(&first[first.len() - before..]);
-        seam[before..before + after].copy_from_slice(&second[..after]);
-        let crossing = self
-            .pf
-            .find(
-                &seam[..before + after],
-                Span {
-                    start: 0,
-                    end: before + after,
-                },
-            )
-            .map(|span| shift(span, split - before));
-        let best = match (left, crossing) {
-            (Some(a), Some(b)) => Some(if a.start < b.start { a } else { b }),
-            (a, b) => a.or(b),
-        };
-        if best.is_some_and(|hit| hit.start < split) {
-            return best;
-        }
-        let right = self
-            .pf
-            .find(
-                second,
-                Span {
-                    start: 0,
-                    end: second.len(),
-                },
-            )
-            .map(|span| shift(span, split));
-        match (best, right) {
-            (Some(a), Some(b)) => Some(if a.start < b.start { a } else { b }),
-            (a, b) => a.or(b),
-        }
+        carried
     }
 }
 
@@ -5854,16 +5873,18 @@ pub(crate) trait Haystack {
     fn len(&self) -> usize;
     fn byte(&self, i: usize) -> u8;
     fn get(&self, i: usize) -> Option<u8>;
-    /// Borrow `[start, end)` as one or two contiguous slices. Their lengths
-    /// sum to `end - start`; concatenating them gives exactly that interval.
-    /// A nonempty range has a nonempty first slice. The split is physical
-    /// storage; folded backreferences retain GNU's per-segment byte extents.
-    fn chunks(&self, start: usize, end: usize) -> (&[u8], &[u8]);
+    /// 返回自 `pos` 起、上限为 `end` 的最大连续物理切片（`pos >= end` 时返回空切片）。
+    fn next_chunk(&self, pos: usize, end: usize) -> &[u8];
+    /// 返回严格止于 `end`（不含）、下限为 `floor` 的前一个最大连续物理切片 `(slice_start, slice)`。
+    fn prev_chunk(&self, floor: usize, end: usize) -> (usize, &[u8]);
+    /// 当 `[start, end)` 至多包含 1～2 片连续物理内存时返回 `Some((first, second))`；
+    /// 多叶 Rope 跨越 3 片及以上时返回 `None`，走逐片流式扫描路径。
+    fn two_chunks(&self, start: usize, end: usize) -> Option<(&[u8], &[u8])>;
     fn string_char(&self, pos: usize) -> (emacs_char::EmacsChar, usize);
     fn prev_char_start(&self, pos: usize, target_multibyte: bool) -> Option<usize>;
-    /// A borrowed slice for `[start, start+len)`; a two-segment text copies
-    /// into `scratch` when the range crosses the boundary. Callers pass at
-    /// most [`WINDOW_CAP`] bytes.
+    /// A borrowed slice for `[start, start+len)`; a segmented text copies
+    /// into `scratch` when the range crosses a physical boundary. Callers pass
+    /// at most [`WINDOW_CAP`] bytes.
     fn window<'b>(
         &'b self,
         start: usize,
@@ -5894,12 +5915,28 @@ impl Haystack for [u8] {
         <[u8]>::get(self, i).copied()
     }
     #[inline(always)]
-    fn chunks(&self, start: usize, end: usize) -> (&[u8], &[u8]) {
+    fn next_chunk(&self, pos: usize, end: usize) -> &[u8] {
+        if pos >= end {
+            &[]
+        } else {
+            &self[pos..end]
+        }
+    }
+    #[inline(always)]
+    fn prev_chunk(&self, floor: usize, end: usize) -> (usize, &[u8]) {
+        if floor >= end {
+            (end, &[])
+        } else {
+            (floor, &self[floor..end])
+        }
+    }
+    #[inline(always)]
+    fn two_chunks(&self, start: usize, end: usize) -> Option<(&[u8], &[u8])> {
         #[cfg(test)]
         note_prefix_storage(false, false, false, true, false);
         #[cfg(any(test, feature = "test-support"))]
         CHUNK_QUERY_COUNT.with(|c| c.set(c.get() + 1));
-        (&self[start..end], &[])
+        Some((&self[start..end], &[]))
     }
     #[inline]
     fn string_char(&self, pos: usize) -> (emacs_char::EmacsChar, usize) {
@@ -5970,19 +6007,44 @@ impl Haystack for Segments<'_> {
         (i < self.len()).then(|| self.byte(i))
     }
     #[inline(always)]
-    fn chunks(&self, start: usize, end: usize) -> (&[u8], &[u8]) {
+    fn next_chunk(&self, pos: usize, end: usize) -> &[u8] {
+        if pos >= end {
+            return &[];
+        }
+        let split = self.left.len();
+        if pos < split {
+            &self.left[pos..end.min(split)]
+        } else {
+            &self.right[pos - split..end - split]
+        }
+    }
+    #[inline(always)]
+    fn prev_chunk(&self, floor: usize, end: usize) -> (usize, &[u8]) {
+        if floor >= end {
+            return (end, &[]);
+        }
+        let split = self.left.len();
+        if end > split {
+            let lo = floor.max(split);
+            (lo, &self.right[lo - split..end - split])
+        } else {
+            (floor, &self.left[floor..end])
+        }
+    }
+    #[inline(always)]
+    fn two_chunks(&self, start: usize, end: usize) -> Option<(&[u8], &[u8])> {
         #[cfg(test)]
         note_prefix_storage(false, false, false, true, true);
         #[cfg(any(test, feature = "test-support"))]
         CHUNK_QUERY_COUNT.with(|c| c.set(c.get() + 1));
         let split = self.left.len();
-        if end <= split {
+        Some(if end <= split {
             (&self.left[start..end], &[])
         } else if start >= split {
             (&self.right[start - split..end - split], &[])
         } else {
             (&self.left[start..], &self.right[..end - split])
-        }
+        })
     }
     #[inline]
     fn string_char(&self, pos: usize) -> (emacs_char::EmacsChar, usize) {
@@ -6063,6 +6125,176 @@ fn re_text_char<H: Haystack + ?Sized>(
     }
 }
 
+/// 零拷贝覆盖 `SharedRopeSnapshot` 逻辑区间 `[origin, origin + len)` 的多叶正则干草堆。
+///
+/// 内部使用栈上 `RopeCursor`（零堆分配，叶内 `O(1)`、跨叶均摊 `O(1)`）直接借出叶子物理切片，
+/// 彻底消灭跨 2 KiB 叶子时的全缓冲区 `Vec<u8>` 拷贝。
+pub(crate) struct RopeHaystack<'a> {
+    origin: usize,
+    len: usize,
+    cursor: std::cell::RefCell<neovm_edit::buffer::RopeCursor<'a>>,
+}
+
+impl<'a> RopeHaystack<'a> {
+    #[inline]
+    pub(crate) fn new(
+        snapshot: &'a neovm_edit::buffer::SharedRopeSnapshot,
+        origin: usize,
+        len: usize,
+    ) -> Self {
+        let clamped_origin = origin.min(snapshot.len_bytes());
+        let clamped_len = len.min(snapshot.len_bytes().saturating_sub(clamped_origin));
+        Self {
+            origin: clamped_origin,
+            len: clamped_len,
+            cursor: std::cell::RefCell::new(snapshot.cursor_at_byte(clamped_origin)),
+        }
+    }
+}
+
+impl<'a> Haystack for RopeHaystack<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn byte(&self, i: usize) -> u8 {
+        debug_assert!(i < self.len);
+        self.cursor
+            .borrow_mut()
+            .byte_at(self.origin + i)
+            .expect("RopeHaystack index in bounds")
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> Option<u8> {
+        (i < self.len).then(|| self.byte(i))
+    }
+
+    #[inline(always)]
+    fn next_chunk(&self, pos: usize, end: usize) -> &[u8] {
+        let end = end.min(self.len);
+        if pos >= end {
+            return &[];
+        }
+        let slice: &'a [u8] = self
+            .cursor
+            .borrow_mut()
+            .chunk_in_range(self.origin + pos, self.origin + end);
+        slice
+    }
+
+    #[inline(always)]
+    fn prev_chunk(&self, floor: usize, end: usize) -> (usize, &[u8]) {
+        let end = end.min(self.len);
+        if floor >= end {
+            return (end, &[]);
+        }
+        let (abs_start, slice): (usize, &'a [u8]) = self
+            .cursor
+            .borrow_mut()
+            .chunk_before_in_range(self.origin + floor, self.origin + end);
+        (abs_start - self.origin, slice)
+    }
+
+    #[inline]
+    fn two_chunks(&self, start: usize, end: usize) -> Option<(&[u8], &[u8])> {
+        let end = end.min(self.len);
+        if start >= end {
+            return Some((&[], &[]));
+        }
+        let need = end - start;
+        let first = self.next_chunk(start, end);
+        if first.len() == need {
+            return Some((first, &[]));
+        }
+        let second = self.next_chunk(start + first.len(), end);
+        if first.len() + second.len() == need {
+            return Some((first, second));
+        }
+        None
+    }
+
+    #[inline]
+    fn string_char(&self, pos: usize) -> (emacs_char::EmacsChar, usize) {
+        let chunk = self.next_chunk(pos, self.len);
+        if chunk.is_empty() {
+            return emacs_char::string_char(&[]);
+        }
+        if chunk[0] < 0x80
+            || chunk.len() >= emacs_char::MAX_MULTIBYTE_LENGTH
+            || pos + chunk.len() >= self.len
+        {
+            return emacs_char::string_char(chunk);
+        }
+        let mut tmp = [0u8; emacs_char::MAX_MULTIBYTE_LENGTH];
+        let want = (self.len - pos).min(emacs_char::MAX_MULTIBYTE_LENGTH);
+        let mut filled = 0usize;
+        while filled < want {
+            let piece = self.next_chunk(pos + filled, pos + want);
+            if piece.is_empty() {
+                break;
+            }
+            let take = piece.len().min(want - filled);
+            tmp[filled..filled + take].copy_from_slice(&piece[..take]);
+            filled += take;
+        }
+        emacs_char::string_char(&tmp[..filled])
+    }
+
+    #[inline]
+    fn prev_char_start(&self, pos: usize, target_multibyte: bool) -> Option<usize> {
+        if pos == 0 {
+            return None;
+        }
+        if !target_multibyte {
+            return Some(pos - 1);
+        }
+        let mut hi = pos;
+        while hi > 0 {
+            let (chunk_start, chunk) = self.prev_chunk(0, hi);
+            for (idx, &b) in chunk.iter().enumerate().rev() {
+                if (b & 0xC0) != 0x80 {
+                    return Some(chunk_start + idx);
+                }
+            }
+            hi = chunk_start;
+        }
+        Some(0)
+    }
+
+    #[inline]
+    fn window<'b>(
+        &'b self,
+        start: usize,
+        len: usize,
+        scratch: &'b mut [u8; WINDOW_CAP],
+    ) -> Option<&'b [u8]> {
+        if start.checked_add(len)? > self.len {
+            return None;
+        }
+        if len == 0 {
+            return Some(&[]);
+        }
+        let first = self.next_chunk(start, start + len);
+        if first.len() >= len {
+            return Some(&first[..len]);
+        }
+        let mut filled = 0usize;
+        while filled < len {
+            let piece = self.next_chunk(start + filled, start + len);
+            if piece.is_empty() {
+                return None;
+            }
+            let take = piece.len().min(len - filled);
+            scratch[filled..filled + take].copy_from_slice(&piece[..take]);
+            filled += take;
+        }
+        Some(&scratch[..len])
+    }
+}
+
 /// GNU duplicate/bcmp_translate (regex-emacs.c:4639-4707,5301-5326):
 /// translate decoded characters, but compare equal BYTE spans bounded by
 /// both physical segments. Both walks must end exactly at each span boundary.
@@ -6078,10 +6310,9 @@ fn folded_backreference_matches<H: Haystack + ?Sized>(
     let candidate_end = candidate + (reference_end - reference);
     while reference < reference_end {
         let span = text
-            .chunks(reference, reference_end)
-            .0
+            .next_chunk(reference, reference_end)
             .len()
-            .min(text.chunks(candidate, candidate_end).0.len());
+            .min(text.next_chunk(candidate, candidate_end).len());
         let reference_stop = reference + span;
         let candidate_stop = candidate + span;
         while reference < reference_stop && candidate < candidate_stop {
@@ -11632,7 +11863,8 @@ impl<'a> PrefixBatches<'a> {
     }
     /// The bytewise scanner needs these native slices even before a cold
     /// DFA becomes live. Reuse the same query for its later prefix probes.
-    fn prepare_native<H: Haystack + ?Sized>(&mut self, text: &'a H) -> (&'a [u8], &'a [u8]) {
+    /// 返回 `None` 时表示底层为多叶 Rope（>2 片），由调用方按叶子流式扫描。
+    fn prepare_native<H: Haystack + ?Sized>(&mut self, text: &'a H) -> Option<(&'a [u8], &'a [u8])> {
         debug_assert!(self.prepared.is_none());
         let len = text.len();
         #[cfg(test)]
@@ -11641,7 +11873,7 @@ impl<'a> PrefixBatches<'a> {
         // an individual cached-probe invocation. Charge it there too.
         #[cfg(test)]
         let _selection_scope = PrefixSelectionGuard::enter();
-        let (first, second) = text.chunks(0, len);
+        let (first, second) = text.two_chunks(0, len)?;
         self.prepared = Some(if second.is_empty() {
             PreparedPrefixBatches::Whole(dfa::PrefixSlice::new(first, 0))
         } else {
@@ -11671,7 +11903,7 @@ impl<'a> PrefixBatches<'a> {
                 active: if self.forward { 0 } else { 2 },
             }
         });
-        (first, second)
+        Some((first, second))
     }
 
     fn input<H: Haystack + ?Sized>(
@@ -11686,7 +11918,7 @@ impl<'a> PrefixBatches<'a> {
             return None;
         }
         if self.prepared.is_none() {
-            self.prepare_native(text);
+            self.prepare_native(text)?;
         }
         match self.prepared.as_mut()? {
             PreparedPrefixBatches::Whole(input) => Some(*input),
@@ -11992,30 +12224,98 @@ fn re_search_haystack<H: Haystack + ?Sized>(
             }
             let byte_end = if upper < text_len { upper + 1 } else { text_len };
             if lower < byte_end {
-                let (first, second) = prefix_batches.prepare_native(text);
-                let split = first.len();
-                let bounds = if second.is_empty() {
-                    [(0, text_len), (text_len, text_len), (text_len, text_len)]
+                if let Some((first, second)) = prefix_batches.prepare_native(text) {
+                    let split = first.len();
+                    let bounds = if second.is_empty() {
+                        [(0, text_len), (text_len, text_len), (text_len, text_len)]
+                    } else {
+                        let seam_start = split.saturating_sub(dfa::PREFIX_READ_CAP - 1);
+                        let seam_end = split + 1;
+                        [(0, seam_start), (seam_start, seam_end), (seam_end, text_len)]
+                    };
+                    let order = if forward { [0, 1, 2] } else { [2, 1, 0] };
+                    for index in order {
+                        let (lo, hi) = bounds[index];
+                        let lo = lo.max(lower);
+                        let hi = hi.min(byte_end);
+                        if lo >= hi { continue; }
+                        // This actual lookup, including its counter, occurs once
+                        // per outer band. The selected view is then only borrowed.
+                        let entry = if forward { lo } else { hi - 1 };
+                        let input = prefix_batches.input(text, entry);
+                        match input.as_ref() {
+                            Some(input) => scan_native_band!($out, first, second, lo, hi,
+                                scan, skip_continuation, $stop, forward, slice input),
+                            None => scan_native_band!($out, first, second, lo, hi,
+                                scan, skip_continuation, $stop, forward, full),
+                        }
+                    }
+                } else if forward {
+                    // 多叶 Rope 正向逐片扫描：每片内部直接使用原生 PrefixSlice，仅片边缘接缝走 full
+                    let mut cur_pos = lower;
+                    while cur_pos < byte_end {
+                        let piece = text.next_chunk(cur_pos, text_len);
+                        if piece.is_empty() {
+                            break;
+                        }
+                        let origin = cur_pos;
+                        let piece_end = origin + piece.len();
+                        let scan_hi = piece_end.min(byte_end);
+                        let left_seam_end = if origin > 0 { (origin + 1).min(scan_hi) } else { origin };
+                        let interior_hi = if piece_end < text_len {
+                            piece_end.saturating_sub(dfa::PREFIX_READ_CAP - 1).max(left_seam_end)
+                        } else {
+                            piece_end
+                        }
+                        .min(scan_hi);
+                        if origin < left_seam_end {
+                            scan_native_piece!($out, piece, origin, origin, left_seam_end,
+                                scan, skip_continuation, $stop, true, full);
+                        }
+                        if left_seam_end < interior_hi {
+                            let prefix_slice = dfa::PrefixSlice::new(piece, origin);
+                            scan_native_piece!($out, piece, origin, left_seam_end, interior_hi,
+                                scan, skip_continuation, $stop, true, slice &prefix_slice);
+                        }
+                        if interior_hi < scan_hi {
+                            scan_native_piece!($out, piece, origin, interior_hi, scan_hi,
+                                scan, skip_continuation, $stop, true, full);
+                        }
+                        cur_pos = scan_hi;
+                    }
                 } else {
-                    let seam_start = split.saturating_sub(dfa::PREFIX_READ_CAP - 1);
-                    let seam_end = split + 1;
-                    [(0, seam_start), (seam_start, seam_end), (seam_end, text_len)]
-                };
-                let order = if forward { [0, 1, 2] } else { [2, 1, 0] };
-                for index in order {
-                    let (lo, hi) = bounds[index];
-                    let lo = lo.max(lower);
-                    let hi = hi.min(byte_end);
-                    if lo >= hi { continue; }
-                    // This actual lookup, including its counter, occurs once
-                    // per outer band. The selected view is then only borrowed.
-                    let entry = if forward { lo } else { hi - 1 };
-                    let input = prefix_batches.input(text, entry);
-                    match input.as_ref() {
-                        Some(input) => scan_native_band!($out, first, second, lo, hi,
-                            scan, skip_continuation, $stop, forward, slice input),
-                        None => scan_native_band!($out, first, second, lo, hi,
-                            scan, skip_continuation, $stop, forward, full),
+                    // 多叶 Rope 反向逐片扫描：与正向对称，片内走原生 PrefixSlice
+                    let mut cur_end = byte_end;
+                    while cur_end > lower {
+                        let (origin, piece) = text.prev_chunk(0, cur_end);
+                        if piece.is_empty() {
+                            break;
+                        }
+                        let piece_end = origin + piece.len();
+                        let scan_lo = origin.max(lower);
+                        let left_seam_end = if origin > 0 { (origin + 1).min(piece_end) } else { origin };
+                        let interior_hi = if piece_end < text_len {
+                            piece_end.saturating_sub(dfa::PREFIX_READ_CAP - 1).max(left_seam_end)
+                        } else {
+                            piece_end
+                        };
+                        let right_lo = interior_hi.max(scan_lo);
+                        if right_lo < piece_end {
+                            scan_native_piece!($out, piece, origin, right_lo, piece_end,
+                                scan, skip_continuation, $stop, false, full);
+                        }
+                        let mid_lo = left_seam_end.max(scan_lo);
+                        let mid_hi = interior_hi.min(piece_end);
+                        if mid_lo < mid_hi {
+                            let prefix_slice = dfa::PrefixSlice::new(piece, origin);
+                            scan_native_piece!($out, piece, origin, mid_lo, mid_hi,
+                                scan, skip_continuation, $stop, false, slice &prefix_slice);
+                        }
+                        if scan_lo < left_seam_end {
+                            scan_native_piece!($out, piece, origin, scan_lo, left_seam_end,
+                                scan, skip_continuation, $stop, false, full);
+                        }
+                        cur_end = scan_lo;
                     }
                 }
             }
@@ -12064,13 +12364,13 @@ fn re_search_haystack<H: Haystack + ?Sized>(
                 {
                     break 'scan Some((pos, result.1));
                 }
-                // Borrow the scan's chunks once, rather than rebuilding the
-                // remaining two-slice view at every newline. The iterator
-                // retains its contiguous memchr state within each chunk.
-                // Scan only [start, end): newline at end - 1 still yields a
-                // candidate at end, including a possible zero-width EOF hit.
-                let (first, second) = text.chunks(start, end);
-                for (base, chunk) in [(start, first), (start + first.len(), second)] {
+                // 逐片用 SIMD memchr('\n') 定位所有行首候选，天然支持任意多片 Rope 零拷贝扫描。
+                let mut base = start;
+                while base < end {
+                    let chunk = text.next_chunk(base, end);
+                    if chunk.is_empty() {
+                        break;
+                    }
                     for at in memchr::memchr_iter(b'\n', chunk) {
                         let pos = base + at + 1;
                         if first_ok(pos)
@@ -12079,6 +12379,7 @@ fn re_search_haystack<H: Haystack + ?Sized>(
                             break 'scan Some((pos, result.1));
                         }
                     }
+                    base += chunk.len();
                 }
                 break 'scan None;
             }
@@ -12570,6 +12871,65 @@ pub(crate) fn re_match_segments_with_quit(
     #[cfg(test)]
     SEGMENT_ENGINE_ENTRY_COUNT.with(|count| count.set(count.get() + 1));
     let text = Segments { left, right };
+    clear_matcher_overflow();
+    if quit_ctrl.poll_abort() {
+        return None;
+    }
+    let mut lease = MatchScratchLease::take();
+    let scratch: &mut MatchScratch = lease.get();
+    scratch.quit_ctrl = *quit_ctrl;
+    let mut regs = MatchRegisters::default();
+    let match_syntax = MatchSyntax::for_pattern(pattern, syntax);
+    let end = re_match_candidate_in(
+        scratch,
+        pattern,
+        &text,
+        pos,
+        stop,
+        &match_syntax,
+        point,
+        &mut regs,
+    );
+    *quit_ctrl = scratch.quit_ctrl;
+    let end = end?;
+    Some((end, regs))
+}
+
+/// 零拷贝在不可变 [`neovm_edit::buffer::SharedRopeSnapshot`] 子区间 `[origin, origin + len)` 上执行正则搜索。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn re_search_rope_with_quit(
+    pattern: &CompiledPattern,
+    snapshot: &neovm_edit::buffer::SharedRopeSnapshot,
+    origin: usize,
+    len: usize,
+    start: usize,
+    range: isize,
+    syntax: &dyn SyntaxLookup,
+    point: usize,
+    quit_ctrl: &mut RegexQuitControl,
+) -> Option<(usize, MatchRegisters)> {
+    #[cfg(test)]
+    SEGMENT_ENGINE_ENTRY_COUNT.with(|count| count.set(count.get() + 1));
+    let haystack = RopeHaystack::new(snapshot, origin, len);
+    re_search_haystack(pattern, &haystack, start, range, syntax, point, quit_ctrl)
+}
+
+/// 零拷贝在不可变 [`neovm_edit::buffer::SharedRopeSnapshot`] 子区间 `[origin, origin + len)` 上执行 `looking-at` 匹配。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn re_match_rope_with_quit(
+    pattern: &CompiledPattern,
+    snapshot: &neovm_edit::buffer::SharedRopeSnapshot,
+    origin: usize,
+    len: usize,
+    pos: usize,
+    stop: usize,
+    syntax: &dyn SyntaxLookup,
+    point: usize,
+    quit_ctrl: &mut RegexQuitControl,
+) -> Option<(usize, MatchRegisters)> {
+    #[cfg(test)]
+    SEGMENT_ENGINE_ENTRY_COUNT.with(|count| count.set(count.get() + 1));
+    let text = RopeHaystack::new(snapshot, origin, len);
     clear_matcher_overflow();
     if quit_ctrl.poll_abort() {
         return None;

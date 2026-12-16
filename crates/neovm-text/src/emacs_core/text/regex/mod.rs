@@ -3280,56 +3280,9 @@ fn next_search_char_boundary(text: &[u8], pos: usize) -> Option<usize> {
 #[cfg(test)]
 static SEARCH_COPIED_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn with_buffer_emacs_bytes<R>(
-    buf: &Buffer,
-    range: EmacsByteRange,
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
-    if buf.has_contiguous_emacs_byte_range(range) {
-        return buf
-            .with_contiguous_emacs_byte_range(range, f)
-            .expect("checked contiguous buffer range should borrow");
-    }
-
-    let mut text = Vec::new();
-    buf.copy_emacs_byte_range_to(range, &mut text);
-    #[cfg(test)]
-    SEARCH_COPIED_BYTES.fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
-    f(&text)
-}
-
-/// [`with_buffer_emacs_bytes`] for the bounded single-slice fallback of the
-/// buffer regex paths.
+/// 直接在不可变 [`neovm_edit::buffer::SharedRopeSnapshot`] 上零拷贝执行正则搜索（对齐 GNU `re_search_2`）。
 ///
-/// The two-chunk readers ([`re_search_buffer_regexp`],
-/// [`re_match_buffer_regexp`]) handle a gap inside the span in place, as
-/// GNU `re_search_2` does; this helper is reached only when the accessible
-/// region is already one piece (so making a subrange contiguous cannot move
-/// the gap) or when a chunked backend lends no window (and then there is no
-/// gap to move).  [`search_literal_span`] similarly reads both gap halves in
-/// place.
-fn with_buffer_emacs_bytes_for_search<R>(
-    buf: &Buffer,
-    range: EmacsByteRange,
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
-    buf.try_make_emacs_byte_range_contiguous(range);
-    with_buffer_emacs_bytes(buf, range, f)
-}
-
-/// Search an already-compiled regexp across a buffer's accessible region the
-/// way GNU `re_search_2` (`regex-emacs.c:3408`) does: `left` and `right` are
-/// the two gap halves, read in place, and the gap never moves.
-///
-/// `start` is where GNU's `startpos` falls (`PT_BYTE - BEGV_BYTE`), `limit`
-/// the search bound; the signed range is `limit - start`, which is negative
-/// for a backward search.  On success the registers are returned with the
-/// origin [`EmacsBytePos`] they are relative to, so callers can publish them
-/// without knowing which storage path ran.
-///
-/// A bounded window whose assertion context fits one physical half borrows
-/// that slice directly. Otherwise the full gap halves preserve the context;
-/// a backend without either borrow uses the bounded copy fallback.
+/// 彻底摆脱旧 GapBuffer 两段假设与跨 2 KiB 叶子的整段 `Vec<u8>` 拷贝。
 fn re_search_buffer_regexp<S: SyntaxLookup>(
     buf: &Buffer,
     compiled: &CompiledPattern,
@@ -3352,6 +3305,60 @@ fn re_search_buffer_regexp<S: SyntaxLookup>(
     )
 }
 
+/// 计算 `[slice_from, slice_to]` 包含前后 1 字符断言上下文的安全窗口；
+/// 若该窗口完全落在单个 Rope 物理连续切片内，返回 `(region_start, slice)` 供单段快路径直走 `&[u8]` 引擎。
+fn rope_contiguous_context_slice<'a>(
+    snap: &'a neovm_edit::buffer::SharedRopeSnapshot,
+    accessible: EmacsByteRange,
+    slice_from: EmacsBytePos,
+    slice_to: EmacsBytePos,
+    multibyte: bool,
+) -> Option<(EmacsBytePos, &'a [u8])> {
+    let begv = accessible.start().get();
+    let zv = accessible.end().get();
+    let mut cursor = snap.cursor();
+
+    let mut context_end = zv;
+    if slice_to.get() < zv {
+        let context_len = if multibyte {
+            cursor
+                .byte_at(slice_to.get())
+                .filter(|&head| neovm_value::emacs_char::char_head_p(head) && head <= 0xf8)
+                .map(neovm_value::emacs_char::bytes_by_char_head)
+        } else {
+            Some(1)
+        };
+        if let Some(len) = context_len {
+            context_end = slice_to.get().saturating_add(len).min(zv);
+        }
+    }
+
+    let full = cursor.chunk_in_range(begv, context_end);
+    if full.len() == context_end - begv {
+        return Some((accessible.start(), full));
+    }
+
+    if slice_from.get() <= begv {
+        return None;
+    }
+    let mut context_start = slice_from.get() - 1;
+    if multibyte {
+        while context_start > begv
+            && cursor
+                .byte_at(context_start)
+                .is_some_and(|b| (b & 0xC0) == 0x80)
+        {
+            context_start -= 1;
+        }
+    }
+    let slice = cursor.chunk_in_range(context_start, context_end);
+    if slice.len() == context_end - context_start {
+        Some((EmacsBytePos::new(context_start), slice))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn re_search_buffer_regexp_with_quit<S: SyntaxLookup>(
     buf: &Buffer,
@@ -3359,24 +3366,20 @@ fn re_search_buffer_regexp_with_quit<S: SyntaxLookup>(
     accessible: EmacsByteRange,
     start: EmacsBytePos,
     limit: EmacsBytePos,
-    forward: bool,
+    _forward: bool,
     syntax_at: impl Fn(EmacsBytePos) -> S,
     quit_ctrl: &mut RegexQuitControl,
 ) -> Option<(EmacsBytePos, MatchRegisters)> {
-    let (slice_from, slice_to) = if forward {
-        (start, limit)
-    } else {
-        (limit, start)
-    };
-    let search_range = forward_search_slice_range(buf, accessible, slice_from, slice_to);
-    let region_start = search_range.start();
-    let slice_start = start.get() - region_start.get();
-    let slice_limit = limit.get() - region_start.get();
-    // Include assertion context before selecting storage. A failed borrow
-    // leaves the gap untouched and falls through to the full two-half view.
-    if let Some(found) = buf.with_contiguous_emacs_byte_range(search_range, |text| {
+    let snap = buf.shared_rope_snapshot();
+    let slice_from = start.min(limit);
+    let slice_to = start.max(limit);
+    if let Some((region_start, text)) =
+        rope_contiguous_context_slice(&snap, accessible, slice_from, slice_to, buf.get_multibyte())
+    {
+        let slice_start = start.get() - region_start.get();
+        let slice_limit = limit.get() - region_start.get();
         let syntax = syntax_at(region_start);
-        regex_emacs::re_search_with_quit(
+        return regex_emacs::re_search_with_quit(
             compiled,
             text,
             slice_start,
@@ -3385,44 +3388,28 @@ fn re_search_buffer_regexp_with_quit<S: SyntaxLookup>(
             slice_start,
             quit_ctrl,
         )
-    }) {
-        return found.map(|(_pos, regs)| (region_start, regs));
+        .map(|(_pos, regs)| (region_start, regs));
     }
-    let start_rel = start.get() - accessible.start().get();
+    let origin = accessible.start().get();
+    let len = accessible.len().get();
+    let start_rel = start.get() - origin;
     let range_signed = limit.get() as isize - start.get() as isize;
-    if let Some(found) = with_gap_halves(buf, accessible, |left, right| {
-        let syntax = syntax_at(accessible.start());
-        regex_emacs::re_search_segments_with_quit(
-            compiled,
-            left,
-            right,
-            start_rel,
-            range_signed,
-            &syntax,
-            start_rel,
-            quit_ctrl,
-        )
-    }) {
-        return found.map(|(_pos, regs)| (accessible.start(), regs));
-    }
-    let syntax = syntax_at(region_start);
-    with_buffer_emacs_bytes_for_search(buf, search_range, |text| {
-        regex_emacs::re_search_with_quit(
-            compiled,
-            text,
-            slice_start,
-            slice_limit as isize - slice_start as isize,
-            &syntax,
-            slice_start,
-            quit_ctrl,
-        )
-    })
-    .map(|(_pos, regs)| (region_start, regs))
+    let syntax = syntax_at(accessible.start());
+    regex_emacs::re_search_rope_with_quit(
+        compiled,
+        &snap,
+        origin,
+        len,
+        start_rel,
+        range_signed,
+        &syntax,
+        start_rel,
+        quit_ctrl,
+    )
+    .map(|(_pos, regs)| (accessible.start(), regs))
 }
 
-/// `looking-at`'s counterpart to [`re_search_buffer_regexp`]: one match
-/// attempt at `point_pos` over the two gap halves, with GNU's
-/// `re_match_2` stop of ZV (`search.c:318`). The gap never moves.
+/// `looking-at` 对应的零拷贝 Rope 单点匹配（对齐 GNU `re_match_2` stop = ZV）。
 fn re_match_buffer_regexp<S: SyntaxLookup>(
     buf: &Buffer,
     compiled: &CompiledPattern,
@@ -3449,12 +3436,17 @@ fn re_match_buffer_regexp_with_quit<S: SyntaxLookup>(
     syntax_at: impl Fn(EmacsBytePos) -> S,
     quit_ctrl: &mut RegexQuitControl,
 ) -> Option<(EmacsBytePos, MatchRegisters)> {
-    let region_start = forward_search_slice_start(buf, accessible, point_pos);
-    let slice_start = point_pos.get() - region_start.get();
-    let slice_range = EmacsByteRange::new(region_start, accessible.end());
-    if let Some(found) = buf.with_contiguous_emacs_byte_range(slice_range, |text| {
+    let snap = buf.shared_rope_snapshot();
+    if let Some((region_start, text)) = rope_contiguous_context_slice(
+        &snap,
+        accessible,
+        point_pos,
+        accessible.end(),
+        buf.get_multibyte(),
+    ) {
+        let slice_start = point_pos.get() - region_start.get();
         let syntax = syntax_at(region_start);
-        regex_emacs::re_match_with_quit(
+        return regex_emacs::re_match_with_quit(
             compiled,
             text,
             slice_start,
@@ -3463,123 +3455,24 @@ fn re_match_buffer_regexp_with_quit<S: SyntaxLookup>(
             slice_start,
             quit_ctrl,
         )
-    }) {
-        return found.map(|(_end, regs)| (region_start, regs));
+        .map(|(_end, regs)| (region_start, regs));
     }
-    let start_rel = point_pos.get() - accessible.start().get();
-    let stop_rel = accessible.end().get() - accessible.start().get();
-    if let Some(found) = with_gap_halves(buf, accessible, |left, right| {
-        let syntax = syntax_at(accessible.start());
-        regex_emacs::re_match_segments_with_quit(
-            compiled, left, right, start_rel, stop_rel, &syntax, start_rel, quit_ctrl,
-        )
-    }) {
-        return found.map(|(_end, regs)| (accessible.start(), regs));
-    }
-    let syntax = syntax_at(region_start);
-    with_buffer_emacs_bytes_for_search(buf, slice_range, |text| {
-        regex_emacs::re_match_with_quit(
-            compiled,
-            text,
-            slice_start,
-            text.len(),
-            &syntax,
-            slice_start,
-            quit_ctrl,
-        )
-    })
-    .map(|(_end, regs)| (region_start, regs))
-}
-
-/// The previous complete character needed by assertions at START.
-///
-/// The caller first tries the existing contiguous context window, then the
-/// two gap halves. Inspecting context must never move the gap: when the
-/// preceding character belongs to the other half, the caller keeps the full
-/// segmented view. GNU `re_search_2` similarly retains the actual accessible
-/// edges and the character before each candidate (`regex-emacs.c:3662`).
-///
-/// A nonzero window origin keeps that previous character before every
-/// candidate, so a local offset zero cannot masquerade as GNU's BEGV.
-fn forward_search_slice_start(
-    buf: &Buffer,
-    accessible: EmacsByteRange,
-    start: EmacsBytePos,
-) -> EmacsBytePos {
-    let region_start = accessible.start();
-    // When the region is already one piece -- no edit has parked the gap
-    // inside it -- the search reads it as it always did, and the position
-    // conversions below are not worth paying for.
-    if start <= region_start || buf.has_contiguous_emacs_byte_range(accessible) {
-        return region_start;
-    }
-    // Where the character before START begins.  Reading back over the
-    // continuation bytes costs at most four steps; converting START to a
-    // character position and back would walk from the nearest stride anchor,
-    // which a search must not pay for.
-    let previous = start.get() - 1;
-    let Some((window_start, window, window_len)) = buf.contiguous_window_at(previous) else {
-        return region_start;
-    };
-    if previous < window_start || previous - window_start >= window_len {
-        return region_start;
-    }
-    let mut context_start = previous;
-    if buf.get_multibyte() {
-        // SAFETY: the window covers [window_start, window_start + window_len)
-        // and nothing mutates the buffer while this reads it.  A window never
-        // begins inside a character -- the gap sits on a character boundary --
-        // so this stops at the character's first byte.
-        while context_start > window_start
-            && unsafe { *window.add(context_start - window_start) } & 0xC0 == 0x80
-        {
-            context_start -= 1;
-        }
-    }
-    let context_start = EmacsBytePos::new(context_start).max(region_start);
-    if context_start >= accessible.end() {
-        return region_start;
-    }
-    let context = EmacsByteRange::new(context_start, accessible.end());
-    if buf.has_contiguous_emacs_byte_range(context) {
-        context_start
-    } else {
-        // Context crosses storage chunks. Keep the accessible origin so
-        // the caller uses the full segmented view or the copy fallback.
-        region_start
-    }
-}
-
-/// A forward match cannot consume beyond LIMIT, but assertions there still
-/// inspect the following character. Keep that complete character so `$',
-/// `\b' and `\'' see the same context as the full accessible region.
-///
-/// Requesting the whole suffix moves a distant gap into a bounded search;
-/// alternating edits and short searches then move unrelated text every time.
-/// Limiting both ends also bounds the copy fallback for chunked backends.
-fn forward_search_slice_range(
-    buf: &Buffer,
-    accessible: EmacsByteRange,
-    start: EmacsBytePos,
-    limit: EmacsBytePos,
-) -> EmacsByteRange {
-    let mut context_end = accessible.end();
-    if limit < context_end {
-        let context_len = if buf.get_multibyte() {
-            buf.emacs_byte_at_pos(limit)
-                // Lisp bounds are character positions. Keep the full suffix
-                // if a raw byte-position caller supplies a non-character bound.
-                .filter(|&head| neovm_value::emacs_char::char_head_p(head) && head <= 0xf8)
-                .map(neovm_value::emacs_char::bytes_by_char_head)
-        } else {
-            Some(1)
-        };
-        if let Some(len) = context_len {
-            context_end = EmacsBytePos::new(limit.get().saturating_add(len)).min(context_end);
-        }
-    }
-    let context = EmacsByteRange::new(accessible.start(), context_end);
-    EmacsByteRange::new(forward_search_slice_start(buf, context, start), context_end)
+    let origin = accessible.start().get();
+    let len = accessible.len().get();
+    let start_rel = point_pos.get() - origin;
+    let syntax = syntax_at(accessible.start());
+    regex_emacs::re_match_rope_with_quit(
+        compiled,
+        &snap,
+        origin,
+        len,
+        start_rel,
+        len,
+        &syntax,
+        start_rel,
+        quit_ctrl,
+    )
+    .map(|(_end, regs)| (accessible.start(), regs))
 }
 
 /// Apply a Lisp-originated regexp to UTF-8 text as a boolean predicate.
@@ -3669,29 +3562,19 @@ pub fn treesit_predicate_match_lisp(
     } else {
         usize::MAX
     };
-    let found = match with_gap_halves(buf, range, |left, right| {
-        regex_emacs::re_search_segments(
-            compiled.as_ref(),
-            left,
-            right,
-            0,
-            (range.len().get()) as isize,
-            &syntax,
-            point_relative,
-        )
-    }) {
-        Some(found) => found,
-        None => with_buffer_emacs_bytes_for_search(buf, range, |text| {
-            regex_emacs::re_search(
-                compiled.as_ref(),
-                text,
-                0,
-                text.len() as isize,
-                &syntax,
-                point_relative,
-            )
-        }),
-    };
+    let snap = buf.shared_rope_snapshot();
+    let mut quit_ctrl = RegexQuitControl::default();
+    let found = regex_emacs::re_search_rope_with_quit(
+        compiled.as_ref(),
+        &snap,
+        range.start().get(),
+        range.len().get(),
+        0,
+        range.len().get() as isize,
+        &syntax,
+        point_relative,
+        &mut quit_ctrl,
+    );
     if found.is_none() && regex_emacs::take_matcher_overflow() {
         return Err(regex_emacs::MATCHER_OVERFLOW_MESSAGE.to_string());
     }
@@ -3765,85 +3648,110 @@ fn emacs_char_step(bytes: &[u8], at: usize, multibyte: bool) -> usize {
     len.max(1)
 }
 
-/// Index of the suffix that holds the last `nchars` characters.
-///
-/// The gap sits on a character boundary, so walking back over continuation
-/// bytes (`10xxxxxx`) lands on character heads. `search.c`'s `boyer_moore`
-/// stops each fast scan at `BUFFER_CEILING_OF` (search.c:1940-1957) and the
-/// match that crosses the gap is counted in characters, not raw bytes.
-fn rewind_emacs_chars(bytes: &[u8], nchars: usize, multibyte: bool) -> usize {
-    if nchars == 0 {
-        return bytes.len();
+/// 在 `cursor` 上从 `split` 向前最多回退 `nchars` 个字符，返回起始字节偏移（不越过 `floor`）。
+fn rope_rewind_emacs_chars(
+    cursor: &mut neovm_edit::buffer::RopeCursor<'_>,
+    floor: usize,
+    split: usize,
+    nchars: usize,
+    multibyte: bool,
+) -> usize {
+    if nchars == 0 || split <= floor {
+        return split;
     }
     if !multibyte {
-        return bytes.len().saturating_sub(nchars);
+        return split.saturating_sub(nchars).max(floor);
     }
-    let mut at = bytes.len();
-    for _ in 0..nchars {
-        if at == 0 {
-            return 0;
-        }
-        at -= 1;
-        while at > 0 && bytes[at] & 0xC0 == 0x80 {
-            at -= 1;
-        }
-    }
-    at
-}
-
-fn take_emacs_chars(bytes: &[u8], nchars: usize, multibyte: bool) -> usize {
-    if !multibyte {
-        return nchars.min(bytes.len());
-    }
-    let mut at = 0;
-    for _ in 0..nchars {
-        if at >= bytes.len() {
+    let mut remaining = nchars;
+    let mut hi = split;
+    while hi > floor && remaining > 0 {
+        let (chunk_start, chunk) = cursor.chunk_before_in_range(floor, hi);
+        if chunk.is_empty() {
             break;
         }
-        at += emacs_char_step(bytes, at, true);
+        for (idx, &b) in chunk.iter().enumerate().rev() {
+            if (b & 0xC0) != 0x80 {
+                remaining -= 1;
+                if remaining == 0 {
+                    return chunk_start + idx;
+                }
+            }
+        }
+        hi = chunk_start;
     }
-    at
+    floor
 }
 
-/// A match that starts in `left` and ends in `right`. The window is
-/// `nchars - 1` characters on each side of the gap: GNU compares one
-/// translated character at a time (`simple_search`, search.c:1556), so a
-/// match of N characters can take at most N-1 from one side.
-fn straddling_match(
-    left: &[u8],
-    right: &[u8],
-    literal: &[u8],
+/// 在 `cursor` 上从 `split` 向后最多前进 `nchars` 个字符，返回结束字节偏移（不越过 `limit`）。
+fn rope_advance_emacs_chars(
+    cursor: &mut neovm_edit::buffer::RopeCursor<'_>,
+    split: usize,
+    limit: usize,
+    nchars: usize,
+    multibyte: bool,
+) -> usize {
+    if nchars == 0 || split >= limit {
+        return split;
+    }
+    if !multibyte {
+        return split.saturating_add(nchars).min(limit);
+    }
+    let mut remaining = nchars;
+    let mut pos = split;
+    while pos < limit && remaining > 0 {
+        let chunk = cursor.chunk_in_range(pos, limit);
+        if chunk.is_empty() {
+            break;
+        }
+        let mut off = 0usize;
+        while off < chunk.len() && remaining > 0 {
+            let step = emacs_char_step(chunk, off, true);
+            off = (off + step).min(chunk.len());
+            remaining -= 1;
+        }
+        pos += off;
+    }
+    pos.min(limit)
+}
+
+/// 在跨越物理分片边界 `split` 的极小字符窗口 `[seam_start, seam_end)` 上查找跨界字面量匹配。
+#[allow(clippy::too_many_arguments)]
+fn rope_straddling_literal_match(
+    snap: &neovm_edit::buffer::SharedRopeSnapshot,
+    cursor: &mut neovm_edit::buffer::RopeCursor<'_>,
+    range_start: usize,
+    range_end: usize,
+    split: usize,
+    keep_chars: usize,
     multibyte: bool,
     forward: bool,
+    seam_buf: &mut Vec<u8>,
     find: &impl Fn(&[u8]) -> Option<MatchGroup>,
 ) -> Option<MatchGroup> {
-    if literal.is_empty() || left.is_empty() || right.is_empty() {
+    if keep_chars == 0 || split <= range_start || split >= range_end {
         return None;
     }
-    let nchars = emacs_char_count(literal, multibyte);
-    if nchars < 2 {
+    let seam_start = rope_rewind_emacs_chars(cursor, range_start, split, keep_chars, multibyte);
+    let seam_end = rope_advance_emacs_chars(cursor, split, range_end, keep_chars, multibyte);
+    if seam_start >= split || seam_end <= split {
         return None;
     }
-    let keep = nchars - 1;
-    let suffix_at = rewind_emacs_chars(left, keep, multibyte);
-    let prefix_len = take_emacs_chars(right, keep, multibyte);
-    let mut window = Vec::with_capacity(left.len() - suffix_at + prefix_len);
-    window.extend_from_slice(&left[suffix_at..]);
-    window.extend_from_slice(&right[..prefix_len]);
-    let boundary = left.len() - suffix_at;
-    let mut off = 0;
+    seam_buf.clear();
+    snap.copy_byte_range(seam_start, seam_end, seam_buf);
+    let boundary = split - seam_start;
+    let mut off = 0usize;
     let mut best = None;
     while off < boundary {
-        if let Some(matched) = find(&window[off..]) {
+        if let Some(matched) = find(&seam_buf[off..]) {
             if matched.start() == 0 && matched.end() > boundary - off {
-                let hit = matched.shift(suffix_at + off);
+                let hit = matched.shift((seam_start - range_start) + off);
                 if forward {
                     return Some(hit);
                 }
                 best = Some(hit);
             }
         }
-        let step = emacs_char_step(&window, off, multibyte);
+        let step = emacs_char_step(seam_buf, off, multibyte);
         off += step;
         if step == 0 {
             break;
@@ -3852,75 +3760,8 @@ fn straddling_match(
     best
 }
 
-fn match_across_segments(
-    left: &[u8],
-    right: &[u8],
-    literal: &[u8],
-    multibyte: bool,
-    forward: bool,
-    find: &impl Fn(&[u8]) -> Option<MatchGroup>,
-) -> Option<MatchGroup> {
-    if forward {
-        if let Some(matched) = find(left) {
-            return Some(matched);
-        }
-        if let Some(matched) = straddling_match(left, right, literal, multibyte, true, find) {
-            return Some(matched);
-        }
-        return find(right).map(|matched| matched.shift(left.len()));
-    }
-    if let Some(matched) = find(right) {
-        return Some(matched.shift(left.len()));
-    }
-    if let Some(matched) = straddling_match(left, right, literal, multibyte, false, find) {
-        return Some(matched);
-    }
-    find(left)
-}
-
-/// The two gap halves of `range`, when the gap is the only split.
-///
-/// `search_buffer_non_re` (search.c:1298) reads both halves through
-/// `BYTE_POS_ADDR` and never calls `move_gap`. A rope or piece-tree range
-/// with more than two chunks returns `None` so the caller copies, which is
-/// the path those backends already had.
-fn with_gap_halves<R>(
-    buf: &Buffer,
-    range: EmacsByteRange,
-    f: impl FnOnce(&[u8], &[u8]) -> R,
-) -> Option<R> {
-    let start = range.start().get();
-    let end = range.end().get();
-    if start >= end {
-        return None;
-    }
-    let (window_start, window_ptr, window_len) = buf.contiguous_window_at(start)?;
-    if start < window_start || start - window_start >= window_len {
-        return None;
-    }
-    let left_end = window_start + window_len;
-    if left_end >= end {
-        return None;
-    }
-    let (right_start, right_ptr, right_len) = buf.contiguous_window_at(left_end)?;
-    if right_start != left_end || right_start + right_len < end {
-        return None;
-    }
-    let left_len = left_end - start;
-    let right_bytes = end - left_end;
-    // SAFETY: `contiguous_window_at` points at the gap half that contains
-    // the logical position, and that pointer stays valid until the next
-    // text mutation. The two halves do not overlap. This read does not
-    // mutate the buffer.
-    let left =
-        unsafe { std::slice::from_raw_parts(window_ptr.add(start - window_start), left_len) };
-    let right = unsafe { std::slice::from_raw_parts(right_ptr, right_bytes) };
-    Some(f(left, right))
-}
-
-/// Literal search over a buffer span. A contiguous span is borrowed. A span
-/// the gap splits is searched in both halves, plus a character-counted
-/// window across the gap. The gap stays where the last edit left it.
+/// 零拷贝流式字面量搜索：直接在 Rope 各叶子物理切片上运行 `find`，
+/// 仅在跨叶接缝处拼出至多 `2 * (nchars - 1)` 个字符的极小窗口，彻底消除整段拷贝。
 fn search_literal_span(
     buf: &Buffer,
     range: EmacsByteRange,
@@ -3929,21 +3770,79 @@ fn search_literal_span(
     forward: bool,
     find: impl Fn(&[u8]) -> Option<MatchGroup>,
 ) -> Option<MatchGroup> {
-    if buf.has_contiguous_emacs_byte_range(range) {
-        return buf
-            .with_contiguous_emacs_byte_range(range, |text| find(text))
-            .expect("contiguous buffer range should borrow");
+    let range_start = range.start().get();
+    let range_end = range.end().get();
+    if range_start >= range_end {
+        return find(&[]);
     }
-    if let Some(found) = with_gap_halves(buf, range, |left, right| {
-        match_across_segments(left, right, literal, multibyte, forward, &find)
-    }) {
-        return found;
+    let snap = buf.shared_rope_snapshot();
+    let nchars = emacs_char_count(literal, multibyte);
+    let keep_chars = nchars.saturating_sub(1);
+    let mut seam_buf = Vec::new();
+
+    if forward {
+        let mut cursor = snap.cursor_at_byte(range_start);
+        let mut pos = range_start;
+        while pos < range_end {
+            let chunk = cursor.chunk_in_range(pos, range_end);
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(matched) = find(chunk) {
+                return Some(matched.shift(pos - range_start));
+            }
+            let next_pos = pos + chunk.len();
+            if next_pos < range_end && keep_chars > 0 {
+                if let Some(matched) = rope_straddling_literal_match(
+                    &snap,
+                    &mut cursor,
+                    range_start,
+                    range_end,
+                    next_pos,
+                    keep_chars,
+                    multibyte,
+                    true,
+                    &mut seam_buf,
+                    &find,
+                ) {
+                    return Some(matched);
+                }
+            }
+            pos = next_pos;
+        }
+        None
+    } else {
+        let mut cursor = snap.cursor_at_byte(range_end.saturating_sub(1));
+        let mut hi = range_end;
+        while hi > range_start {
+            let (chunk_start, chunk) = cursor.chunk_before_in_range(range_start, hi);
+            if chunk.is_empty() {
+                break;
+            }
+            let chunk_end = chunk_start + chunk.len();
+            if chunk_end < range_end && keep_chars > 0 {
+                if let Some(matched) = rope_straddling_literal_match(
+                    &snap,
+                    &mut cursor,
+                    range_start,
+                    range_end,
+                    chunk_end,
+                    keep_chars,
+                    multibyte,
+                    false,
+                    &mut seam_buf,
+                    &find,
+                ) {
+                    return Some(matched);
+                }
+            }
+            if let Some(matched) = find(chunk) {
+                return Some(matched.shift(chunk_start - range_start));
+            }
+            hi = chunk_start;
+        }
+        None
     }
-    let mut text = Vec::new();
-    buf.copy_emacs_byte_range_to(range, &mut text);
-    #[cfg(test)]
-    SEARCH_COPIED_BYTES.fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
-    find(&text)
 }
 
 #[doc(hidden)]
@@ -4781,25 +4680,20 @@ pub(crate) fn looking_at_with_posix(
             // no region copy, and the gap never moves. Case folding may map
             // a literal character to a haystack character of up to four
             // bytes, hence the 4x bound.
-            let window_end = EmacsBytePos::new(
-                start
-                    .get()
-                    .saturating_add(literal.len().saturating_mul(4))
-                    .saturating_add(4)
-                    .min(accessible.end().get()),
-            );
-            let window = EmacsByteRange::new(start, window_end);
-            let matched = if let Some(matched) =
-                buf.with_contiguous_emacs_byte_range(window, |text| {
-                    literal_find_emacs_bytes(text, literal, multibyte, case_fold)
-                        .is_some_and(|matched| matched.start() == 0)
-                }) {
-                matched
+            let window_end = start
+                .get()
+                .saturating_add(literal.len().saturating_mul(4))
+                .saturating_add(4)
+                .min(accessible.end().get());
+            let snap = buf.shared_rope_snapshot();
+            let mut cursor = snap.cursor_at_byte(start.get());
+            let first = cursor.chunk_in_range(start.get(), window_end);
+            let matched = if first.len() == window_end - start.get() {
+                literal_find_emacs_bytes(first, literal, multibyte, case_fold)
+                    .is_some_and(|matched| matched.start() == 0)
             } else {
-                let mut text = Vec::with_capacity(window.len().get());
-                buf.copy_emacs_byte_range_to(window, &mut text);
-                #[cfg(test)]
-                SEARCH_COPIED_BYTES.fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
+                let mut text = Vec::with_capacity(window_end - start.get());
+                snap.copy_byte_range(start.get(), window_end, &mut text);
                 literal_find_emacs_bytes(&text, literal, multibyte, case_fold)
                     .is_some_and(|matched| matched.start() == 0)
             };

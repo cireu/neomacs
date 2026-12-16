@@ -2163,7 +2163,7 @@ impl ExistenceDfa {
             pattern,
             text.len(),
             |at| text.byte(at),
-            |start, end| text.chunks(start, end),
+            |start, end| text.next_chunk(start, end),
             p,
             stop,
             point,
@@ -2333,7 +2333,7 @@ impl ExistenceDfa {
         pattern: &CompiledPattern,
         text_len: usize,
         read_byte: impl Fn(usize) -> u8,
-        read_tail: impl Fn(usize, usize) -> (&'a [u8], &'a [u8]),
+        read_chunk: impl Fn(usize, usize) -> &'a [u8],
         p: usize,
         stop: usize,
         point: usize,
@@ -2448,11 +2448,12 @@ impl ExistenceDfa {
         if d >= limit {
             return None;
         }
-        // Select split storage once for the remaining bounded prefix.
-        // The slices carry bytes only: assertions retain the full virtual
-        // text and all stop/frontier/point/plain-syntax guards above.
-        let (first, second) = read_tail(d, limit);
-        for chunk in [first, second] {
+        // 按分段顺序扫描剩余有限前缀，支持任意多叶 Rope 与连续切片。
+        while d < limit {
+            let chunk = read_chunk(d, limit);
+            if chunk.is_empty() {
+                break;
+            }
             for &byte in chunk {
                 #[cfg(test)]
                 super::note_prefix_storage(true, false, false, false, false);
@@ -2635,8 +2636,12 @@ impl ExistenceDfa {
             let trans = &self.trans[..];
             // A property boundary can put `chunk` before `d`: the cached
             // loop must then leave the position to the slow path.
-            let (first, second) = text.chunks(d.min(chunk), chunk);
-            'chunks: for window in [first, second] {
+            let mut scan_pos = d.min(chunk);
+            'chunks: while scan_pos < chunk {
+                let window = text.next_chunk(scan_pos, chunk);
+                if window.is_empty() {
+                    break;
+                }
                 for &byte in window {
                     let class = byte_class[byte as usize];
                     if class == UNKNOWN_CLASS {
@@ -2656,6 +2661,7 @@ impl ExistenceDfa {
                     row = next;
                     d += 1;
                 }
+                scan_pos += window.len();
             }
         }
         // A cached dead or accepting transition at `d` (a plain position
@@ -2736,8 +2742,12 @@ impl ExistenceDfa {
                 let byte_class = &self.classes.byte_class;
                 let trans = &self.trans[..];
                 let stride = 1u32 << self.stride_shift;
-                let (first, second) = text.chunks(d.min(chunk), chunk);
-                'chunks: for window in [first, second] {
+                let mut scan_pos = d.min(chunk);
+                'chunks: while scan_pos < chunk {
+                    let window = text.next_chunk(scan_pos, chunk);
+                    if window.is_empty() {
+                        break;
+                    }
                     for &byte in window {
                         let class = byte_class[byte as usize];
                         if class == UNKNOWN_CLASS {
@@ -2753,6 +2763,7 @@ impl ExistenceDfa {
                         row = next;
                         d += 1;
                     }
+                    scan_pos += window.len();
                 }
             }
             polled += d - start;
@@ -3726,7 +3737,7 @@ impl<'p> DfaLease<'p> {
             pattern,
             0,
             |_| 0,
-            |_, _| (&[], &[]),
+            |_, _| &[],
             0,
             1,
             0,
