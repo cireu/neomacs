@@ -68,7 +68,8 @@ const DECLARED_HERE_ONLY: &str = "
   neomacs-surface-destroy neomacs-surface-set-uniform neomacs-terminal-create
   neomacs-terminal-destroy neomacs-terminal-get-text neomacs-terminal-resize
   neomacs-terminal-set-float neomacs-terminal-write neomacs-tls-available-p
-  neovm--internal-panic neovm-abort-to-prompt neovm-call-in-continuation
+  neovm--closure-parts neovm--internal-panic neovm--with-specbinds
+  neovm-abort-to-prompt neovm-call-in-continuation
   neovm-call-with-continuation-barrier neovm-call-with-prompt neovm-continuation-p
   neovm-make-prompt-tag neovm-prompt-available-p neovm-prompt-tag-p
   neovm-suspend-to-prompt x-load-color-file

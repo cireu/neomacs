@@ -839,8 +839,66 @@ pub(crate) fn builtin_eval(eval: &mut super::eval::Context, args: Vec<Value>) ->
     eval.eval_value_with_lexical_arg(args[0], args.get(1).copied())
 }
 
+#[inline]
+fn self_hosted_eval_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NEOVM_SELF_HOSTED_EVAL")
+            .ok()
+            .is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
 #[doc(hidden)]
 pub fn builtin_eval_2(eval: &mut super::eval::Context, form: Value, lexical: Value) -> EvalResult {
+    if self_hosted_eval_env_enabled() {
+        let is_unhandled_special = if form.is_cons()
+            && let Some(sym_id) = form.cons_car().as_symbol_id(eval.symbol_mode())
+            && let Some(def) = eval.obarray.symbol_function_id(sym_id)
+            && let Some((_, entry)) = crate::emacs_core::eval::subr_entry_from_value(def)
+            && entry.dispatch_kind == neovm_value::tagged::header::SubrDispatchKind::SpecialForm
+        {
+            !matches!(
+                neovm_value::intern::resolve_sym(sym_id),
+                "quote"
+                    | "function"
+                    | "lambda"
+                    | "if"
+                    | "progn"
+                    | "prog1"
+                    | "prog2"
+                    | "and"
+                    | "or"
+                    | "cond"
+                    | "while"
+                    | "let"
+                    | "let*"
+                    | "setq"
+                    | "setq-default"
+                    | "catch"
+                    | "unwind-protect"
+                    | "condition-case"
+                    | "save-excursion"
+                    | "save-current-buffer"
+                    | "save-restriction"
+                    | "defvar"
+                    | "defconst"
+                    | "interactive"
+                    | "declare"
+            )
+        } else {
+            false
+        };
+        if !is_unhandled_special {
+            use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
+            let sym = neovm_value::intern::intern("neovm--eval-form");
+            if let Some(ev_fn) = eval.obarray.symbol_function_id(sym)
+                && ev_fn.get_bytecode_data().is_some()
+            {
+                return eval.apply(ev_fn, vec![form, lexical]);
+            }
+        }
+    }
     eval.eval_value_with_lexical_arg(form, Some(lexical))
 }
 

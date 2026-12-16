@@ -897,6 +897,108 @@ pub(crate) fn builtin_neovm_call_in_continuation(
     crate::emacs_core::bytecode::Vm::resume_captured_continuation(ctx, boxed, thunk)
 }
 
+/// 逐项将 `bindings` alist（形如 `((SYM . VAL) ...)`）按 GNU `specbind` 浅绑定语义压入 `ctx.specpdl`。
+///
+/// 供 `neovm--with-specbinds` 的原生兜底路径与 VM 迭代扁平路径共享，完整支持
+/// buffer-local、C forwarder、常量符号校验与 `variable-watcher`。
+pub(crate) fn apply_specbinds_alist(
+    ctx: &mut super::Context,
+    bindings: Value,
+) -> Result<(), Flow> {
+    let mut cur = bindings;
+    while !cur.is_nil() {
+        if !cur.is_cons() {
+            return Err(neovm_value::error::signal(
+                neovm_value::error::LispCondition::WrongTypeArgument,
+                vec![Value::symbol("listp"), bindings],
+            ));
+        }
+        let pair = cur.cons_car();
+        cur = cur.cons_cdr();
+        if !pair.is_cons() {
+            return Err(neovm_value::error::signal(
+                neovm_value::error::LispCondition::WrongTypeArgument,
+                vec![Value::symbol("consp"), pair],
+            ));
+        }
+        let sym_val = pair.cons_car();
+        let val = pair.cons_cdr();
+        let Some(sym_id) = sym_val.as_symbol_id(ctx.symbol_mode()) else {
+            return Err(neovm_value::error::signal(
+                neovm_value::error::LispCondition::WrongTypeArgument,
+                vec![Value::symbol("symbolp"), sym_val],
+            ));
+        };
+        if sym_val.is_nil() || sym_val.is_t() || ctx.obarray.is_constant_id(sym_id) {
+            return Err(neovm_value::error::signal(
+                neovm_value::error::LispCondition::SettingConstant,
+                vec![sym_val],
+            ));
+        }
+        ctx.try_specbind(sym_id, val)?;
+    }
+    Ok(())
+}
+
+/// `(neovm--with-specbinds BINDINGS THUNK)` 原生兜底入口：
+/// 按 GNU `specpdl` 浅绑定语义绑定运行期 alist `BINDINGS` 后执行 0 参 `THUNK` 并自动解绑。
+/// 在迭代字节码 VM 中会被平铺为单层帧（零 Rust 栈增长，且与 1-shot 续体 `swap_out`/`swap_in` 无缝协作）。
+pub(crate) fn builtin_neovm_with_specbinds(
+    ctx: &mut super::Context,
+    bindings: Value,
+    thunk: Value,
+) -> neovm_value::error::EvalResult {
+    let base = ctx.specpdl.len();
+    if let Err(flow) = apply_specbinds_alist(ctx, bindings) {
+        return ctx.unbind_to_with_result(base, Err(flow));
+    }
+    let result = ctx.apply(thunk, Vec::new());
+    ctx.unbind_to_with_result(base, result)
+}
+
+/// `(neovm--closure-parts OBJECT)`：解构真实 GNU 解释型闭包或 `(lambda ...)` / `(closure ...)` 列表，
+/// 返回 `(ARGLIST BODY ENV)` 三元列表；若非解释型闭包则返回 `nil`。
+pub(crate) fn builtin_neovm_closure_parts(
+    _ctx: &mut super::Context,
+    obj: Value,
+) -> neovm_value::error::EvalResult {
+    use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
+    if obj.get_bytecode_data().is_some() {
+        return Ok(Value::NIL);
+    }
+    if let Some(slots) = obj.closure_slots() {
+        if let (Some(arglist), Some(body)) = (
+            slots.get(neovm_value::tagged::header::CLOSURE_ARGLIST),
+            slots.get(neovm_value::tagged::header::CLOSURE_CODE),
+        ) {
+            let env = slots
+                .get(neovm_value::tagged::header::CLOSURE_CONSTANTS)
+                .unwrap_or(Value::NIL);
+            return Ok(Value::list(vec![arglist, body, env]));
+        }
+        return Ok(Value::NIL);
+    }
+    if obj.is_cons() {
+        let head = obj.cons_car();
+        let tail = obj.cons_cdr();
+        if head.is_bare_symbol_named("lambda") && tail.is_cons() {
+            let arglist = tail.cons_car();
+            let body = tail.cons_cdr();
+            return Ok(Value::list(vec![arglist, body, Value::NIL]));
+        }
+        if head.is_bare_symbol_named("closure") && tail.is_cons() {
+            let env = tail.cons_car();
+            let rest = tail.cons_cdr();
+            if rest.is_cons() {
+                let arglist = rest.cons_car();
+                let body = rest.cons_cdr();
+                return Ok(Value::list(vec![arglist, body, env]));
+            }
+        }
+    }
+    Ok(Value::NIL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

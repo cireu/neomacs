@@ -195,6 +195,7 @@
   (require 'gv))
 
 (load "emacs-lisp/cl-preloaded")
+(load "emacs-lisp/neovm-eval")
 (load "emacs-lisp/oclosure")          ;Used by cl-generic
 (load "obarray")        ;abbrev.el is implemented in terms of obarrays.
 (load "abbrev")         ;lisp-mode.el and simple.el use define-abbrev-table.
