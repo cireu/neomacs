@@ -90,6 +90,10 @@ wayland-live-tests = []
 gui-test-control = ["neomacs-display-protocol/gui-test-control"]
 # 全链路帧对齐时序剖析器
 timeline-profiler = ["neomacs-display-protocol/timeline-profiler"]
+shader-effects = [
+    "neomacs-display-protocol/shader-effects",
+    "neomacs-renderer-wgpu/shader-effects",
+]
 
 # Native video remains opt-in at this crate boundary. Linux production builds
 # enable it through neomacs's `cargo xtask fresh-build` pipeline.

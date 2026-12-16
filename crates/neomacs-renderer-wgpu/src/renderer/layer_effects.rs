@@ -8,6 +8,7 @@
 
 use neomacs_display_protocol::FrameFaceMap;
 
+#[cfg(any(test, feature = "shader-effects"))]
 use neomacs_display_protocol::types::Color;
 
 use super::super::vertex::{RectVertex, RoundedRectVertex};
@@ -15,6 +16,7 @@ use super::WgpuRenderer;
 use super::frame_pass::BoxSpan;
 
 /// Draw effect vertices produced by a pure effect function.
+#[cfg(any(test, feature = "shader-effects"))]
 macro_rules! draw_effect {
     ($self:ident, $rp:ident, $label:expr, $verts:expr) => {{
         let verts = $verts;
@@ -51,6 +53,7 @@ macro_rules! draw_effect {
 /// `(Vec<RectVertex>, bool)`. The bool (whether the effect wants another
 /// frame) is ignored: continuation is polled from effect state by
 /// `needs_redraw`, not latched during drawing.
+#[cfg(any(test, feature = "shader-effects"))]
 macro_rules! draw_stateful {
     ($self:ident, $rp:ident, $label:expr, $result:expr) => {{
         let (verts, _needs_redraw) = $result;
@@ -74,7 +77,10 @@ impl WgpuRenderer {
         faces: &FrameFaceMap,
         box_spans: &[BoxSpan],
     ) {
+        #[cfg(not(any(test, feature = "shader-effects")))]
+        let _ = ctx;
         // === Step 1a: Background pattern (dots/grid/crosshatch) ===
+        #[cfg(any(test, feature = "shader-effects"))]
         draw_effect!(
             self,
             render_pass,
@@ -107,6 +113,35 @@ impl WgpuRenderer {
 
     /// Draw the pre-content effect stacks: the core window/cursor effects,
     /// then the extended decorative effects.
+    #[cfg(not(any(test, feature = "shader-effects")))]
+    #[inline(always)]
+    pub(super) fn draw_pre_content_effects(
+        &mut self,
+        _render_pass: &mut super::frame_pass::FrameRenderPass<'_>,
+        _ctx: &super::effect_common::EffectCtx<'_>,
+    ) {
+    }
+
+    #[cfg(not(any(test, feature = "shader-effects")))]
+    #[inline(always)]
+    pub(super) fn draw_post_content_effects(
+        &mut self,
+        _render_pass: &mut super::frame_pass::FrameRenderPass<'_>,
+        _ctx: &super::effect_common::EffectCtx<'_>,
+        _faces: &FrameFaceMap,
+    ) {
+    }
+}
+
+#[cfg(any(test, feature = "shader-effects"))]
+const _: () = {
+    use super::WgpuRenderer;
+    use super::frame_pass::BoxSpan;
+    use crate::vertex::{RectVertex, RoundedRectVertex};
+    use neomacs_display_protocol::FrameFaceMap;
+    use neomacs_display_protocol::types::Color;
+
+    impl WgpuRenderer {
     pub(super) fn draw_pre_content_effects(
         &mut self,
         render_pass: &mut super::frame_pass::FrameRenderPass<'_>,
@@ -1396,3 +1431,5 @@ impl WgpuRenderer {
         );
     }
 }
+
+};

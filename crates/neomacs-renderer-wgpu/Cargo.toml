@@ -15,6 +15,8 @@ video-dmabuf = ["video"]
 webview = []
 # 行级持久化 Scene IR + Instanced GPU 渲染后端
 renderer-scene-ir = []
+# 启用 149 种装饰性窗口/光标/背景纹理特效管线（默认关闭，裁剪 8000+ 行特效绘制代码与空闲唤醒）
+shader-effects = ["neomacs-display-protocol/shader-effects"]
 
 [dependencies]
 enum_dispatch.workspace = true

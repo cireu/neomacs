@@ -2972,10 +2972,13 @@ fn frame_display_state_integer_map_keys_round_trip() {
     let json = serde_json::to_string(&state).expect("serialize");
     let back: FrameDisplayState = serde_json::from_str(&json).expect("deserialize");
     assert!(back.faces.contains_key(&FaceId::new(42)));
+    #[cfg(feature = "shader-effects")]
     assert!(
         back.cursor_effects_by_window
             .contains_key(&crate::types::DisplayWindowId::new(7))
     );
+    #[cfg(not(feature = "shader-effects"))]
+    assert!(back.cursor_effects_by_window.is_empty());
 }
 
 /// The resolved font table and `Face::default_resolved_font_id` must survive

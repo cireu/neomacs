@@ -1317,7 +1317,7 @@ impl RenderApp {
         display_max_rate: std::num::NonZeroU16,
         cursor_visible: bool,
     ) -> Option<std::num::NonZeroU16> {
-        if !cursor_visible {
+        if !cfg!(any(test, feature = "shader-effects")) || !cursor_visible {
             return None;
         }
         frame

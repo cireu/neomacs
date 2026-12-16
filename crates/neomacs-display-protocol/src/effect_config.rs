@@ -447,7 +447,7 @@ macro_rules! effect_config {
     ) => {
         $(#[$meta])*
         #[derive(Clone, Debug, PartialEq)]
-        #[derive(serde::Serialize, serde::Deserialize)]
+        #[cfg_attr(feature = "shader-effects", derive(serde::Serialize, serde::Deserialize))]
         pub struct $name {
             $(pub $field: $ty),*
         }
@@ -2071,7 +2071,8 @@ mod tests;
 ///
 /// Shared between `RenderApp` (stores for persistence/replay)
 /// and `WgpuRenderer` (uses for actual rendering).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "shader-effects", derive(serde::Serialize, serde::Deserialize))]
 pub struct EffectsConfig {
     pub accent_strip: AccentStripConfig,
     pub argyle_pattern: ArgylePatternConfig,
@@ -2245,8 +2246,15 @@ macro_rules! effect_schema_table {
             /// Other enabled effects conservatively veto a static body cache.
             /// Disabled parameters (including rounded colors) are irrelevant.
             pub fn has_enabled_effects_other_than_cursor_color_cycle(&self) -> bool {
-                false $(|| (stringify!($field) != "cursor_color_cycle"
+                #[cfg(not(any(test, feature = "shader-effects")))]
+                {
+                    return false;
+                }
+                #[cfg(any(test, feature = "shader-effects"))]
+                {
+                    false $(|| (stringify!($field) != "cursor_color_cycle"
                     && self.$field.enabled_flag()))*
+                }
             }
 
             pub(crate) fn registered_effect_names() -> Vec<String> {

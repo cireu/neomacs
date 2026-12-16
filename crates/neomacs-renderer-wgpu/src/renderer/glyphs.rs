@@ -1053,7 +1053,7 @@ impl WgpuRenderer {
             && let Some(pulse) = self.cursor_error_pulse_override()
         {
             CursorColorPolicy::Override(pulse)
-        } else if effects.cursor_color_cycle.enabled && !style.is_hollow() {
+        } else if cfg!(feature = "shader-effects") && effects.cursor_color_cycle.enabled && !style.is_hollow() {
             CursorColorPolicy::Cycle {
                 config: &effects.cursor_color_cycle,
                 origin: self.clocks.cursor_color_cycle_start,

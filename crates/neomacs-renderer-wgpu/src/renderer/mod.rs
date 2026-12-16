@@ -20,6 +20,7 @@ pub use child_frames::{ChildPreparationError, ChildResizePicture, PreparedChildF
 mod composition_ring;
 pub use composition_ring::CompositionRing;
 pub(crate) mod content;
+#[cfg(any(test, feature = "shader-effects"))]
 mod cursor_effects;
 mod cursor_presentation;
 mod deform;
@@ -48,6 +49,7 @@ mod layer_effects;
 pub(crate) mod layer_media;
 mod layer_text;
 mod media;
+#[cfg(any(test, feature = "shader-effects"))]
 mod pattern_effects;
 mod pointer_override;
 mod resources;
@@ -61,6 +63,7 @@ mod stats;
 mod tooltip;
 mod transitions;
 mod ui_overlays;
+#[cfg(any(test, feature = "shader-effects"))]
 mod window_effects;
 
 pub use fx_state::RendererFrameEffects;

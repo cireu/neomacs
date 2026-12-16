@@ -1,3 +1,4 @@
+#![cfg_attr(not(any(test, feature = "shader-effects")), allow(dead_code))]
 //! Shared types and utilities for visual effect modules.
 //!
 //! Contains the EffectCtx struct and helper functions used by
