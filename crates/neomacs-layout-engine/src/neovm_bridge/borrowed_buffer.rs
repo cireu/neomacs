@@ -121,8 +121,7 @@ impl LayoutBufferView for BorrowedLayoutBuffer<'_> {
     }
 
     fn layout_indexed_newline_count(&self, range: EmacsByteRange) -> Option<usize> {
-        self.buffer
-            .indexed_newline_count(range, neovm_core::buffer::LineIndexBuild::IfLarge)
+        Some(self.buffer.count_newlines_emacs_byte(range.start(), range.end()))
     }
 
     fn layout_nth_newline_emacs_byte(

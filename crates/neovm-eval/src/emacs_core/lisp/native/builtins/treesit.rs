@@ -318,41 +318,6 @@ fn treesit_reparse_count() -> usize {
     TREESIT_REPARSES.get()
 }
 
-/// GNU `treesit_read_buffer`: hand tree-sitter the buffer bytes in place.
-///
-/// `byte_offset` is relative to the parser's visible window (GNU
-/// `visible_beg`).  The slice runs to the gap or to the window end,
-/// whichever comes first, and is empty at or past the window end, which is
-/// how tree-sitter learns the input is over.  Tree-sitter consumes each
-/// slice before asking for the next, and nothing mutates the buffer while a
-/// parse runs, so the slice only has to outlive one callback.
-///
-/// This replaced copying the whole accessible region into a fresh string
-/// for every reparse (and retaining it for position lookups): on the
-/// rust-lsp-typing workload that was a 250 KB copy per keystroke.
-fn treesit_read_buffer(
-    buffer: &neovm_edit::buffer::Buffer,
-    visible: EmacsByteRange,
-    byte_offset: usize,
-) -> &[u8] {
-    let Some(pos) = visible.start().get().checked_add(byte_offset) else {
-        return &[];
-    };
-    let end = visible.end().get();
-    if pos >= end {
-        return &[];
-    }
-    let Some((window_start, base, len)) = buffer.contiguous_window_at(pos) else {
-        return &[];
-    };
-    let offset = pos - window_start;
-    let available = (len - offset).min(end - pos);
-    // SAFETY: `contiguous_window_at` returned a physical window containing
-    // logical byte `pos`; `available` stays inside that window and inside
-    // the visible range, and the buffer is not mutated during the parse.
-    unsafe { std::slice::from_raw_parts(base.add(offset), available) }
-}
-
 /// The bytes a parser's tree was built from, re-read from the buffer over
 /// the tree's visible window.
 #[cfg(test)]
@@ -990,13 +955,21 @@ fn ensure_parser_reparsed(
             })?;
         #[cfg(test)]
         TREESIT_REPARSES.with(|count| count.set(count.get() + 1));
-        // Issue #131: feed the parser the exact Emacs bytes so byte offsets
-        // match the buffer and real PUA glyphs / eight-bit bytes survive --
-        // read in place, gap-aware, as GNU's `treesit_read_buffer` does.
-        // The old-tree clone stays inside `reparse_parser`.
+        // Issue #131: 通过不可变 SharedRopeSnapshot + RopeCursor 零拷贝、零 unsafe 喂出 Emacs 字节切片，
+        // 顺序读取均摊 O(1)，彻底消除旧 raw-pointer 窗口回调。
         let visible = request.visible;
-        let mut read_buffer = |byte_offset: usize, _position: Point| {
-            treesit_read_buffer(buffer, visible, byte_offset)
+        let visible_start = visible.start().get();
+        let visible_end = visible.end().get();
+        let snap = buffer.shared_rope_snapshot();
+        let mut cursor = snap.cursor_at_byte(visible_start);
+        let mut read_buffer = |byte_offset: usize, _position: Point| -> &[u8] {
+            let Some(pos) = visible_start.checked_add(byte_offset) else {
+                return &[];
+            };
+            if pos >= visible_end {
+                return &[];
+            }
+            cursor.chunk_in_range(pos, visible_end)
         };
         eval.treesit
             .reparse_parser(
@@ -1138,38 +1111,22 @@ fn expand_query_value(
     Err(query_type_error(caller, query))
 }
 
-/// Line and column (1-based; the column counts bytes) of `byte_offset`
-/// within the accessible region, advanced from `hint` when it lies at or
-/// before the target -- GNU `treesit_linecol_of_pos`.  Only the bytes
-/// between the hint and the target are read from the buffer.
+/// `O(log N)` 零拷贝计算可见区间内 `byte_offset` 的 1-based 行列号（直接走 Rope 换行摘要）。
 fn byte_offset_to_linecol(
     buffer: &Buffer,
     byte_offset: usize,
-    hint: runtime::LineColCache,
+    _hint: runtime::LineColCache,
 ) -> runtime::LineColCache {
     let accessible = buffer.accessible_emacs_byte_range();
     let target = byte_offset.min(accessible.len().get());
-    let (mut line, mut col, from) = if hint.bytepos() <= target && hint.line() > 0 && hint.col() > 0
-    {
-        (hint.line(), hint.col(), hint.bytepos())
-    } else {
-        (1, 1, 0)
+    let base = accessible.start();
+    let target_pos = EmacsBytePos::new(base.get() + target);
+    let line = 1 + buffer.count_newlines_emacs_byte(base, target_pos);
+    let col = match buffer.prev_newline_emacs_byte(target_pos, base) {
+        Some(nl) => target_pos.get() - nl.get(),
+        None => target + 1,
     };
-    let base = accessible.start().get();
-    let span = buffer.buffer_substring_bytes_range(EmacsByteRange::new(
-        EmacsBytePos::new(base + from),
-        EmacsBytePos::new(base + target),
-    ));
-    for byte in span {
-        if byte == b'\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-
-    runtime::LineColCache::from_parts(line, col, target)
+    runtime::LineColCache::from_parts(line as i64, col as i64, target)
 }
 
 fn query_range_bytes(
