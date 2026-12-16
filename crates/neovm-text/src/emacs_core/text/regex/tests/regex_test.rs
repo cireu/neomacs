@@ -1779,7 +1779,9 @@ fn regexp_one_half_dense_scan_enters_contiguous_engine_without_batch_setup() {
     dfa::with_first_step(true, || {
         dfa::with_cold_path(false, || {
             dfa::with_dfa_mode(dfa::DfaMode::On, || {
-                let miss = "abcdefx ".repeat(256);
+                // Rope 单叶容量为 2048 字节；半片取 960 字节（120 次重复），使对照组（1059 字节）与
+                // 单叶两半夹具（1924 字节）均在单叶内通过真实微 gap 切分为两片物理块，且各含 >800 密集候选。
+                let miss = "abcdefx ".repeat(120);
                 let winner = miss.len();
                 let positive = format!("{miss}qa{}Z{}", "b".repeat(32), " ".repeat(64));
                 let crossing =
@@ -2608,20 +2610,9 @@ fn byte_pos(pos: usize) -> neovm_edit::buffer::EmacsBytePos {
     neovm_edit::buffer::EmacsBytePos::new(pos)
 }
 
-/// Where the gap starts, read through the only view a search has of it: a
-/// range is one piece exactly when the gap does not lie strictly inside it.
-/// A gap at the buffer start reads as the buffer end; both are an edge.
+/// 读取虚拟兼容 Gap 位置（Rope 后端下正则搜索零拷贝且永不移动任何物理 Gap）。
 fn gap_start(buf: &Buffer) -> usize {
-    let (mut lo, mut hi) = (0, buf.total_emacs_byte_end_pos().get());
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if buf.has_contiguous_emacs_byte_range(EmacsByteRange::new(byte_pos(0), byte_pos(mid))) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
+    buf.gap_position_lisp().max(1) as usize - 1
 }
 
 /// Park the gap at POS the way an edit does: insert a character there and
@@ -2883,4 +2874,135 @@ fn re_search_backward_keeps_the_whole_multibyte_character_after_point() {
             "gap at point: {pattern:?} from {point} bound {bound:?}"
         );
     }
+}
+
+#[test]
+fn multi_leaf_rope_regexp_and_literal_search_are_zero_copy_and_exact() {
+    crate::test_utils::init_test_tracing();
+    // 构造跨越 12+ 片 2 KiB Rope 叶子的中英文混排大缓冲区（约 26 KiB）
+    let mut body = String::new();
+    for i in 0..420 {
+        body.push_str(&format!("line-{i:04}: alpha 中文字段 beta_{i:04} end\n"));
+    }
+    let mut buf = backward_search_buffer(&body);
+    // 在多个不同叶子内部执行编辑，制造叶内微 Gap 边界
+    for frac in [4usize, 2, 3] {
+        let at = buf.total_emacs_byte_end_pos().get() / frac;
+        let mut aligned = at;
+        while aligned > 0
+            && buf
+                .emacs_byte_at_pos(byte_pos(aligned))
+                .is_some_and(|b| (b & 0xC0) == 0x80)
+        {
+            aligned -= 1;
+        }
+        park_gap_at(&mut buf, aligned);
+    }
+
+    let copied_before = super::SEARCH_COPIED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+
+    // 1. 正向跨多叶正则搜索（prefilter / bol-anchored / 一般 DFA / 反向引用）
+    buf.goto_emacs_byte_pos(byte_pos(0));
+    let m1 = re_search_forward(&mut buf, &LispString::from_utf8("beta_0415"), None, true, false)
+        .unwrap()
+        .expect("literal-prefilter regex should match across 12+ leaves");
+    assert_eq!(
+        m1.into_parts().1.get(),
+        body.find("beta_0415").unwrap() + "beta_0415".len()
+    );
+
+    buf.goto_emacs_byte_pos(byte_pos(0));
+    let m2 = re_search_forward(
+        &mut buf,
+        &LispString::from_utf8("^line-0399:.*end$"),
+        None,
+        true,
+        false,
+    )
+    .unwrap()
+    .expect("bol-anchored regex should match across 12+ leaves");
+    assert_eq!(
+        m2.into_parts().1.get(),
+        body.find("line-0399: alpha 中文字段 beta_0399 end").unwrap()
+            + "line-0399: alpha 中文字段 beta_0399 end".len()
+    );
+
+    buf.goto_emacs_byte_pos(byte_pos(0));
+    let m3 = re_search_forward(
+        &mut buf,
+        &LispString::from_utf8("中文[字]段 beta_025[0-9]"),
+        None,
+        true,
+        false,
+    )
+    .unwrap()
+    .expect("multibyte regex should match across leaves");
+    assert_eq!(
+        m3.into_parts().1.get(),
+        body.find("中文字段 beta_0250").unwrap() + "中文字段 beta_0250".len()
+    );
+
+    // 2. 反向跨多叶正则搜索
+    let end = buf.total_emacs_byte_end_pos().get();
+    assert_eq!(
+        backward_search_all_entries(&mut buf, "line-0005:.*beta_0005", end, None),
+        body.find("line-0005:")
+    );
+
+    // 3. looking-at 在大缓冲区中段（不退化为全区间拷贝）
+    let mid_line = body.find("line-0210:").unwrap();
+    buf.goto_emacs_byte_pos(byte_pos(mid_line));
+    let ctx = BufferRegexpMatchContext::new(
+        crate::emacs_core::syntax::SyntaxProperties::Ignore,
+        crate::emacs_core::regex_emacs::WordBoundaryLookup::default(),
+    );
+    assert!(
+        looking_at_lisp_with_posix(
+            &buf,
+            &LispString::from_utf8("line-0210: alpha 中文字段"),
+            false,
+            false,
+            ctx,
+        )
+        .unwrap()
+        .is_some()
+    );
+
+    // 4. 跨叶字面量搜索（区分大小写与忽略大小写，正向与反向）
+    let mut regs = SearchRegisters::default();
+    buf.goto_emacs_byte_pos(byte_pos(0));
+    let lit_fwd = search_forward_into(
+        &buf,
+        &LispString::from_utf8("BETA_0410 END\nLINE-0411"),
+        None,
+        true,
+        true,
+        &mut regs,
+    )
+    .unwrap()
+    .expect("case-fold literal forward search across leaves");
+    let expect_start = body.find("beta_0410 end\nline-0411").unwrap();
+    assert_eq!(lit_fwd.get(), expect_start + "beta_0410 end\nline-0411".len());
+
+    buf.goto_emacs_byte_pos(byte_pos(end));
+    let lit_bwd = search_backward_into(
+        &buf,
+        &LispString::from_utf8("BETA_0010 END\nLINE-0011"),
+        None,
+        true,
+        true,
+        &mut regs,
+    )
+    .unwrap()
+    .expect("case-fold literal backward search across leaves");
+    assert_eq!(
+        lit_bwd.get(),
+        body.find("beta_0010 end\nline-0011").unwrap()
+    );
+
+    let copied = super::SEARCH_COPIED_BYTES.load(std::sync::atomic::Ordering::Relaxed) - copied_before;
+    assert_eq!(
+        copied, 0,
+        "all multi-leaf Rope regex/literal searches must do 0 full-range copies"
+    );
 }

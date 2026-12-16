@@ -163,16 +163,34 @@ impl SuffixLiteral {
                     return SuffixSearch::Unavailable;
                 }
             }
-            let iter_start = next;
-            let (first, second) = text.chunks(next, stop);
-            let found = find_suffix(first)
-                .or_else(|| find_suffix(second).map(|relative| first.len() + relative));
-            let Some(relative) = found else {
+            let mut scan = next;
+            let mut found = None;
+            while scan < stop {
+                let chunk = text.next_chunk(scan, stop);
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(relative) = find_suffix(chunk) {
+                    found = Some(scan + relative);
+                    break;
+                }
+                scan += chunk.len();
+                polled += chunk.len();
+                if polled >= QUIT_POLL_BYTES {
+                    polled = 0;
+                    if !matches!(
+                        neovm_value::quit::poll_quit_for_leaf(),
+                        neovm_value::quit::LeafQuitPoll::Continue
+                    ) {
+                        return SuffixSearch::Unavailable;
+                    }
+                }
+            }
+            let Some(suffix_at) = found else {
                 return SuffixSearch::Finished(None);
             };
-            let suffix_at = next + relative;
             next = suffix_at + 1;
-            polled += next - iter_start;
+            polled += next - scan;
             // The first canonical character is non-ASCII. Under AsciiOnly
             // its source must be non-ASCII too: suffix-dense ASCII stretches
             // can therefore reject each hit without decoding or translating.
@@ -301,9 +319,12 @@ impl SuffixLiteral {
 #[inline]
 fn next_non_ascii<H: super::Haystack + ?Sized>(text: &H, from: usize, stop: usize) -> usize {
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    let (first, second) = text.chunks(from, stop);
     let mut offset = from;
-    for chunk in [first, second] {
+    while offset < stop {
+        let chunk = text.next_chunk(offset, stop);
+        if chunk.is_empty() {
+            break;
+        }
         let mut at = 0;
         while chunk.len() - at >= 8 {
             let word = u64::from_le_bytes(chunk[at..at + 8].try_into().unwrap());
