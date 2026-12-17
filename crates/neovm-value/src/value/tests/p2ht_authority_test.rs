@@ -31,7 +31,9 @@ fn p2ht_layout_pins_the_jit_read_offset() {
     assert_eq!(size_of::<HashTableStorage>(), 192);
 
     let epoch_offset = offset_of!(HashTableObj, table.data.switch_epoch);
-    assert_eq!(epoch_offset, 240);
+    // `HashTableStorage` 内部容器切至 ZST `AuxiliaryAllocator` 后，总尺寸保持 192/264/304 不变，
+    // `#[repr(Rust)]` 字段重排使 `switch_epoch` 偏移由 240 移至 248，`SWITCH_EPOCH_OFFSET` 同步追踪。
+    assert_eq!(epoch_offset, 248);
     assert_eq!(
         switch_plan::SWITCH_EPOCH_OFFSET,
         epoch_offset,
@@ -138,4 +140,48 @@ fn p2ht_sealed_storage_bytes_counts_memo_maps_and_boxed_keys() {
     assert!(with_memos > with_index);
     // The boxed text is present somewhere in the delta (memo key content).
     assert!(with_memos >= with_index + 8);
+}
+
+#[test]
+fn hash_table_storage_allocates_in_neovm_valloc_auxiliary_heap() {
+    // 验证 HashTableStorage 的 index / slots / free_slots / user_hashes / user_buckets /
+    // pending 以及并发 CoW 退休缓冲全部落入 neovm-valloc 域 2 (AuxiliaryHeap)。
+    let before = neovm_valloc::AuxiliaryHeap::global().live_bytes();
+
+    let mut table = LispHashTable::new_with_options(HashTableTest::Eq, 0, None, 1.5, 0.8125);
+    let pending: Vec<(HashKey, Value, Option<Value>)> = (0..1024i64)
+        .map(|i| (HashKey::Int(i), Value::fixnum(i * 3), Some(Value::fixnum(i))))
+        .collect();
+    table.set_pending_dump_entries(pending);
+    let after_pending = neovm_valloc::AuxiliaryHeap::global().live_bytes();
+    assert!(
+        after_pending > before,
+        "pending dump entries should allocate from AuxiliaryHeap (before={before}, after={after_pending})"
+    );
+
+    table.hydrate_pending();
+    assert_eq!(table.data.len(), 1024);
+
+    // 写入 user_hashes / user_buckets 与 free_slots，并触发一次并发 CoW 槽位克隆。
+    for i in 0..256i64 {
+        table.data.set_user_hash(HashKey::Int(i), i * 17);
+    }
+    let retired = table.data.clone_slots_for_concurrent_mark();
+    assert_eq!(retired.len(), 1024);
+    for i in 0..256i64 {
+        assert_eq!(table.data.remove(&HashKey::Int(i)), Some(Value::fixnum(i * 3)));
+    }
+    let peak = neovm_valloc::AuxiliaryHeap::global().live_bytes();
+    assert!(
+        peak >= before + 64 * 1024,
+        "hydrated HashTable + CoW retired slots should charge >= 64 KiB in AuxiliaryHeap (before={before}, peak={peak})"
+    );
+
+    drop(retired);
+    drop(table);
+    let after_drop = neovm_valloc::AuxiliaryHeap::global().live_bytes();
+    assert!(
+        after_drop < peak,
+        "dropping HashTableStorage and retired slots must return bytes to AuxiliaryHeap (peak={peak}, after_drop={after_drop})"
+    );
 }

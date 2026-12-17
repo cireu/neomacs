@@ -344,9 +344,11 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
         let seq = self.alloc_counter.fetch_add(1, Ordering::Relaxed) + 1;
 
         // 1. 若开启 `gwp-asan` 采样且命中周期，则分配带前后 `NoAccess` Guard Page 的右对齐采样槽。
+        let os_page = self.pool.backend().os_page_size().max(4096);
         if self.gwp_sample_rate > 0
             && (seq as usize) % self.gwp_sample_rate == 0
             && req_size <= DEFAULT_PAGE_BYTES
+            && eff_align <= os_page
         {
             if let Ok(ptr) = self.alloc_gwp_guarded(req_size, eff_align) {
                 return Ok((ptr, req_size));
@@ -655,5 +657,43 @@ impl<B: VmBackend> Drop for AuxiliaryHeap<B> {
         for slot in inner.gwp_quarantine.drain(..) {
             let _ = unsafe { self.pool.backend().release(slot.resv) };
         }
+    }
+}
+
+/// 面向 Rust 标准容器（`hashbrown::HashTable`、`hashbrown::HashMap`、
+/// `allocator_api2::vec::Vec`、`allocator_api2::boxed::Box`）的零大小 `AuxiliaryHeap` 分配器适配器。
+///
+/// 尺寸严格为 0 字节，可直接替换默认 `Global` 而不改变宿主结构体布局与尺寸。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuxiliaryAllocator;
+
+// SAFETY: `AuxiliaryAllocator` 为无状态 ZST，所有拷贝共享同一进程级 `AuxiliaryHeap::global()`；
+// 返回的内存块严格满足 `layout.align()` 且有效长度 `>= layout.size()`，且在显式 `deallocate`
+// 之前地址保持稳定（永不隐式移动或失效）。
+unsafe impl allocator_api2::alloc::Allocator for AuxiliaryAllocator {
+    #[inline]
+    fn allocate(
+        &self,
+        layout: allocator_api2::alloc::Layout,
+    ) -> Result<NonNull<[u8]>, allocator_api2::alloc::AllocError> {
+        if layout.size() == 0 {
+            let align = std::num::NonZeroUsize::new(layout.align())
+                .expect("layout alignment must be non-zero");
+            let dangling = NonNull::without_provenance(align);
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+        let (ptr, usable) = AuxiliaryHeap::global()
+            .alloc_usable(layout.size(), layout.align())
+            .map_err(|_| allocator_api2::alloc::AllocError)?;
+        Ok(NonNull::slice_from_raw_parts(ptr, usable))
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: allocator_api2::alloc::Layout) {
+        if layout.size() == 0 {
+            return;
+        }
+        // SAFETY: `ptr` 由本 `AuxiliaryAllocator::allocate` 在 `layout.size() > 0` 时返回且尚未释放。
+        unsafe { AuxiliaryHeap::global().dealloc(ptr) };
     }
 }

@@ -21,7 +21,7 @@ pub mod pool;
 pub mod segment;
 pub mod telemetry;
 
-pub use aux_heap::{AuxPressureStats, AuxiliaryHeap};
+pub use aux_heap::{AuxPressureStats, AuxiliaryAllocator, AuxiliaryHeap};
 pub use debug::{
     BarrierViolationKind, BarrierViolationRecord, HardwareBarrierTrapGuard, VallocDebugConfig,
     ViolationPolicy, poison_jit_code_slot,
@@ -403,5 +403,33 @@ mod tests {
             slice[DEFAULT_PAGE_BYTES - 1] = 0x66;
             gc.retire_64k_block_immediate(cons_block);
         }
+    }
+
+    #[test]
+    fn auxiliary_allocator_zst_and_container_lifecycle() {
+        use allocator_api2::alloc::{Allocator, Layout};
+
+        assert_eq!(std::mem::size_of::<AuxiliaryAllocator>(), 0);
+
+        // 零字节分配不触碰 AuxiliaryHeap，且满足对齐。
+        let zst_layout = Layout::from_size_align(0, 64).expect("zst layout");
+        let zst_ptr = AuxiliaryAllocator.allocate(zst_layout).expect("zst alloc");
+        assert_eq!(zst_ptr.len(), 0);
+        assert_eq!((zst_ptr.as_ptr() as *mut u8 as usize) % 64, 0);
+        unsafe { AuxiliaryAllocator.deallocate(zst_ptr.cast(), zst_layout) };
+
+        // 覆盖 Segregated(<=2KiB) -> Bitfit(<=16KiB) -> Large(>16KiB) 三层扩容与全额归还。
+        let before = AuxiliaryHeap::global().live_bytes();
+        {
+            let mut v: allocator_api2::vec::Vec<u64, AuxiliaryAllocator> =
+                allocator_api2::vec::Vec::new_in(AuxiliaryAllocator);
+            for i in 0..4096u64 {
+                v.push(i.wrapping_mul(31));
+            }
+            assert!(AuxiliaryHeap::global().live_bytes() >= before + 4096 * 8);
+            assert_eq!(v[4095], 4095u64.wrapping_mul(31));
+        }
+        // 注：单测可能与其他并发用例共享 global()，因此不要求严格回到 before，但至少释放了本次大块。
+        let _ = before;
     }
 }

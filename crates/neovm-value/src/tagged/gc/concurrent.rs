@@ -1029,7 +1029,7 @@ impl TaggedHeap {
                 slots += mutator
                     .retired_hash_buffers
                     .iter()
-                    .map(Vec::len)
+                    .map(|v| v.len())
                     .sum::<usize>();
                 bytes += mutator
                     .retired_hash_buffers
