@@ -5508,7 +5508,6 @@ fn cleanup_error_after_an_inner_leaf_pop_preserves_remaining_leaf_handlers() {
     ctx.specpdl.push(SpecBinding::UnwindProtect {
         forms: Value::list(vec![outer_cleanup]),
         lexenv: ctx.lexenv,
-        eval_depth: None,
     });
     ctx.push_condition_frame(ConditionFrame::Catch {
         tag: inner_tag,
@@ -5523,7 +5522,6 @@ fn cleanup_error_after_an_inner_leaf_pop_preserves_remaining_leaf_handlers() {
     ctx.specpdl.push(SpecBinding::UnwindProtect {
         forms: Value::NIL,
         lexenv: ctx.lexenv,
-        eval_depth: None,
     });
 
     stash_pending_flow(Flow::throw(local_tag, Value::make_int(1)));
