@@ -517,7 +517,7 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             Some(PageOwnerKind::AuxBitfit) => {
                 let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
                 let start_g = (addr - page_base) / AUX_BITFIT_GRANULE;
-                let mut empty_page: Option<NonNull<u8>> = None;
+                let mut empty_page: Option<(NonNull<u8>, usize)> = None;
                 if let Some(page) = inner.bitfit.get_mut(&page_base) {
                     if let Some(count_g) = page.free_run_from(start_g) {
                         let bytes = count_g * AUX_BITFIT_GRANULE;
@@ -527,7 +527,7 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                             if decomm_subs > 0 {
                                 self.stats.sub_decommitted(decomm_subs * 4096);
                             }
-                            empty_page = Some(page.base);
+                            empty_page = Some((page.base, decomm_subs));
                         } else {
                             // 子页级 `decommit`：若完整 4 KiB 子页全空，立即按 4 KiB 归还 OS。
                             let first_sub = (start_g * AUX_BITFIT_GRANULE) / 4096;
@@ -552,10 +552,18 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                         }
                     }
                 }
-                if let Some(base) = empty_page {
+                if let Some((base, decomm_subs)) = empty_page {
                     inner.bitfit.remove(&page_base);
-                    self.stats.sub_committed(DEFAULT_PAGE_BYTES);
-                    unsafe { self.pool.retire_page_immediate(base) };
+                    let remaining_committed = DEFAULT_PAGE_BYTES - decomm_subs * 4096;
+                    if remaining_committed > 0 {
+                        self.stats.sub_committed(remaining_committed);
+                    }
+                    if decomm_subs > 0 {
+                        // 带子页空洞的页严禁进 `empty_committed` 热池，整页 decommit 归入冷槽。
+                        unsafe { self.pool.retire_page_decommitted_now(base) };
+                    } else {
+                        unsafe { self.pool.retire_page_immediate(base) };
+                    }
                 }
             }
             _ => {
@@ -632,7 +640,11 @@ impl<B: VmBackend> Drop for AuxiliaryHeap<B> {
             unsafe { self.pool.retire_page_immediate(page.base) };
         }
         for (_, page) in inner.bitfit.drain() {
-            unsafe { self.pool.retire_page_immediate(page.base) };
+            if page.decommitted_subpages != 0 {
+                unsafe { self.pool.retire_page_decommitted_now(page.base) };
+            } else {
+                unsafe { self.pool.retire_page_immediate(page.base) };
+            }
         }
         for (_, large) in inner.large.drain() {
             let _ = unsafe { self.pool.backend().release(large.resv) };
