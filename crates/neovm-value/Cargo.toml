@@ -23,6 +23,7 @@ getrandom.workspace = true
 malachite.workspace = true
 memchr.workspace = true
 neovm-display-identity.workspace = true
+neovm-valloc.workspace = true
 num_enum.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true

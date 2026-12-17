@@ -1655,7 +1655,7 @@ impl TaggedHeap {
             "release_empty_object_pages cannot free pages while a concurrent mark is unfinished"
         );
         debug_assert!(!self.alloc_regions_open(), "releasing pages under a region");
-        self.float_arena.release_empty_pages()
+        let released = self.float_arena.release_empty_pages()
             + self.string_arena.release_empty_pages()
             + self.vector_arena.release_empty_pages()
             + self.bytecode_arena.release_empty_pages()
@@ -1665,7 +1665,16 @@ impl TaggedHeap {
             + self.symbol_with_pos_arena.release_empty_pages()
             + self.marker_arena.release_empty_pages()
             + self.bignum_arena.release_empty_pages()
-            + self.bool_vector_arena.release_empty_pages()
+            + self.bool_vector_arena.release_empty_pages();
+        // 协作式推进 `neovm-valloc` Scavenger：此处已断言无未完成并发标记，
+        // 将超出热保留水位或闲置超时的冷 64 KiB 页按单次预算批量 `MEM_DECOMMIT` / `MADV_DONTNEED`。
+        let gate = neovm_valloc::ScavengeGate {
+            concurrent_mark_running: false,
+            current_gc_cycle: (self.gc_collections as u64).saturating_add(1),
+            qsbr_min_pinned_epoch: u64::MAX,
+        };
+        let _ = neovm_valloc::GcBlockHeap::global().scavenge_once(gate, 64);
+        released
     }
 
     /// Sweep non-cons objects: walk intrusive list, free unmarked, rebuild list.
