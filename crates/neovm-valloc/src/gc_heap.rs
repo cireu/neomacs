@@ -20,7 +20,7 @@ use crate::telemetry::DomainStats;
 
 /// 域 1 GC 块堆管理器。
 pub struct GcBlockHeap<B: VmBackend = OsVmBackend> {
-    pool: DataPageSharingPool<B>,
+    pool: Arc<DataPageSharingPool<B>>,
     debug: VallocDebugConfig,
 }
 
@@ -35,7 +35,7 @@ impl GcBlockHeap<OsVmBackend> {
         }
         let registry = Arc::new(SegmentRegistry::new());
         Self {
-            pool: DataPageSharingPool::new(pool_config, registry),
+            pool: Arc::new(DataPageSharingPool::new(pool_config, registry)),
             debug,
         }
     }
@@ -64,7 +64,11 @@ impl<B: VmBackend> GcBlockHeap<B> {
             pool_config.dual_view_ro_enforcer = true;
         }
         Self {
-            pool: DataPageSharingPool::with_backend(backend, pool_config, registry),
+            pool: Arc::new(DataPageSharingPool::with_backend(
+                backend,
+                pool_config,
+                registry,
+            )),
             debug,
         }
     }
@@ -72,6 +76,12 @@ impl<B: VmBackend> GcBlockHeap<B> {
     #[inline]
     pub fn pool(&self) -> &DataPageSharingPool<B> {
         &self.pool
+    }
+
+    /// 获取可跨数据域共享的物理页池引用（供域 2 `AuxiliaryHeap` 与域 1 互通复用 64 KiB 页）。
+    #[inline]
+    pub fn shared_pool(&self) -> Arc<DataPageSharingPool<B>> {
+        Arc::clone(&self.pool)
     }
 
     #[inline]
