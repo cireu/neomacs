@@ -217,10 +217,21 @@ impl ConsBlock {
     /// region names its block by address alone.
     /// # Safety
     /// `base` must be a live cons block base and `start + n <= CONS_BLOCK_SIZE`.
-    pub(super) unsafe fn mark_run_at(base: usize, start: usize, n: usize, set: bool) {
+    pub(super) unsafe fn mark_run_at(
+        base: usize,
+        start: usize,
+        n: usize,
+        set_mark: bool,
+        set_riptide_black: bool,
+    ) {
         // SAFETY: the allocation region names an owned block held live for
         // the duration of its extent. Its tail ranges stay inside the cells.
-        unsafe { ConsBlockTrailer::from_block_base(base) }.mark_run(start, n, set);
+        unsafe { ConsBlockTrailer::from_block_base(base) }.mark_run(
+            start,
+            n,
+            set_mark,
+            set_riptide_black,
+        );
     }
 
     /// Clear all mark bits used by this block. Runs stop-the-world (at
@@ -275,7 +286,6 @@ impl ConsBlock {
                 live += 1;
             } else {
                 // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
-                #[cfg(feature = "gc-riptide")]
                 self.trailer().riptide_state(i).store(
                     crate::tagged::riptide::DEFINITELY_WHITE,
                     Ordering::Relaxed,
@@ -300,41 +310,6 @@ impl ConsBlock {
         self.trailer().count_old(self.next_index as usize)
     }
 
-    /// Card-mark S2: the old cells that start in the card at byte OFFSET
-    /// from the block base, as the index of the card's first cell and a mask
-    /// of up to 32 cells from it. Cells are 16 bytes from the block base, so
-    /// a 512-byte card is half of one old-bitmap word.
-    #[inline]
-    pub(super) fn old_cells_in_card(&self, offset: usize) -> (usize, u64) {
-        use super::card_table::CARD_BYTES;
-        const CELLS_PER_CARD: usize = CARD_BYTES / size_of::<ConsCell>();
-        const BITS_PER_WORD: usize = u64::BITS as usize;
-        const _: () = assert!(BITS_PER_WORD % CELLS_PER_CARD == 0);
-        let first = offset / size_of::<ConsCell>();
-        let used = self.next_index as usize;
-        if first >= used {
-            return (first, 0);
-        }
-        let cells = (used - first).min(CELLS_PER_CARD);
-        let old = (self.trailer().old_word(first / BITS_PER_WORD) >> (first % BITS_PER_WORD))
-            & (u64::MAX >> (BITS_PER_WORD - cells));
-        (first, old)
-    }
-
-    /// Whether VALUE is an old cell of this block. A dirty card's cells are
-    /// mostly list spines whose cdr is the next old cell of the same block,
-    /// which a minor would only push and pop again to skip.
-    #[inline]
-    pub(super) fn holds_old_cell(&self, value: TaggedValue) -> bool {
-        if !value.is_cons() {
-            return false;
-        }
-        let ptr = value.gc_cons_ptr();
-        Self::block_base_for_ptr(ptr) == self.base_addr()
-            && Self::ptr_is_cell_aligned(ptr)
-            && self.trailer().is_old(Self::index_of_ptr(ptr))
-    }
-
     /// Sweep: thread reclaimed cells into this block's intrusive free list and
     /// return the number of live cells in this block.
     pub(super) fn sweep(&mut self, free_list: &mut *mut ConsCell) -> usize {
@@ -354,7 +329,6 @@ impl ConsBlock {
                 live += 1;
             } else {
                 // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
-                #[cfg(feature = "gc-riptide")]
                 self.trailer().riptide_state(i).store(
                     crate::tagged::riptide::DEFINITELY_WHITE,
                     Ordering::Relaxed,

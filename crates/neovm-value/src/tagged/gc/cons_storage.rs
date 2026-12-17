@@ -8,7 +8,6 @@
 //! a vector/header reference is retained by a running owner. Collection first
 //! closes every region and restores the spine under stopped authority.
 
-use super::card_table::CardSlots;
 use super::chunk_map::{ChunkClass, ChunkEntry, ChunkMap};
 use super::cons_allocator::{ConsAllocatorOwner, ConsBlockBase};
 use super::cons_block_trailer::CONS_BLOCK_SIZE;
@@ -22,7 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod numeric_storage;
@@ -250,7 +249,6 @@ struct CatalogState {
     allocator: ConsAllocatorOwner,
     blocks: Vec<ConsBlock>,
     by_base: FxHashMap<usize, usize>,
-    cards: Option<CardSlots>,
     chunk_map: Option<Arc<ChunkMap>>,
     live_count: usize,
     active_regions: usize,
@@ -295,11 +293,6 @@ pub(super) struct ConsCatalog {
     /// stopped restoration of this catalog, so an acquire load inside a slice
     /// can never observe a torn install/restore transition: no mutex needed.
     installed: AtomicBool,
-    /// Card-table base snapshotted at install. Outside the catalog mutex so a
-    /// cons field store can mark a card without the heap loan or the gate.
-    /// Zero means this era has no generational table. Not cleared on restore:
-    /// owners are stopped then, and the next install refreshes it.
-    card_base: AtomicUsize,
 }
 impl std::fmt::Debug for ConsCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -421,30 +414,7 @@ impl ConsCatalog {
             state: Mutex::new(None),
             numeric_history: Mutex::new(NumericHistory::new()),
             installed: AtomicBool::new(false),
-            card_base: AtomicUsize::new(0),
         }
-    }
-
-    /// Two Relaxed card stores from the base captured while the heap was
-    /// still exclusively owned. No catalog lock and no heap TLS.
-    pub(super) fn mark_published_cons_card(&self, owner_addr: usize) {
-        let base = self.card_base.load(Ordering::Acquire);
-        // SAFETY: `base` is the owning live `ConsBlock` containing `owner_addr`.
-        unsafe { super::card_table::mark_published(base, owner_addr) };
-    }
-
-    fn publish_card_base(&self, heap: &TaggedHeap) {
-        let base = usize::from_ne_bytes([
-            heap.card_table_base_0.get(),
-            heap.card_table_base_1.get(),
-            heap.card_table_base_2.get(),
-            heap.card_table_base_3.get(),
-            heap.card_table_base_4.get(),
-            heap.card_table_base_5.get(),
-            heap.card_table_base_6.get(),
-            heap.card_table_base_7.get(),
-        ]);
-        self.card_base.store(base, Ordering::Release);
     }
 
     /// Cold admission confirms installation before a slice callback can run.
@@ -579,7 +549,6 @@ impl ConsCatalog {
             allocator,
             blocks: std::mem::take(&mut heap.cons_blocks),
             by_base: std::mem::take(&mut heap.cons_block_index_by_base),
-            cards: heap.card_slots_mut().map(std::mem::take),
             chunk_map: heap.chunk_map.as_ref().map(|map| Arc::clone(map.shared())),
             live_count: std::mem::take(&mut heap.cons_live_count),
             active_regions: 0,
@@ -597,7 +566,6 @@ impl ConsCatalog {
             numeric_history.commit_mint(plan);
         }
         self.installed.store(true, Ordering::Release);
-        self.publish_card_base(heap);
         Ok(())
     }
 
@@ -644,8 +612,6 @@ impl ConsCatalog {
             || heap.cons_allocator.threads_admitted()
             || !heap.cons_allocator.free_counts().is_empty()
             || !same_map
-            || heap.card_slots().is_some() != state.cards.is_some()
-            || heap.card_slots().is_some_and(|slots| !slots.is_empty())
         {
             return Err(RegistrationError::Publication);
         }
@@ -661,9 +627,6 @@ impl ConsCatalog {
         heap.cons_live_count = state.live_count;
         heap.all_objects = state.all_objects;
         heap.non_cons_object_addrs = state.non_cons_object_addrs;
-        if let Some(cards) = state.cards {
-            *heap.card_slots_mut().expect("validated card carrier") = cards;
-        }
         numeric_history.finish_interval(state.numeric_interval, retention);
         Ok(())
     }
@@ -767,11 +730,8 @@ impl ConsCatalog {
                     state.by_base.insert(base, index).is_none(),
                     "duplicate cons base"
                 );
-                if let Some(cards) = &mut state.cards {
-                    cards.insert_block(base);
-                }
                 // Release publication is LAST: a reader must never discover a
-                // chunk entry before allocator/vector/base/card registration.
+                // chunk entry before allocator/vector/base registration.
                 if let Some(map) = &state.chunk_map {
                     map.set(base, ChunkEntry::new(ChunkClass::Cons, index));
                 }
@@ -853,7 +813,7 @@ impl ConsCatalog {
             let first = unsafe { region.first.as_ptr().add(region.used) };
             let start = ConsBlock::index_of_ptr(first);
             if unused != 0 {
-                unsafe { ConsBlock::mark_run_at(base, start, unused, false) };
+                unsafe { ConsBlock::mark_run_at(base, start, unused, false, false) };
                 if region.source != CatalogSource::FreeList && block.next_index() == start + unused
                 {
                     block.rewind_tail(start);
@@ -906,7 +866,9 @@ impl ConsCatalog {
                 block.rewind_tail(tail.start as usize);
             } else {
                 // SAFETY: `tail.base` is an owned `ConsBlock` and `[tail.cursor, tail.cursor + unused)` are unallocated tail cells.
-                unsafe { ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false) };
+                unsafe {
+                    ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false, false)
+                };
                 // SAFETY: these exact unhanded cells are absent from every
                 // free list and exclusively owned by this batch.
                 unsafe {
@@ -1024,12 +986,9 @@ impl ConsCatalog {
                         state.by_base.insert(base, index).is_none(),
                         "duplicate cons base"
                     );
-                    if let Some(cards) = &mut state.cards {
-                        cards.insert_block(base);
-                    }
                     // Release publication is LAST: a reader must never
-                    // discover a chunk entry before allocator/vector/base/
-                    // card registration.
+                    // discover a chunk entry before allocator/vector/base
+                    // registration.
                     if let Some(map) = &state.chunk_map {
                         map.set(base, ChunkEntry::new(ChunkClass::Cons, index));
                     }
@@ -1128,7 +1087,13 @@ impl ConsCatalog {
                 } else {
                     // SAFETY: `tail.base` is an owned `ConsBlock` and `[tail.cursor, tail.cursor + unused)` are unallocated tail cells.
                     unsafe {
-                        ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false)
+                        ConsBlock::mark_run_at(
+                            tail.base,
+                            tail.cursor as usize,
+                            unused,
+                            false,
+                            false,
+                        )
                     };
                     // SAFETY: the unhanded suffix is exclusively owned here
                     // and absent from every free list until this publication.
@@ -1194,11 +1159,6 @@ impl ConsCatalog {
                     && state.chunk_map.as_ref().is_none_or(|map| {
                         let entry = map.get(base);
                         entry.is(ChunkClass::Cons) && entry.index() == index
-                    })
-                    && state.cards.as_ref().is_none_or(|cards| {
-                        cards
-                            .blocks(super::card_table::ChunkSlot::of(base))
-                            .contains(&base)
                     })
             });
         Ok(CatalogSnapshot {

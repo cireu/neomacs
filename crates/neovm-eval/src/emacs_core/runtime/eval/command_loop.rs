@@ -531,7 +531,6 @@ mod gc_generational;
 enum ConcurrentCycleKind {
     Threshold,
     FirstPartition,
-    #[cfg(feature = "gc-riptide")]
     Eden,
 }
 
@@ -2014,45 +2013,16 @@ impl Context {
                         }
                     }
                     MarkPhase::ConcurrentRunning => {
-                        #[cfg(feature = "gc-riptide")]
-                        {
-                            // Riptide SpaceTimeMutatorScheduler 三段式节流（绿区放行 / 黄区握手助标 / 红区强制收口）
-                            match (*heap_ptr).riptide_step_concurrent_safepoint() {
-                                neovm_value::tagged::riptide::ScheduleDecision::Continue
-                                | neovm_value::tagged::riptide::ScheduleDecision::AssistMark { .. } => {
-                                    return Ok(self.bank_gc_cycle_time(start));
-                                }
-                                neovm_value::tagged::riptide::ScheduleDecision::FinishStw { .. } => {
-                                    self.terminate_concurrent_mark(heap_ptr);
-                                    return Ok(self.bank_gc_cycle_time(start));
-                                }
+                        // Riptide SpaceTimeMutatorScheduler 三段式节流（绿区放行 / 黄区握手助标 / 红区强制收口）
+                        match (*heap_ptr).riptide_step_concurrent_safepoint() {
+                            neovm_value::tagged::riptide::ScheduleDecision::Continue
+                            | neovm_value::tagged::riptide::ScheduleDecision::AssistMark { .. } => {
+                                return Ok(self.bank_gc_cycle_time(start));
                             }
-                        }
-                        #[cfg(not(feature = "gc-riptide"))]
-                        {
-                            // Phase 5: the background GC thread is marking while we run. If it
-                            // has drained, run the (short) stop-the-world termination; else
-                            // return immediately and keep mutating — this is the pause win.
-                            // A hard cap forces termination if allocation outruns marking.
-                            let cap = (*heap_ptr).gc_threshold().saturating_mul(4);
-                            let must_finish = (*heap_ptr).bytes_since_gc() > cap;
-                            let mark_done = (*heap_ptr).concurrent_mark_done();
-                            // A tentative done flag is sufficient to stop now. The
-                            // stopped-world admission folds every owner's bounded partial;
-                            // publishing it and waiting another poll only grows the window.
-                            if mark_done || must_finish {
-                                if must_finish && !mark_done {
-                                    // Cap-forced: the GC thread had NOT drained — the
-                                    // residual mark now runs synchronously in the
-                                    // termination below. Record it so the pacing
-                                    // instrumentation escalates its lead and the trace
-                                    // attributes the pause.
-                                    (*heap_ptr).note_must_finish();
-                                }
+                            neovm_value::tagged::riptide::ScheduleDecision::FinishStw { .. } => {
                                 self.terminate_concurrent_mark(heap_ptr);
-                                return Ok(self.bank_gc_cycle_time(start)); // sweep deferred; cycle not done yet
+                                return Ok(self.bank_gc_cycle_time(start));
                             }
-                            return Ok(self.bank_gc_cycle_time(start)); // GC thread still marking; mutator continues
                         }
                     }
                     MarkPhase::StoppedMarking => {
@@ -2136,19 +2106,17 @@ impl Context {
                             );
                             cycle_completed = true;
                         } else if minor {
-                            #[cfg(feature = "gc-riptide")]
-                            {
-                                // 真并发 Eden（Concurrent Minor）：后台并发追踪年轻代对象图，
-                                // 将全量 obarray 扫描与年轻代遍历移出 STW 停顿窗口；遇排斥锁时降级回 STW Minor。
-                                match self.start_concurrent_mark(heap_ptr, ConcurrentCycleKind::Eden) {
-                                    Ok(()) => {
-                                        self.reserve_gc_elapsed_float_if_needed(heap_ptr);
-                                        return Ok(self.bank_gc_cycle_time(start));
-                                    }
-                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
-                                        // 持有 facade 排斥锁时降级为下方同步 STW Minor。
-                                    }
-                                    Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::ForeignHeap {
+                            // 真并发 Eden（Concurrent Minor）：后台并发追踪年轻代对象图，
+                            // 将全量 obarray 扫描与年轻代遍历移出 STW 停顿窗口；遇排斥锁时降级回 STW Minor。
+                            match self.start_concurrent_mark(heap_ptr, ConcurrentCycleKind::Eden) {
+                                Ok(()) => {
+                                    self.reserve_gc_elapsed_float_if_needed(heap_ptr);
+                                    return Ok(self.bank_gc_cycle_time(start));
+                                }
+                                Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::Excluded(_)) => {
+                                    // 持有 facade 排斥锁时降级为下方同步 STW Minor。
+                                }
+                                Err(neovm_value::tagged::gc::ConcurrentMarkAdmissionError::ForeignHeap {
                                         ..
                                     }) => {
                                         self.finish_automatic_retired_process_cycle(heap_ptr);
@@ -2168,7 +2136,6 @@ impl Context {
                                         }
                                     }
                                 }
-                            }
                             // Minor marking stops every registered mutator and visits
                             // their roots. Promotion completes before mutating resumes;
                             // the existing sweep continuation records cycle completion.
@@ -2707,17 +2674,13 @@ impl Context {
                     permit.arm_first_cycle();
                     permit.begin()
                 }
-                #[cfg(feature = "gc-riptide")]
                 ConcurrentCycleKind::Eden => permit.begin_eden(),
             };
             // Renew the designator from the exclusive capture loan, rather
             // than reusing the pointer that preceded that mutable reborrow.
+            // （Major/Full 的 `riptide_begin_cycle(true)` 已统一收口在 `begin_collection_with`，
+            //   Eden 的 `riptide_begin_eden_cycle()` 已在 `raw_concurrent_begin_eden` 中调用。）
             let heap_ptr = capture.heap_mut() as *mut neovm_value::tagged::gc::TaggedHeap;
-            #[cfg(feature = "gc-riptide")]
-            if !matches!(kind, ConcurrentCycleKind::Eden) {
-                // Major/Full 周期重置全堆非永久 Riptide 状态；Eden 已在 begin_eden 中登记并保留老年代黑态。
-                let _ = (*heap_ptr).riptide_begin_cycle(true);
-            }
             // CONCURRENT OBARRAY SCAN (Stage 1b). Capture the obarray chunk snapshot
             // at THIS world-stopped point — the same instant the cons snapshot is
             // taken (inside `launch_concurrent_mark`) and the roots are seeded — so
@@ -3260,18 +3223,7 @@ impl Context {
     #[doc(hidden)]
     pub fn concurrent_mark_is_still_the_gc_thread_s(&self) -> bool {
         debug_assert_eq!(self.tagged_heap.mark_phase(), MarkPhase::ConcurrentRunning);
-        #[cfg(feature = "gc-riptide")]
-        {
-            return self.tagged_heap.riptide_mutator_can_skip_safepoint();
-        }
-        #[cfg(not(feature = "gc-riptide"))]
-        {
-            if self.tagged_heap.concurrent_mark_done() {
-                return false;
-            }
-            let cap = self.tagged_heap.gc_threshold().saturating_mul(4);
-            self.tagged_heap.bytes_since_gc() <= cap
-        }
+        self.tagged_heap.riptide_mutator_can_skip_safepoint()
     }
 
     #[inline(always)]
@@ -4786,11 +4738,7 @@ extern "C" fn dump_gc_pause_summary_at_exit() {
     let n = samples.len();
     let total_us: u64 = samples.iter().copied().sum();
     let pct = |p: usize| samples[(n.saturating_sub(1)) * p / 100];
-    let mode = if cfg!(feature = "gc-riptide") {
-        "riptide"
-    } else {
-        "legacy"
-    };
+    let mode = "riptide";
     eprintln!(
         "[gc-pause-summary] mode={mode} pauses={n} total_ms={:.3} p50_us={} p95_us={} p99_us={} max_us={}",
         total_us as f64 / 1000.0,

@@ -53,14 +53,10 @@ pub enum ConsAge {
     Old = 1,
 }
 
-/// `SPREAD_AGES[b]` has byte i set to old/black state where bit i of `b` is set:
-/// - 默认模式：`ConsAge::Old (1)`；
-/// - `gc-riptide` 模式：直接展开为 `POSSIBLY_BLACK (2)`，复用 `age` 数组零额外内存且一次写 8 格。
+/// `SPREAD_AGES[b]` 将 old 位为 1 的 cell 批量展开为 Riptide `POSSIBLY_BLACK (2)`，
+/// 复用 `age` 数组零额外内存且一次写 8 格。
 const SPREAD_AGES: [u64; 256] = {
-    #[cfg(feature = "gc-riptide")]
     const PROMOTED_BYTE: u64 = crate::tagged::riptide::POSSIBLY_BLACK as u64;
-    #[cfg(not(feature = "gc-riptide"))]
-    const PROMOTED_BYTE: u64 = ConsAge::Old as u64;
 
     let mut table = [0u64; 256];
     let mut bits = 0;
@@ -91,7 +87,7 @@ pub(super) struct ConsMarkBit {
 pub(super) struct ConsBlockTrailer {
     mark: [AtomicUsize; CONS_MARK_WORDS],
     old: [AtomicU64; CONS_MARK_WORDS],
-    /// 默认模式下存 GEN1 `ConsAge`；在 `gc-riptide` 模式下直接复用为每 cell 1 字节 Riptide 状态表。
+    /// 每 cell 1 字节 Riptide 三态表（0=White / 1=Grey / 2=Black / 3=PermanentBlack）。
     age: [AtomicU8; CONS_AGE_BYTES],
 }
 
@@ -158,8 +154,6 @@ impl ConsBlockTrailer {
             return false;
         }
         word.fetch_or(bit.mask, Ordering::Relaxed);
-        #[cfg(feature = "gc-riptide")]
-        crate::tagged::riptide::marker_blacken_before_scan(&self.age[index]);
         true
     }
 
@@ -173,14 +167,13 @@ impl ConsBlockTrailer {
             .fetch_or(bit.mask, Ordering::Relaxed)
             & bit.mask)
             == 0;
-        #[cfg(feature = "gc-riptide")]
         if claimed {
             crate::tagged::riptide::marker_blacken_before_scan(&self.age[index]);
         }
         claimed
     }
 
-    pub(super) fn mark_run(&self, start: usize, n: usize, set: bool) {
+    pub(super) fn mark_run(&self, start: usize, n: usize, set_mark: bool, set_riptide_black: bool) {
         assert!(
             start <= CONS_BLOCK_SIZE && n <= CONS_BLOCK_SIZE - start,
             "cons block mark_run range {start}..+{n} exceeds CONS_BLOCK_SIZE ({CONS_BLOCK_SIZE})"
@@ -196,25 +189,25 @@ impl ConsBlockTrailer {
                 ((1usize << span) - 1) << bit
             };
             let word = self.mark_word(i / CONS_MARK_BITS_PER_WORD);
-            if set {
+            if set_mark {
                 word.fetch_or(mask, Ordering::Relaxed);
             } else {
                 word.fetch_and(!mask, Ordering::Relaxed);
             }
             i += span;
         }
-        // 在 gc-riptide 模式下同步维护整段分配 Region 的三态：
-        // - set=true（并发标记/延迟清扫期切出黑 Region）：批量置 POSSIBLY_BLACK（含 JIT 内联 bump 分配）；
-        // - set=false（close_cons_region 退回未用尾部）：批量归零 DEFINITELY_WHITE，守住空闲槽位全 0 不变量。
-        #[cfg(feature = "gc-riptide")]
-        {
-            let st = if set {
-                crate::tagged::riptide::POSSIBLY_BLACK
-            } else {
-                crate::tagged::riptide::DEFINITELY_WHITE
-            };
+        // 同步维护整段分配 Region 的 Riptide 状态：
+        // - 仅并发标记期（set_riptide_black=true）将新生槽位批量置为 POSSIBLY_BLACK；
+        // - 仅延迟清扫期（set_mark=true, set_riptide_black=false）保持 DEFINITELY_WHITE，
+        //   避免年轻 Cons 误触老年代写屏障或在死后破坏 `ages_match_old_bits()`；
+        // - 退回未用尾部（set_mark=false）清零为 DEFINITELY_WHITE。
+        if set_riptide_black {
             for idx in start..end {
-                self.age[idx].store(st, Ordering::Relaxed);
+                self.age[idx].store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
+            }
+        } else if !set_mark {
+            for idx in start..end {
+                self.age[idx].store(crate::tagged::riptide::DEFINITELY_WHITE, Ordering::Relaxed);
             }
         }
     }
@@ -307,7 +300,6 @@ impl ConsBlockTrailer {
     }
 
     /// 获取指定 Cons cell 的 Riptide 状态字节引用（复用 `age` 侧表，O(1) 零额外内存）。
-    #[cfg(feature = "gc-riptide")]
     #[inline(always)]
     pub(super) fn riptide_state(&self, index: usize) -> &AtomicU8 {
         Self::assert_cell_index(index);
@@ -315,7 +307,6 @@ impl ConsBlockTrailer {
     }
 
     /// Full GC 开始前清空本块所有 Cons 的 Riptide 状态为 `DEFINITELY_WHITE`。
-    #[cfg(feature = "gc-riptide")]
     pub(super) fn clear_riptide_states(&self, len: usize) {
         let bound = len.min(CONS_BLOCK_SIZE);
         for i in 0..bound {
@@ -334,7 +325,8 @@ impl ConsBlockTrailer {
         let bit = Self::mark_bit(index);
         self.old_atomic(bit.word_index)
             .fetch_or(bit.mask as u64, Ordering::Relaxed);
-        self.age(index).store(ConsAge::Old as u8, Ordering::Relaxed);
+        self.age(index)
+            .store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
     }
 
     /// Test setup only, as `set_old`. Writes both copies.
@@ -421,18 +413,41 @@ impl ConsBlockTrailer {
             let previous_old = self.old_word(w);
             promoted += (marked & !previous_old).count_ones() as usize;
             if marked == previous_old {
+                // 并发 Major 启动时曾把所有 age 刷为 DEFINITELY_WHITE(0)；若存活槽位在 Final STW
+                // 经单线程 mark_cell 标活，此处补齐为 POSSIBLY_BLACK(2) 以保持 age 与 old 位图一致。
+                if marked != 0 {
+                    for lane in 0..AGE_LANES_PER_WORD {
+                        let bits = (marked >> (lane * AGE_LANE_CELLS)) as u8;
+                        if bits != 0
+                            && self.age_lane(w, lane).load(Ordering::Relaxed)
+                                != SPREAD_AGES[bits as usize]
+                        {
+                            self.store_age_lane(w, lane, marked);
+                        }
+                    }
+                }
                 continue;
             }
             self.old_atomic(w).store(marked, Ordering::Relaxed);
             let changed = marked ^ previous_old;
             #[cfg(any(test, feature = "test-support"))]
-            let changed = if mirror_fault::is(mirror_fault::MirrorFault::SkipMajorClear) {
+            let skip_clear = mirror_fault::is(mirror_fault::MirrorFault::SkipMajorClear);
+            #[cfg(not(any(test, feature = "test-support")))]
+            let skip_clear = false;
+            let changed = if skip_clear {
                 changed & marked
             } else {
                 changed
             };
             for lane in 0..AGE_LANES_PER_WORD {
-                if (changed >> (lane * AGE_LANE_CELLS)) as u8 != 0 {
+                let changed_bits = (changed >> (lane * AGE_LANE_CELLS)) as u8;
+                let marked_bits = (marked >> (lane * AGE_LANE_CELLS)) as u8;
+                if changed_bits != 0
+                    || (!skip_clear
+                        && marked_bits != 0
+                        && self.age_lane(w, lane).load(Ordering::Relaxed)
+                            != SPREAD_AGES[marked_bits as usize])
+                {
                     self.store_age_lane(w, lane, marked);
                 }
             }

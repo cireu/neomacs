@@ -1,4 +1,4 @@
-//! Neomacs Riptide-Style 并发 GC 引擎模块（由 Cargo feature `gc-riptide` 启用）。
+//! Neomacs Riptide-Style 并发 GC 引擎模块（Neomacs 默认并发 GC）。
 //!
 //! 组成：
 //! - [`cell_state`]：单字节 `DEFINITELY_WHITE / POSSIBLY_GREY / POSSIBLY_BLACK / PERMANENT_BLACK` 状态机；
@@ -28,6 +28,9 @@ pub struct RiptideState {
     pub scheduler: SpaceTimeScheduler,
     /// 本轮年轻代新分配的 `VectorObj` 地址列表（供真并发 Eden 以 O(年轻 Vector) 构造 Tier-B 快照）。
     pub young_vectors: Vec<usize>,
+    /// 仅在 `NEOVM_GC_VERIFY_GENERATIONAL=1` 校验模式下记录本轮 Minor 已排空恢复黑态的脏父对象 bits，
+    /// 供晋升前老→新边完整性校验使用；常规模式始终为空且零堆分配。
+    pub verify_drained_dirty: rustc_hash::FxHashSet<usize>,
 }
 
 impl RiptideState {
@@ -37,6 +40,7 @@ impl RiptideState {
             barrier: RiptideBarrierState::new(),
             scheduler: SpaceTimeScheduler::new(),
             young_vectors: Vec::new(),
+            verify_drained_dirty: rustc_hash::FxHashSet::default(),
         }
     }
 

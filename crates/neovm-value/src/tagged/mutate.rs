@@ -443,19 +443,10 @@ pub unsafe fn finish_slot_store_in_store(
     item: TaggedValue,
     data: *mut super::header::LispValueVec,
 ) -> bool {
-    #[cfg(feature = "gc-riptide")]
-    {
-        // Riptide 写后屏障：先原子写入新值，再检查父对象 cell_state >= black_threshold。
-        unsafe { (*data).store_atomic(index, item) };
-        let _ = note_heap_slot_write_in_store(store, owner, kind, index, item);
-        return true;
-    }
-    #[cfg(not(feature = "gc-riptide"))]
-    {
-        let _ = note_heap_slot_write_in_store(store, owner, kind, index, item);
-        unsafe { (*data).store_atomic(index, item) };
-        true
-    }
+    // Riptide 写后屏障：先原子写入新值，再检查父对象 cell_state >= black_threshold。
+    unsafe { (*data).store_atomic(index, item) };
+    let _ = note_heap_slot_write_in_store(store, owner, kind, index, item);
+    true
 }
 
 /// Complete a cached native BLV store without turning its implementation

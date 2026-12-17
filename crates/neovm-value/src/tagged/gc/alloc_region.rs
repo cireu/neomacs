@@ -295,8 +295,17 @@ impl TaggedHeap {
         };
         let color = if self.allocates_black() {
             let base = ConsBlock::block_base_for_ptr(first);
+            let set_riptide_black = self.concurrent_mark_running();
             // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
-            unsafe { ConsBlock::mark_run_at(base, ConsBlock::index_of_ptr(first), n, true) };
+            unsafe {
+                ConsBlock::mark_run_at(
+                    base,
+                    ConsBlock::index_of_ptr(first),
+                    n,
+                    true,
+                    set_riptide_black,
+                )
+            };
             self.note_black_cons_region_start(first);
             RegionColor::Black
         } else {
@@ -367,9 +376,6 @@ impl TaggedHeap {
         let block_index = self.cons_blocks.len() - 1;
         self.cons_block_index_by_base
             .insert(block_base, block_index);
-        if let Some(slots) = self.card_slots_mut() {
-            slots.insert_block(block_base);
-        }
         if let Some(map) = self.chunk_map.as_deref() {
             map.set(block_base, ChunkEntry::new(ChunkClass::Cons, block_index));
         }
@@ -598,7 +604,7 @@ impl TaggedHeap {
         let start = ConsBlock::index_of_ptr(first);
         if self.region_book.cons_color() == RegionColor::Black {
             // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
-            unsafe { ConsBlock::mark_run_at(base, start, unused, false) };
+            unsafe { ConsBlock::mark_run_at(base, start, unused, false, false) };
         }
         if let ConsRegionSource::BlockTail { block } = source
             && let Some(owner) = self.cons_blocks.get_mut(block)

@@ -745,13 +745,6 @@ pub fn set_verify_marked_objects_for_test(on: bool) {
     crate::tagged::gc::set_verify_marked_objects_for_test(on);
 }
 
-/// FENCE (closure-scoped knob): run `f` with the card-tag filter forced to
-/// `on`, restoring the prior thread-local value on exit. The original stays
-/// `pub(crate)`; no state or guard escapes.
-pub fn with_card_tag_filter_for_test<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    crate::tagged::gc::with_card_tag_filter_for_test(on, f)
-}
-
 /// N2 ambient-state write (LEAD 10:1xZ): learn one exclusion in the
 /// mutator-local observed envelope. The journal State is not owned by the
 /// caller, so the original write stays pub(crate) with no A-prime widening;

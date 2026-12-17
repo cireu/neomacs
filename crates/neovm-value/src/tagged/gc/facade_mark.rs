@@ -322,7 +322,6 @@ impl<'heap> ConcurrentMarkPermit<'heap> {
 
     /// 启动真并发 Eden（Concurrent Minor）周期：冻结年轻 Cons 块，保留老年代黑对象状态，
     /// 由 Riptide 本地 Remembered Set 驱动年轻代并发标记。
-    #[cfg(feature = "gc-riptide")]
     pub fn begin_eden(self) -> ConcurrentMarkCapture<'heap> {
         let proof = ConcurrentMarkStageProof(self.heap_identity);
         self.heap.raw_concurrent_begin_eden(&proof);
