@@ -9,18 +9,23 @@
 //!    - 遇未着色区间 → 发送 [`NeedLispEval::Fontify`] 回主线程（绝不持有任何 Lisp 锁或重入 `&mut Context`）；
 //!    - 同步提权查询（`UrgentQuery`）→ 为 1-shot 挂起的 Elisp 续体优先计算单窗几何并回发结果。
 
+use super::body_view::{BodyLayoutContext, BodyViewSlot};
 use super::iterator::{MonospaceMeasurer, WindowLayoutParams};
 use super::text_source::{DisplayPropertySnapshot, SharedTextSnapshot, TextPos};
 use super::window_matrix::{
     BufferDirtyWindow, GeometryMailbox, LayoutFastPath, SealedWindowGeometry, WindowDisplayMatrix,
     WindowGeometryEpoch, WindowLayoutReport,
 };
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use neomacs_display_protocol::types::Rect;
+use neovm_core::buffer::{BufferSnapshot, EmacsByteRange, RingWal};
+use neovm_core::mv::{HostEffectReq, SyncStatus, TreeDemand};
+use neovm_core::mv_pool::MvComputePool;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 /// 后台 Layout 请求主线程协助执行的回调任务（绝不持锁重入，按 Epoch 校验防过期）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,10 +105,11 @@ struct SharedQueue {
     shutdown: bool,
 }
 
-/// 后台异步 Layout 工作池（持有持久化窗口双矩阵 + 覆盖式 Mailbox + `GeometryMailbox`）。
+/// 后台异步 Layout 工作池（持有持久化窗口双矩阵 + 专用 Rayon `MvComputePool` + 覆盖式 Mailbox + `GeometryMailbox`）。
 pub struct AsyncLayoutPool {
     queue: Arc<(Mutex<SharedQueue>, Condvar)>,
     mailbox: GeometryMailbox,
+    mv_pool: MvComputePool,
     need_lisp_rx: Receiver<NeedLispEval>,
     stats: Arc<AsyncLayoutStats>,
     busy: Arc<AtomicBool>,
@@ -111,7 +117,7 @@ pub struct AsyncLayoutPool {
 }
 
 impl AsyncLayoutPool {
-    /// 启动后台 Layout 工作线程。
+    /// 启动后台 Layout 工作线程与专用有界 Rayon 物化视图计算池。
     pub fn spawn(mailbox: GeometryMailbox) -> Self {
         let queue = Arc::new((
             Mutex::new(SharedQueue {
@@ -124,6 +130,7 @@ impl AsyncLayoutPool {
         let (need_lisp_tx, need_lisp_rx) = channel::<NeedLispEval>();
         let stats = Arc::new(AsyncLayoutStats::default());
         let busy = Arc::new(AtomicBool::new(false));
+        let mv_pool = MvComputePool::global().clone();
 
         let q_clone = Arc::clone(&queue);
         let mb_clone = mailbox.clone();
@@ -140,11 +147,40 @@ impl AsyncLayoutPool {
         Self {
             queue,
             mailbox,
+            mv_pool,
             need_lisp_rx,
             stats,
             busy,
             worker: Some(worker),
         }
+    }
+
+    /// 访问内置专用有界 Rayon 物化视图计算池（供 `BodyView` 与旁路搜索/语法视图复用）。
+    #[inline]
+    pub fn mv_pool(&self) -> &MvComputePool {
+        &self.mv_pool
+    }
+
+    /// 驱动单个窗口的持久化 [`BodyViewSlot`]：
+    /// 1ms 内同步试等完成即直接返回 `UpToDate`，超时自动滑入专用 Rayon 池后台爆算并在完成后 WAL Rebase；
+    /// 遇未着色段直接回报 `HostEffectReq::NeedFontify` 交还主线程安全点着色。
+    pub fn sync_body_view(
+        &self,
+        slot: &mut BodyViewSlot,
+        snap: &BufferSnapshot,
+        wal: &RingWal,
+        ctx: &BodyLayoutContext,
+        viewport_range: EmacsByteRange,
+        sync_budget: Duration,
+    ) -> SyncStatus {
+        let demand = TreeDemand::ByteRange(viewport_range);
+        let status = slot.sync(snap, snap.lsn, wal, ctx, &demand, &self.mv_pool, sync_budget);
+        if matches!(status, SyncStatus::NeedHostEffect(HostEffectReq::NeedFontify(_))) {
+            self.stats
+                .fontify_requests_emitted
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        status
     }
 
     #[inline]
