@@ -32,6 +32,7 @@ members = [
     "crates/neovm-gnu-ledgers",
     "crates/neovm-host-abi",
     "crates/neovm-oracle-tests",
+    "crates/neovm-valloc",
     "crates/neovm-value",
     "crates/neovm-worker",
     "crates/xtask",
@@ -104,6 +105,7 @@ neovm-display-identity = { path = "crates/neovm-display-identity", default-featu
 neovm-gnu-ledgers = { path = "crates/neovm-gnu-ledgers", default-features = false }
 neovm-host-abi = { path = "crates/neovm-host-abi", default-features = false }
 neovm-oracle-tests = { path = "crates/neovm-oracle-tests", default-features = false }
+neovm-valloc = { path = "crates/neovm-valloc" }
 neovm-value = { path = "crates/neovm-value", default-features = false }
 neomacs-display-runtime = { path = "crates/neomacs-display-runtime", default-features = false }
 neomacs-display-protocol = { path = "crates/neomacs-display-protocol", default-features = false }

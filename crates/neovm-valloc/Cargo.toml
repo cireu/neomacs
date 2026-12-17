@@ -1,0 +1,20 @@
+[package]
+name = "neovm-valloc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "NeoVM 统一底层虚拟内存引擎（GC MarkedBlock / Lisp Auxiliary / JIT CodeHeap / 调试堆）"
+
+[dependencies]
+parking_lot.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true
