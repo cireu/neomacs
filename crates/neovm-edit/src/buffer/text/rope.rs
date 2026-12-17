@@ -48,11 +48,108 @@ const B_MAX: usize = 16;
 /// B+ 树非根内部节点最小分支因子。
 const B_MIN: usize = B_MAX / 2;
 
+/// 边界拼接最长行幺半群摘要（满足严格结合律，根节点 O(1) 直读最长行字节数）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LongestLineSummary {
+    /// 首个 `\n` 之前的字节长度（无 `\n` 时等于该子树总字节数）。
+    pub prefix_bytes: usize,
+    /// 最后一个 `\n` 之后的字节长度（无 `\n` 时等于该子树总字节数）。
+    pub suffix_bytes: usize,
+    /// 该子树内已知最长单行（不含 `\n`）的字节长度。
+    pub max_line_bytes: usize,
+}
+
+impl LongestLineSummary {
+    pub const ZERO: Self = Self {
+        prefix_bytes: 0,
+        suffix_bytes: 0,
+        max_line_bytes: 0,
+    };
+
+    /// 按严格幺半群结合律合并左、右两棵相邻子树的边界行长摘要。
+    #[inline]
+    pub const fn combine(
+        left: Self,
+        left_has_newline: bool,
+        right: Self,
+        right_has_newline: bool,
+    ) -> Self {
+        let prefix_bytes = if left_has_newline {
+            left.prefix_bytes
+        } else {
+            left.prefix_bytes + right.prefix_bytes
+        };
+        let suffix_bytes = if right_has_newline {
+            right.suffix_bytes
+        } else {
+            left.suffix_bytes + right.suffix_bytes
+        };
+        let crossing = left.suffix_bytes + right.prefix_bytes;
+        let max_lr = if left.max_line_bytes >= right.max_line_bytes {
+            left.max_line_bytes
+        } else {
+            right.max_line_bytes
+        };
+        let max_line_bytes = if crossing >= max_lr { crossing } else { max_lr };
+        Self {
+            prefix_bytes,
+            suffix_bytes,
+            max_line_bytes,
+        }
+    }
+}
+
+/// 单趟 SIMD `memchr` 扫描切片返回 `(newlines, LongestLineSummary)`。
+#[inline]
+fn compute_line_metrics_slice(bytes: &[u8]) -> (usize, LongestLineSummary) {
+    let mut nl = 0usize;
+    let mut first_nl = 0usize;
+    let mut last_nl_end = 0usize;
+    let mut max_line = 0usize;
+    for pos in memchr::memchr_iter(b'\n', bytes) {
+        if nl == 0 {
+            first_nl = pos;
+        }
+        let line_len = pos - last_nl_end;
+        if line_len > max_line {
+            max_line = line_len;
+        }
+        last_nl_end = pos + 1;
+        nl += 1;
+    }
+    if nl == 0 {
+        let len = bytes.len();
+        (
+            0,
+            LongestLineSummary {
+                prefix_bytes: len,
+                suffix_bytes: len,
+                max_line_bytes: len,
+            },
+        )
+    } else {
+        let suffix = bytes.len() - last_nl_end;
+        if suffix > max_line {
+            max_line = suffix;
+        }
+        (
+            nl,
+            LongestLineSummary {
+                prefix_bytes: first_nl,
+                suffix_bytes: suffix,
+                max_line_bytes: max_line,
+            },
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeSummary {
     bytes: usize,
     chars: usize,
     newlines: usize,
+    all_ascii: bool,
+    longest_line: LongestLineSummary,
 }
 
 impl NodeSummary {
@@ -60,6 +157,8 @@ impl NodeSummary {
         bytes: 0,
         chars: 0,
         newlines: 0,
+        all_ascii: true,
+        longest_line: LongestLineSummary::ZERO,
     };
 
     #[inline]
@@ -68,6 +167,13 @@ impl NodeSummary {
             bytes: self.bytes + other.bytes,
             chars: self.chars + other.chars,
             newlines: self.newlines + other.newlines,
+            all_ascii: self.all_ascii && other.all_ascii,
+            longest_line: LongestLineSummary::combine(
+                self.longest_line,
+                self.newlines > 0,
+                other.longest_line,
+                other.newlines > 0,
+            ),
         }
     }
 
@@ -201,37 +307,123 @@ fn count_newlines(bytes: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', bytes).count()
 }
 
+/// 叶子字节存储载体：热编辑态为独占微 gap `Vec<u8>`，冷只读态为零拷贝 [`SharedSlabSlice`]。
+#[derive(Clone)]
+enum LeafStorage {
+    /// 热编辑叶子：原地微 gap `Vec<u8>`（连续打字 0 重分配）。
+    MicroGap(Vec<u8>),
+    /// 冷只读叶子：指向跨线程 [`SharedByteSlab`] 窗口的零拷贝切片（与大 `LispString` 共享物理页）。
+    SharedSlice(neovm_value::shared_slab::SharedSlabSlice),
+}
+
+impl std::ops::Deref for LeafStorage {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::MicroGap(v) => v.as_slice(),
+            Self::SharedSlice(s) => s.as_bytes(),
+        }
+    }
+}
+
+impl LeafStorage {
+    #[inline(always)]
+    fn is_shared_slice(&self) -> bool {
+        matches!(self, Self::SharedSlice(_))
+    }
+
+    #[inline]
+    fn ensure_micro_gap_mut(&mut self) -> &mut Vec<u8> {
+        if let Self::SharedSlice(s) = self {
+            let owned = s.as_bytes().to_vec();
+            *self = Self::MicroGap(owned);
+        }
+        match self {
+            Self::MicroGap(v) => v,
+            Self::SharedSlice(_) => unreachable!(),
+        }
+    }
+}
+
 /// 叶子内置微型 Gap Buffer（`front = buf[..gap_start]`，`back = buf[gap_end..]`）。
 ///
 /// 多字节且非 `raw_unibyte` 模式下，`gap_start` 始终保持在 Emacs 字符边界上，
 /// 因此 `front()` 与 `back()` 各自为完整字符序列，且 `gap_chars` 精确记录 `front()` 字符数。
 #[derive(Clone)]
 struct LeafGapChunk {
-    buf: Vec<u8>,
+    buf: LeafStorage,
     gap_start: u16,
     gap_end: u16,
     gap_chars: u16,
     chars: u16,
     newlines: u16,
+    prefix_bytes: u16,
+    suffix_bytes: u16,
+    max_line_bytes: u16,
+    all_ascii: bool,
     raw_unibyte: bool,
 }
 
 impl LeafGapChunk {
-    /// 紧凑构造叶子（冷叶子与小临时 buffer 零空洞浪费）。
-    fn from_slice(bytes: &[u8], multibyte: bool, raw_unibyte: bool) -> Self {
+    /// 零拷贝构造冷共享切片叶子（与大 `LispString` 共享同一 [`SharedByteSlab`] 物理页）。
+    fn from_shared_slab_slice(
+        slice: neovm_value::shared_slab::SharedSlabSlice,
+        multibyte: bool,
+        raw_unibyte: bool,
+    ) -> Self {
+        let bytes = slice.as_bytes();
         debug_assert!(!bytes.is_empty());
         debug_assert!(bytes.len() <= MAX_LEAF_BYTES.get());
         let effective_multibyte = multibyte && !raw_unibyte;
-        let chars = emacs_char_count_bytes(bytes, effective_multibyte).get();
-        let newlines = count_newlines(bytes);
+        let all_ascii = bytes.is_ascii();
+        let chars = if all_ascii || !effective_multibyte {
+            bytes.len()
+        } else {
+            emacs_char_count_bytes(bytes, true).get()
+        };
+        let (newlines, line) = compute_line_metrics_slice(bytes);
         let len_u16 = u16::try_from(bytes.len()).expect("leaf bytes fit in u16");
         Self {
-            buf: bytes.to_vec(),
+            buf: LeafStorage::SharedSlice(slice),
             gap_start: len_u16,
             gap_end: len_u16,
             gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
             chars: u16::try_from(chars).expect("leaf chars fit in u16"),
             newlines: u16::try_from(newlines).expect("leaf newlines fit in u16"),
+            prefix_bytes: line.prefix_bytes as u16,
+            suffix_bytes: line.suffix_bytes as u16,
+            max_line_bytes: line.max_line_bytes as u16,
+            all_ascii,
+            raw_unibyte,
+        }
+    }
+
+    /// 紧凑构造叶子（冷叶子与小临时 buffer 零空洞浪费）。
+    fn from_slice(bytes: &[u8], multibyte: bool, raw_unibyte: bool) -> Self {
+        debug_assert!(!bytes.is_empty());
+        debug_assert!(bytes.len() <= MAX_LEAF_BYTES.get());
+        let effective_multibyte = multibyte && !raw_unibyte;
+        let all_ascii = bytes.is_ascii();
+        let chars = if all_ascii || !effective_multibyte {
+            bytes.len()
+        } else {
+            emacs_char_count_bytes(bytes, true).get()
+        };
+        let (newlines, line) = compute_line_metrics_slice(bytes);
+        let len_u16 = u16::try_from(bytes.len()).expect("leaf bytes fit in u16");
+        Self {
+            buf: LeafStorage::MicroGap(bytes.to_vec()),
+            gap_start: len_u16,
+            gap_end: len_u16,
+            gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
+            chars: u16::try_from(chars).expect("leaf chars fit in u16"),
+            newlines: u16::try_from(newlines).expect("leaf newlines fit in u16"),
+            prefix_bytes: line.prefix_bytes as u16,
+            suffix_bytes: line.suffix_bytes as u16,
+            max_line_bytes: line.max_line_bytes as u16,
+            all_ascii,
             raw_unibyte,
         }
     }
@@ -244,18 +436,54 @@ impl LeafGapChunk {
         buf.extend_from_slice(a);
         buf.extend_from_slice(b);
         let effective_multibyte = multibyte && !raw_unibyte;
-        let chars = emacs_char_count_bytes(&buf, effective_multibyte).get();
-        let newlines = count_newlines(&buf);
+        let all_ascii = buf.is_ascii();
+        let chars = if all_ascii || !effective_multibyte {
+            total
+        } else {
+            emacs_char_count_bytes(&buf, true).get()
+        };
+        let (newlines, line) = compute_line_metrics_slice(&buf);
         let len_u16 = u16::try_from(total).expect("leaf bytes fit in u16");
         Self {
-            buf,
+            buf: LeafStorage::MicroGap(buf),
             gap_start: len_u16,
             gap_end: len_u16,
             gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
             chars: u16::try_from(chars).expect("leaf chars fit in u16"),
             newlines: u16::try_from(newlines).expect("leaf newlines fit in u16"),
+            prefix_bytes: line.prefix_bytes as u16,
+            suffix_bytes: line.suffix_bytes as u16,
+            max_line_bytes: line.max_line_bytes as u16,
+            all_ascii,
             raw_unibyte,
         }
+    }
+
+    #[inline]
+    fn longest_line(&self) -> LongestLineSummary {
+        LongestLineSummary {
+            prefix_bytes: self.prefix_bytes as usize,
+            suffix_bytes: self.suffix_bytes as usize,
+            max_line_bytes: self.max_line_bytes as usize,
+        }
+    }
+
+    /// 刷新本叶的行长边界摘要（无换行时 O(1) 零扫描；有换行时对 <= 2 KiB 执行单趟 SIMD `memchr`）。
+    #[inline]
+    fn refresh_line_metrics(&mut self) {
+        if self.newlines == 0 {
+            let len = self.byte_len() as u16;
+            self.prefix_bytes = len;
+            self.suffix_bytes = len;
+            self.max_line_bytes = len;
+            return;
+        }
+        let (nl_f, lf) = compute_line_metrics_slice(self.front());
+        let (nl_b, lb) = compute_line_metrics_slice(self.back());
+        let combined = LongestLineSummary::combine(lf, nl_f > 0, lb, nl_b > 0);
+        self.prefix_bytes = combined.prefix_bytes as u16;
+        self.suffix_bytes = combined.suffix_bytes as u16;
+        self.max_line_bytes = combined.max_line_bytes as u16;
     }
 
     #[inline]
@@ -294,6 +522,8 @@ impl LeafGapChunk {
             bytes: self.byte_len(),
             chars: self.char_len(),
             newlines: self.newline_len(),
+            all_ascii: self.all_ascii,
+            longest_line: self.longest_line(),
         }
     }
 
@@ -691,7 +921,7 @@ impl LeafGapChunk {
             } else {
                 delta
             };
-            self.buf.copy_within(local_pos..gs, ge - delta);
+            self.buf.ensure_micro_gap_mut().copy_within(local_pos..gs, ge - delta);
             self.gap_start = local_pos as u16;
             self.gap_end = (ge - delta) as u16;
             self.gap_chars = (self.gap_chars as usize - moved_chars) as u16;
@@ -702,7 +932,7 @@ impl LeafGapChunk {
             } else {
                 delta
             };
-            self.buf.copy_within(ge..ge + delta, gs);
+            self.buf.ensure_micro_gap_mut().copy_within(ge..ge + delta, gs);
             self.gap_start = local_pos as u16;
             self.gap_end = (ge + delta) as u16;
             self.gap_chars = (self.gap_chars as usize + moved_chars) as u16;
@@ -711,7 +941,7 @@ impl LeafGapChunk {
 
     /// 确保叶内空洞至少有 `need` 字节；仅在真正需要写入时才按需扩容。
     fn ensure_gap(&mut self, need: usize) {
-        if self.gap_len() >= need {
+        if self.gap_len() >= need && !self.buf.is_shared_slice() {
             return;
         }
         let byte_len = self.byte_len();
@@ -726,9 +956,10 @@ impl LeafGapChunk {
         let new_len = desired.min(u16::MAX as usize);
         let new_ge = new_len - back_len;
         let old_len = self.buf.len();
-        self.buf.resize(new_len, 0);
+        let vec = self.buf.ensure_micro_gap_mut();
+        vec.resize(new_len, 0);
         if back_len > 0 {
-            self.buf.copy_within(ge..old_len, new_ge);
+            vec.copy_within(ge..old_len, new_ge);
         }
         self.gap_start = gs as u16;
         self.gap_end = new_ge as u16;
@@ -744,15 +975,36 @@ impl LeafGapChunk {
     ) -> usize {
         debug_assert!(!self.raw_unibyte);
         debug_assert!(self.byte_len() + bytes.len() <= MAX_LEAF_BYTES.get());
+        let old_len = self.byte_len();
+        let old_nl = self.newlines;
+        let old_line = self.longest_line();
         self.move_gap(local_pos, multibyte);
         self.ensure_gap(bytes.len());
         let gs = self.gs();
-        self.buf[gs..gs + bytes.len()].copy_from_slice(bytes);
-        let added_nl = count_newlines(bytes);
+        self.buf.ensure_micro_gap_mut()[gs..gs + bytes.len()].copy_from_slice(bytes);
+        let (added_nl, ins_line) = compute_line_metrics_slice(bytes);
         self.gap_start = (gs + bytes.len()) as u16;
         self.gap_chars = (self.gap_chars as usize + chars) as u16;
         self.chars = (self.chars as usize + chars) as u16;
         self.newlines = (self.newlines as usize + added_nl) as u16;
+        if self.all_ascii {
+            self.all_ascii = bytes.is_ascii();
+        }
+        if local_pos == old_len {
+            // 叶尾追加快路径（如 Helm / 日志逐行插入）：O(bytes.len()) 幺半群直接合并，绝不重扫 2 KiB 全叶！
+            let combined = LongestLineSummary::combine(old_line, old_nl > 0, ins_line, added_nl > 0);
+            self.prefix_bytes = combined.prefix_bytes as u16;
+            self.suffix_bytes = combined.suffix_bytes as u16;
+            self.max_line_bytes = combined.max_line_bytes as u16;
+        } else if local_pos == 0 {
+            // 叶首前置插入快路径：O(bytes.len()) 幺半群合并
+            let combined = LongestLineSummary::combine(ins_line, added_nl > 0, old_line, old_nl > 0);
+            self.prefix_bytes = combined.prefix_bytes as u16;
+            self.suffix_bytes = combined.suffix_bytes as u16;
+            self.max_line_bytes = combined.max_line_bytes as u16;
+        } else {
+            self.refresh_line_metrics();
+        }
         added_nl
     }
 
@@ -789,6 +1041,10 @@ impl LeafGapChunk {
         };
         self.chars = (self.chars as usize - nchars) as u16;
         self.newlines = (self.newlines as usize - removed_nl) as u16;
+        if !self.all_ascii {
+            self.all_ascii = self.front().is_ascii() && self.back().is_ascii();
+        }
+        self.refresh_line_metrics();
         removed_nl
     }
 
@@ -814,12 +1070,18 @@ impl LeafGapChunk {
             };
             let old_nl = count_newlines(&self.buf[phys_start..phys_start + old_len]);
             let new_nl = count_newlines(bytes);
-            self.buf[phys_start..phys_start + old_len].copy_from_slice(bytes);
+            self.buf.ensure_micro_gap_mut()[phys_start..phys_start + old_len].copy_from_slice(bytes);
             if in_front {
                 self.gap_chars = (self.gap_chars as usize + new_chars - old_chars) as u16;
             }
             self.chars = (self.chars as usize + new_chars - old_chars) as u16;
             self.newlines = (self.newlines as usize + new_nl - old_nl) as u16;
+            if self.all_ascii {
+                self.all_ascii = bytes.is_ascii();
+            } else {
+                self.all_ascii = self.front().is_ascii() && self.back().is_ascii();
+            }
+            self.refresh_line_metrics();
             return;
         }
         if old_len > 0 {
@@ -847,6 +1109,22 @@ impl LeafGapChunk {
             "rope chunk split position {local_pos} is not an Emacs character boundary",
         );
         let gs = self.gs();
+        if let LeafStorage::SharedSlice(ref slice) = self.buf
+            && gs == slice.len()
+            && self.ge() == slice.len()
+        {
+            let left = Self::from_shared_slab_slice(
+                slice.subslice(0, local_pos),
+                effective_multibyte,
+                self.raw_unibyte,
+            );
+            let right = Self::from_shared_slab_slice(
+                slice.subslice(local_pos, slice.len() - local_pos),
+                effective_multibyte,
+                self.raw_unibyte,
+            );
+            return (left, right);
+        }
         let left = if local_pos <= gs {
             Self::from_slice(&self.buf[..local_pos], effective_multibyte, self.raw_unibyte)
         } else {
@@ -916,12 +1194,23 @@ impl LeafGapChunk {
         let gs = self.gs();
         let f = other.front();
         let b = other.back();
-        self.buf[gs..gs + f.len()].copy_from_slice(f);
-        self.buf[gs + f.len()..gs + other_len].copy_from_slice(b);
+        let dst = self.buf.ensure_micro_gap_mut();
+        dst[gs..gs + f.len()].copy_from_slice(f);
+        dst[gs + f.len()..gs + other_len].copy_from_slice(b);
+        let combined_line = LongestLineSummary::combine(
+            self.longest_line(),
+            self.newlines > 0,
+            other.longest_line(),
+            other.newlines > 0,
+        );
         self.gap_start = (gs + other_len) as u16;
         self.gap_chars = (self.gap_chars as usize + other.char_len()) as u16;
         self.chars = (self.chars as usize + other.char_len()) as u16;
         self.newlines = (self.newlines as usize + other.newline_len()) as u16;
+        self.all_ascii &= other.all_ascii;
+        self.prefix_bytes = combined_line.prefix_bytes as u16;
+        self.suffix_bytes = combined_line.suffix_bytes as u16;
+        self.max_line_bytes = combined_line.max_line_bytes as u16;
     }
 }
 
@@ -962,10 +1251,13 @@ fn find_balanced_split_boundary(combined: &[u8], multibyte: bool) -> usize {
 struct InternalNode {
     height: u8,
     len: u8,
+    /// 紧凑 16-bit 孩子纯 ASCII 掩码（bit `i` 为 1 表示第 `i` 个孩子全部字节 `< 0x80`）。
+    child_all_ascii: u16,
     summary: NodeSummary,
     child_bytes: [usize; B_MAX],
     child_chars: [usize; B_MAX],
     child_newlines: [usize; B_MAX],
+    child_longest: [LongestLineSummary; B_MAX],
     children: [Option<Arc<RopeNode>>; B_MAX],
 }
 
@@ -974,10 +1266,12 @@ impl InternalNode {
         Self {
             height,
             len: 0,
+            child_all_ascii: 0,
             summary: NodeSummary::ZERO,
             child_bytes: [0; B_MAX],
             child_chars: [0; B_MAX],
             child_newlines: [0; B_MAX],
+            child_longest: [LongestLineSummary::ZERO; B_MAX],
             children: std::array::from_fn(|_| None),
         }
     }
@@ -1014,6 +1308,8 @@ impl InternalNode {
             bytes: self.child_bytes[idx],
             chars: self.child_chars[idx],
             newlines: self.child_newlines[idx],
+            all_ascii: (self.child_all_ascii & (1u16 << idx)) != 0,
+            longest_line: self.child_longest[idx],
         }
     }
 
@@ -1022,6 +1318,32 @@ impl InternalNode {
         self.child_bytes[idx] = s.bytes;
         self.child_chars[idx] = s.chars;
         self.child_newlines[idx] = s.newlines;
+        self.child_longest[idx] = s.longest_line;
+        if s.all_ascii {
+            self.child_all_ascii |= 1u16 << idx;
+        } else {
+            self.child_all_ascii &= !(1u16 << idx);
+        }
+    }
+
+    /// 仅对不可相减的幺半群字段（`all_ascii` 与 `longest_line`）沿 0..len 归约刷新（最多 16 项）。
+    #[inline]
+    fn recompute_monoids(&mut self) {
+        let n = self.len();
+        let mask = if n == 16 {
+            u16::MAX
+        } else {
+            (1u16 << n) - 1
+        };
+        self.summary.all_ascii = (self.child_all_ascii & mask) == mask;
+        let mut acc = LongestLineSummary::ZERO;
+        let mut acc_has_nl = false;
+        for i in 0..n {
+            let child_has_nl = self.child_newlines[i] > 0;
+            acc = LongestLineSummary::combine(acc, acc_has_nl, self.child_longest[i], child_has_nl);
+            acc_has_nl |= child_has_nl;
+        }
+        self.summary.longest_line = acc;
     }
 
     /// 内部节点不会留死代码；仅通过 `push`/`insert_at`/`pop_*`/`refresh_child_summary` 增量维护摘要。
@@ -1034,6 +1356,12 @@ impl InternalNode {
         self.summary.bytes = self.summary.bytes + new.bytes - old.bytes;
         self.summary.chars = self.summary.chars + new.chars - old.chars;
         self.summary.newlines = self.summary.newlines + new.newlines - old.newlines;
+        if old.all_ascii != new.all_ascii
+            || old.longest_line != new.longest_line
+            || (old.newlines == 0) != (new.newlines == 0)
+        {
+            self.recompute_monoids();
+        }
     }
 
     fn push(&mut self, child: Arc<RopeNode>) {
@@ -1041,9 +1369,7 @@ impl InternalNode {
         debug_assert!(idx < B_MAX);
         debug_assert_eq!(child.height() + 1, self.height);
         let s = child.summary();
-        self.child_bytes[idx] = s.bytes;
-        self.child_chars[idx] = s.chars;
-        self.child_newlines[idx] = s.newlines;
+        self.set_child_summary(idx, s);
         self.children[idx] = Some(child);
         self.len = (idx + 1) as u8;
         self.summary = self.summary.add(s);
@@ -1058,15 +1384,21 @@ impl InternalNode {
                 self.child_bytes[i + 1] = self.child_bytes[i];
                 self.child_chars[i + 1] = self.child_chars[i];
                 self.child_newlines[i + 1] = self.child_newlines[i];
+                self.child_longest[i + 1] = self.child_longest[i];
                 self.children[i + 1] = self.children[i].take();
             }
+            let low_mask = if idx == 0 { 0 } else { (1u16 << idx) - 1 };
+            let low = self.child_all_ascii & low_mask;
+            let high = (self.child_all_ascii & !low_mask) << 1;
+            self.child_all_ascii = low | high;
             let s = child.summary();
-            self.child_bytes[idx] = s.bytes;
-            self.child_chars[idx] = s.chars;
-            self.child_newlines[idx] = s.newlines;
+            self.set_child_summary(idx, s);
             self.children[idx] = Some(child);
             self.len = (n + 1) as u8;
-            self.summary = self.summary.add(s);
+            self.summary.bytes += s.bytes;
+            self.summary.chars += s.chars;
+            self.summary.newlines += s.newlines;
+            self.recompute_monoids();
             return None;
         }
         // 已满（B_MAX + 1 个孩子），均衡分裂为 B_MIN 和 B_MAX + 1 - B_MIN
@@ -1096,7 +1428,10 @@ impl InternalNode {
         self.child_bytes[idx] = 0;
         self.child_chars[idx] = 0;
         self.child_newlines[idx] = 0;
+        self.child_longest[idx] = LongestLineSummary::ZERO;
+        self.child_all_ascii &= !(1u16 << idx);
         self.len = idx as u8;
+        self.recompute_monoids();
         child
     }
 
@@ -1111,13 +1446,17 @@ impl InternalNode {
             self.child_bytes[i - 1] = self.child_bytes[i];
             self.child_chars[i - 1] = self.child_chars[i];
             self.child_newlines[i - 1] = self.child_newlines[i];
+            self.child_longest[i - 1] = self.child_longest[i];
             self.children[i - 1] = self.children[i].take();
         }
         let last = n - 1;
         self.child_bytes[last] = 0;
         self.child_chars[last] = 0;
         self.child_newlines[last] = 0;
+        self.child_longest[last] = LongestLineSummary::ZERO;
+        self.child_all_ascii >>= 1;
         self.len = last as u8;
+        self.recompute_monoids();
         child
     }
 
@@ -1208,6 +1547,32 @@ impl Rope {
         }
     }
 
+    /// 零拷贝从跨线程 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice) 挂载只读冷叶构建 `Rope`
+    /// （单叶上限 2 KiB，与大 `LispString` 共享同一 [`SharedByteSlab`] 物理页，首次热编辑时仅升格单叶）。
+    pub fn from_shared_slab_slice(
+        slice: neovm_value::shared_slab::SharedSlabSlice,
+        multibyte: bool,
+    ) -> Self {
+        assert_within_buffer_limit(slice.len());
+        Self {
+            root: build_tree_from_shared_slab_slice(&slice, multibyte),
+            multibyte,
+        }
+    }
+
+    /// 统计当前树中仍保持零拷贝 [`LeafStorage::SharedSlice`] 态的冷叶子数（供性能/共享验证）。
+    pub fn shared_slab_leaf_count(&self) -> usize {
+        fn count_node(node: &RopeNode) -> usize {
+            match node {
+                RopeNode::Leaf(leaf) => usize::from(leaf.buf.is_shared_slice()),
+                RopeNode::Internal(internal) => (0..internal.len())
+                    .map(|i| count_node(internal.child(i)))
+                    .sum(),
+            }
+        }
+        self.root.as_deref().map_or(0, count_node)
+    }
+
     /// 构造指向本 Rope 的轻量游标（栈上路径栈，零堆分配）。
     #[inline]
     pub(crate) fn cursor(&self) -> RopeCursor<'_> {
@@ -1250,6 +1615,24 @@ impl Rope {
     #[allow(dead_code)]
     pub(in crate::buffer) fn newline_count(&self) -> usize {
         self.summary().newlines
+    }
+
+    /// `O(1)` 根节点直读：整棵 Rope 是否全部由 ASCII 字节（`< 0x80`）构成。
+    #[inline]
+    pub(in crate::buffer) fn is_all_ascii(&self) -> bool {
+        self.summary().all_ascii
+    }
+
+    /// `O(1)` 根节点直读：整棵 Rope 中最长单行（不含 `\n`）的字节长度。
+    #[inline]
+    pub(in crate::buffer) fn max_line_bytes(&self) -> usize {
+        self.summary().longest_line.max_line_bytes
+    }
+
+    /// `O(1)` 根节点直读完整边界最长行摘要。
+    #[inline]
+    pub(in crate::buffer) fn longest_line_summary(&self) -> LongestLineSummary {
+        self.summary().longest_line
     }
 
     /// `O(log N)` 统计逻辑字节区间 `[0, byte_pos)` 内的 `\n` 个数。
@@ -2030,6 +2413,18 @@ impl SharedRopeSnapshot {
     #[inline]
     pub fn is_multibyte(&self) -> bool {
         self.rope.is_multibyte()
+    }
+
+    /// `O(1)` 根节点直读：整份快照是否全为 ASCII（`< 0x80`）。
+    #[inline]
+    pub fn is_all_ascii(&self) -> bool {
+        self.rope.is_all_ascii()
+    }
+
+    /// `O(1)` 根节点直读：整份快照中最长单行（不含 `\n`）的字节长度。
+    #[inline]
+    pub fn max_line_bytes(&self) -> usize {
+        self.rope.max_line_bytes()
     }
 
     /// 读取指定 0-based Emacs 字节位置处的单字节。
@@ -3285,6 +3680,26 @@ fn build_tree_from_bytes(
     Some(build_bplus_from_level(level))
 }
 
+fn build_tree_from_shared_slab_slice(
+    slice: &neovm_value::shared_slab::SharedSlabSlice,
+    multibyte: bool,
+) -> Option<Arc<RopeNode>> {
+    if slice.is_empty() {
+        return None;
+    }
+    let bytes = slice.as_bytes();
+    let mut level: Vec<Arc<RopeNode>> = Vec::with_capacity(bytes.len() / MAX_LEAF_BYTES.get() + 1);
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let take = split_leaf_len(&bytes[offset..], multibyte).get();
+        let sub = slice.subslice(offset, take);
+        let leaf = LeafGapChunk::from_shared_slab_slice(sub, multibyte, false);
+        level.push(Arc::new(RopeNode::Leaf(leaf)));
+        offset += take;
+    }
+    Some(build_bplus_from_level(level))
+}
+
 /// 将同一高度的非空节点列表打包为严格满足 `B_MIN..=B_MAX` 的 B+ 树。
 fn build_bplus_from_level(mut level: Vec<Arc<RopeNode>>) -> Arc<RopeNode> {
     debug_assert!(!level.is_empty());
@@ -3657,6 +4072,17 @@ fn assert_node_invariants(node: &RopeNode, multibyte: bool, is_root: bool) -> No
                 leaf.newline_len(),
                 count_newlines(&flat),
                 "leaf newline count diverged"
+            );
+            assert_eq!(
+                leaf.all_ascii,
+                flat.is_ascii(),
+                "leaf all_ascii monoid diverged"
+            );
+            let (_, expected_line) = compute_line_metrics_slice(&flat);
+            assert_eq!(
+                leaf.longest_line(),
+                expected_line,
+                "leaf longest_line monoid diverged"
             );
             leaf.summary()
         }

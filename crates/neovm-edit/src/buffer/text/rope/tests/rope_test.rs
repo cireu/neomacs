@@ -1026,3 +1026,135 @@ fn rope_leaf_cache_newline_and_copy_fast_paths_match_uncached_rope() {
         assert_eq!(cached_out, raw_out, "copy_range({lo}, {hi})");
     }
 }
+
+#[test]
+fn rope_longest_line_and_all_ascii_monoids_match_oracle_across_random_edits() {
+    fn oracle_max_line(bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        bytes.split(|&b| b == b'\n').map(|line| line.len()).max().unwrap_or(0)
+    }
+
+    let mut rope = Rope::new();
+    assert!(rope.is_all_ascii());
+    assert_eq!(rope.max_line_bytes(), 0);
+
+    // 1. 构造横跨多片 2 KiB 叶子的超长单行（验证跨叶边界拼接）
+    let long_chunk = "A".repeat(1500);
+    for _ in 0..5 {
+        let end = rope.len();
+        insert_rope_str(&mut rope, end, &long_chunk);
+    }
+    assert!(rope.is_all_ascii());
+    assert_eq!(rope.max_line_bytes(), 7500);
+    rope.assert_invariants();
+
+    // 2. 在中间插入换行符把 7500 字节行劈开，随后插入中文破坏 all_ascii，再删掉中文恢复 all_ascii
+    insert_rope_str(&mut rope, 3000, "\n");
+    assert_eq!(rope.max_line_bytes(), 4500);
+    assert!(rope.is_all_ascii());
+
+    insert_rope_str(&mut rope, 10, "中文");
+    assert!(!rope.is_all_ascii());
+    assert_eq!(rope.max_line_bytes(), 4500);
+    rope.assert_invariants();
+
+    delete_rope_range_both(&mut rope, 10, 10 + "中文".len(), 2);
+    assert!(rope.is_all_ascii());
+    assert_eq!(rope.max_line_bytes(), 4500);
+    rope.assert_invariants();
+
+    // 3. 确定性伪随机高压混合插/删/等长替换，每步校验 O(1) 幺半群与全扫 oracle 一致
+    let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+    let mut next_u = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 32) as usize
+    };
+    let payloads = [
+        "x",
+        "\n",
+        "hello\nworld",
+        "中文行\n测试",
+        &"z".repeat(400),
+        "\n\n\n",
+    ];
+    for step in 0..240 {
+        let op = next_u() % 3;
+        if op == 0 || rope.is_empty() {
+            let total_chars = rope.metrics().chars_usize();
+            let pos_c = next_u() % (total_chars + 1);
+            let pos_b = rope_char_to_byte(&rope, pos_c);
+            let s = payloads[next_u() % payloads.len()];
+            insert_rope_str(&mut rope, pos_b, s);
+        } else if op == 1 {
+            let total_chars = rope.metrics().chars_usize();
+            let a = next_u() % total_chars;
+            let span = (next_u() % 300).min(total_chars - a).max(1);
+            let lo = rope_char_to_byte(&rope, a);
+            let hi = rope_char_to_byte(&rope, a + span);
+            delete_rope_range_both(&mut rope, lo, hi, span);
+        } else {
+            let total_chars = rope.metrics().chars_usize();
+            let a = next_u() % total_chars;
+            let lo = rope_char_to_byte(&rope, a);
+            let hi = rope_char_to_byte(&rope, a + 1);
+            if hi - lo == 1 {
+                let repl = if next_u() % 2 == 0 { b"\n" } else { b"Q" };
+                let range = TextEditRange::new(
+                    EmacsByteRange::new(EmacsBytePos::new(lo), EmacsBytePos::new(hi)),
+                    CharPos0::new(a),
+                    CharPos0::new(a + 1),
+                );
+                rope.replace_same_len_measured_range(
+                    TextReplacement::new(range, TextExtent::new(CharLen::new(1), EmacsByteLen::new(1))),
+                    repl,
+                );
+            }
+        }
+        let flat = rope.dump_text();
+        assert_eq!(
+            rope.max_line_bytes(),
+            oracle_max_line(&flat),
+            "step {step} max_line_bytes mismatch"
+        );
+        assert_eq!(
+            rope.is_all_ascii(),
+            flat.is_ascii(),
+            "step {step} is_all_ascii mismatch"
+        );
+        if step % 20 == 0 {
+            rope.assert_invariants();
+        }
+    }
+    rope.assert_invariants();
+}
+
+#[test]
+fn rope_shared_slab_zero_copy_mount_and_lazy_leaf_promotion() {
+    use neovm_value::heap_types::LispString;
+    use neovm_value::shared_slab::{SharedByteSlab, SharedSlabSlice};
+
+    // 构造 16 KiB 文本，一次性装入 1 块 SharedByteSlab，再零拷贝转给 CoW LispString 与 Rope
+    let raw = "0123456789abcdef\n".repeat(1000); // 17000 bytes => 9 片 2KiB 冷叶
+    let slab = SharedByteSlab::from_bytes(raw.as_bytes());
+    let s = LispString::from_shared_slab_utf8(SharedSlabSlice::from_slab(slab.clone(), 0, raw.len()));
+    assert!(s.is_cow_slab());
+
+    let exported = s.to_shared_slab_slice().expect("CoW LispString exports SharedSlabSlice");
+    let mut rope = Rope::from_shared_slab_slice(exported, true);
+    rope.assert_invariants();
+    assert_eq!(rope.dump_text(), raw.as_bytes());
+    let initial_shared_leaves = rope.shared_slab_leaf_count();
+    assert!(initial_shared_leaves >= 8, "expected cold SharedSlice leaves, got {initial_shared_leaves}");
+    // 原 SharedByteSlab 与 LispString 和 Rope 叶子共享同一物理块（refcount > 2）
+    assert!(slab.refcount() > 2);
+
+    // 仅在首叶原地插入 4 字节：仅该热叶升格为 MicroGap，其余冷叶仍保持 SharedSlice！
+    insert_rope_str(&mut rope, 5, "EDIT");
+    rope.assert_invariants();
+    assert_eq!(rope.shared_slab_leaf_count(), initial_shared_leaves - 1);
+    assert_eq!(&rope.dump_text()[..12], b"01234EDIT567");
+    // 原 CoW LispString 保持纹丝不动
+    assert_eq!(s.as_bytes(), raw.as_bytes());
+}
