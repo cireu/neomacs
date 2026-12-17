@@ -17,8 +17,8 @@ use super::face::{BoxVerticalEdges, FaceAttributes, UnderlineStyle};
 use super::frame_chrome::{FrameChrome, FrameChromeContent, PresentationId};
 use super::frame_glyphs::{
     ContentTransitionHint, CursorStyle, DisplaySlotId, FrameGlyph, FrameGlyphBuffer,
-    FringeBitmapData, FringeBitmapKind, FringeSide, GlyphRowRole, MaterializedFaceData, PhysCursor,
-    PresentedWindowGeometry, WindowCursor, WindowInfo,
+    FringeBitmapData, FringeBitmapKind, FringeSide, GlyphCursorRole, GlyphRowRole,
+    MaterializedFaceData, PhysCursor, PresentedWindowGeometry, WindowCursor, WindowInfo,
 };
 use super::image::{ImageMargins, ImageOpaqueBackground, ImageSourceRect, RetainedImageSet};
 use super::presented_pointer::PresentedPrimitiveKind;
@@ -3911,6 +3911,14 @@ impl FrameDisplayState {
                     row: row_index,
                     col: col as u16,
                 };
+                let cursor_role = match glyph.provenance {
+                    GlyphProvenance::LineEnd => GlyphCursorRole::LineEnd,
+                    GlyphProvenance::Buffer { .. }
+                    | GlyphProvenance::Str { .. }
+                    | GlyphProvenance::Mark
+                    | GlyphProvenance::LeftTruncation
+                    | GlyphProvenance::EmptyLineNewline { .. } => GlyphCursorRole::Content,
+                };
 
                 match &glyph.glyph_type {
                     GlyphType::Char { ch } => {
@@ -3931,6 +3939,7 @@ impl FrameDisplayState {
                                 row_role,
                                 clip_rect,
                                 slot_id,
+                                cursor_role,
                                 bidi_level: glyph.bidi_level,
                                 char: *ch,
                                 composed: None,
@@ -3969,6 +3978,7 @@ impl FrameDisplayState {
                                 row_role,
                                 clip_rect,
                                 slot_id,
+                                cursor_role,
                                 bidi_level: glyph.bidi_level,
                                 char: text.chars().next().unwrap_or(' '),
                                 composed: Some(text.clone()),
@@ -3998,6 +4008,7 @@ impl FrameDisplayState {
                                 row_role,
                                 clip_rect,
                                 slot_id,
+                                cursor_role,
                                 bidi_level: glyph.bidi_level,
                                 x: cell.x,
                                 y: cell.y,
@@ -4207,6 +4218,7 @@ impl FrameDisplayState {
                                     row_role,
                                     clip_rect,
                                     slot_id,
+                                    cursor_role,
                                     bidi_level: glyph.bidi_level,
                                     x,
                                     y,
@@ -4237,6 +4249,7 @@ impl FrameDisplayState {
                                     row_role,
                                     clip_rect,
                                     slot_id,
+                                    cursor_role,
                                     bidi_level: glyph.bidi_level,
                                     char: *ch,
                                     composed: None,
@@ -4368,6 +4381,7 @@ impl FrameDisplayState {
                     row: row_index,
                     col: col as u16,
                 },
+                cursor_role: GlyphCursorRole::Content,
                 bidi_level: 0,
                 x: final_x,
                 y,
