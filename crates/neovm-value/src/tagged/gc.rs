@@ -639,7 +639,7 @@ pub struct TaggedHeap {
     /// points at these immutable buffers, so they must stay alive until the GC thread
     /// joins. Drained + dropped in `join_concurrent_mark` (the GC thread has provably
     /// exited — the only safe free point). Empty unless a clone-on-write fired.
-    retired_vector_buffers: Vec<Vec<super::header::AtomicTaggedValue>>,
+    retired_vector_buffers: Vec<super::header::RetiredValueVecBacking>,
     /// Handshake-pause decomposition (per phase, per root group, size probes).
     /// Heap-side phases are written where they run; the evaluator fills the
     /// context-root breakdowns + context-side probes via `handshake_stats_mut`.

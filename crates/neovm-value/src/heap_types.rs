@@ -21,7 +21,6 @@ use crate::value::text_props::{EmptyTextProperties, TextPropertiesRef, TextPrope
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -387,7 +386,7 @@ const _: () = assert!(std::mem::size_of::<GnuStringCharPos>() == std::mem::size_
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 struct OwnedStringDataGuard<'a> {
     string: &'a mut LispString,
-    data: ManuallyDrop<Vec<u8>>,
+    data: Vec<u8>,
 }
 
 impl Deref for OwnedStringDataGuard<'_> {
@@ -406,7 +405,19 @@ impl DerefMut for OwnedStringDataGuard<'_> {
 
 impl Drop for OwnedStringDataGuard<'_> {
     fn drop(&mut self) {
-        self.string.storage = LispStringStorage::from_ptr(self.data.as_ptr(), self.data.capacity());
+        debug_assert!(!self.data.is_empty());
+        if self.string.is_heap_owned() && self.data.len() <= self.string.ptr_raw_cap() {
+            // 容量足够时直接原地回写至 `AuxiliaryHeap` 缓冲，零二次分配。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.data.as_ptr(),
+                    self.string.ptr_data() as *mut u8,
+                    self.data.len(),
+                );
+            }
+        } else {
+            self.string.replace_owned_bytes_with_nul(&self.data);
+        }
     }
 }
 
@@ -701,22 +712,72 @@ impl LispString {
         payload.push(0);
     }
 
-    fn from_owned_payload(mut payload: Vec<u8>, size: usize, size_byte: i64) -> Self {
+    /// 从 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 分配含末尾 NUL 的字符串缓冲。
+    fn alloc_aux_string_bytes(bytes: &[u8]) -> (*const u8, usize) {
+        let need = bytes
+            .len()
+            .checked_add(1)
+            .expect("LispString byte length overflow");
+        let (ptr, cap) = neovm_valloc::AuxiliaryHeap::global()
+            .alloc_usable(need, 1)
+            .unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(need, 1).expect("string layout"),
+                )
+            });
+        // SAFETY: `ptr` 容量 `cap >= bytes.len() + 1`，拷贝有效字节并写入末尾 NUL。
+        unsafe {
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len());
+            }
+            *ptr.as_ptr().add(bytes.len()) = 0;
+        }
+        (ptr.as_ptr() as *const u8, cap)
+    }
+
+    /// 分配已含末尾 NUL 的完整字节切片至 `AuxiliaryHeap`。
+    fn alloc_aux_string_bytes_with_nul(bytes_with_nul: &[u8]) -> (*const u8, usize) {
+        let need = bytes_with_nul.len().max(1);
+        let (ptr, cap) = neovm_valloc::AuxiliaryHeap::global()
+            .alloc_usable(need, 1)
+            .unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(need, 1).expect("string layout"),
+                )
+            });
+        unsafe {
+            if bytes_with_nul.is_empty() {
+                *ptr.as_ptr() = 0;
+            } else {
+                std::ptr::copy_nonoverlapping(
+                    bytes_with_nul.as_ptr(),
+                    ptr.as_ptr(),
+                    bytes_with_nul.len(),
+                );
+            }
+        }
+        (ptr.as_ptr() as *const u8, cap)
+    }
+
+    /// 将 Heap Owned 字符串缓冲归还 `neovm-valloc` `AuxiliaryHeap`。
+    #[inline]
+    unsafe fn dealloc_aux_string_bytes(ptr: *const u8) {
+        if let Some(nn) = std::ptr::NonNull::new(ptr as *mut u8) {
+            // SAFETY: `ptr` 来自 `alloc_aux_string_bytes*` 且当前无其他活跃借用。
+            unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
+        }
+    }
+
+    fn from_owned_payload(payload: Vec<u8>, size: usize, size_byte: i64) -> Self {
         let size_byte = Self::normalize_size_byte(size_byte, false);
         Self::assert_valid_size_byte(size_byte);
         Self::assert_unibyte_count_has_no_proof(size, size_byte);
-        // Release builds must refuse a header that names more bytes than the
-        // allocation. A debug-only check let `from_dump` publish that header,
-        // and the owned destructor then rebuilt the Vec with `len > capacity`.
         assert_eq!(
             payload.len(),
             Self::payload_len_for(size, size_byte),
             "LispString storage length must match GNU size/size_byte fields"
         );
-        Self::push_terminator(&mut payload);
-        let data = payload.as_ptr();
-        let storage_capacity = payload.capacity();
-        std::mem::forget(payload);
+        let (data, storage_capacity) = Self::alloc_aux_string_bytes(&payload);
         Self {
             size,
             size_byte,
@@ -748,11 +809,10 @@ impl LispString {
 
     fn release_owned_storage(&mut self) {
         if self.is_heap_owned() {
-            let len = self.sbytes() + 1;
-            let capacity = self.ptr_raw_cap();
-            debug_assert!(capacity >= len);
-            drop(unsafe { Vec::from_raw_parts(self.ptr_data() as *mut u8, len, capacity) });
+            let old_data = self.ptr_data();
             self.storage = LispStringStorage::zeroed();
+            // SAFETY: Heap Owned 字节缓冲全部由 `AuxiliaryHeap::global()` 分配。
+            unsafe { Self::dealloc_aux_string_bytes(old_data) };
         } else if self.is_cow_slab() {
             let data = self.ptr_data();
             let neg_cap = self.ptr_raw_cap() as i64;
@@ -763,21 +823,33 @@ impl LispString {
         }
     }
 
-    fn replace_owned_payload(&mut self, mut payload: Vec<u8>) {
-        // Finish allocating the replacement before detaching the current payload.
-        Self::push_terminator(&mut payload);
+    fn replace_owned_bytes_with_nul(&mut self, bytes_with_nul: &[u8]) {
+        let (new_data, new_cap) = Self::alloc_aux_string_bytes_with_nul(bytes_with_nul);
         let was_heap = self.is_heap_owned();
         let was_cow = self.is_cow_slab();
         let old_data = self.ptr_data();
-        let old_len = self.sbytes() + 1;
         let old_capacity = self.ptr_raw_cap();
-        self.storage = LispStringStorage::from_ptr(payload.as_ptr(), payload.capacity());
-        std::mem::forget(payload);
+        self.storage = LispStringStorage::from_ptr(new_data, new_cap);
         if was_heap {
-            // SAFETY: the old payload is a separate owned Vec allocation whose
-            // original length and capacity were saved before replacement. The
-            // exclusive string borrow prevents another payload owner.
-            drop(unsafe { Vec::from_raw_parts(old_data as *mut u8, old_len, old_capacity) });
+            unsafe { Self::dealloc_aux_string_bytes(old_data) };
+        } else if was_cow {
+            unsafe {
+                crate::shared_slab::SharedByteSlab::release_raw_cow(old_data, old_capacity as i64)
+            };
+        }
+    }
+
+    fn replace_owned_payload(&mut self, payload: Vec<u8>) {
+        // 先完成新缓冲分配，再摘除旧缓冲，保证异常安全。
+        let (new_data, new_cap) = Self::alloc_aux_string_bytes(&payload);
+        let was_heap = self.is_heap_owned();
+        let was_cow = self.is_cow_slab();
+        let old_data = self.ptr_data();
+        let old_capacity = self.ptr_raw_cap();
+        self.storage = LispStringStorage::from_ptr(new_data, new_cap);
+        if was_heap {
+            // SAFETY: 旧缓冲由 `AuxiliaryHeap::global()` 独占分配。
+            unsafe { Self::dealloc_aux_string_bytes(old_data) };
         } else if was_cow {
             unsafe {
                 crate::shared_slab::SharedByteSlab::release_raw_cow(old_data, old_capacity as i64)
@@ -806,11 +878,10 @@ impl LispString {
     fn owned_data_guard(&mut self) -> OwnedStringDataGuard<'_> {
         self.ensure_owned();
         let len = self.sbytes() + 1;
-        let capacity = self.ptr_raw_cap();
-        let data = unsafe { Vec::from_raw_parts(self.ptr_data() as *mut u8, len, capacity) };
+        let data = unsafe { std::slice::from_raw_parts(self.ptr_data(), len) }.to_vec();
         OwnedStringDataGuard {
             string: self,
-            data: ManuallyDrop::new(data),
+            data,
         }
     }
 
