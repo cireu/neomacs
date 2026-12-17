@@ -16,15 +16,15 @@ use neovm_value::tagged::header::{GcHeader, HeapObjectKind};
 use std::mem::{offset_of, size_of};
 
 pub(crate) use neovm_value::tagged::gc::{
-    CARD_CHUNK_SHIFT, CARD_DIRTY, CARD_INDEX_MASK, CARD_SHIFT, CHUNK_SUMMARY_OFFSET,
     CONS_AGE_OFFSET, CONS_BLOCK_BYTES, CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET,
-    ConsAge, FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CARD_TABLE,
-    HEAP_JIT_CONS_CUR, HEAP_JIT_CONS_LIM, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO,
-    HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, HEAP_JIT_SINGLE_CONS,
+    FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
+    HEAP_JIT_CONS_LIM, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO, HEAP_JIT_FLOAT_CUR,
+    HEAP_JIT_FLOAT_LIM, HEAP_JIT_SINGLE_CONS,
 };
 pub(crate) use neovm_value::tagged::header::{
-    FLOAT_VALUE_OFFSET, GC_HEADER_COLLECTION_OBSERVED_OFFSET, GC_HEADER_TENURED_OFFSET,
+    FLOAT_VALUE_OFFSET, GC_HEADER_COLLECTION_OBSERVED_OFFSET,
 };
+pub(crate) use neovm_value::tagged::riptide::{GC_HEADER_RIPTIDE_STATE_OFFSET, POSSIBLY_BLACK};
 
 /// The bytes of a `GcHeader` (p3-0-integration §3.1). Bytes 0–3 and 6 are
 /// live today, as is sticky observation byte 7; 4 and 5 are zero bytes RESERVED,
@@ -43,8 +43,8 @@ pub(crate) enum GcHeaderByte {
     Tenured = 2,
     /// `remembered`: the owner is in the remembered set (P0.7b).
     Remembered = 3,
-    /// Reserved: the vectorlike `type_tag` (P3.2 L2).
-    TypeTag = 4,
+    /// Byte 4: Riptide 单字节三态机（White=0 / Grey=1 / Black=2 / PermanentBlack=3）。
+    RiptideState = 4,
     /// Reserved: object `flags` (P3.2 L2: plain slots, bool-vector; L4b
     /// code constants).
     Flags = 5,
@@ -69,7 +69,7 @@ impl GcHeaderByte {
     )]
     #[doc(hidden)]
     pub const fn is_reserved(self) -> bool {
-        matches!(self, GcHeaderByte::TypeTag | GcHeaderByte::Flags)
+        matches!(self, GcHeaderByte::Flags)
     }
 }
 
@@ -82,9 +82,10 @@ const _: () = {
     assert!(offset_of!(GcHeader, kind) == GcHeaderByte::Kind.offset());
     assert!(offset_of!(GcHeader, tenured) == GcHeaderByte::Tenured.offset());
     assert!(offset_of!(GcHeader, remembered) == GcHeaderByte::Remembered.offset());
+    assert!(offset_of!(GcHeader, riptide_state) == GcHeaderByte::RiptideState.offset());
     assert!(offset_of!(GcHeader, generation) == GcHeaderByte::Gen.offset());
     assert!(GC_HEADER_COLLECTION_OBSERVED_OFFSET == GcHeaderByte::CollectionObserved.offset());
-    assert!(GC_HEADER_TENURED_OFFSET == GcHeaderByte::Tenured.offset());
+    assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == GcHeaderByte::RiptideState.offset());
     // The live fields are one byte each, so the reserved claims fit in the
     // eight flag bytes without growing the header.
     assert!(size_of::<std::sync::atomic::AtomicU8>() == 1);
@@ -95,8 +96,8 @@ const _: () = {
     assert!(GC_HEADER_NEXT_OFFSET == 8);
     // The claims are the four bytes before `next`, in order: two reserved,
     // the live generation byte, one reserved.
-    assert!(GcHeaderByte::TypeTag.offset() == GcHeaderByte::Remembered.offset() + 1);
-    assert!(GcHeaderByte::Flags.offset() == GcHeaderByte::TypeTag.offset() + 1);
+    assert!(GcHeaderByte::RiptideState.offset() == GcHeaderByte::Remembered.offset() + 1);
+    assert!(GcHeaderByte::Flags.offset() == GcHeaderByte::RiptideState.offset() + 1);
     assert!(GcHeaderByte::Gen.offset() == GcHeaderByte::Flags.offset() + 1);
     assert!(GcHeaderByte::CollectionObserved.offset() == GcHeaderByte::Gen.offset() + 1);
     assert!(GcHeaderByte::CollectionObserved.offset() + 1 == GC_HEADER_NEXT_OFFSET);

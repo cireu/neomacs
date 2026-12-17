@@ -154,7 +154,9 @@ pub(crate) const ABI_TAG: u32 = compute_abi_tag();
 // RecordObj, StringObj, VecLikeHeader, and GcHeader layouts, plus the
 // cons/string/veclike tags. Those words are mixed below so a stale
 // NEOVM_AOT_DIR unit is not served after a heap-layout change.
-const ABI_TAG_VERSION: u32 = 54;
+// v55: 统一为 Riptide 并发 GC：JIT 内联 Cons/Slot 写屏障改为单字节
+// `state >= POSSIBLY_BLACK (2)` 检查并跳慢路径降灰，彻底移除 card_table 路径。
+const ABI_TAG_VERSION: u32 = 55;
 
 /// Format version of the AOT descriptor spec-section + the runtime spec ABI
 /// (`SpecSlot`/`spec_expected` sidecar bases, the loader re-classify+arm protocol).
