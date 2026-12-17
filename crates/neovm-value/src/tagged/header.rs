@@ -909,13 +909,49 @@ pub use super::slice_view::{LispValueSlice, LispValueSliceIter};
 // 向量元素承载 Lisp 值，仅归所属 mutator 线程使用；并发标记器通过只读快照扫描。
 static_assertions::assert_not_impl_any!(LispValueVec: Send, Sync);
 
+/// 并发向量扫描写时复制期间退休的旧 `LispValueVec` 底层缓冲（托管于 `neovm-valloc` `AuxiliaryHeap`）。
+///
+/// 尺寸与 `Vec<AtomicTaggedValue>` 严格保持 3 字，保证 `TaggedHeap::retired_vector_buffers` 偏移不变。
+pub(crate) struct RetiredValueVecBacking {
+    ptr: *mut AtomicTaggedValue,
+    len: usize,
+    cap: usize,
+}
+
+// SAFETY: 退休后旧缓冲进入不可变只读态，仅在并发 Marker 汇合后由拥有者释放。
+unsafe impl Send for RetiredValueVecBacking {}
+
+impl RetiredValueVecBacking {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.cap
+    }
+}
+
+impl Drop for RetiredValueVecBacking {
+    #[inline]
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            if let Some(nn) = std::ptr::NonNull::new(self.ptr.cast::<u8>()) {
+                // SAFETY: `self.ptr` 来自 `AuxiliaryHeap::global()` 且已无活跃并发扫描读者。
+                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
+            }
+        }
+    }
+}
+
 impl Drop for LispValueVec {
     #[inline]
     fn drop(&mut self) {
-        if self.cap != Self::MAPPED_CAP_SENTINEL {
-            // SAFETY: `Owned` 状态的 `(ptr, len, cap)` 由 `Vec<AtomicTaggedValue>` 拆出并保持有效。
-            unsafe {
-                drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+        if self.cap != Self::MAPPED_CAP_SENTINEL && self.cap > 0 {
+            if let Some(nn) = std::ptr::NonNull::new(self.ptr.cast::<u8>()) {
+                // SAFETY: `Owned` 且 `cap > 0` 的底层缓冲全部由 `AuxiliaryHeap::global()` 分配。
+                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
             }
         }
     }
@@ -937,21 +973,56 @@ impl LispValueVec {
     /// `cap` 字段取此哨兵值表示 pdump 只读映射切片（合法堆容量上限 <= isize::MAX / 8，永不冲突）。
     pub const MAPPED_CAP_SENTINEL: usize = usize::MAX;
 
+    /// 从 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 分配可容纳至少 `min_cap` 个槽位的数组，
+    /// 返回 `(ptr, actual_slot_cap)`。
     #[inline]
-    fn from_owned_cells(cells: Vec<AtomicTaggedValue>) -> Self {
-        let mut cells = std::mem::ManuallyDrop::new(cells);
-        let cap = cells.capacity();
-        debug_assert!(cap != Self::MAPPED_CAP_SENTINEL);
-        Self {
-            ptr: cells.as_mut_ptr(),
-            len: cells.len(),
-            cap,
-            _not_send_sync: std::marker::PhantomData,
+    fn alloc_aux_slots(min_cap: usize) -> (*mut AtomicTaggedValue, usize) {
+        if min_cap == 0 {
+            return (std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr(), 0);
         }
+        let elem_size = std::mem::size_of::<AtomicTaggedValue>();
+        let elem_align = std::mem::align_of::<AtomicTaggedValue>();
+        let bytes = min_cap
+            .checked_mul(elem_size)
+            .expect("LispValueVec byte capacity overflow");
+        let (ptr, usable_bytes) = neovm_valloc::AuxiliaryHeap::global()
+            .alloc_usable(bytes, elem_align)
+            .unwrap_or_else(|_| {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(bytes, elem_align)
+                        .expect("LispValueVec layout"),
+                )
+            });
+        let cap = usable_bytes / elem_size;
+        debug_assert!(cap >= min_cap && cap != Self::MAPPED_CAP_SENTINEL);
+        (ptr.as_ptr().cast::<AtomicTaggedValue>(), cap)
     }
 
     pub fn owned(items: Vec<TaggedValue>) -> Self {
-        Self::from_owned_cells(value_vec::into_cells(items))
+        let len = items.len();
+        if len == 0 {
+            return Self {
+                ptr: std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr(),
+                len: 0,
+                cap: 0,
+                _not_send_sync: std::marker::PhantomData,
+            };
+        }
+        let (ptr, cap) = Self::alloc_aux_slots(len);
+        // SAFETY: `AtomicTaggedValue` 与 `TaggedValue` 布局完全透明且无 drop glue。
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                items.as_ptr().cast::<AtomicTaggedValue>(),
+                ptr,
+                len,
+            );
+        }
+        Self {
+            ptr,
+            len,
+            cap,
+            _not_send_sync: std::marker::PhantomData,
+        }
     }
 
     /// 构造指向 pdump 映射镜像的只读向量槽视图。
@@ -1066,19 +1137,26 @@ impl LispValueVec {
             self.len += 1;
             return;
         }
-        // 慢路径：需要扩容时安全拆出 Vec，先将原位重置为空防异常 double-free
+        // 慢路径：向 `AuxiliaryHeap` 申请 2 倍容量新槽位，拷贝旧元素并归还旧缓冲。
         let old_ptr = self.ptr;
         let old_len = self.len;
         let old_cap = self.cap;
-        self.ptr = std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr();
-        self.len = 0;
-        self.cap = 0;
-        let mut vec = unsafe { Vec::from_raw_parts(old_ptr, old_len, old_cap) };
-        vec.push(AtomicTaggedValue::new(value));
-        let mut vec = std::mem::ManuallyDrop::new(vec);
-        self.ptr = vec.as_mut_ptr();
-        self.len = vec.len();
-        self.cap = vec.capacity();
+        let new_min_cap = old_cap.saturating_mul(2).max(4);
+        let (new_ptr, new_cap) = Self::alloc_aux_slots(new_min_cap);
+        unsafe {
+            if old_len > 0 {
+                std::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len);
+            }
+            new_ptr.add(old_len).write(AtomicTaggedValue::new(value));
+        }
+        self.ptr = new_ptr;
+        self.len = old_len + 1;
+        self.cap = new_cap;
+        if old_cap > 0 {
+            if let Some(nn) = std::ptr::NonNull::new(old_ptr.cast::<u8>()) {
+                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
+            }
+        }
     }
 
     #[inline(always)]
@@ -1168,17 +1246,21 @@ impl LispValueVec {
         self.cap != Self::MAPPED_CAP_SENTINEL
     }
 
-    /// 并发向量扫描写时复制：克隆当前 Owned 底层并返回原始 `Vec` 交由 GC 延迟回收。
+    /// 并发向量扫描写时复制：克隆当前 Owned 底层并返回原始 `RetiredValueVecBacking` 交由 GC 延迟回收。
     #[inline]
-    pub(crate) fn clone_owned_backing(&mut self) -> Option<Vec<AtomicTaggedValue>> {
+    pub(crate) fn clone_owned_backing(&mut self) -> Option<RetiredValueVecBacking> {
         if !self.is_owned() {
             return None;
         }
         let cloned = Self::owned(self.as_value_slice().to_vec());
         let old = std::mem::replace(self, cloned);
         let old = std::mem::ManuallyDrop::new(old);
-        // SAFETY: `old` 确认为 Owned，所有权完整移交给返回的 `Vec`。
-        Some(unsafe { Vec::from_raw_parts(old.ptr, old.len, old.cap) })
+        // SAFETY: `old` 确认为 Owned，所有权完整移交给返回的 `RetiredValueVecBacking`。
+        Some(RetiredValueVecBacking {
+            ptr: old.ptr,
+            len: old.len,
+            cap: old.cap,
+        })
     }
 }
 
