@@ -65,6 +65,7 @@ mod publication_roots;
 pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]
 pub use cache_root_scan::CacheRootScan;
+pub use mark_sweep::gc_marker_unchain_epoch;
 
 /// Optional heap-write observation, used by tests/introspection to inspect which
 /// owners (and optionally which individual writes) were mutated since the last
@@ -2055,7 +2056,7 @@ impl TaggedHeap {
             logical_bytes,
             capacity_bytes,
             owned: string.has_owned_storage(),
-            mapped: !string.has_owned_storage(),
+            mapped: string.is_borrowed(),
         }
     }
 

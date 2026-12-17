@@ -207,7 +207,12 @@ fn string_gc_typed_published_edits_charge_only_new_backing_extents() {
             .iter()
             .find(|arena| arena.class == "string")
             .unwrap();
-        assert!(storage.payload_capacity_bytes > 0);
+        if mode.starts_with("borrowed") {
+            assert!(storage.payload_capacity_bytes > 0);
+        } else {
+            // 40B LispString 对 <= 14B 的 `from_utf8("abc")` 走内联 SSO，外部堆载荷容量严格为 0。
+            assert_eq!(storage.payload_capacity_bytes, 0);
+        }
         observed.push((
             mode,
             heap.bytes_since_gc_exact() - before,

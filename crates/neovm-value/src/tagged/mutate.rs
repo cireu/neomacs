@@ -856,7 +856,7 @@ pub fn with_string_bytes_mut<R>(value: TaggedValue, f: impl FnOnce(&mut [u8]) ->
     // SAFETY: the published string is exclusively borrowed until the closure
     // ends. No callback, collector safepoint, or escaping payload loan is allowed.
     let string = unsafe { &mut (*ptr).data };
-    if !string.has_owned_storage() {
+    if !string.is_writable_in_place() {
         let allocated = string.materialize_owned_storage();
         // Bill before invoking f, including when its fixed-size edit unwinds.
         with_store_state(|store| note_string_backing_allocation_in_store(store, allocated));
@@ -1026,7 +1026,7 @@ pub(crate) fn set_string_byte_same_char_count_in_store(
     {
         return false;
     }
-    if string.has_owned_storage() {
+    if string.is_writable_in_place() {
         string.set_byte_same_char_count(byte_pos, byte);
     } else {
         string.set_byte_same_char_count(byte_pos, byte);

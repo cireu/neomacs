@@ -2792,6 +2792,19 @@ impl TaggedHeap {
 /// Marker-chain maintenance between the mark phase and the sweep.
 /// Moved out of `gc.rs` with the rest of the mark/sweep cycle: the chain
 /// splice must run while every allocation is still readable, which is the
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+/// 全局单调递增的死亡 Marker 摘链代际号（仅在 `unchain_dead_markers` 实际摘除至少 1 个死亡节点时递增）。
+///
+/// 不向 `TaggedHeap` 新增字段，严格保持 `store_layout.rs` 既定偏移不变。
+static GC_MARKER_UNCHAIN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 返回最近一次 GC 实际摘除死亡 Marker 时的全局代际号（1 次 `Acquire` 读取，供 `MarkerTable` 零开销对账）。
+#[inline]
+pub fn gc_marker_unchain_epoch() -> u64 {
+    GC_MARKER_UNCHAIN_EPOCH.load(AtomicOrdering::Acquire)
+}
+
 /// ordering this module owns (`chain_splice_at_head`/`unchain` are also the
 /// only writers of the `chained` bit).
 impl TaggedHeap {
@@ -2805,6 +2818,7 @@ impl TaggedHeap {
         let slots = std::mem::take(&mut self.marker_chain_head_slots);
         let parity = self.mark_parity;
         let scope = self.collection_scope();
+        let mut unlinked_any = false;
         for slot in slots {
             unsafe {
                 let mut prev: *mut MarkerObj = std::ptr::null_mut();
@@ -2837,6 +2851,7 @@ impl TaggedHeap {
                     } else {
                         // Dead — splice out. The generic `sweep_objects`
                         // pass frees the allocation.
+                        unlinked_any = true;
                         if prev.is_null() {
                             *slot = next;
                         } else {
@@ -2848,6 +2863,9 @@ impl TaggedHeap {
                     curr = next;
                 }
             }
+        }
+        if unlinked_any {
+            GC_MARKER_UNCHAIN_EPOCH.fetch_add(1, AtomicOrdering::Release);
         }
     }
 }
