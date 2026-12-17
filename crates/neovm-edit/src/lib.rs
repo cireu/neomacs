@@ -5,6 +5,8 @@
 
 pub mod buffer;
 pub mod emacs_core;
+pub mod mv;
+pub mod mv_pool;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 

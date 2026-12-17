@@ -3862,6 +3862,42 @@ impl Buffer {
         BufferTextSnapshot::from_buffer_text(&self.text)
     }
 
+    /// 切出多表强一致跨线程只读快照 [`BufferSnapshot`](super::snapshot::BufferSnapshot)
+    /// （文本 `SharedRopeSnapshot` + 属性 `TextPropsSnapshot` + 无锁 `OverlayRenderSnapshot` + 统一 `Lsn`）。
+    #[inline]
+    pub fn capture_snapshot(&self) -> super::snapshot::BufferSnapshot {
+        let lsn = self.text.current_lsn();
+        let text = self.text.shared_rope_snapshot();
+        let props = self.text.persistent_props_snapshot();
+        let overlays = self.overlays.render_snapshot();
+        let accessible = self.accessible_emacs_byte_range();
+        // 组合影响排版结果的关键缓冲区状态指纹（窄化区间 + overlay 代际）。
+        let display_vars_hash = (accessible.start().get() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (accessible.end().get() as u64).rotate_left(17)
+            ^ overlays.generation().rotate_left(33);
+        super::snapshot::BufferSnapshot {
+            buffer_id: self.id,
+            lsn,
+            text,
+            props,
+            overlays,
+            accessible,
+            display_vars_hash,
+        }
+    }
+
+    /// 返回当前缓冲区 WAL 的最新逻辑时钟 `Lsn`。
+    #[inline]
+    pub fn wal_lsn(&self) -> super::wal::Lsn {
+        self.text.current_lsn()
+    }
+
+    /// 获取自 `since` 之后（不含 `since`）的 WAL 增量变更切片，供外部 `MvSlot` 消费。
+    #[inline]
+    pub fn wal_slice_since(&self, since: super::wal::Lsn) -> super::wal::OwnedWalSlice {
+        self.text.wal_slice_since(since)
+    }
+
     /// 构造覆盖 `range` 的零拷贝 `Read + BufRead` 流式字节读取器（脱离 `&Buffer` 借用）。
     #[inline]
     pub fn byte_reader(&self, range: EmacsByteRange) -> RopeByteReader {

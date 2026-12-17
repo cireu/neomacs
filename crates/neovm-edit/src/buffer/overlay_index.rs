@@ -1453,7 +1453,6 @@ impl OverlayIndex {
     }
 
     /// Monotonic stamp of index writes. A no-op remap does not advance it.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn generation(&self) -> u64 {
         self.core.read().generation
     }

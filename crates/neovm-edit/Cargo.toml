@@ -21,11 +21,13 @@ redisplay-test-policy = []
 
 [dependencies]
 neovm-value = { path = "../neovm-value", default-features = false }
+crossbeam-channel.workspace = true
 libc.workspace = true
 malachite.workspace = true
 memchr.workspace = true
 num_enum.workspace = true
 parking_lot.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 static_assertions.workspace = true

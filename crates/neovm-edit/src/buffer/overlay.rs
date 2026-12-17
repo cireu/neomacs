@@ -28,6 +28,7 @@ use super::overlay_index::{
     EndpointKind, LiveOverlayIndex, OverlayBatchOrder, OverlayEditEffect, OverlayEditOrder,
     OverlayEndpoint, OverlayEndpointRecords, OverlayIdentity, OverlayIndex, OverlayTextEdit,
 };
+use super::overlay_snapshot::{OverlayRenderEntry, OverlayRenderSnapshot};
 use super::position::{CharPos0, EmacsByteLen, EmacsBytePos, EmacsByteRange};
 use super::text::{TextEditRange, TextInsertion, TextReplacement};
 
@@ -411,6 +412,8 @@ pub struct OverlayList {
     snapshot_copies: RefCell<FxHashMap<u64, SnapshotCopyEntry>>,
     snapshot_copy_stamp: Cell<u64>,
     snapshot_copy_insert_order: RefCell<std::collections::VecDeque<(u64, u64)>>,
+    /// 按 `index.generation()` 缓存的跨线程无锁纯值渲染快照（未修改 Overlay 时 $O(1)$ `Arc::clone`）。
+    render_snapshot: RefCell<Option<(u64, OverlayRenderSnapshot)>>,
 }
 #[cfg(any(test, feature = "test-support"))]
 pub struct OverlayList {
@@ -427,6 +430,8 @@ pub struct OverlayList {
     snapshot_copies: RefCell<FxHashMap<u64, SnapshotCopyEntry>>,
     snapshot_copy_stamp: Cell<u64>,
     snapshot_copy_insert_order: RefCell<std::collections::VecDeque<(u64, u64)>>,
+    /// 按 `index.generation()` 缓存的跨线程无锁纯值渲染快照（未修改 Overlay 时 $O(1)$ `Arc::clone`）。
+    render_snapshot: RefCell<Option<(u64, OverlayRenderSnapshot)>>,
 }
 
 /// An evaluator-owned immutable overlay index. Like overlay plist values,
@@ -480,6 +485,30 @@ impl OverlayList {
     /// copy kept this way keeps its object identity, as the live overlay it
     /// mirrors does, so `bits()` of a snapshot copy no longer changes on every
     /// edit or plist write.
+    /// 切出跨线程纯值无锁 `OverlayRenderSnapshot`（100% `Send + Sync`，零 `RwLock`、零 `Stale`）。
+    ///
+    /// 按 `index.generation()` 记忆化：未发生 Overlay 写操作时仅做一次 $O(1)$ `Arc::clone`。
+    pub fn render_snapshot(&self) -> OverlayRenderSnapshot {
+        let generation = self.index.generation();
+        if let Some((cached_gen, snap)) = self.render_snapshot.borrow().as_ref()
+            && *cached_gen == generation
+        {
+            return snap.clone();
+        }
+        let overlays = self.index.all_ascending();
+        let mut entries = Vec::with_capacity(overlays.len());
+        for ov in overlays {
+            if let Some(range) = self.index.range(ov)
+                && let Some(entry) = OverlayRenderEntry::from_live_overlay(ov, range)
+            {
+                entries.push(entry);
+            }
+        }
+        let snap = OverlayRenderSnapshot::from_entries(generation, entries);
+        *self.render_snapshot.borrow_mut() = Some((generation, snap.clone()));
+        snap
+    }
+
     pub fn snapshot(&self) -> OverlaySnapshot {
         if let Some(snapshot) = self.snapshot.borrow().as_ref() {
             return snapshot.clone();
@@ -2078,6 +2107,7 @@ impl OverlayList {
             snapshot_copies: RefCell::new(FxHashMap::default()),
             snapshot_copy_stamp: Cell::new(0),
             snapshot_copy_insert_order: RefCell::new(std::collections::VecDeque::new()),
+            render_snapshot: RefCell::new(None),
         }
     }
 
