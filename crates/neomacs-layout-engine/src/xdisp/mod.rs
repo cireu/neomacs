@@ -8,7 +8,9 @@
 //! 5. [`async_pool`]：后台异步多核 Layout 调度池、覆盖式合帧与 `NeedLispEval::Fontify` 协同通道。
 
 pub mod async_pool;
+pub mod body_view;
 pub mod iterator;
+pub mod line_cache;
 pub mod row_builder;
 pub mod scheduler;
 pub mod text_source;
@@ -16,6 +18,14 @@ pub mod window_matrix;
 
 pub use async_pool::{
     AsyncLayoutPool, AsyncLayoutStats, AsyncLayoutStatsSnapshot, NeedLispEval, WindowLayoutJob,
+};
+pub use body_view::{
+    BlockSlot, BodyBlockModel, BodyByteDim, BodyHeightDim, BodyLayoutContext, BodyView,
+    BodyViewExt, BodyViewSlot, BodyVisualLine, BodyWorkerScratch, LayoutSummary, SceneBlock,
+};
+pub use line_cache::{
+    CacheStats, CachedGlyphAdvance, CachedLineMetrics, GlyphWidthKind, LONG_LINE_SPLIT_THRESHOLD,
+    LineCacheKey, LineLayoutCache, RunCache, RunCacheKey,
 };
 pub use iterator::{
     DisplayElement, DisplayIterator, GlyphMeasurer, ItMethod, LineWrapMode, MonospaceMeasurer,
