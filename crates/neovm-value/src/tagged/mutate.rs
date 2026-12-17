@@ -1403,7 +1403,8 @@ pub fn with_marker_data_mut<R>(
     let ptr = raw as *mut MarkerObj;
     note_heap_write(value, HeapWriteKind::LispMarker);
     // SAFETY: `ptr` was validated as a live `MarkerObj` and `_guard` excludes re-entry.
-    Some(f(unsafe { &mut (*ptr).data }))
+    // 通过 `MarkerObj::data_mut()` 强制先同步 `MarkerTable` 挂起惰性偏移。
+    Some(f(unsafe { (*ptr).data_mut() }))
 }
 
 #[inline]

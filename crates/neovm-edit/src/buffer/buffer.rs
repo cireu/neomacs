@@ -1888,9 +1888,10 @@ impl MarkerRef {
     #[inline]
     pub fn anchor(self) -> Option<TextPositionAnchor> {
         let ptr = self.0?;
+        // `MarkerObj::data()` 在编译期强制执行 `MarkerTable` 惰性偏移按需同步。
         // SAFETY: the reference's owner guarantees the marker is allocated;
         // only its payload fields are read.
-        Some(unsafe { marker_data_anchor(&(*ptr.as_ptr()).data) })
+        Some(unsafe { marker_data_anchor((*ptr.as_ptr()).data()) })
     }
 
     #[inline]
@@ -1898,7 +1899,7 @@ impl MarkerRef {
         match self.0 {
             // SAFETY: see `anchor`.
             Some(ptr) => {
-                if unsafe { (*ptr.as_ptr()).data.insertion_type() } {
+                if unsafe { (*ptr.as_ptr()).insertion_type() } {
                     InsertionType::After
                 } else {
                     InsertionType::Before
@@ -1912,7 +1913,7 @@ impl MarkerRef {
     pub fn buffer_id(self) -> Option<BufferId> {
         let ptr = self.0?;
         // SAFETY: see `anchor`.
-        unsafe { (*ptr.as_ptr()).data.buffer_id() }
+        unsafe { (*ptr.as_ptr()).buffer_id() }
     }
 
     /// Whether the marker is still spliced into a chain.
@@ -1920,7 +1921,7 @@ impl MarkerRef {
     pub(crate) fn is_chained(self) -> bool {
         match self.0 {
             // SAFETY: see `anchor`.
-            Some(ptr) => unsafe { (*ptr.as_ptr()).data.chained() },
+            Some(ptr) => unsafe { (*ptr.as_ptr()).chained() },
             None => false,
         }
     }
@@ -4805,7 +4806,7 @@ impl Buffer {
         self.text.chain_walk_nodes(|ptr| {
             // SAFETY: `chain_walk_nodes` yields live chain-owned MarkerObjs;
             // the payload reference is valid for the duration of the call.
-            f(ptr, unsafe { &(*ptr).data });
+            f(ptr, unsafe { (*ptr).data() });
         });
     }
 
@@ -5372,7 +5373,7 @@ impl Buffer {
                     contains[index] = true;
                 }
             }
-            curr = unsafe { (*curr).data.next_marker_ptr() };
+            curr = unsafe { (*curr).next_marker_ptr() };
             guard += 1;
         }
         contains
@@ -5452,9 +5453,10 @@ impl Buffer {
         }
         let ptr = self.mark_marker.as_ptr();
         if self.mark_marker.buffer_id() == Some(self.id) && self.mark_marker.is_chained() {
-            // Update existing marker position via the chain.
+            // 通过 `BufferText::move_marker_ptr_to_anchor` 同步更新链上节点与 `MarkerTable` 索引，
+            // 避免后续惰性同步把 `mark_marker` 覆写回旧位置。
             unsafe {
-                set_marker_data_anchor(&mut (*ptr).data, position);
+                self.text.move_marker_ptr_to_anchor(ptr, position);
             }
             return;
         }

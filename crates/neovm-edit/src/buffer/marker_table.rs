@@ -911,7 +911,7 @@ impl MarkerTable {
                     // 降级前顺手刷齐剩余活节点，保持 Small 态 100% 实时一致
                     unsafe {
                         for e in &entries {
-                            set_marker_data_anchor(&mut (*e.ptr).data, e.anchor());
+                            set_marker_data_anchor((*e.ptr).raw_data_unsynced_mut(), e.anchor());
                         }
                     }
                     self.storage = MarkerStorage::Small(entries.into_iter().collect());
@@ -936,7 +936,7 @@ impl MarkerTable {
     pub(crate) unsafe fn sync_one_marker(&self, ptr: *mut MarkerObj) -> bool {
         if let Some(anchor) = self.resolve_ptr(ptr) {
             unsafe {
-                set_marker_data_anchor(&mut (*ptr).data, anchor);
+                set_marker_data_anchor((*ptr).raw_data_unsynced_mut(), anchor);
             }
             true
         } else {
@@ -953,7 +953,7 @@ impl MarkerTable {
             let entries = tree.drain_all_entries();
             unsafe {
                 for e in &entries {
-                    set_marker_data_anchor(&mut (*e.ptr).data, e.anchor());
+                    set_marker_data_anchor((*e.ptr).raw_data_unsynced_mut(), e.anchor());
                 }
             }
         }
@@ -966,16 +966,16 @@ impl MarkerTable {
         let mut rebuilt: Vec<MarkerEntry> = Vec::with_capacity(live_ptrs.len());
 
         // 对所有仍存活的指针，优先从 MarkerTable 自身安全节点中解析最新坐标并写回 MarkerObj，
-        // 若某活指针尚未入表则从其自身 `(*ptr).data` 读取。
+        // 若某活指针尚未入表则从其自身底层坐标读取。
         for &ptr in live_ptrs {
             let anchor = if let Some(resolved) = self.resolve_ptr(ptr) {
                 unsafe {
-                    set_marker_data_anchor(&mut (*ptr).data, resolved);
+                    set_marker_data_anchor((*ptr).raw_data_unsynced_mut(), resolved);
                 }
                 resolved
             } else {
                 unsafe {
-                    let d = &(*ptr).data;
+                    let d = (*ptr).raw_data_unsynced();
                     TextPositionAnchor::new(d.charpos, d.bytepos)
                 }
             };
@@ -984,6 +984,25 @@ impl MarkerTable {
             }
         }
 
+        if rebuilt.len() <= MARKER_SMALL_CAP {
+            self.storage = MarkerStorage::Small(rebuilt.into_iter().collect());
+        } else {
+            self.storage = MarkerStorage::Tree(MarkerShiftTree::from_entries(rebuilt));
+        }
+        self.has_pending_lazy = false;
+        self.seen_gc_epoch = neovm_value::gc_marker_unchain_epoch();
+    }
+
+    /// 按重映射后的权威 `(ptr, anchor)` 列表重建空间索引（供 `remap_marker_anchors` 在已 flush 且已写回 `MarkerObj` 后调用）。
+    pub(crate) fn rebuild_from_anchors(&mut self, remapped: &[(*mut MarkerObj, TextPositionAnchor)]) {
+        debug_assert!(
+            !self.has_pending_lazy,
+            "rebuild_from_anchors 调用前必须先 flush 挂起的惰性偏移"
+        );
+        let rebuilt: Vec<MarkerEntry> = remapped
+            .iter()
+            .map(|&(ptr, anchor)| MarkerEntry::new(anchor, ptr))
+            .collect();
         if rebuilt.len() <= MARKER_SMALL_CAP {
             self.storage = MarkerStorage::Small(rebuilt.into_iter().collect());
         } else {
@@ -1013,14 +1032,17 @@ impl MarkerTable {
                     let should_move = if entry.byte_pos > insert_pos {
                         true
                     } else if !strict_after && entry.byte_pos == insert_pos {
-                        unsafe { (*entry.ptr).data.insertion_type() }
+                        unsafe { (*entry.ptr).insertion_type() }
                     } else {
                         false
                     };
                     if should_move {
                         entry.apply_signed_delta(db, dc);
                         unsafe {
-                            apply_marker_data_delta(&mut (*entry.ptr).data, insert_delta);
+                            apply_marker_data_delta(
+                                (*entry.ptr).raw_data_unsynced_mut(),
+                                insert_delta,
+                            );
                         }
                     }
                 }
@@ -1035,12 +1057,12 @@ impl MarkerTable {
                     let mut at_pos = Vec::new();
                     tree.collect_in_byte_range(insert_pos.get(), insert_pos.get(), &mut at_pos);
                     for mut e in at_pos {
-                        if unsafe { (*e.ptr).data.insertion_type() } {
+                        if unsafe { (*e.ptr).insertion_type() } {
                             tree.remove_ptr(e.ptr);
                             e.apply_signed_delta(db, dc);
                             tree.insert(e);
                             unsafe {
-                                set_marker_data_anchor(&mut (*e.ptr).data, e.anchor());
+                                set_marker_data_anchor((*e.ptr).raw_data_unsynced_mut(), e.anchor());
                             }
                             moved_at = true;
                         }
@@ -1072,13 +1094,19 @@ impl MarkerTable {
                     if entry.byte_pos > range.byte_end() {
                         entry.apply_signed_delta(db, dc);
                         unsafe {
-                            apply_marker_data_delta(&mut (*entry.ptr).data, delete_delta);
+                            apply_marker_data_delta(
+                                (*entry.ptr).raw_data_unsynced_mut(),
+                                delete_delta,
+                            );
                         }
                     } else if entry.byte_pos > range.byte_start() {
                         entry.byte_pos = range.byte_start();
                         entry.char_pos = range.char_start();
                         unsafe {
-                            set_marker_data_anchor(&mut (*entry.ptr).data, range.start_anchor());
+                            set_marker_data_anchor(
+                                (*entry.ptr).raw_data_unsynced_mut(),
+                                range.start_anchor(),
+                            );
                         }
                     }
                 }
@@ -1102,7 +1130,7 @@ impl MarkerTable {
                     let new_entry = MarkerEntry::new(range.start_anchor(), e.ptr);
                     tree.insert(new_entry);
                     unsafe {
-                        set_marker_data_anchor(&mut (*e.ptr).data, range.start_anchor());
+                        set_marker_data_anchor((*e.ptr).raw_data_unsynced_mut(), range.start_anchor());
                     }
                 }
                 if moved_suffix {
@@ -1137,14 +1165,17 @@ impl MarkerTable {
                     if entry.byte_pos >= old_range.byte_end() {
                         entry.apply_signed_delta(db, dc);
                         unsafe {
-                            apply_marker_data_delta(&mut (*entry.ptr).data, replace_delta);
+                            apply_marker_data_delta(
+                                (*entry.ptr).raw_data_unsynced_mut(),
+                                replace_delta,
+                            );
                         }
                     } else if entry.byte_pos > old_range.byte_start() {
                         entry.byte_pos = old_range.byte_start();
                         entry.char_pos = old_range.char_start();
                         unsafe {
                             set_marker_data_anchor(
-                                &mut (*entry.ptr).data,
+                                (*entry.ptr).raw_data_unsynced_mut(),
                                 old_range.start_anchor(),
                             );
                         }
@@ -1166,7 +1197,10 @@ impl MarkerTable {
                 for e in collapsed {
                     tree.insert(MarkerEntry::new(old_range.start_anchor(), e.ptr));
                     unsafe {
-                        set_marker_data_anchor(&mut (*e.ptr).data, old_range.start_anchor());
+                        set_marker_data_anchor(
+                            (*e.ptr).raw_data_unsynced_mut(),
+                            old_range.start_anchor(),
+                        );
                     }
                 }
                 if moved_suffix {
@@ -1194,7 +1228,10 @@ impl MarkerTable {
                     if entry.byte_pos == pos {
                         entry.apply_signed_delta(db, dc);
                         unsafe {
-                            apply_marker_data_delta(&mut (*entry.ptr).data, insert_delta);
+                            apply_marker_data_delta(
+                                (*entry.ptr).raw_data_unsynced_mut(),
+                                insert_delta,
+                            );
                         }
                     }
                 }
@@ -1207,7 +1244,7 @@ impl MarkerTable {
                     e.apply_signed_delta(db, dc);
                     tree.insert(e);
                     unsafe {
-                        set_marker_data_anchor(&mut (*e.ptr).data, e.anchor());
+                        set_marker_data_anchor((*e.ptr).raw_data_unsynced_mut(), e.anchor());
                     }
                 }
             }
@@ -1226,7 +1263,7 @@ impl MarkerTable {
         let mut push_if_affected = |entry: MarkerEntry| {
             let charpos1 = entry.char_pos.to_lisp().as_i64();
             if from1 <= charpos1 && charpos1 <= to1 {
-                let ins = unsafe { (*entry.ptr).data.insertion_type() };
+                let ins = unsafe { (*entry.ptr).insertion_type() };
                 let target = if ins { to1 } else { from1 };
                 let adjustment = target - charpos1;
                 if adjustment != 0 {
@@ -1269,16 +1306,16 @@ mod tests {
     use neovm_value::tagged::header::{VecLikeHeader, VecLikeType};
 
     fn make_boxed_marker(buf: BufferId, byte: usize, ch: usize, after: bool) -> Box<MarkerObj> {
-        Box::new(MarkerObj {
-            header: VecLikeHeader::new(VecLikeType::Marker),
-            data: LispMarker::new(
+        Box::new(MarkerObj::new(
+            VecLikeHeader::new(VecLikeType::Marker),
+            LispMarker::new(
                 MarkerBuffer::attached(buf),
                 CharPos0::new(ch),
                 EmacsBytePos::new(byte),
                 after,
                 true,
             ),
-        })
+        ))
     }
 
     #[test]
@@ -1435,8 +1472,8 @@ mod tests {
         assert!(!table.has_pending_lazy());
         for &(eb, ec, _, ptr) in &naive {
             unsafe {
-                assert_eq!((*ptr).data.bytepos.get(), eb);
-                assert_eq!((*ptr).data.charpos.get(), ec);
+                assert_eq!((*ptr).raw_data_unsynced().bytepos.get(), eb);
+                assert_eq!((*ptr).raw_data_unsynced().charpos.get(), ec);
             }
         }
     }

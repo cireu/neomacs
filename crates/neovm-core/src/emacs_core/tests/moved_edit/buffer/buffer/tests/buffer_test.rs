@@ -2905,24 +2905,24 @@ fn state_markers_survive_gc_without_lisp_references() {
     // reused for something else, `data.buffer` will almost certainly no
     // longer match `expected_buf`.
     unsafe {
-        let pt_buffer = (*pt_ptr).data.buffer_id();
-        let begv_buffer = (*begv_ptr).data.buffer_id();
-        let zv_buffer = (*zv_ptr).data.buffer_id();
+        let pt_buffer = (*pt_ptr).buffer_id();
+        let begv_buffer = (*begv_ptr).buffer_id();
+        let zv_buffer = (*zv_ptr).buffer_id();
 
         assert_eq!(pt_buffer, Some(expected_buf), "pt_marker survived GC");
         assert_eq!(begv_buffer, Some(expected_buf), "begv_marker survived GC");
         assert_eq!(zv_buffer, Some(expected_buf), "zv_marker survived GC");
 
         assert!(
-            (*pt_ptr).data.chained(),
+            (*pt_ptr).chained(),
             "pt_marker is still spliced into the chain"
         );
         assert!(
-            (*begv_ptr).data.chained(),
+            (*begv_ptr).chained(),
             "begv_marker is still spliced into the chain"
         );
         assert!(
-            (*zv_ptr).data.chained(),
+            (*zv_ptr).chained(),
             "zv_marker is still spliced into the chain"
         );
     }
@@ -2992,7 +2992,7 @@ fn buffer_mark_marker_survives_gc_without_lisp_reference() {
 
     unsafe {
         assert_eq!(
-            (*mark_ptr).data.buffer_id(),
+            (*mark_ptr).buffer_id(),
             Some(buffer_id),
             "raw buffer mark pointer still refers to its buffer"
         );

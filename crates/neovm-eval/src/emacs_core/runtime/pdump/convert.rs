@@ -2077,10 +2077,7 @@ impl<'a> LoadDecoder<'a> {
                     unsafe {
                         std::ptr::write(
                             ptr,
-                            MarkerObj {
-                                header: VecLikeHeader::new(VecLikeType::Marker),
-                                data,
-                            },
+                            MarkerObj::new(VecLikeHeader::new(VecLikeType::Marker), data),
                         );
                         Value::from_veclike_ptr(ptr.cast::<VecLikeHeader>())
                     }

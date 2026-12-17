@@ -41,7 +41,7 @@ fn mk_ptr(v: TaggedValue) -> *const u8 {
 }
 fn mk_id(v: TaggedValue) -> usize {
     let obj = unsafe { &*(v.as_veclike_ptr().unwrap() as *const MarkerObj) };
-    obj.data.charpos.get()
+    obj.data().charpos.get()
 }
 /// Marker is POD (no Drop): `LispMarker` holds no Values and its chain link
 /// is a raw pointer, so the generic sweep/teardown `drop_in_place` walk

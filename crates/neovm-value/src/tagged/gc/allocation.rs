@@ -1064,10 +1064,7 @@ impl TaggedHeap {
             // FULL-HEADER WRITE: never partially reuse prior slot bytes.
             std::ptr::write(
                 ptr,
-                MarkerObj {
-                    header: VecLikeHeader::new(VecLikeType::Marker),
-                    data,
-                },
+                MarkerObj::new(VecLikeHeader::new(VecLikeType::Marker), data),
             );
             // BORN-AT-PARITY, unconditionally.
             (*ptr).header.gc.set_marked(self.mark_parity);

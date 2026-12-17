@@ -2825,7 +2825,7 @@ impl TaggedHeap {
                 let mut prev: *mut MarkerObj = std::ptr::null_mut();
                 let mut curr = *slot;
                 while !curr.is_null() {
-                    let next = (*curr).data.next_marker_ptr();
+                    let next = (*curr).next_marker_ptr();
                     // Buffer marker chains can hold TENURED markers (promoted
                     // at the first partition cycle): their bit froze at
                     // promotion and must not be interpreted against the
@@ -2856,10 +2856,10 @@ impl TaggedHeap {
                         if prev.is_null() {
                             *slot = next;
                         } else {
-                            (*prev).data.set_next_marker(next);
+                            (*prev).set_next_marker(next);
                         }
-                        (*curr).data.set_next_marker(std::ptr::null_mut());
-                        (*curr).data.set_chained(false);
+                        (*curr).set_next_marker(std::ptr::null_mut());
+                        (*curr).set_chained(false);
                     }
                     curr = next;
                 }

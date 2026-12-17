@@ -1999,10 +1999,109 @@ pub struct OverlayObj {
 }
 
 /// Heap-allocated marker.
+///
+/// `data` 字段严格私有，防止任何业务路径绕过 `MarkerTable` 惰性偏移同步直接读取陈旧坐标：
+/// - 读写位置坐标一律走 [`Self::data`] / [`Self::data_mut`]（自动按需同步）；
+/// - 仅读/写不受惰性偏移影响的元数据或链表指针，走显式元数据方法（零同步开销）；
+/// - 仅限 `MarkerTable` / `BufferText` 已持有权威同步权时调用 `raw_data_unsynced*`。
 #[repr(C)]
 pub struct MarkerObj {
     pub header: VecLikeHeader,
-    pub data: crate::heap_types::LispMarker,
+    data: crate::heap_types::LispMarker,
+}
+
+impl MarkerObj {
+    #[inline]
+    pub const fn new(header: VecLikeHeader, data: crate::heap_types::LispMarker) -> Self {
+        Self { header, data }
+    }
+
+    /// 同步挂起的 `MarkerTable` 惰性偏移后返回只读 `LispMarker` 引用。
+    #[inline]
+    pub fn data(&self) -> &crate::heap_types::LispMarker {
+        crate::value::sync_marker_if_lazy_pending(self);
+        &self.data
+    }
+
+    /// 同步挂起的 `MarkerTable` 惰性偏移后返回可变 `LispMarker` 引用。
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut crate::heap_types::LispMarker {
+        crate::value::sync_marker_if_lazy_pending(self);
+        &mut self.data
+    }
+
+    /// 零同步读取所属 buffer id（不受 `MarkerTable` 惰性位移影响）。
+    #[inline]
+    pub fn buffer_id(&self) -> Option<crate::value::buffer_vocab::BufferId> {
+        self.data.buffer_id()
+    }
+
+    /// 零同步读取 `insertion_type`（不受 `MarkerTable` 惰性位移影响）。
+    #[inline]
+    pub fn insertion_type(&self) -> bool {
+        self.data.insertion_type()
+    }
+
+    /// 零同步读取是否在 buffer 侵入式链上。
+    #[inline]
+    pub fn chained(&self) -> bool {
+        self.data.chained()
+    }
+
+    /// 零同步读取侵入式链下一个 `MarkerObj` 指针。
+    #[inline]
+    pub fn next_marker_ptr(&self) -> *mut MarkerObj {
+        self.data.next_marker_ptr()
+    }
+
+    #[inline]
+    pub fn set_next_marker(&mut self, next: *mut MarkerObj) {
+        self.data.set_next_marker(next);
+    }
+
+    #[inline]
+    pub fn set_chained(&mut self, chained: bool) {
+        self.data.set_chained(chained);
+    }
+
+    #[inline]
+    pub fn set_insertion_type(&mut self, insertion_type: bool) {
+        self.data.set_insertion_type(insertion_type);
+    }
+
+    #[inline]
+    pub fn set_last_position_valid(&mut self, valid: bool) {
+        self.data.set_last_position_valid(valid);
+    }
+
+    #[inline]
+    pub fn attach_to(&mut self, buf_id: crate::value::buffer_vocab::BufferId) {
+        self.data.attach_to(buf_id);
+    }
+
+    #[inline]
+    pub fn detach(&mut self) {
+        self.data.detach();
+    }
+
+    /// 绕过惰性同步直接读取底层 `LispMarker`。
+    ///
+    /// # Safety
+    /// 调用方必须已确保所属 `BufferText` 的 `MarkerTable` 惰性偏移已针对本节点同步或全量冲刷，
+    /// 或仅在未上链/刚初始化节点上调用。
+    #[inline]
+    pub unsafe fn raw_data_unsynced(&self) -> &crate::heap_types::LispMarker {
+        &self.data
+    }
+
+    /// 绕过惰性同步直接可变借用底层 `LispMarker`（专供 `MarkerTable` 与 `BufferText` 回写权威坐标）。
+    ///
+    /// # Safety
+    /// 调用方必须持有所属 `BufferText` 的 `MarkerTable` 同步所有权，并在修改坐标后保持表与节点一致。
+    #[inline]
+    pub unsafe fn raw_data_unsynced_mut(&mut self) -> &mut crate::heap_types::LispMarker {
+        &mut self.data
+    }
 }
 
 /// Heap-allocated buffer reference (wraps a BufferId).
