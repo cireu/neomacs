@@ -491,6 +491,7 @@ impl Context {
         self.itu.trace_roots(visit);
         #[cfg(feature = "jit")]
         crate::emacs_core::mini_jit::trace_roots(visit);
+        self.key_reader_scopes.trace_roots_with(visit);
         for entry in self.named_call_cache.values() {
             if let NamedCallTarget::Obarray(val) = &entry.target {
                 visit(*val);

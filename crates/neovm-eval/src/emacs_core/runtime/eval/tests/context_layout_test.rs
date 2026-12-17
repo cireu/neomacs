@@ -207,6 +207,10 @@ fn every_context_offset_is_mains() {
     // Phase 0 appends `meta_stack: Option<Box<MetaStack>>` (+8 bytes) at the
     // tail of Context without shifting any pinned offset.
     const META_STACK_EXTRA: usize = 8;
+    // Per-owner nested key-reader scope stack appended after the pinned layout
+    // (`Vec<KeyReaderFrame>` plus the scope-token counter = 32 bytes): only the
+    // Context total grows.
+    const KEY_READER_SCOPES_EXTRA: usize = 32;
     #[cfg(debug_assertions)]
     assert_eq!(
         size_of::<Context>(),
@@ -216,7 +220,8 @@ fn every_context_offset_is_mains() {
             + DISPLAY_VAR_MEMO_EXTRA
             + QUIT_SUSPENSIONS_EXTRA
             + RECLAIM_PARTICIPANT_EXTRA
-            + META_STACK_EXTRA,
+            + META_STACK_EXTRA
+            + KEY_READER_SCOPES_EXTRA,
         "Context size (debug with test instrumentation)"
     );
     #[cfg(not(debug_assertions))]
@@ -228,7 +233,8 @@ fn every_context_offset_is_mains() {
             + DISPLAY_VAR_MEMO_EXTRA
             + QUIT_SUSPENSIONS_EXTRA
             + RECLAIM_PARTICIPANT_EXTRA
-            + META_STACK_EXTRA,
+            + META_STACK_EXTRA
+            + KEY_READER_SCOPES_EXTRA,
         "Context size (release with test instrumentation)"
     );
     let table: &[(usize, usize, &str)] = &[

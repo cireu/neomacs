@@ -4389,6 +4389,12 @@ pub struct Context {
     pub(crate) reclaim_participant: Option<Box<neovm_value::tagged::gc::ReclaimParticipant>>,
     /// Meta-Continuation 控制栈（Prompt / Barrier）。惰性装箱（8 字节尾字段），零偏移扰动。
     pub(crate) meta_stack: Option<Box<meta_stack::MetaStack>>,
+    /// Per-owner stack of active key-reader invocations. Appended after the
+    /// pinned layout so every earlier `Context` offset stays put; only the
+    /// total size grows. Nested reads from timers, filters, menus, or input
+    /// methods suspend and restore the enclosing reader state here instead of
+    /// sharing `KBoard::current_key_sequence`.
+    pub(crate) key_reader_scopes: crate::emacs_core::eval::data::command_loop::KeyReaderScopeStack,
 }
 
 /// Token identifying one active suspension entry in [`QuitSuspensionStack`].

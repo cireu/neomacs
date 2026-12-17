@@ -2601,6 +2601,7 @@ impl Context {
             quit_suspensions: None,
             reclaim_participant,
             meta_stack: None,
+            key_reader_scopes: Default::default(),
             redisplay_fn: None,
             mode_line_display_flow: None,
             redisplay_prepare_fn: None,
