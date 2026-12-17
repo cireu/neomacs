@@ -19,7 +19,8 @@
 //!   后继续执行下一条指令，绝不产生不可控 OSR-Exit。
 
 use dynasm::dynasm;
-use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer};
+use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi};
+use neovm_valloc::{JitCodeAllocation, JitCodeHeap};
 use neovm_value::tagged::header::{ConsCell, LispValueVec, VecLikeHeader, VecLikeType, VectorObj};
 use neovm_value::tagged::value::{
     FIXNUM_CHECK_MASK, FIXNUM_CHECK_VALUE, FIXNUM_SHIFT, TAG_CONS, TAG_FLOAT, TAG_MASK,
@@ -36,16 +37,26 @@ use super::helpers::{
     bj_unbind, bj_unwind_protect_pop, bj_var_bind, bj_var_ref, bj_var_set,
 };
 
-/// 模板 JIT 编译产物。
+/// 模板 JIT 编译产物（由 `neovm-valloc` 16 KiB Bitfit 代码页紧凑托管，Drop 时自动安全回收）。
 pub(crate) struct CompiledBaseline {
-    /// 可执行机器码缓冲区（由 `BaselineUnit` 持有生命周期）。
-    pub(crate) buf: ExecutableBuffer,
+    /// `neovm-valloc` `JitCodeHeap` 分配句柄（Drop 时释放回代码堆供复用或 decommit）。
+    pub(crate) code: JitCodeAllocation,
+    /// 原始机器码字节长度（用于遥测统计）。
+    pub(crate) code_len: usize,
     /// 入口偏移。
     pub(crate) entry: AssemblyOffset,
     /// 每条字节码 `pc` 对应的原生机器码绝对地址表。
     pub(crate) pc_addrs: Vec<usize>,
     /// 本函数是否包含 `PushConditionCase` / `PushConditionCaseRaw` / `PushCatch`。
     pub(crate) has_handlers: bool,
+}
+
+impl Drop for CompiledBaseline {
+    fn drop(&mut self) {
+        // `BaselineUnit` 由 `Rc<BaselineUnit>` 持有，每次进入机器码外层 Rust 帧都持有强引用；
+        // 因此 `Drop` 触发时 100% 证明栈上与缓存均无活跃引用，可直接归还 `JitCodeHeap`。
+        JitCodeHeap::global().free_code_immediate(self.code);
+    }
 }
 
 /// 生成 `BaselineFrame` 各字段编译期字节偏移常量，杜绝手写偏移。
@@ -1622,14 +1633,22 @@ pub(crate) fn compile_x64(ops: &[Op]) -> Result<CompiledBaseline, &'static str> 
         ; ret
     );
 
-    let buf = asm.finalize().map_err(|_| "asm_finalize")?;
+    let tmp_buf = asm.finalize().map_err(|_| "asm_finalize")?;
+    let code_bytes: &[u8] = &tmp_buf;
+    let code_len = code_bytes.len();
+    // 拷贝至 `neovm-valloc` 统一 `JitCodeHeap`（16 KiB Bitfit 紧凑拼页），随即释放临时 `ExecutableBuffer`。
+    let code = JitCodeHeap::global()
+        .alloc_and_publish(code_bytes, 16)
+        .map_err(|_| "valloc_jit_alloc")?;
+    let base_rx = code.rx_ptr.as_ptr() as usize;
     let pc_addrs: Vec<usize> = pc_offsets
         .into_iter()
-        .map(|off| buf.ptr(off) as usize)
+        .map(|off| base_rx + off.0)
         .collect();
 
     Ok(CompiledBaseline {
-        buf,
+        code,
+        code_len,
         entry,
         pc_addrs,
         has_handlers,

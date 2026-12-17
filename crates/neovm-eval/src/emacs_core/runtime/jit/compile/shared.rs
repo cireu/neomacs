@@ -47,7 +47,6 @@ use super::{CompileError, LeafBacking};
 use crate::emacs_core::jit::backend::BackendError;
 use crate::emacs_core::jit::stats::{self, CompilePhase, enter_phase};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::code_arena::CodeArena;
 
 pub(crate) mod batch;
@@ -130,7 +129,6 @@ static_assertions::assert_eq_size!(SharedJitCell, [u8; 16]);
 
 /// The persistent backend of one thread.
 struct SharedJit {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     arena: CodeArena,
     modules: [Option<SharedModule>; RegallocChoice::COUNT],
     /// Reused Cranelift context: cleared before each leaf.
@@ -170,7 +168,6 @@ fn bump_stats(f: impl FnOnce(&mut CodeMemoryStats)) {
 /// This thread's backend counters, the arena's included.
 pub(crate) fn code_memory_stats() -> CodeMemoryStats {
     let mut stats = STATS.with(Cell::get);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     SHARED_JIT.with(|cell| {
         if let Ok(guard) = cell.try_borrow()
             && let Some(jit) = guard.as_ref()
@@ -231,14 +228,11 @@ pub(crate) fn reset_backend_for_test(region_bytes: Option<usize>) {
     SHARED_JIT.with(|cell| {
         let mut guard = cell.borrow_mut();
         *guard = None;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(bytes) = region_bytes {
             *guard = Some(Box::new(SharedJit::new(CodeArena::with_region_bytes(
                 bytes,
             ))));
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let _ = region_bytes;
     });
 }
 
@@ -317,7 +311,6 @@ fn define_per_leaf(
 }
 
 impl SharedJit {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[doc(hidden)]
     pub fn new(arena: CodeArena) -> SharedJit {
         SharedJit {
@@ -328,22 +321,9 @@ impl SharedJit {
         }
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    #[doc(hidden)]
-    pub fn new() -> SharedJit {
-        SharedJit {
-            modules: [None, None],
-            ctx: cranelift_codegen::Context::new(),
-            fbctx: Some(FunctionBuilderContext::new()),
-        }
-    }
-
     #[doc(hidden)]
     pub fn fresh() -> SharedJit {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        return SharedJit::new(CodeArena::new());
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        return SharedJit::new();
+        SharedJit::new(CodeArena::new())
     }
 
     /// Make sure `choice`'s module exists and has room, creating it (or
@@ -421,7 +401,6 @@ impl SharedJit {
         }
         let mut builder = JITBuilder::with_isa(jit_isa_for(choice)?, default_libcall_names());
         super::shims::register_shims(&mut builder);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         builder.memory_provider(Box::new(self.arena.handle()));
         let mut module = JITModule::new(builder);
         let config = module.target_config();
