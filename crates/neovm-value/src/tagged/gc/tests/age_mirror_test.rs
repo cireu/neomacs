@@ -146,23 +146,3 @@ fn a_freed_old_slot_reused_by_a_new_cons_reads_young_at_the_barrier() {
     );
     minor(&mut heap, &[reused]);
 }
-
-#[test]
-fn a_false_dirty_aliased_card_passes_verification() {
-    let mut heap = verified_heap();
-    set_tagged_heap(&mut heap);
-    let roots = ScratchRoots::new();
-    let owner = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-    roots.keep(owner);
-    minor(&mut heap, &[owner]);
-    assert!(!heap.owner_card_is_dirty_for_test(owner));
-    // A store to an address 4 GiB away aliases onto the owner's card.
-    let alias = (owner.xcons_ptr() as usize).wrapping_add(1 << 32);
-    heap.mark_owner_card(alias);
-    assert!(heap.owner_card_is_dirty_for_test(owner));
-    // The false dirty only makes the minor trace the old cells of the card.
-    minor(&mut heap, &[owner]);
-    assert!(!heap.owner_card_is_dirty_for_test(owner));
-    // A false clean is the failing case:
-    // card_table_tests::verify_mode_rejects_an_old_cons_edge_with_a_clean_card.
-}

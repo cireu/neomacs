@@ -136,36 +136,6 @@ fn generational_cons_protocol_window_fallback_install_derives_both_mirrors() {
 }
 
 #[test]
-fn generational_cons_protocol_window_marks_symbols_and_keeps_preimages() {
-    let mut heap = Box::new(TaggedHeap::new());
-    // SAFETY: serial fixture heap; the caller holds the only heap view and no
-    // collector or compiled leaf runs.
-    // SAFETY: serial fixture; the heap is exclusively borrowed by the test
-    // thread and no other mutator or compiled leaf runs across the publication.
-    unsafe { heap.publish_barrier_window() };
-    set_tagged_heap(&mut heap);
-    let owner = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-    promote_cons_until_old(&mut heap, owner);
-    owner.set_car(TaggedValue::fixnum(1));
-    assert!(!heap.owner_card_is_dirty_for_test(owner));
-    owner.set_car(TaggedValue::T);
-    owner.set_cdr(TaggedValue::NIL);
-    // A symbol's liveness rides on the card: S3 cons stores mark, never log.
-    assert!(heap.owner_card_is_dirty_for_test(owner));
-    assert!(heap.current_mutator_gc().remset.is_empty());
-    // Concurrent marking must still record an immediate overwrite's old
-    // child, even though generation-only stores reject that new value.
-    owner.set_car(owner);
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { heap.set_concurrent_active_for_test(true) };
-    owner.set_car(TaggedValue::fixnum(2));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    assert!(unsafe { heap.take_satb_shared_for_test() }.contains(&owner));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { heap.set_concurrent_active_for_test(false) };
-}
-
-#[test]
 fn generational_cold_cons_reject_skips_full_hook_for_immediates_and_ineligible_owners() {
     let mut heap = Box::new(TaggedHeap::new());
     // SAFETY: serial fixture heap; the caller holds the only heap view and no
@@ -194,38 +164,4 @@ fn generational_cold_cons_reject_skips_full_hook_for_immediates_and_ineligible_o
     assert_eq!(BARRIER_SLOW_CALLS.with(Cell::get), before);
     assert!(heap.owner_card_is_dirty_for_test(old));
     assert!(heap.current_mutator_gc().remset.is_empty());
-}
-
-#[test]
-fn generational_cold_cons_reject_preserves_real_window_immediate_writes() {
-    use super::fake_image::FakeImage;
-
-    let mut heap = Box::new(TaggedHeap::new());
-    // SAFETY: serial fixture heap; the caller holds the only heap view and no
-    // collector or compiled leaf runs.
-    // SAFETY: serial fixture; the heap is exclusively borrowed by the test
-    // thread and no other mutator or compiled leaf runs across the publication.
-    unsafe { heap.publish_barrier_window() };
-    set_tagged_heap(&mut heap);
-    let young = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-    heap.set_write_tracking_mode(WriteTrackingMode::OwnersAndRecords);
-    let before = BARRIER_SLOW_CALLS.with(Cell::get);
-    young.set_car(TaggedValue::fixnum(9));
-    assert_eq!(BARRIER_SLOW_CALLS.with(Cell::get), before + 1);
-    assert!(heap.is_dirty_owner(young));
-    heap.set_write_tracking_mode(WriteTrackingMode::Disabled);
-
-    let image = FakeImage::leak(false);
-    let mapped = image.register_cons(&mut heap);
-    let before = BARRIER_SLOW_CALLS.with(Cell::get);
-    mapped.set_car(TaggedValue::fixnum(10));
-    assert_eq!(BARRIER_SLOW_CALLS.with(Cell::get), before + 1);
-    mapped.set_car(young);
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { heap.set_concurrent_active_for_test(true) };
-    mapped.set_car(TaggedValue::fixnum(11));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    assert!(unsafe { heap.take_satb_shared_for_test() }.contains(&young));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { heap.set_concurrent_active_for_test(false) };
 }

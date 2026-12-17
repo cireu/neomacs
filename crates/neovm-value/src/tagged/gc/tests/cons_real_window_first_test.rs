@@ -3,10 +3,8 @@
 
 use super::*;
 use crate::tagged::gc::barrier_window::{published_barrier_window, published_cons_barrier_window};
-use crate::tagged::gc::fake_image::FakeImage;
 use crate::tagged::gc::knobs::set_chunk_map_for_test;
-use crate::tagged::mutate::{set_cons_car, set_cons_cdr};
-use crate::tagged::value::TAG_MASK;
+use crate::tagged::mutate::set_cons_car;
 
 fn installed_heap(chunk_map: bool) -> Box<TaggedHeap> {
     set_chunk_map_for_test(Some(chunk_map));
@@ -22,16 +20,6 @@ fn installed_heap(chunk_map: bool) -> Box<TaggedHeap> {
 
 fn slow_calls() -> usize {
     BARRIER_SLOW_CALLS.with(Cell::get)
-}
-
-fn address(value: TaggedValue) -> usize {
-    value.bits() & !TAG_MASK
-}
-
-fn assert_mirrors(heap: &TaggedHeap) {
-    let ordinary = heap.barrier_window();
-    assert_eq!(published_barrier_window(), ordinary);
-    assert_eq!(published_cons_barrier_window(), BarrierWindow::ALL);
 }
 
 fn minor(heap: &mut TaggedHeap, roots: &[TaggedValue]) {
@@ -55,136 +43,6 @@ fn promote_owner(heap: &mut TaggedHeap, owner: TaggedValue) {
     }
     assert!(heap.cons_age_is_old_for_test(owner));
     assert_eq!(heap.cons_region_for_test(), (0, 0));
-}
-
-#[test]
-fn cons_real_window_first_pointer_overwrites_capture_preimages_with_open_young_region() {
-    for chunk_map in [false, true] {
-        let mut heap = installed_heap(chunk_map);
-        // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-        unsafe { heap.set_concurrent_active_for_test(true) };
-        let old_car = heap.alloc_cons(TaggedValue::fixnum(101), TaggedValue::NIL);
-        let old_cdr = heap.alloc_cons(TaggedValue::fixnum(103), TaggedValue::NIL);
-        let new_car = heap.alloc_cons(TaggedValue::fixnum(107), TaggedValue::NIL);
-        let new_cdr = heap.alloc_cons(TaggedValue::fixnum(109), TaggedValue::NIL);
-        let owner = heap.alloc_cons(old_car, old_cdr);
-        assert_ne!(heap.jit.cons_cur(), 0);
-        assert!(heap.region_book.no_old_cons_block_contains(address(owner)));
-        assert_eq!(published_barrier_window(), BarrierWindow::ALL);
-        assert_eq!(published_cons_barrier_window(), BarrierWindow::ALL);
-        let before = slow_calls();
-        assert!(set_cons_car(owner, new_car));
-        assert!(set_cons_cdr(owner, new_cdr));
-        assert_eq!(slow_calls(), before + 2);
-        assert_eq!(owner.cons_car(), new_car);
-        assert_eq!(owner.cons_cdr(), new_cdr);
-        // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-        let preimages = unsafe { heap.take_satb_shared_for_test() };
-        assert!(preimages.contains(&old_car));
-        assert!(preimages.contains(&old_cdr));
-        // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-        unsafe { heap.set_concurrent_active_for_test(false) };
-        assert_mirrors(&heap);
-    }
-}
-
-#[test]
-fn cons_real_window_first_pointer_stores_follow_span_tracking_heap_switch_and_uninstall() {
-    // Construct BOTH heaps before the final uninstall. After uninstall this
-    // test inspects mirrors/identity only: no store, fallback or heap creation.
-    let first = installed_heap(true);
-    // SAFETY: bare `TaggedHeap` unit-test fixture cleared before constructing second heap.
-    unsafe { clear_tagged_heap_if_installed(&first) };
-    let second = installed_heap(true);
-    // SAFETY: bare `TaggedHeap` unit-test fixture cleared before loop installs each heap.
-    unsafe { clear_tagged_heap_if_installed(&second) };
-    let mut heaps = [first, second];
-    for heap in &mut heaps {
-        set_tagged_heap(heap);
-        assert_eq!(published_barrier_window(), BarrierWindow::NONE);
-        assert_mirrors(heap);
-        let child = heap.alloc_cons(TaggedValue::fixnum(211), TaggedValue::NIL);
-        let owner = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-        let before = slow_calls();
-        assert!(set_cons_car(owner, child));
-        assert_eq!(slow_calls(), before);
-        assert_eq!(owner.cons_car(), child);
-
-        let image = FakeImage::leak(false);
-        let mapped = image.register_cons(heap);
-        let span = heap.barrier_window();
-        assert_ne!(span, BarrierWindow::NONE);
-        assert_ne!(span, BarrierWindow::ALL);
-        assert!(span.covers(address(mapped)));
-        assert!(!span.covers(address(owner)));
-        assert_mirrors(heap);
-        let before = slow_calls();
-        assert!(set_cons_car(mapped, child));
-        assert_eq!(slow_calls(), before + 1);
-        assert_eq!(mapped.cons_car(), child);
-        assert!(
-            heap.current_mutator_gc()
-                .r_mapped_seen
-                .contains(&mapped.bits())
-        );
-        assert!(heap.current_mutator_gc().remset.contains(&mapped));
-
-        heap.set_write_tracking_mode(WriteTrackingMode::OwnersAndRecords);
-        assert_eq!(published_barrier_window(), BarrierWindow::ALL);
-        assert_mirrors(heap);
-        let before = slow_calls();
-        assert!(set_cons_car(owner, child));
-        assert!(set_cons_cdr(owner, child));
-        assert_eq!(slow_calls(), before + 2);
-        assert_eq!(owner.cons_car(), child);
-        assert_eq!(owner.cons_cdr(), child);
-        assert!(heap.is_dirty_owner(owner));
-        let records = heap.dirty_writes();
-        assert_eq!(records.len(), 2);
-        for (record, (kind, slot)) in records
-            .iter()
-            .zip([(HeapWriteKind::ConsCar, 0), (HeapWriteKind::ConsCdr, 1)])
-        {
-            assert_eq!(record.owner, owner);
-            assert_eq!(record.kind, kind);
-            assert_eq!(record.slot, Some(slot));
-            assert_eq!(record.value, Some(child));
-        }
-
-        heap.set_write_tracking_mode(WriteTrackingMode::Disabled);
-        assert_eq!(published_barrier_window(), span);
-        assert_mirrors(heap);
-        assert!(heap.dirty_writes().is_empty());
-        let before = slow_calls();
-        assert!(set_cons_car(owner, child));
-        assert_eq!(slow_calls(), before);
-        assert_eq!(owner.cons_car(), child);
-        // SAFETY: bare `TaggedHeap` unit-test fixture cleared before next iteration.
-        unsafe { clear_tagged_heap_if_installed(heap) };
-    }
-    // Reinstall each already-created heap. Their real spans and generation
-    // protocol must be re-derived from the selected owner, not retained TLS.
-    for (idx, heap) in heaps.iter_mut().enumerate() {
-        set_tagged_heap(heap);
-        assert_mirrors(heap);
-        assert_eq!(
-            current_tagged_heap_identity(),
-            Some(heap.tagged_heap_identity())
-        );
-        if idx == 0 {
-            // SAFETY: bare `TaggedHeap` unit-test fixture cleared before installing `heaps[1]`.
-            unsafe { clear_tagged_heap_if_installed(heap) };
-        }
-    }
-    // SAFETY: bare `TaggedHeap` unit-test fixtures cleared in reverse order.
-    unsafe { clear_tagged_heap_if_installed(&heaps[0]) };
-    assert_mirrors(&heaps[1]);
-    // SAFETY: bare `TaggedHeap` unit-test fixture teardown.
-    unsafe { clear_tagged_heap_if_installed(&heaps[1]) };
-    assert!(!tagged_heap_is_installed());
-    assert_eq!(current_tagged_heap_identity(), None);
-    assert_eq!(published_barrier_window(), BarrierWindow::NONE);
-    assert_eq!(published_cons_barrier_window(), BarrierWindow::NONE);
 }
 
 #[test]

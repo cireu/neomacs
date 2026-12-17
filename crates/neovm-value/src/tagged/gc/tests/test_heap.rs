@@ -92,10 +92,6 @@ fn heapborrow_r7_displaced_fixture_drop_preserves_new_installation() {
 fn heapborrow_r7_stress_fixtures_do_not_reintroduce_borrow_installers() {
     for (path, source) in [
         (
-            "satb_gc_stress_test.rs",
-            include_str!("satb_gc_stress_test.rs"),
-        ),
-        (
             "concurrent_major_worker_test.rs",
             include_str!("concurrent_major_worker_test.rs"),
         ),

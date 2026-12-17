@@ -191,13 +191,13 @@ fn trailer_rejects_out_of_bounds_cell_and_word_indices() {
     );
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            trailer.mark_run(CONS_BLOCK_SIZE, 1, true)
+            trailer.mark_run(CONS_BLOCK_SIZE, 1, true, false)
         }))
         .is_err(),
         "mark_run past CONS_BLOCK_SIZE must panic"
     );
     assert!(
-        catch_unwind(AssertUnwindSafe(|| trailer.mark_run(usize::MAX, 1, true))).is_err(),
+        catch_unwind(AssertUnwindSafe(|| trailer.mark_run(usize::MAX, 1, true, false))).is_err(),
         "mark_run overflow must panic"
     );
     assert!(

@@ -20,16 +20,21 @@ struct ForeignFooterConses {
 
 impl ForeignFooterConses {
     fn new() -> Box<Self> {
-        // `ConsCell` words are interior-mutable, so the cell is not `Copy`;
-        // build one per fixture slot.
+        // 直接堆分配初始化，避免 Windows x64 在栈上对齐 64 KiB 结构体触发 `and rsp, -65536` 越过栈保护页。
         let cell = || ConsCell::new_unattached_for_test(TaggedValue::NIL, TaggedValue::NIL);
-        Box::new(Self {
-            prefix: [1; CONS_BLOCK_BYTES - 3 * size_of::<ConsCell>() - size_of::<u64>()],
-            eight_aligned: cell(),
-            spacer: 0,
-            aligned: cell(),
-            tail: [1; size_of::<ConsCell>()],
-        })
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` 大小非零，分配成功后对每个字段执行完整初始化再转交 `Box::from_raw`。
+        unsafe {
+            let raw = std::alloc::alloc(layout).cast::<Self>();
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            std::ptr::write_bytes(raw.cast::<u8>(), 1, layout.size());
+            std::ptr::addr_of_mut!((*raw).eight_aligned).write(cell());
+            std::ptr::addr_of_mut!((*raw).spacer).write(0);
+            std::ptr::addr_of_mut!((*raw).aligned).write(cell());
+            Box::from_raw(raw)
+        }
     }
 
     fn owners(&mut self) -> [TaggedValue; 2] {

@@ -8,7 +8,6 @@ use super::*;
 use crate::tagged::gc::ProofEra as ParallelHeapEra;
 use crate::tagged::gc::TaggedHeap;
 use crate::tagged::gc::arena_pages::ArenaStorageSnapshot;
-use crate::tagged::gc::card_table::ChunkSlot;
 use crate::tagged::gc::chunk_map::{ChunkClass, ChunkEntry};
 use crate::tagged::gc::cons_allocator::ConsBlockBase;
 use crate::tagged::transport::SharedRoot;
@@ -185,12 +184,6 @@ fn check_catalog(heap: &TaggedHeap) {
             assert_eq!(map.get(base), ChunkEntry::new(ChunkClass::Cons, index));
         }
         if true {
-            assert!(
-                heap.card_slots()
-                    .unwrap()
-                    .blocks(ChunkSlot::of(base))
-                    .contains(&base)
-            );
             assert!(block.trailer().ages_match_old_bits());
         }
     }

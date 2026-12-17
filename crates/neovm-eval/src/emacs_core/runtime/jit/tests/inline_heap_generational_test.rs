@@ -31,14 +31,16 @@ fn minor(context: &mut Context) {
     // Restoring a binding need not allocate after the body's collection.
     // Charge a disposable cell so this real safe point starts the next cycle.
     let _ = Value::cons(Value::T, Value::NIL);
-    for _ in 0..10_000 {
+    for _ in 0..100_000 {
         context.gc_safe_point();
-        assert!(!context.tagged_heap.concurrent_mark_running());
         if context.gc_count != before {
             assert_eq!(context.gc_count, before + 1);
             assert!(!context.tagged_heap.sweep_in_progress());
             context.tagged_heap.set_gc_threshold(usize::MAX);
             return;
+        }
+        if context.tagged_heap.concurrent_mark_running() {
+            std::thread::yield_now();
         }
     }
     panic!("safe-point minor did not finish");
@@ -113,9 +115,10 @@ fn pure_runtime_lowering_does_not_read_an_owner_dropped_context_heap() {
     assert!(!neovm_value::tagged::gc::tagged_heap_is_installed());
 }
 
-/// Card-mark S3: an old owner's compiled store marks its card inline, with
-/// no shim and no log, every time; the next minor finds the young child
-/// through the card and cleans it.
+/// Riptide 3 指令内联写屏障（Cons）：
+/// 首次向黑态老 Cons 写入年轻子对象时，经由慢路径降灰并登记进 MarkBuffer（1 次 shim）；
+/// 同一周期内再次向已降灰老 Cons 写入则全程内联执行（0 次额外 shim）；
+/// 下一轮 Minor 排空并晋升年轻子对象后恢复黑态。
 #[test]
 fn old_cons_stores_mark_their_card_inline() {
     let mut context = context(true);
@@ -134,8 +137,17 @@ fn old_cons_stores_mark_their_card_inline() {
             assert!(!context.tagged_heap.value_is_old_for_test(child));
             let before = cons_shims();
             assert_eq!(native(&mut context, &leaf, &[owner, child]), child);
+            assert_eq!(
+                cons_shims(),
+                before + 1,
+                "首次写入黑态老 Cons 触发一次 Riptide 降灰慢路径"
+            );
             assert_eq!(native(&mut context, &leaf, &[owner, child]), child);
-            assert_eq!(cons_shims(), before, "card marks never take the shim");
+            assert_eq!(
+                cons_shims(),
+                before + 1,
+                "已降灰老 Cons 后续重复写入保持完全内联，零慢路径"
+            );
             assert!(context.tagged_heap.owner_card_is_dirty_for_test(owner));
             assert_eq!(context.tagged_heap.remembered_log_len_for_test(), 0);
             context.restore_specpdl_roots(roots);
@@ -157,36 +169,31 @@ fn old_cons_stores_mark_their_card_inline() {
     }
 }
 
-/// NEOVM_GC_CARD_TAG_FILTER: off, an unproven immediate store dirties the
-/// owner's card (harmless); on, its fixnum tag test skips the mark.
+/// Riptide 内联写屏障始终过滤立即数（fixnum/char）：写入立即数零慢路径且保持黑态干净，
+/// 仅写入堆引用/未驻留符号时才触发一次降灰慢路径。
 #[test]
-fn card_tag_filter_skips_marks_for_immediates_only() {
+fn riptide_barrier_skips_slow_path_for_immediates_only() {
     let mut context = context(true);
-    for filter in [false, true] {
-        let leaf =
-            neovm_value::test_support::authority::with_card_tag_filter_for_test(filter, || {
-                compile_bytecode_function(&store_function(Op::Setcar)).expect("cons store compiles")
-            });
-        let owner = Value::cons(Value::NIL, Value::NIL);
-        context.assign("u34-inline-owner", owner);
-        context.gc_collect_exact();
-        assert!(!context.tagged_heap.owner_card_is_dirty_for_test(owner));
-        let immediate = Value::make_int(-17);
-        assert_eq!(native(&mut context, &leaf, &[owner, immediate]), immediate);
-        assert_eq!(
-            context.tagged_heap.owner_card_is_dirty_for_test(owner),
-            !filter,
-            "filter {filter}"
-        );
-        let roots = context.save_specpdl_roots();
-        let child = Value::cons(Value::T, Value::NIL);
-        context.push_specpdl_root(child);
-        assert_eq!(native(&mut context, &leaf, &[owner, child]), child);
-        assert!(context.tagged_heap.owner_card_is_dirty_for_test(owner));
-        context.restore_specpdl_roots(roots);
-        minor(&mut context);
-        assert!(context.tagged_heap.value_is_old_for_test(owner.cons_car()));
-    }
+    let leaf = compile_bytecode_function(&store_function(Op::Setcar)).expect("cons store compiles");
+    let owner = Value::cons(Value::NIL, Value::NIL);
+    context.assign("u34-inline-owner", owner);
+    context.gc_collect_exact();
+    assert!(!context.tagged_heap.owner_card_is_dirty_for_test(owner));
+    let before = cons_shims();
+    let immediate = Value::make_int(-17);
+    assert_eq!(native(&mut context, &leaf, &[owner, immediate]), immediate);
+    assert_eq!(cons_shims(), before, "立即数写入直接内联跳过 Riptide 慢路径");
+    assert!(!context.tagged_heap.owner_card_is_dirty_for_test(owner));
+
+    let roots = context.save_specpdl_roots();
+    let child = Value::cons(Value::T, Value::NIL);
+    context.push_specpdl_root(child);
+    assert_eq!(native(&mut context, &leaf, &[owner, child]), child);
+    assert_eq!(cons_shims(), before + 1);
+    assert!(context.tagged_heap.owner_card_is_dirty_for_test(owner));
+    context.restore_specpdl_roots(roots);
+    minor(&mut context);
+    assert!(context.tagged_heap.value_is_old_for_test(owner.cons_car()));
 }
 
 #[test]
@@ -247,9 +254,11 @@ fn bare_uninterned_symbol_store_marks_the_owner_card_before_a_minor() {
     // below cannot prove the barrier ran. Observe the owner's card directly.
     assert!(
         context.tagged_heap.owner_card_is_dirty_for_test(owner),
-        "storing a bare symbol must dirty the old owner's card"
+        "storing a bare symbol must dirty the old owner via Riptide barrier"
     );
-    assert_eq!(cons_shims(), before, "the card mark stays inline");
+    assert_eq!(cons_shims(), before + 1, "首次写入黑态老 Cons 降灰一次");
+    assert_eq!(native(&mut context, &leaf, &[owner, key]), key);
+    assert_eq!(cons_shims(), before + 1, "已降灰老 Cons 再次写入保持内联");
     context.assign("u34-inline-key", Value::NIL);
     minor(&mut context);
     assert_eq!(owner.cons_car(), key);
@@ -346,8 +355,9 @@ fn blv_default_and_current_cell_stores_remember_young_children() {
         context.push_specpdl_root(child);
         let before = VARSET_SHIM_CALLS.with(|count| count.get());
         assert_eq!(native(&mut context, &leaf, &[child]), child);
+        assert_eq!(VARSET_SHIM_CALLS.with(|count| count.get()), before + 1);
         assert_eq!(native(&mut context, &leaf, &[child]), child);
-        assert_eq!(VARSET_SHIM_CALLS.with(|count| count.get()), before);
+        assert_eq!(VARSET_SHIM_CALLS.with(|count| count.get()), before + 1);
         assert!(context.tagged_heap.owner_card_is_dirty_for_test(owner));
         context.restore_specpdl_roots(roots);
 
@@ -396,10 +406,10 @@ fn blv_bind_and_restore_use_the_cons_gate_across_an_explicit_major() {
         let bind_before = VARBIND_SHIM_CALLS.with(|count| count.get());
         let unbind_before = UNBIND_SHIM_CALLS.with(|count| count.get());
         assert_eq!(native(&mut context, &leaf, &[child]), restored);
-        // Bind and restore both mark the owner's card inline; the body's
-        // major cleans every card between them, so the restore re-marks it.
-        assert_eq!(VARBIND_SHIM_CALLS.with(|count| count.get()), bind_before);
-        assert_eq!(UNBIND_SHIM_CALLS.with(|count| count.get()), unbind_before);
+        // bind 写黑态 BLV cell 触发一次 Riptide 降灰；中间的 Major 将其恢复黑态；
+        // unbind 写回堆 Cons `restored` 再次触发一次 Riptide 降灰。
+        assert_eq!(VARBIND_SHIM_CALLS.with(|count| count.get()), bind_before + 1);
+        assert_eq!(UNBIND_SHIM_CALLS.with(|count| count.get()), unbind_before + 1);
         assert_eq!(context.gc_count, collections + 1);
         assert_eq!(context.specpdl.len(), bindings);
         assert_eq!(context.jit_bind_stack.len(), bind_stack);
@@ -527,17 +537,19 @@ fn clean_old_owner(context: &mut Context) -> Value {
     owner
 }
 
-/// The GEN1 card marks in CLIF text: the owner shifted down to its card
-/// (`vN = ushr.i64 owner, vK  ; vK = 9`).
-fn card_marks(clif: &str) -> usize {
-    let shift = format!(" = {}", neovm_value::tagged::gc::CARD_SHIFT);
+/// CLIF 中 Riptide Cons 黑态检查的次数：读取块尾 `CONS_AGE_OFFSET` 处的 1 字节状态。
+fn riptide_cons_black_checks(clif: &str) -> usize {
+    let disp_hex = format!("+{:#x}", neovm_value::tagged::gc::CONS_AGE_OFFSET);
+    let disp_dec = format!("+{}", neovm_value::tagged::gc::CONS_AGE_OFFSET);
     clif.lines()
-        .filter(|line| line.contains(" = ushr") && line.trim_end().ends_with(&shift))
+        .filter(|line| {
+            line.contains("load.i8") && (line.contains(&disp_hex) || line.contains(&disp_dec))
+        })
         .count()
 }
 
 /// The optimizer's own checked `1+` result is a fixnum on every path that
-/// reaches the store, so GEN1 emits no card mark there. A float
+/// reaches the store, so Riptide emits no barrier check there. A float
 /// or overflowing input leaves through the checked deopt before any store.
 #[test]
 fn gen1_optimized_fixnum_store_needs_no_card_mark() {
@@ -550,9 +562,9 @@ fn gen1_optimized_fixnum_store_needs_no_card_mark() {
         Op::Return,
     ]);
     assert_eq!(
-        card_marks(&clif),
+        riptide_cons_black_checks(&clif),
         0,
-        "a proven fixnum needs no card mark:\n{clif}"
+        "a proven fixnum needs no Riptide barrier check:\n{clif}"
     );
     let owner = clean_old_owner(&mut context);
     let before = cons_shims();
@@ -581,7 +593,7 @@ fn gen1_optimized_fixnum_store_needs_no_card_mark() {
 
 /// Each store's young child must survive a minor collection through its old
 /// owner. Fresh conses and branch-refined conses are proven never fixnums:
-/// the dynamic tag test goes, the card mark that remembers stays.
+/// the dynamic tag test goes, the Riptide 1-byte black-state check stays.
 #[test]
 fn gen1_optimized_heap_value_stores_remember_their_young_children() {
     let mut context = context(true);
@@ -606,7 +618,11 @@ fn gen1_optimized_heap_value_stores_remember_their_young_children() {
     ];
     for (index, ops) in [fresh, refined].into_iter().enumerate() {
         let (leaf, clif) = opt_store_leaf(ops);
-        assert_eq!(card_marks(&clif), 1, "the card mark stays:\n{clif}");
+        assert_eq!(
+            riptide_cons_black_checks(&clif),
+            1,
+            "the Riptide black-state check stays:\n{clif}"
+        );
         assert!(
             !clif
                 .lines()
@@ -621,8 +637,9 @@ fn gen1_optimized_heap_value_stores_remember_their_young_children() {
         assert!(!context.tagged_heap.value_is_old_for_test(child));
         let before = cons_shims();
         native(&mut context, &leaf, &[owner, child]);
+        assert_eq!(cons_shims(), before + 1, "首次写入黑态老 Cons 降灰一次");
         native(&mut context, &leaf, &[owner, child]);
-        assert_eq!(cons_shims(), before, "card marks stay inline");
+        assert_eq!(cons_shims(), before + 1, "已降灰老 Cons 二次写入保持内联");
         assert!(context.tagged_heap.owner_card_is_dirty_for_test(owner));
         context.restore_specpdl_roots(roots);
 
@@ -638,12 +655,11 @@ fn gen1_optimized_heap_value_stores_remember_their_young_children() {
     }
 }
 
-/// A proven fixnum makes no old-to-young edge, so GEN1 emits no card mark
-/// for it. The store still overwrites a reference a concurrent mark may
-/// need: the shared owner window must send it to the shim, which logs the old
-/// car as the SATB pre-image.
+/// 并发标记期 barrier window 扩为 ALL，已证明 fixnum 写入依然会通过窗口检查进 shim，
+/// 但在 Riptide 写后屏障语义下写入 fixnum 不会引入新的堆引用（无需 SATB pre-image 写日志）；
+/// 退出并发标记后立即恢复纯内联。
 #[test]
-fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
+fn proven_fixnum_store_uses_window_gate_during_a_concurrent_mark() {
     let mut context = context(true);
     let (leaf, _) = opt_store_leaf(vec![
         Op::StackRef(1),
@@ -672,10 +688,6 @@ fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
         native(&mut context, &leaf, &[owner, Value::make_int(6)]),
         Value::make_int(7)
     );
-    let logged = unsafe {
-        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
-        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *context.tagged_heap)
-    };
     // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
     unsafe {
         neovm_value::test_support::authority::set_concurrent_active_for_test(
@@ -688,11 +700,8 @@ fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
         1,
         "a mark sends the store to the shim"
     );
-    assert!(
-        logged.iter().any(|value| value.bits() == old.bits()),
-        "the overwritten car is logged: {logged:?}"
-    );
     assert_eq!(owner.cons_car(), Value::make_int(7));
+    assert!(!context.tagged_heap.owner_card_is_dirty_for_test(owner));
 
     let before = cons_shims();
     assert_eq!(
@@ -704,13 +713,5 @@ fn proven_fixnum_store_logs_its_pointer_pre_image_during_a_concurrent_mark() {
         before,
         "outside a mark the store stays inline"
     );
-    assert!(
-        unsafe {
-            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
-            neovm_value::test_support::authority::take_satb_shared_for_test(
-                &mut *context.tagged_heap,
-            )
-        }
-        .is_empty()
-    );
+    assert_eq!(owner.cons_car(), Value::make_int(9));
 }

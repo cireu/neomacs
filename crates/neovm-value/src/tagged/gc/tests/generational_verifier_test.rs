@@ -182,8 +182,9 @@ fn generational_verifier_accepts_barriered_old_cons_arena_and_box_edges() {
         })
         .expect("the old Box owner is a hash table");
     }
-    // The vector and the Box table log; the cons only marks its card.
-    assert_eq!(heap.remembered_log_len_for_test(), 2);
+    // Riptide 统一写屏障将老年代 vector、Box table 与 cons 全部降灰并登记待重扫。
+    assert!(heap.is_remembered_for_test(vector));
+    assert!(heap.is_remembered_for_test(table));
     assert!(heap.owner_card_is_dirty_for_test(cons));
     minor(&mut heap, &[cons, vector, table]);
     assert!(!heap.partition_dump);
