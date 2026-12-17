@@ -500,26 +500,33 @@ impl<T: PagedObject> ObjectPage<T> {
         }
     }
 
-    /// Slot storage straight from the allocator. The test page counter
-    /// counts these allocations, spare storage included.
+    /// Slot storage straight from `neovm-valloc` (64 KiB aligned page inside 64 MiB segment).
+    /// The test page counter counts these allocations, spare storage included.
     fn alloc_storage() -> *mut u8 {
-        let storage = unsafe { alloc::alloc(Self::layout()) };
-        if storage.is_null() {
-            alloc::handle_alloc_error(Self::layout());
-        }
+        let storage = neovm_valloc::GcBlockHeap::global()
+            .alloc_64k_block(
+                T::CHUNK_CLASS.to_valloc_owner_kind(),
+                neovm_valloc::PageMeta::NO_OWNER_INDEX,
+                false,
+            )
+            .unwrap_or_else(|_| alloc::handle_alloc_error(Self::layout()))
+            .as_ptr();
         #[cfg(any(test, feature = "test-support"))]
         T::live_page_counter().fetch_add(1, Ordering::Relaxed);
         storage
     }
 
-    /// Return `storage` (from `alloc_storage`, owned by no page) to the
-    /// allocator.
+    /// Return `storage` (from `alloc_storage`, owned by no page) to `neovm-valloc`'s
+    /// shared data page pool for fast cross-class reuse or OS `MEM_DECOMMIT`.
     /// # Safety
     /// `storage` must have been allocated with `Self::layout()` and not yet freed.
     pub(super) unsafe fn free_storage(storage: *mut u8) {
         #[cfg(any(test, feature = "test-support"))]
         T::live_page_counter().fetch_sub(1, Ordering::Relaxed);
-        unsafe { alloc::dealloc(storage, Self::layout()) };
+        if let Some(ptr) = std::ptr::NonNull::new(storage) {
+            // SAFETY: `storage` 来自 `GcBlockHeap::global()`，且释放时无并发标记或活跃读者。
+            unsafe { neovm_valloc::GcBlockHeap::global().retire_64k_block_immediate(ptr) };
+        }
     }
 
     /// Dissolve an EMPTY page, keeping its storage for a later page.

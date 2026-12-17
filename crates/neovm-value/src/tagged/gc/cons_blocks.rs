@@ -61,10 +61,15 @@ impl ConsBlock {
     ///   through `reserve_tail` and `rewind_tail`.
     pub(super) fn new() -> Self {
         let layout = Self::layout();
-        let storage = unsafe { alloc::alloc_zeroed(layout) };
-        if storage.is_null() {
-            alloc::handle_alloc_error(layout);
-        }
+        // 由 `neovm-valloc` 64 MiB 对齐段统一分配 64 KiB 清零块，彻底摆脱全局分配器 over-aligned 囤积。
+        let storage = neovm_valloc::GcBlockHeap::global()
+            .alloc_64k_block(
+                neovm_valloc::PageOwnerKind::GcCons,
+                neovm_valloc::PageMeta::NO_OWNER_INDEX,
+                true,
+            )
+            .unwrap_or_else(|_| alloc::handle_alloc_error(layout))
+            .as_ptr();
         // A fresh owned allocation may reuse an address once occupied by a
         // foreign cons; its object lifetime starts with no observation.
         clear_cons_observed_block(storage as usize);
@@ -347,7 +352,11 @@ impl ConsBlock {
 impl Drop for ConsBlock {
     fn drop(&mut self) {
         clear_cons_observed_block(self.base_addr());
-        unsafe { alloc::dealloc(self.storage, Self::layout()) };
+        if let Some(ptr) = std::ptr::NonNull::new(self.storage) {
+            // SAFETY: `self.storage` 由 `neovm-valloc` `GcBlockHeap::global()` 分配，
+            // 且 `ConsBlock` 仅在无并发标记读者（STW/sweep 释放或堆销毁）时 Drop。
+            unsafe { neovm_valloc::GcBlockHeap::global().retire_64k_block_immediate(ptr) };
+        }
     }
 }
 

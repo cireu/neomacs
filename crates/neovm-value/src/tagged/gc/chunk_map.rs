@@ -66,6 +66,28 @@ pub(crate) enum ChunkClass {
 /// Number of [`ChunkClass`] values (the size of per-class tables).
 pub(crate) const CHUNK_CLASS_COUNT: usize = ChunkClass::BoolVector as usize + 1;
 
+impl ChunkClass {
+    /// 映射至 `neovm-valloc` 64 MiB 对齐段头中的 `PageOwnerKind`（供慢路径/Scavenger 归属管理）。
+    #[inline]
+    pub(crate) const fn to_valloc_owner_kind(self) -> neovm_valloc::PageOwnerKind {
+        match self {
+            Self::None => neovm_valloc::PageOwnerKind::FreeCommitted,
+            Self::Cons => neovm_valloc::PageOwnerKind::GcCons,
+            Self::Float => neovm_valloc::PageOwnerKind::GcFloat,
+            Self::String => neovm_valloc::PageOwnerKind::GcString,
+            Self::Vector => neovm_valloc::PageOwnerKind::GcVector,
+            Self::ByteCode => neovm_valloc::PageOwnerKind::GcByteCode,
+            Self::Lambda => neovm_valloc::PageOwnerKind::GcLambda,
+            Self::Macro => neovm_valloc::PageOwnerKind::GcMacro,
+            Self::Record => neovm_valloc::PageOwnerKind::GcRecord,
+            Self::SymbolWithPos => neovm_valloc::PageOwnerKind::GcSymbolWithPos,
+            Self::Marker => neovm_valloc::PageOwnerKind::GcMarker,
+            Self::Bignum => neovm_valloc::PageOwnerKind::GcBignum,
+            Self::BoolVector => neovm_valloc::PageOwnerKind::GcBoolVector,
+        }
+    }
+}
+
 /// A granule's class and block/page index, packed in one word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkEntry(u32);
