@@ -133,9 +133,23 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
         .tagged_heap
         .alloc_cons(Value::make_int(2), Value::NIL);
     let target = context.tagged_heap.alloc_cons(old_child, old_child);
-    for owner in [observed, old_child, target] {
+    let target_leaf_car = context.tagged_heap.alloc_cons(old_child, old_child);
+    let target_leaf_cdr = context.tagged_heap.alloc_cons(old_child, old_child);
+    for owner in [
+        observed,
+        old_child,
+        target,
+        target_leaf_car,
+        target_leaf_cdr,
+    ] {
         context.push_specpdl_root(owner);
     }
+    // 晋升这些 Cons 到老年代（POSSIBLY_BLACK），以便在并发写屏障下验证 Riptide 降灰标脏。
+    minor(&mut context);
+    let young_child = context
+        .tagged_heap
+        .alloc_cons(Value::make_int(3), Value::NIL);
+    context.push_specpdl_root(young_child);
     // Compile before the first capture so the actual native leaves take
     // hull-first admission, including its empty-proof ALL refusal.
     let setcar = compile_bytecode_function(&store_function(Op::Setcar))
@@ -145,11 +159,14 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
     let (_, certificate) = capture(|| observed.cons_car());
     let certificate = certificate.expect("one retained observation");
     let (lo, hi) = neovm_value::tagged::collection_reads::compiled_observation_window();
-    let address = target.bits() & !neovm_value::tagged::value::TAG_MASK;
-    assert!(address < lo || address >= hi);
-    assert!(!unsafe { is_observed(target.bits()) });
-    // A concurrent mark still makes the ordinary native gate ALL. Its SATB
-    // work must run even when this mutator's read envelope rejects the owner.
+    for t in [target, target_leaf_car, target_leaf_cdr] {
+        let address = t.bits() & !neovm_value::tagged::value::TAG_MASK;
+        assert!(address < lo || address >= hi);
+        assert!(!unsafe { is_observed(t.bits()) });
+        assert!(!context.tagged_heap.owner_card_is_dirty_for_test(t));
+    }
+    // 并发标记期间普通本地写屏障窗口为 ALL；即使该 mutator 的读观测包络拒绝该 owner，
+    // Riptide 写屏障仍必须将已标黑父对象降灰标脏。
     // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
     unsafe {
         neovm_value::test_support::authority::set_concurrent_active_for_test(
@@ -166,10 +183,10 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
             super::super::dispatch::neovm_jit_setcar_collection(
                 vmctx,
                 target.bits() as i64,
-                Value::NIL.bits() as i64,
+                young_child.bits() as i64,
             )
         },
-        Value::NIL.bits() as i64,
+        young_child.bits() as i64,
     );
     assert_eq!(
         // SAFETY: the test frame supplies the live `ctx` and argument words; the shim contract holds.
@@ -177,52 +194,26 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
             super::super::dispatch::neovm_jit_setcdr_collection(
                 vmctx,
                 target.bits() as i64,
-                Value::NIL.bits() as i64,
+                young_child.bits() as i64,
             )
         },
-        Value::NIL.bits() as i64,
+        young_child.bits() as i64,
     );
     assert!(
-        unsafe {
-            // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
-            neovm_value::test_support::authority::take_satb_shared_for_test(
-                &mut *context.tagged_heap,
-            )
-        }
-        .contains(&old_child),
-        "the ordinary SATB barrier retains the overwritten child",
+        context.tagged_heap.owner_card_is_dirty_for_test(target),
+        "Riptide 写屏障应对黑父对象写入堆子对象执行降灰标脏",
     );
-    // Keep the reset in the compiled domain: ordinary mutation helpers
-    // publish the owner and would change this outside-observation fixture.
-    for setter in [
-        super::super::dispatch::neovm_jit_setcar_collection,
-        super::super::dispatch::neovm_jit_setcdr_collection,
-    ] {
-        assert_eq!(
-            // SAFETY: the test frame supplies the live vmctx and argument words.
-            unsafe { setter(vmctx, target.bits() as i64, old_child.bits() as i64) },
-            old_child.bits() as i64,
-        );
-    }
-    unsafe {
-        // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
-        neovm_value::test_support::authority::take_satb_shared_for_test(&mut *context.tagged_heap)
-    };
     let calls = cons_shims();
-    for leaf in [&setcar, &setcdr] {
+    for (leaf, leaf_target) in [(&setcar, target_leaf_car), (&setcdr, target_leaf_cdr)] {
         assert_eq!(
-            native(&mut context, leaf, &[target, Value::NIL]),
-            Value::NIL
+            native(&mut context, leaf, &[leaf_target, young_child]),
+            young_child
         );
         assert!(
-            unsafe {
-                // SAFETY: serial unit fixture; no concurrent marker is running on this heap.
-                neovm_value::test_support::authority::take_satb_shared_for_test(
-                    &mut *context.tagged_heap,
-                )
-            }
-            .contains(&old_child),
-            "each native empty-proof refusal retains its overwritten child",
+            context
+                .tagged_heap
+                .owner_card_is_dirty_for_test(leaf_target),
+            "每个被 ALL 拒绝而退回 shim 的本地写叶都必须触发 Riptide 降灰标脏",
         );
     }
     assert_eq!(cons_shims() - calls, 2, "ALL refuses both native stores");
@@ -238,8 +229,10 @@ fn gen0_cons_shim_rejects_outside_mutator_observations_before_exact_query() {
         0
     );
     assert!(certificate.unchanged());
-    assert_eq!(target.cons_car(), Value::NIL);
-    assert_eq!(target.cons_cdr(), Value::NIL);
+    assert_eq!(target.cons_car(), young_child);
+    assert_eq!(target.cons_cdr(), young_child);
+    assert_eq!(target_leaf_car.cons_car(), young_child);
+    assert_eq!(target_leaf_cdr.cons_cdr(), young_child);
     assert_eq!(
         super::super::dispatch::CONS_OBSERVATION_QUERIES.with(|count| count.get()) - queries,
         0,

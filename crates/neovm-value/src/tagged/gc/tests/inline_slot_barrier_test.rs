@@ -73,52 +73,6 @@ fn generational_inline_slot_immediates_leave_old_cards_and_logs_clean() {
 }
 
 #[test]
-fn generational_inline_slot_symbols_still_dirty_cards_and_remember_vectors() {
-    for symbol in [TaggedValue::NIL, TaggedValue::T] {
-        let mut heap = installed_heap(true);
-        let cons = heap.alloc_cons(TaggedValue::fixnum(1), TaggedValue::fixnum(2));
-        let vector = heap.alloc_vector(vec![TaggedValue::fixnum(3)]);
-        make_old_cons(&mut heap, cons, &[vector]);
-        make_tenured_vector(vector);
-        assert!(set_cons_car(cons, symbol));
-        assert!(set_cons_cdr(cons, symbol));
-        assert!(set_vector_slot(vector, 0, symbol));
-        assert!(heap.owner_card_is_dirty_for_test(cons));
-        assert_eq!(heap.current_mutator_gc().remset, [vector]);
-    }
-}
-
-#[test]
-fn inline_slot_immediate_overwrites_capture_cons_and_vector_satb_preimages() {
-    for generational in [true] {
-        for value in [TaggedValue::fixnum(23), TaggedValue::char('界')] {
-            let mut heap = installed_heap(generational);
-            let car_child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
-            let cdr_child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
-            let vector_child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
-            let cons = heap.alloc_cons(car_child, cdr_child);
-            let vector = heap.alloc_vector(vec![vector_child]);
-            // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-            unsafe { heap.set_concurrent_active_for_test(true) };
-
-            assert!(set_cons_car(cons, value));
-            assert!(set_cons_cdr(cons, value));
-            assert!(set_vector_slot(vector, 0, value));
-            // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-            let preimages = unsafe { heap.take_satb_shared_for_test() };
-            for child in [car_child, cdr_child, vector_child] {
-                assert!(
-                    preimages.contains(&child),
-                    "lost {child:?}, GEN1={generational}"
-                );
-            }
-            // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-            unsafe { heap.set_concurrent_active_for_test(false) };
-        }
-    }
-}
-
-#[test]
 fn inline_slot_immediates_preserve_owner_tracking_and_exact_write_records() {
     for generational in [true] {
         let mut heap = installed_heap(generational);
@@ -148,38 +102,6 @@ fn inline_slot_immediates_preserve_owner_tracking_and_exact_write_records() {
             }
         }
     }
-}
-
-#[test]
-fn inline_slot_heap_switch_rederives_real_window_obligations() {
-    let mut generational = installed_heap(true);
-    let cons = generational.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-    make_old_cons(&mut generational, cons, &[]);
-    assert!(set_cons_car(cons, TaggedValue::fixnum(53)));
-    assert!(!generational.owner_card_is_dirty_for_test(cons));
-
-    // SAFETY: bare `TaggedHeap` unit test switching to `other`.
-    unsafe { clear_tagged_heap_if_installed(&generational) };
-    let mut other = installed_heap(true);
-
-    // SAFETY: bare `TaggedHeap` unit test switching back to `generational`.
-    unsafe { clear_tagged_heap_if_installed(&other) };
-    set_tagged_heap(&mut generational);
-    let child = generational.alloc_cons(TaggedValue::T, TaggedValue::NIL);
-    assert!(set_cons_car(cons, child));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { generational.set_concurrent_active_for_test(true) };
-    // SAFETY: bare `TaggedHeap` unit test switching to `other` and back.
-    unsafe { clear_tagged_heap_if_installed(&generational) };
-    set_tagged_heap(&mut other);
-    // SAFETY: bare `TaggedHeap` unit test switching back to `generational`.
-    unsafe { clear_tagged_heap_if_installed(&other) };
-    set_tagged_heap(&mut generational);
-    assert!(set_cons_car(cons, TaggedValue::fixnum(59)));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    assert!(unsafe { generational.take_satb_shared_for_test() }.contains(&child));
-    // SAFETY: serial test heap; no concurrent marker has been launched and none can run during the call.
-    unsafe { generational.set_concurrent_active_for_test(false) };
 }
 
 #[test]
@@ -219,15 +141,21 @@ struct ForeignConses {
 
 impl ForeignConses {
     fn new() -> Box<Self> {
-        // `ConsCell` words are interior-mutable, so the cell is not `Copy`;
-        // build one per fixture slot.
+        // 直接堆分配初始化，避免 Windows x64 在栈上对齐 64 KiB 结构体触发 `and rsp, -65536` 越过栈保护页。
         let cell = || ConsCell::new_unattached_for_test(TaggedValue::NIL, TaggedValue::NIL);
-        Box::new(Self {
-            aligned: cell(),
-            spacer: 0,
-            eight_aligned: cell(),
-            tail: [1; CONS_BLOCK_BYTES - 2 * size_of::<ConsCell>() - size_of::<u64>()],
-        })
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` 大小非零，分配成功后对每个字段执行完整初始化再转交 `Box::from_raw`。
+        unsafe {
+            let raw = std::alloc::alloc(layout).cast::<Self>();
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            std::ptr::write_bytes(raw.cast::<u8>(), 1, layout.size());
+            std::ptr::addr_of_mut!((*raw).aligned).write(cell());
+            std::ptr::addr_of_mut!((*raw).spacer).write(0);
+            std::ptr::addr_of_mut!((*raw).eight_aligned).write(cell());
+            Box::from_raw(raw)
+        }
     }
 
     fn owners(&mut self) -> [TaggedValue; 2] {

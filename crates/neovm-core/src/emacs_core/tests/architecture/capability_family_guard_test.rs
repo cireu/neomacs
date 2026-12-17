@@ -127,6 +127,8 @@ const C12_FAMILY_CALLS: &[(&str, &str, &str, usize)] = &[
     ("neovm-eval/src/emacs_core/runtime/eval/command_loop.rs", "Context::terminate_concurrent_mark", "StoppedWorldProof::with_stopped_world", 1),
     ("neovm-value/src/tagged/gc/concurrent.rs", "TaggedHeap::finish_concurrent_mark", "SingleMutatorWorld::from_heap", 2),
     ("neovm-value/src/tagged/gc/concurrent.rs", "TaggedHeap::raw_concurrent_begin", "StoppedWorldProof::with_stopped_world", 1),
+    ("neovm-value/src/tagged/gc/concurrent.rs", "TaggedHeap::raw_concurrent_begin_eden", "SingleMutatorWorld::from_heap", 1),
+    ("neovm-value/src/tagged/gc/concurrent.rs", "TaggedHeap::raw_concurrent_begin_eden", "StoppedWorldProof::with_stopped_world", 1),
     ("neovm-value/src/tagged/gc/concurrent.rs", "TaggedHeap::raw_launch_concurrent_mark", "SingleMutatorWorld::from_heap", 3),
     ("neovm-value/src/tagged/gc/facade_mark.rs", "CollectorQuiescence::check", "SingleMutatorWorld::from_heap", 1),
     ("neovm-value/src/tagged/gc/facade_mark.rs", "TaggedHeap::drain_to_quiescent", "SingleMutatorWorld::from_heap", 2),

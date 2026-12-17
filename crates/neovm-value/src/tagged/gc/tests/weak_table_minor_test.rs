@@ -136,7 +136,7 @@ fn young_entry_in_old_table(
     let young = heap.alloc_cons(TaggedValue::fixnum(2), TaggedValue::NIL);
     insert_young_entry(table, weakness, young);
     // The store is what brings the old table into the minor's weak pass.
-    assert!(heap.current_mutator_gc().remset.contains(&table));
+    assert!(heap.is_remembered_for_test(table));
     assert_eq!(table_len(table), 2);
     let roots: &[TaggedValue] = if keep_young { &[young] } else { &[] };
     minor(heap, roots);
@@ -161,7 +161,7 @@ fn young_entry_after_first_partition(
     let holder = heap.alloc_vector(vec![old]);
     first_partition(heap, table, &[table, holder]);
     assert!(heap.value_is_old_for_test(old));
-    assert!(heap.current_mutator_gc().remset.contains(&table));
+    assert!(heap.is_remembered_for_test(table));
 
     let young = heap.alloc_cons(TaggedValue::fixnum(2), TaggedValue::NIL);
     insert_young_entry(table, weakness, young);

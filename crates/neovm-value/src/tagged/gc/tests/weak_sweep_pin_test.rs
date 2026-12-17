@@ -138,7 +138,6 @@ fn serial_weak_sweep_keeps_a_value_reachable_from_a_later_key_weak_table() {
     assert_eq!(pairs(table_b), BTreeSet::from([(13, 12)]));
 }
 
-#[cfg(feature = "gc-riptide")]
 fn table_len(table: TaggedValue) -> usize {
     table
         .as_hash_table()
@@ -147,12 +146,11 @@ fn table_len(table: TaggedValue) -> usize {
         .len()
 }
 
-/// 回归测试（Bug #1，仅 `gc-riptide`）：
+/// 回归测试（Bug #1）：
 /// 首次 pdump 分区周期中晋升为普通老年代（非 permanent）的弱表在后续 Full GC 变成不可达时，
 /// 绝不能因位于 `always_swept_weak_tables` 而被当作活表扫描——否则会把独占 Value 强行多保活一轮，
 /// 且当死表内含自引用 `(live_key -> (cons dead_table secret))` 时会导致死表永生自复活。
 /// 同时验证：嵌套存活的老年代弱表仍通过不动点传播正常保活其 Value。
-#[cfg(feature = "gc-riptide")]
 #[test]
 fn riptide_dead_old_weak_table_does_not_revive_self_or_retain_value() {
     let mut heap = fresh();
@@ -254,10 +252,9 @@ fn riptide_dead_old_weak_table_does_not_revive_self_or_retain_value() {
     );
 }
 
-/// 回归测试（Bug #2，仅 `gc-riptide`）：
+/// 回归测试（Bug #2）：
 /// 老年代弱表在空闲期被写入（进入 Riptide 脏缓冲）后立即丢弃强引用，
 /// 随后的 STW Full GC 必须立即回收该弱表及其独占 Value，不得把空闲期脏老年代对象当作根推入 gray_queue。
-#[cfg(feature = "gc-riptide")]
 #[test]
 fn riptide_stw_full_gc_does_not_keep_dropped_dirty_old_weak_table() {
     let mut heap = fresh();

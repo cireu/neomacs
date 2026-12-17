@@ -256,7 +256,6 @@ fn job(heap: &mut TestHeap, major: bool) -> LeafClaimFixture {
         base: ConcurrentClaimJob {
             parity: heap.mark_parity.flip(),
             major,
-            #[cfg(feature = "gc-riptide")]
             eden: false,
             pages,
             dump_lo: heap.dump_addr_lo,

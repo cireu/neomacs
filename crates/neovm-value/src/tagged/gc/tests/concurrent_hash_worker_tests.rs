@@ -283,7 +283,6 @@ fn paused_worker_with_policy(
         claims: ConcurrentClaimJob {
             parity: heap.mark_parity,
             major: heap.generational.major_in_progress,
-            #[cfg(feature = "gc-riptide")]
             eden: heap.is_minor_collection(),
             pages,
             dump_lo: heap.dump_addr_lo,

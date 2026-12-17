@@ -182,7 +182,6 @@ fn concurrent_mapped_chartable_scan_and_builtin_range_writes_are_atomic() {
         gray: MarkStack::default(),
         claims: ConcurrentClaimJob {
             major: true,
-            #[cfg(feature = "gc-riptide")]
             eden: false,
             parity: heap.mark_parity,
             pages: PageSnapshot::BaseSets {

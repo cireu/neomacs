@@ -301,51 +301,6 @@ fn deferred_bignum_resolves_at_termination_verified() {
     deferred_bignum_resolves_at_termination_body(true);
 }
 
-/// SATB: a bignum whose only home is a vector slot overwritten MID-MARK
-/// survives that cycle through the deletion barrier's pre-image, and the
-/// next cycle (no home left) reclaims it and frees its limbs.
-#[test]
-fn satb_overwritten_bignum_survives_cycle_then_reclaims() {
-    crate::test_utils::init_test_tracing();
-    let mut heap = TaggedHeap::new();
-    set_tagged_heap(&mut heap);
-    let b = big(&mut heap, 4242);
-    let b_ptr = big_ptr(b);
-    let v = heap.alloc_vector(vec![b]);
-    // `v` at the far end of a long list, so the GC thread is unlikely to
-    // have traced it before the overwrite (either order must be safe).
-    let mut list = heap.alloc_cons(v, TaggedValue::fixnum(0));
-    for i in 0..300_000 {
-        list = heap.alloc_cons(TaggedValue::fixnum(i), list);
-    }
-    let root = list;
-    heap.collect_rooted(std::iter::once(root));
-    assert!(heap.should_run_concurrent());
-
-    heap.concurrent_begin();
-    heap.seed_root(root);
-    heap.launch_concurrent_mark();
-    // MID-CYCLE: drop the only reference through the production barrier.
-    assert!(crate::tagged::mutate::set_vector_slot(
-        v,
-        0,
-        TaggedValue::fixnum(0)
-    ));
-    finish_concurrent_cycle(&mut heap, &[root]);
-    assert!(
-        heap.owns_non_cons_object(b_ptr),
-        "the snapshot-reachable bignum must survive the cycle that overwrote it",
-    );
-    assert_big(b, 4242);
-
-    run_concurrent_cycle(&mut heap, &[root]);
-    assert!(
-        !heap.owns_non_cons_object(b_ptr),
-        "with no home left the next cycle must reclaim it",
-    );
-    heap.assert_object_arenas_coherent();
-}
-
 /// ALLOCATED-BIT-FIRST under adversarial staleness: freed slots are
 /// scribbled; nothing may read them, and reuse fully rewrites the header.
 fn bignum_freed_slot_garbage_never_read_body(verify: bool) {

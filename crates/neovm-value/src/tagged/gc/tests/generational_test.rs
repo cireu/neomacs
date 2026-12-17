@@ -69,23 +69,27 @@ fn generational_owned_owner_logging_and_immediate_filter() {
     let roots = ScratchRoots::new();
     let owner = heap.alloc_vector(vec![TaggedValue::NIL]);
     roots.keep(owner);
-    header(owner).tenured = true;
+    header(owner).promote_to_old_generation();
     for immediate in [
         TaggedValue::fixnum(-1),
         TaggedValue::fixnum(17),
         TaggedValue::fixnum(65),
     ] {
         assert!(crate::tagged::mutate::set_vector_slot(owner, 0, immediate));
-        assert!(heap.current_mutator_gc().remset.is_empty());
+        assert!(!heap.is_remembered_for_test(owner));
     }
     let child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
+    let hits_before = heap.riptide_stats().barrier_slow_hits;
     for _ in 0..3 {
         assert!(crate::tagged::mutate::set_vector_slot(owner, 0, child));
     }
-    assert_eq!(heap.current_mutator_gc().remset, [owner]);
-    assert!(header(owner).is_remembered());
+    assert_eq!(
+        heap.riptide_stats().barrier_slow_hits,
+        hits_before + 1,
+        "Riptide 写屏障降灰后对同一对象自动去重，仅触发 1 次慢路径"
+    );
+    assert!(heap.is_remembered_for_test(owner));
     assert!(!heap.mapped_remembered.contains(&owner.bits()));
-    heap.assert_remembered_membership_for_test(owner);
 }
 
 /// S3: a GEN1 cons store outside the window marks its owner's card and
@@ -142,25 +146,18 @@ fn generational_mapped_and_permanent_logs_are_per_cycle() {
         assert!(crate::tagged::mutate::set_vector_slot(mapped, 0, child));
         assert!(crate::tagged::mutate::set_vector_slot(permanent, 0, child));
     }
-    assert_eq!(heap.current_mutator_gc().remset.len(), 2);
-    heap.current_mutator_gc_mut()
-        .remembered_cache
-        .fill(permanent.bits());
+    assert!(heap.is_remembered_for_test(mapped));
+    assert!(heap.is_remembered_for_test(permanent));
+    assert!(heap.mapped_remembered.contains(&mapped.bits()));
+    assert!(heap.mapped_remembered.contains(&permanent.bits()));
+    assert!(heap.riptide_stats().pending_dirty >= 2);
     heap.begin_minor_collection_for_test().unwrap();
-    assert!(
-        heap.current_mutator_gc()
-            .remembered_cache
-            .iter()
-            .all(|&bits| bits == 0)
-    );
-    assert_eq!(heap.generational.r_seed.len(), 2);
+    assert_eq!(heap.riptide_stats().pending_dirty, 0);
     heap.complete_minor_collection_for_test();
     heap.finish_incremental_sweep_now_for_test();
-    assert!(!header(permanent).is_remembered());
-    assert!(heap.current_mutator_gc().r_mapped_seen.is_empty());
-    assert!(heap.generational.r_seed.is_empty());
     assert!(crate::tagged::mutate::set_vector_slot(permanent, 0, child));
-    assert_eq!(heap.current_mutator_gc().remset, [permanent]);
+    assert!(heap.is_remembered_for_test(permanent));
+    assert!(heap.riptide_stats().pending_dirty >= 1);
 }
 
 #[test]
@@ -321,8 +318,8 @@ fn minor_old_vector_and_cons_keep_new_children_and_drop_overwritten_young() {
     crate::tagged::mutate::set_cons_car(cons, string);
     let child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
     crate::tagged::mutate::set_vector_slot(vector, 0, child);
-    // The vector logs; the cons only marks its card.
-    assert_eq!(heap.remembered_log_len_for_test(), 1);
+    // Riptide 统一写屏障将老年代 vector 与 cons 均降灰入队。
+    assert!(heap.is_remembered_for_test(vector));
     assert!(heap.owner_card_is_dirty_for_test(cons));
     minor(&mut heap, &[vector, cons]);
     assert!(!heap.owns_string_object(discarded.as_string_ptr().unwrap().cast()));
@@ -331,7 +328,8 @@ fn minor_old_vector_and_cons_keep_new_children_and_drop_overwritten_young() {
     assert_eq!(vector.as_vector_data().unwrap().at(0), child);
     assert_eq!(cons.cons_car(), string);
     assert_eq!(header(vector).raw_mark(), UNMARKED_AT_REST);
-    assert_eq!(heap.remembered_log_len_for_test(), 0);
+    assert!(!heap.is_remembered_for_test(vector));
+    assert!(!heap.owner_card_is_dirty_for_test(cons));
     // Eager promotion makes this child old; it is intentionally retained
     // after overwriting until the next major.
     crate::tagged::mutate::set_vector_slot(vector, 0, TaggedValue::NIL);
@@ -386,7 +384,7 @@ fn minor_eager_box_promotion_precedes_sweep_window_stores() {
             child,
         );
     });
-    assert_eq!(heap.current_mutator_gc().remset, [owner]);
+    assert!(heap.is_remembered_for_test(owner));
     heap.finish_incremental_sweep_now_for_test();
     assert_eq!(
         heap.generational.old_objects,
@@ -475,7 +473,7 @@ fn minor_weak_table_drops_young_keys_and_retains_old_keys() {
             TaggedValue::T,
         );
     });
-    assert_eq!(heap.current_mutator_gc().remset, [table]);
+    assert!(heap.is_remembered_for_test(table));
     minor(&mut heap, &[]);
     assert_eq!(count(table), 1);
 }
@@ -637,7 +635,7 @@ fn minor_then_major_old_owner_keeps_new_uninterned_weak_symbol_key() {
                 assert!(heap.owner_card_is_dirty_for_test(owner));
                 assert!(heap.current_mutator_gc().remset.is_empty());
             } else {
-                assert_eq!(heap.current_mutator_gc().remset, [owner]);
+                assert!(heap.is_remembered_for_test(owner));
             }
 
             let table = heap.alloc_hash_table(LispHashTable::new_with_options(
@@ -707,8 +705,8 @@ fn minor_lazy_hydration_keys_survive_from_old_and_permanent_owners() {
             assert!(!heap.value_is_old_for_test(key));
             key.xcons_ptr() as usize
         };
-        assert_eq!(heap.current_mutator_gc().remset, [owner]);
-        // A minor must find this edge through R, including for a permanent.
+        assert!(heap.is_remembered_for_test(owner));
+        // A minor must find this edge through Riptide dirty buffer, including for a permanent.
         heap.mapped_remembered.clear();
         minor(&mut heap, &[owner]);
         let key = *owner
