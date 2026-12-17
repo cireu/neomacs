@@ -59,6 +59,7 @@ visibility = { version = "0.1.1", optional = true }
 neomacs-test-oracle = { workspace = true, optional = true }
 neomacs-test-env = { workspace = true, optional = true }
 neovm-value = { path = "../neovm-value", default-features = false }
+neovm-valloc.workspace = true
 neovm-edit = { path = "../neovm-edit", default-features = false }
 neovm-text = { path = "../neovm-text", default-features = false }
 bitflags.workspace = true

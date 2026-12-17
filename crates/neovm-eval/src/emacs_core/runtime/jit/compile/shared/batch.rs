@@ -320,10 +320,7 @@ impl WorkerBatch<'_> {
 
     #[doc(hidden)]
     pub fn arena_seals(&self) -> u64 {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        return self.backend.0.arena.stats().seals;
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        return 0;
+        self.backend.0.arena.stats().seals
     }
 }
 

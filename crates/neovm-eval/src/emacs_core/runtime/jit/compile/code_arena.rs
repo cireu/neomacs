@@ -31,10 +31,12 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider, SystemMemoryProvider};
 use cranelift_module::{ModuleError, ModuleResult};
+use neovm_valloc::{OsVmBackend, PageAccess, VmBackend};
 
 /// Bytes reserved per region (virtual; pages are committed on use).
 const REGION_BYTES: usize = 64 << 20;
@@ -43,10 +45,7 @@ const REGION_BYTES: usize = 64 << 20;
 const POPULATE_BYTES: usize = 64 << 10;
 
 fn page_size() -> usize {
-    use std::sync::OnceLock;
-    static PAGE: OnceLock<usize> = OnceLock::new();
-    // SAFETY: sysconf has no preconditions.
-    *PAGE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
+    OsVmBackend::new().os_page_size()
 }
 
 fn page_ceil(n: usize) -> usize {
@@ -92,6 +91,12 @@ impl ArenaState {
             self.reserve(bytes)?;
         }
         let start = self.next;
+        let ptr = NonNull::new(start as *mut u8).expect("code arena start non-null");
+        // SAFETY: `[start, start + bytes)` 落在刚通过 `OsVmBackend::reserve_aligned` 保留的区域内，
+        // 按页提交为 `ReadWrite`（Windows `MEM_COMMIT` / \*nix `mprotect`），确保跨平台一致可用。
+        unsafe {
+            OsVmBackend::new().commit(ptr, bytes, PageAccess::ReadWrite)?;
+        }
         self.next += bytes;
         self.stats.page_bytes += bytes as u64;
         if self.next > self.populated {
@@ -104,26 +109,13 @@ impl ArenaState {
     /// abandoned (address space only: its pages were never touched).
     #[doc(hidden)]
     pub fn reserve(&mut self, bytes: usize) -> io::Result<()> {
+        let backend = OsVmBackend::new();
         let len = page_ceil(self.region_bytes.max(bytes));
-        // SAFETY: a fresh private anonymous mapping; no existing memory is
-        // affected. Never unmapped: code handed out from it lives as long as
-        // the process.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let base = base as usize;
+        // 通过 `neovm-valloc` 统一跨平台保留可执行虚拟地址段（未提交页 0 物理内存、0 Commit）。
+        let resv = backend.reserve_aligned(len, backend.allocation_granularity(), true)?;
+        let base = resv.base_addr();
         self.next = base;
-        self.end = base + len;
+        self.end = resv.end_addr();
         self.populated = base;
         self.stats.regions += 1;
         Ok(())
@@ -135,16 +127,13 @@ impl ArenaState {
     #[doc(hidden)]
     pub fn prefault(&mut self) {
         let from = self.populated;
-        let to = align_up(self.next, POPULATE_BYTES).min(self.end);
+        let to = align_up(self.next, POPULATE_BYTES).min(self.next);
         if to > from {
-            // SAFETY: [from, to) lies inside a live read+write mapping of
-            // this arena; populating only allocates its zero pages.
-            unsafe {
-                libc::madvise(
-                    from as *mut libc::c_void,
-                    to - from,
-                    libc::MADV_POPULATE_WRITE,
-                );
+            if let Some(ptr) = NonNull::new(from as *mut u8) {
+                // SAFETY: `[from, to)` 均已在 `take()` 中提交为可写。
+                unsafe {
+                    OsVmBackend::new().prefault(ptr, to - from);
+                }
             }
         }
         self.populated = to;
@@ -347,21 +336,16 @@ impl ArenaHandle {
 #[inline]
 fn protect_run(run: &Run) -> io::Result<()> {
     let sealed_end = page_ceil(run.bump);
-    // SAFETY: `[start, sealed_end)` is page-aligned, inside this arena's
-    // live mapping, and holds only code this handle wrote and nobody
-    // executes yet; dropping write access is the seal.
-    let rc = unsafe {
-        libc::mprotect(
-            run.start as *mut libc::c_void,
-            sealed_end - run.start,
-            libc::PROT_READ | libc::PROT_EXEC,
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    let len = sealed_end - run.start;
+    let ptr = NonNull::new(run.start as *mut u8).expect("sealed run start non-null");
+    let backend = OsVmBackend::new();
+    // SAFETY: `[start, sealed_end)` 已按页提交且当前仅由本编译线程独占写入完毕；
+    // 切换为 `ReadExecute` 并刷新指令缓存（Windows `FlushInstructionCache` / ARM64 icache）。
+    unsafe {
+        backend.protect(ptr, len, PageAccess::ReadExecute)?;
+        backend.flush_icache(ptr, len);
     }
+    Ok(())
 }
 
 impl JITMemoryProvider for ArenaHandle {
@@ -394,6 +378,6 @@ impl JITMemoryProvider for ArenaHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "code_arena/tests/retry_test.rs"]
 mod retry_tests;

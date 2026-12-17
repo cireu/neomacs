@@ -215,8 +215,8 @@ fn get_or_compile(bc: &ByteCodeFunction) -> Option<Rc<BaselineUnit>> {
         }
         match emit_x64::compile_x64(ops) {
             Ok(compiled) => {
-                let code_bytes = compiled.buf.len() as u64;
-                let entry_ptr = compiled.buf.ptr(compiled.entry);
+                let code_bytes = compiled.code_len as u64;
+                let entry_ptr = unsafe { compiled.code.rx_ptr.as_ptr().add(compiled.entry.0) };
                 // SAFETY: `entry_ptr` 指向刚刚 finalize 完成、匹配 `BaselineEntryFn` 平台 C ABI 的可执行机器码，
                 // 且其生命周期由 `BaselineUnit._compiled` 持有直至所有活动栈帧返回。
                 let entry_fn: BaselineEntryFn = unsafe { core::mem::transmute(entry_ptr) };
