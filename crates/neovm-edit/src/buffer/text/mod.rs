@@ -40,7 +40,7 @@ pub(in crate::buffer) use layout::{GAP_BYTES_DFL, GAP_BYTES_MIN};
 pub use metrics::TextMetrics;
 pub(crate) use rope::{BUF_BYTES_MAX, Rope};
 pub(in crate::buffer) use rope::RopeLeafCache;
-pub use rope::{RopeByteReader, RopeCursor, SharedRopeSnapshot};
+pub use rope::{LongestLineSummary, RopeByteReader, RopeCursor, SharedRopeSnapshot};
 #[doc(hidden)]
 pub use snapshot::BufferTextBytesSnapshot;
 
