@@ -20,16 +20,21 @@ pub mod syntax_class;
 #[doc(hidden)]
 pub use edit_transaction::{CasifyExpansion, CasifyStorageShape};
 mod marker_data;
+mod marker_table;
 pub mod overlay;
 mod overlay_bplus;
 pub(crate) mod overlay_index;
 mod overlay_order;
+pub mod overlay_snapshot;
 pub mod position;
 pub mod shared;
+pub mod snapshot;
+pub mod span_scan;
 pub mod text;
 pub mod text_props;
 pub mod undo;
 pub mod visited_file_modtime;
+pub mod wal;
 
 pub use buffer::{
     Buffer, BufferId, BufferManager, BufferRecording, BufferSwitch, BufferTextSnapshot,
@@ -53,6 +58,11 @@ pub use edit_transaction::TranspositionAnchorPolicy;
 pub use edit_transaction::{PreparedBufferEdit, TextMeasurement};
 pub use manager_view::{BufferManagerMut, EditRuntimeMut};
 pub use overlay::{LiveOverlayView, Overlay, OverlayList, OverlayRead};
+pub use overlay_snapshot::{
+    OverlayPriority, OverlayRenderEntry, OverlayRenderSnapshot, OverlayTreeSummary,
+};
+pub use snapshot::BufferSnapshot;
+pub use span_scan::{AtomicRenderSpan, SpanScan};
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use position::BufferLispPos;
 #[cfg(any(test, feature = "test-support"))]
@@ -64,8 +74,8 @@ pub use position::{
 pub use shared::{SavedPointBeforeCommand, SharedUndoState};
 pub use text::TextMetrics;
 pub use text::{
-    BufferTextBackendKind, RopeByteReader, RopeCursor, SharedRopeSnapshot, TextChange,
-    TextEditRange, TextExtent,
+    BufferTextBackendKind, LongestLineSummary, RopeByteReader, RopeCursor, SharedRopeSnapshot,
+    TextChange, TextEditRange, TextExtent,
 };
 #[cfg(not(feature = "test-support"))]
 pub(crate) use text::{TextInsertion, TextReplacement, TextTransposition};
@@ -85,3 +95,7 @@ pub(crate) use undo::{UndoLimits, UndoRecording};
 #[cfg(feature = "test-support")]
 pub use undo::{UndoLimits, UndoRecording, undo_list_has_trailing_boundary};
 pub use visited_file_modtime::VisitedFileModtime;
+pub use wal::{
+    BufferChange, DisplayVarMask, Lsn, OvlDomainMask, OwnedWalSlice, PropDomainMask,
+    RING_WAL_CAPACITY, RingWal, WalEntry, WalInterest, WalSlice,
+};

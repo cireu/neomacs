@@ -11,6 +11,8 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 use neovm_value::value::Value;
+use neovm_value::value::prop_dict::PropDict;
+use neovm_value::value::prop_tree::{PersistentPropTree, PropRun, TextPropsSnapshot};
 
 #[cfg(any(test, feature = "test-support"))]
 use super::buffer::Buffer;
@@ -46,9 +48,10 @@ pub(crate) enum LineEnd {
     /// `\r` hides the rest of its line and counts as a line end.
     NewlineOrCarriageReturn,
 }
-use super::marker_data::{
-    apply_marker_data_delta, marker_data_anchor, marker_data_byte_pos, set_marker_data_anchor,
-};
+use super::marker_data::{marker_data_anchor, set_marker_data_anchor};
+use super::marker_table::{MarkerEntry, MarkerTable};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use super::position::{
     CharLen, CharPos0, CharRange, EmacsByteLen, EmacsBytePos, EmacsByteRange, TextPositionAnchor,
 };
@@ -56,7 +59,11 @@ use super::syntax_cache::{Invalidation, SyntaxCacheState};
 use super::text::{
     BufferTextBackendKind, BufferTextBytesSnapshot, GAP_BYTES_DFL, GAP_BYTES_MIN, GapCompatState,
     ImplementedBufferTextBackendKind, Rope, RopeByteReader, RopeLeafCache, SharedRopeSnapshot,
-    TextEditRange, TextExtent, TextExtentDelta, TextInsertion, TextMetrics, TextReplacement,
+    TextEditRange, TextExtent, TextInsertion, TextMetrics, TextReplacement,
+};
+use super::wal::{
+    BufferChange, DisplayVarMask, Lsn, OvlDomainMask, OwnedWalSlice, PropDomainMask, RingWal,
+    WalSlice,
 };
 use super::text_props::{
     ObjectIntervalPlistRun, ObjectIntervalRun, PropertyInterval, TextPropertyTable,
@@ -162,6 +169,8 @@ struct BufferTextStorage {
     metrics: TextMetrics,
     /// 直接内联的 Chunked B+ Rope 文本树（16 字节值类型，内置 `Arc` 路径复制 CoW）。
     rope: Rope,
+    /// 统一 64 槽有界环形 CDC 变更日志（供 Layout / 搜索 / 语法等下游 MV 消费）。
+    wal: RingWal,
     /// 单叶热游标与字符锚点缓存（任意写入前经 `rope_mut()` 自动清空）。
     leaf_cache: RopeLeafCache,
     content_epoch: u64,
@@ -177,8 +186,20 @@ struct BufferTextStorage {
     save_modified_tick: i64,
     /// 独立于 `RopeNode` 的文本属性区间表：写属性不触发文本叶 CoW，不推进 `chars_modified_tick`。
     text_props: Rc<TextPropertyTable>,
-    /// 侵入式 per-buffer marker 链表头（对齐 GNU `buffer->own_text.markers`）。
+    /// 按 `eq` + 保序去重的列存属性字典（按需同步快照时构建，正常编辑零开销）。
+    prop_dict: PropDict,
+    /// 持久化相对长度属性 SumTree（按需物化并按 `(content_epoch, mutation_tick)` 缓存，O(1) 切跨线程快照）。
+    prop_tree: PersistentPropTree,
+    /// `prop_tree` 最近一次与 `text_props` 同步时的 `(content_epoch, text_props.mutation_tick())`。
+    prop_tree_synced_key: Option<(u64, u64)>,
+    /// 侵入式 per-buffer marker 链表头（对齐 GNU `buffer->own_text.markers`，兼作 GC 弱链入口）。
     markers_head: *mut neovm_value::tagged::header::MarkerObj,
+    /// 两级自适应 Marker 空间索引（`M <= 32` 紧凑小表 / `M > 32` 32 叉双坐标 Shift B+ 树）。
+    marker_table: MarkerTable,
+    /// 指向本存储的所有 `BufferId`（含 indirect buffer，用于 TLS 懒同步注册）。
+    marker_owner_bufs: SmallVec<[BufferId; 2]>,
+    /// 本存储当前是否已向全局 `PENDING_LAZY_MARKER_TABLES` 计入 1 笔挂起懒偏移。
+    marker_lazy_registered: bool,
     syntax_run_memo: RefCell<[SyntaxRunMemoEntry; 4]>,
     syntax_run_memo_cursor: Cell<usize>,
     verified_fontified_span: Cell<VerifiedFontifiedSpan>,
@@ -198,6 +219,8 @@ pub struct BufferTextStorage {
     metrics: TextMetrics,
     /// 直接内联的 Chunked B+ Rope 文本树（16 字节值类型，内置 `Arc` 路径复制 CoW）。
     rope: Rope,
+    /// 统一 64 槽有界环形 CDC 变更日志（供 Layout / 搜索 / 语法等下游 MV 消费）。
+    wal: RingWal,
     /// 单叶热游标与字符锚点缓存（任意写入前经 `rope_mut()` 自动清空）。
     leaf_cache: RopeLeafCache,
     pub(crate) content_epoch: u64,
@@ -213,8 +236,20 @@ pub struct BufferTextStorage {
     save_modified_tick: i64,
     /// 独立于 `RopeNode` 的文本属性区间表：写属性不触发文本叶 CoW，不推进 `chars_modified_tick`。
     text_props: Rc<TextPropertyTable>,
-    /// 侵入式 per-buffer marker 链表头（对齐 GNU `buffer->own_text.markers`）。
+    /// 按 `eq` + 保序去重的列存属性字典（按需同步快照时构建，正常编辑零开销）。
+    prop_dict: PropDict,
+    /// 持久化相对长度属性 SumTree（按需物化并按 `(content_epoch, mutation_tick)` 缓存，O(1) 切跨线程快照）。
+    prop_tree: PersistentPropTree,
+    /// `prop_tree` 最近一次与 `text_props` 同步时的 `(content_epoch, text_props.mutation_tick())`。
+    prop_tree_synced_key: Option<(u64, u64)>,
+    /// 侵入式 per-buffer marker 链表头（对齐 GNU `buffer->own_text.markers`，兼作 GC 弱链入口）。
     markers_head: *mut neovm_value::tagged::header::MarkerObj,
+    /// 两级自适应 Marker 空间索引（`M <= 32` 紧凑小表 / `M > 32` 32 叉双坐标 Shift B+ 树）。
+    marker_table: MarkerTable,
+    /// 指向本存储的所有 `BufferId`（含 indirect buffer，用于 TLS 懒同步注册）。
+    marker_owner_bufs: SmallVec<[BufferId; 2]>,
+    /// 本存储当前是否已向全局 `PENDING_LAZY_MARKER_TABLES` 计入 1 笔挂起懒偏移。
+    marker_lazy_registered: bool,
     syntax_run_memo: RefCell<[SyntaxRunMemoEntry; 4]>,
     syntax_run_memo_cursor: Cell<usize>,
     verified_fontified_span: Cell<VerifiedFontifiedSpan>,
@@ -261,6 +296,61 @@ impl BufferTextStorage {
     fn rope_mut(&mut self) -> &mut Rope {
         self.leaf_cache.clear();
         &mut self.rope
+    }
+
+    /// 按需单趟 $O(K)$ 同步持久化属性树与列存字典：
+    /// 仅在 `persistent_props_snapshot()` / `first_unfontified_char_pos()` / `all_fontified()`
+    /// 实际被调用且 `(content_epoch, mutation_tick)` 失配时触发，正常 Elisp 编辑路径零成本且自动清理失效字典根。
+    fn ensure_prop_tree_synced(&mut self) {
+        let cur_key = (self.content_epoch, self.text_props.mutation_tick());
+        if self.prop_tree_synced_key == Some(cur_key) {
+            return;
+        }
+        if self.text_props.is_empty() {
+            if self.prop_tree.total_chars() > 0 {
+                self.prop_tree.clear();
+            }
+            if self.prop_dict.unique_len() > 0 {
+                self.prop_dict = PropDict::new();
+            }
+            self.prop_tree_synced_key = Some(cur_key);
+            return;
+        }
+        let total = self.metrics.char_len().get();
+        let mut dict = PropDict::new();
+        let mut runs: Vec<PropRun> = Vec::new();
+        let mut cursor = 0usize;
+        if total > 0 {
+            let range = CharRange::new(CharPos0::ZERO, CharPos0::new(total));
+            let _ = self
+                .text_props
+                .try_for_each_interval_in_char_range::<std::convert::Infallible>(range, |r, pairs| {
+                    let s = r.start().get().min(total);
+                    let e = r.end().get().min(total);
+                    if s > cursor {
+                        runs.push(PropRun::empty((s - cursor) as u32));
+                        cursor = s;
+                    }
+                    if e > cursor {
+                        let len = (e - cursor) as u32;
+                        if pairs.is_empty() {
+                            runs.push(PropRun::empty(len));
+                        } else {
+                            let id = dict.intern_pairs(pairs);
+                            let style = dict.style_of(id);
+                            runs.push(PropRun::with_dict(len, id, style));
+                        }
+                        cursor = e;
+                    }
+                    Ok(())
+                });
+            if cursor < total {
+                runs.push(PropRun::empty((total - cursor) as u32));
+            }
+        }
+        self.prop_dict = dict;
+        self.prop_tree = PersistentPropTree::from_runs_bulk(runs);
+        self.prop_tree_synced_key = Some(cur_key);
     }
 
     #[inline]
@@ -344,12 +434,74 @@ fn multibyte_chunk_contains_char_code(chunk: &[u8], code: u32, carry: &mut Vec<u
     false
 }
 
+impl Drop for BufferTextStorage {
+    fn drop(&mut self) {
+        if self.marker_lazy_registered {
+            unregister_lazy_marker_storage(&self.marker_owner_bufs);
+            neovm_value::marker_lazy_tables_dec();
+            self.marker_lazy_registered = false;
+        }
+    }
+}
+
+thread_local! {
+    /// 仅记录当前持有挂起 `lazy_shift` 的极少数重度 Buffer（普通场景下表为空）。
+    static PENDING_LAZY_TABLES: RefCell<FxHashMap<BufferId, Weak<RefCell<BufferTextStorage>>>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn register_lazy_marker_storage(
+    buf_ids: &[BufferId],
+    weak: &Weak<RefCell<BufferTextStorage>>,
+) {
+    neovm_value::install_marker_lazy_sync_hook(sync_marker_for_buffer_tls);
+    PENDING_LAZY_TABLES.with(|map| {
+        let mut m = map.borrow_mut();
+        for &id in buf_ids {
+            m.insert(id, Weak::clone(weak));
+        }
+    });
+}
+
+fn unregister_lazy_marker_storage(buf_ids: &[BufferId]) {
+    PENDING_LAZY_TABLES.with(|map| {
+        let mut m = map.borrow_mut();
+        for &id in buf_ids {
+            m.remove(&id);
+        }
+    });
+}
+
+fn sync_marker_for_buffer_tls(
+    buf_id: BufferId,
+    marker_ptr: *mut neovm_value::tagged::header::MarkerObj,
+) {
+    let weak = PENDING_LAZY_TABLES.with(|map| map.borrow().get(&buf_id).cloned());
+    let Some(weak) = weak else {
+        return;
+    };
+    let Some(rc) = weak.upgrade() else {
+        PENDING_LAZY_TABLES.with(|map| {
+            map.borrow_mut().remove(&buf_id);
+        });
+        return;
+    };
+    if let Ok(storage) = rc.try_borrow()
+        && storage.marker_table.has_pending_lazy()
+    {
+        unsafe {
+            let _ = storage.marker_table.sync_one_marker(marker_ptr);
+        }
+    }
+}
+
 impl Clone for BufferTextStorage {
     fn clone(&self) -> Self {
         Self {
             metrics: self.metrics,
             // Rope::clone 为 O(1) 根 Arc 引用计数递增，后续写入按路径 CoW 复制。
             rope: self.rope.clone(),
+            wal: RingWal::new(),
             leaf_cache: RopeLeafCache::default(),
             content_epoch: self.content_epoch,
             virtual_gap: self.virtual_gap,
@@ -362,7 +514,13 @@ impl Clone for BufferTextStorage {
             prop_beg_unchanged: self.prop_beg_unchanged,
             save_modified_tick: self.save_modified_tick,
             text_props: Rc::clone(&self.text_props),
+            prop_dict: PropDict::new(),
+            prop_tree: PersistentPropTree::new(),
+            prop_tree_synced_key: None,
             markers_head: std::ptr::null_mut(),
+            marker_table: MarkerTable::new(),
+            marker_owner_bufs: SmallVec::new(),
+            marker_lazy_registered: false,
             syntax_run_memo: self.syntax_run_memo.clone(),
             syntax_run_memo_cursor: self.syntax_run_memo_cursor.clone(),
             verified_fontified_span: Cell::new(VerifiedFontifiedSpan::default()),
@@ -477,6 +635,7 @@ impl BufferText {
             storage: Rc::new(RefCell::new(BufferTextStorage {
                 metrics,
                 rope,
+                wal: RingWal::new(),
                 leaf_cache: RopeLeafCache::default(),
                 content_epoch: 1,
                 virtual_gap,
@@ -489,7 +648,13 @@ impl BufferText {
                 prop_beg_unchanged: i64::MAX,
                 save_modified_tick: 1,
                 text_props: Rc::new(TextPropertyTable::new()),
+                prop_dict: PropDict::new(),
+                prop_tree: PersistentPropTree::new(),
+                prop_tree_synced_key: None,
                 markers_head: std::ptr::null_mut(),
+            marker_table: MarkerTable::new(),
+            marker_owner_bufs: SmallVec::new(),
+            marker_lazy_registered: false,
                 syntax_run_memo: RefCell::new([SyntaxRunMemoEntry::default(); 4]),
                 syntax_run_memo_cursor: Cell::new(0),
                 verified_fontified_span: Cell::new(VerifiedFontifiedSpan::default()),
@@ -768,7 +933,88 @@ impl BufferText {
             return;
         }
         storage.rope_mut().set_multibyte(multibyte);
+        storage.wal.record_reset();
         Self::finish_content_mutation(&mut storage);
+    }
+
+    /// `O(1)` 根节点直读：整个 Buffer 是否全为 ASCII（`< 0x80`）。
+    #[inline]
+    pub fn is_all_ascii(&self) -> bool {
+        self.storage.borrow().rope.is_all_ascii()
+    }
+
+    /// `O(1)` 根节点直读：整个 Buffer 最长单行（不含 `\n`）的字节长度。
+    #[inline]
+    pub fn max_line_bytes(&self) -> usize {
+        self.storage.borrow().rope.max_line_bytes()
+    }
+
+    /// 返回当前 `RingWal` 的最新逻辑序列号 `LSN`。
+    #[inline]
+    pub fn current_lsn(&self) -> Lsn {
+        self.storage.borrow().wal.current_lsn()
+    }
+
+    /// 以零拷贝回调方式借用 `applied_lsn` 之后的增量 WAL 切片。
+    #[inline]
+    pub fn with_wal_since<R>(&self, applied_lsn: Lsn, f: impl FnOnce(WalSlice<'_>) -> R) -> R {
+        let storage = self.storage.borrow();
+        f(storage.wal.slice_since(applied_lsn))
+    }
+
+    /// 读取 `applied_lsn` 之后的 WAL 摘要（脱离 `RefCell` 借用，常用 <= 8 条全在栈上）。
+    #[inline]
+    pub fn wal_slice_since(&self, applied_lsn: Lsn) -> OwnedWalSlice {
+        self.storage.borrow().wal.slice_since(applied_lsn).into_owned()
+    }
+
+    /// 借用底层 `RingWal` 引用执行只读访问（供 `MvSlot::sync` 直接接入）。
+    #[inline]
+    pub fn with_wal<R>(&self, f: impl FnOnce(&RingWal) -> R) -> R {
+        let storage = self.storage.borrow();
+        f(&storage.wal)
+    }
+
+    /// 向统一 WAL 追加 Overlay 变更摘要。
+    #[inline]
+    pub fn record_overlay_change_wal(
+        &self,
+        range: EmacsByteRange,
+        domains: OvlDomainMask,
+        window_only: Option<u64>,
+    ) -> Lsn {
+        self.storage
+            .borrow_mut()
+            .wal
+            .append(BufferChange::OverlayChange {
+                range,
+                domains,
+                window_only,
+            })
+    }
+
+    /// 向统一 WAL 追加全局显示变量变更摘要。
+    #[inline]
+    pub fn record_vars_changed_wal(&self, mask: DisplayVarMask) -> Lsn {
+        self.storage
+            .borrow_mut()
+            .wal
+            .append(BufferChange::VarsChanged { mask })
+    }
+
+    /// 向统一 WAL 追加 Narrowing 可见区间变更摘要。
+    #[inline]
+    pub fn record_restriction_changed_wal(&self, accessible: EmacsByteRange) -> Lsn {
+        self.storage
+            .borrow_mut()
+            .wal
+            .append(BufferChange::RestrictionChanged { accessible })
+    }
+
+    /// 向统一 WAL 发射全局重置事件（如 `buffer-swap-text`）。
+    #[inline]
+    pub fn record_wal_reset(&self) -> Lsn {
+        self.storage.borrow_mut().wal.record_reset()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -893,6 +1139,9 @@ impl BufferText {
 
     /// Whether every byte of RANGE is below 0x80, read in place.
     pub(crate) fn emacs_byte_range_is_ascii(&self, range: EmacsByteRange) -> bool {
+        if self.storage.borrow().rope.is_all_ascii() {
+            return true;
+        }
         self.for_each_emacs_byte_range_chunk(
             range,
             |chunk| {
@@ -1030,6 +1279,12 @@ impl BufferText {
         storage
             .rope_mut()
             .insert_measured_emacs_bytes(pos, bytes, extent);
+        storage.wal.append(BufferChange::TextEdit {
+            old_bytes: EmacsByteRange::new(pos, pos),
+            new_byte_len: extent.emacs_bytes().get(),
+            old_chars: 0,
+            new_chars: extent.chars().get(),
+        });
         Self::finish_content_mutation_at(&mut storage, pos);
     }
 
@@ -1047,6 +1302,12 @@ impl BufferText {
         storage
             .rope_mut()
             .insert_measured_raw_unibyte_bytes(pos, bytes, extent);
+        storage.wal.append(BufferChange::TextEdit {
+            old_bytes: EmacsByteRange::new(pos, pos),
+            new_byte_len: extent.emacs_bytes().get(),
+            old_chars: 0,
+            new_chars: extent.chars().get(),
+        });
         Self::finish_content_mutation_at(&mut storage, pos);
     }
 
@@ -1058,6 +1319,12 @@ impl BufferText {
         let mut storage = self.storage.borrow_mut();
         Self::note_virtual_gap_delete(&mut storage, range);
         storage.rope_mut().delete_measured_range(range);
+        storage.wal.append(BufferChange::TextEdit {
+            old_bytes: range.byte_range(),
+            new_byte_len: 0,
+            old_chars: range.char_len().get(),
+            new_chars: 0,
+        });
         Self::finish_content_mutation_at(&mut storage, range.byte_start());
     }
 
@@ -1068,6 +1335,12 @@ impl BufferText {
         let mut storage = self.storage.borrow_mut();
         Self::note_virtual_gap_replace(&mut storage, replacement);
         storage.rope_mut().replace_measured_range(replacement, bytes);
+        storage.wal.append(BufferChange::TextEdit {
+            old_bytes: replacement.old_range().byte_range(),
+            new_byte_len: replacement.new_extent().emacs_bytes().get(),
+            old_chars: replacement.old_range().char_len().get(),
+            new_chars: replacement.new_extent().chars().get(),
+        });
         Self::finish_content_mutation_at(&mut storage, replacement.byte_start());
     }
 
@@ -1089,6 +1362,12 @@ impl BufferText {
         storage
             .rope_mut()
             .replace_same_len_measured_range(replacement, bytes);
+        storage.wal.append(BufferChange::TextEdit {
+            old_bytes: replacement.old_range().byte_range(),
+            new_byte_len: replacement.new_extent().emacs_bytes().get(),
+            old_chars: replacement.old_range().char_len().get(),
+            new_chars: replacement.new_extent().chars().get(),
+        });
         Self::finish_content_mutation_at(&mut storage, replacement.byte_start());
     }
 
@@ -1376,6 +1655,47 @@ impl BufferText {
         self.storage.borrow().text_props.as_ref().clone()
     }
 
+    /// O(1) 切出跨线程纯值 `TextPropsSnapshot`（100% `Send + Sync`，零裸 `Value`，供后台 Layout / `SpanScan`）。
+    ///
+    /// 若自上次拍快照以来未改动属性或文本，直接命中缓存 $O(1)$ `Arc::clone`；否则单趟 $O(K)$ 批量同步。
+    pub fn persistent_props_snapshot(&self) -> TextPropsSnapshot {
+        let mut storage = self.storage.borrow_mut();
+        storage.ensure_prop_tree_synced();
+        storage.prop_tree.snapshot(storage.prop_dict.style_store())
+    }
+
+    /// O(log N) 查询 `[from, to)` 内第一个未着色字符位置（利用 `PersistentPropTree` 的 `all_fontified` 幺半群）。
+    pub fn first_unfontified_char_pos(&self, from: CharPos0, to: CharPos0) -> Option<CharPos0> {
+        let mut storage = self.storage.borrow_mut();
+        let total = storage.metrics.char_len().get();
+        let clamped_to = to.get().min(total);
+        if from.get() >= clamped_to {
+            return None;
+        }
+        if storage.text_props.is_empty() {
+            return Some(from);
+        }
+        storage.ensure_prop_tree_synced();
+        storage
+            .prop_tree
+            .first_unfontified_char_pos(from.get(), clamped_to)
+            .map(CharPos0::new)
+    }
+
+    /// O(1) 判断整份缓冲区是否已全部着色。
+    pub fn all_fontified(&self) -> bool {
+        let mut storage = self.storage.borrow_mut();
+        let total = storage.metrics.char_len().get();
+        if total == 0 {
+            return true;
+        }
+        if storage.text_props.is_empty() {
+            return false;
+        }
+        storage.ensure_prop_tree_synced();
+        storage.prop_tree.total_chars() >= total && storage.prop_tree.all_fontified()
+    }
+
     /// Install a prepared table after a byte-content mutation, or while
     /// constructing fresh unpublished text. This raw operation does not
     /// publish a standalone live property edit: table-local mutation numbers
@@ -1388,6 +1708,7 @@ impl BufferText {
         // whole-text-delete clear runs after the replacement.
         table.inherit_interval_tree_presence(&storage.text_props);
         storage.text_props = Rc::new(table);
+        storage.prop_tree_synced_key = None;
         // A swapped-in table carries its own mutation-tick lineage, which can
         // collide with the memo's stored ticks — drop the memo outright.
         *storage.syntax_run_memo.borrow_mut() = [SyntaxRunMemoEntry::default(); 4];
@@ -1411,15 +1732,48 @@ impl BufferText {
         syntax_from: CharPos0,
         f: impl FnOnce(&mut TextPropertyTable) -> R,
     ) -> R {
+        self.mutate_text_props_wal(syntax_from, None, f)
+    }
+
+    fn mutate_text_props_wal<R>(
+        &self,
+        syntax_from: CharPos0,
+        byte_range: Option<EmacsByteRange>,
+        f: impl FnOnce(&mut TextPropertyTable) -> R,
+    ) -> R {
         let mut storage = self.storage.borrow_mut();
+        let was_empty = storage.text_props.is_empty();
         let tick = storage.text_props.syntax_prop_tick();
+        let mut_tick_before = storage.text_props.mutation_tick();
         let out = f(Rc::make_mut(&mut storage.text_props));
+        // 空表无实质变更（如纯文本 insert 附带的空 plist 设置）直接跳过字节换算与冗余 WAL 写入。
+        if was_empty && storage.text_props.is_empty() && storage.text_props.mutation_tick() == mut_tick_before {
+            return out;
+        }
+        storage.prop_tree_synced_key = None;
         let moved = storage.text_props.syntax_prop_tick().wrapping_sub(tick);
         if moved != 0 {
             storage
                 .syntax_cache
                 .note_prop_change(syntax_from.get(), moved);
         }
+        let domains = if moved != 0 {
+            PropDomainMask::ALL
+        } else {
+            PropDomainMask::DISPLAY_ALL
+                .union(PropDomainMask::FONTIFIED)
+                .union(PropDomainMask::OTHER)
+        };
+        let wal_range = byte_range.unwrap_or_else(|| {
+            let start = storage
+                .leaf_cache
+                .char_pos_to_emacs_byte_pos(&storage.rope, syntax_from);
+            EmacsByteRange::new(start, storage.metrics.emacs_byte_end())
+        });
+        storage.wal.append(BufferChange::PropChange {
+            range: wal_range,
+            domains,
+        });
         out
     }
 
@@ -1548,6 +1902,7 @@ impl BufferText {
         storage.virtual_gap =
             Self::gap_compat_at_text_end(storage.metrics, EmacsByteLen::new(GAP_BYTES_DFL));
         storage.text_props = Rc::new(text_props);
+        storage.prop_tree_synced_key = None;
         storage
             .verified_fontified_span
             .set(VerifiedFontifiedSpan::default());
@@ -1627,7 +1982,7 @@ impl BufferText {
         // from buffer byte offsets into interval positions.
         let range = self.byte_range_to_char_range(byte_range);
         let object_len = self.storage.borrow().metrics.char_len();
-        self.mutate_text_props(range.start(), |props| {
+        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
             props.put_property_for_object_char_len(range, object_len, name, value)
         })
     }
@@ -1980,7 +2335,7 @@ impl BufferText {
         name: Value,
     ) -> bool {
         let range = self.byte_range_to_char_range(byte_range);
-        self.mutate_text_props(range.start(), |props| {
+        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
             props.remove_property_in_char_range(range, name)
         })
     }
@@ -1991,7 +2346,7 @@ impl BufferText {
         names: &[Value],
     ) -> bool {
         let range = self.byte_range_to_char_range(byte_range);
-        self.mutate_text_props(range.start(), |props| {
+        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
             props.remove_properties_in_char_range(range, names)
         })
     }
@@ -2003,21 +2358,21 @@ impl BufferText {
     ) {
         let range = self.byte_range_to_char_range(byte_range);
         let object_len = self.storage.borrow().metrics.char_len();
-        self.mutate_text_props(range.start(), |props| {
+        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
             props.set_properties_for_object_char_len(range, object_len, plist)
         });
     }
 
     /// Like `text_props_set_properties_in_emacs_byte_range` but takes the char
-    /// range directly, skipping the byte->char conversion.  Callers that
-    /// already know the char range -- e.g. `insert`, which knows point and the
-    /// inserted char length -- should use this to avoid re-deriving it (a
-    /// per-insert cost that shows up heavily during byte-compilation).
+    /// range directly, skipping the byte->char conversion.
     pub(crate) fn text_props_set_properties_in_char_range(
         &self,
         range: CharRange,
         plist: Vec<(Value, Value)>,
     ) {
+        if plist.is_empty() && self.storage.borrow().text_props.is_empty() {
+            return;
+        }
         let object_len = self.storage.borrow().metrics.char_len();
         self.mutate_text_props(range.start(), |props| {
             props.set_properties_for_object_char_len(range, object_len, plist)
@@ -2268,7 +2623,8 @@ impl BufferText {
         let char_pos = self
             .byte_range_to_char_range(EmacsByteRange::new(byte_pos, byte_pos))
             .start();
-        self.mutate_text_props(char_pos, |props| {
+        let wal_range = EmacsByteRange::new(byte_pos, self.storage.borrow().metrics.emacs_byte_end());
+        self.mutate_text_props_wal(char_pos, Some(wal_range), |props| {
             props.append_shifted_at_char_pos(other, char_pos)
         });
     }
@@ -2282,7 +2638,8 @@ impl BufferText {
             .byte_range_to_char_range(EmacsByteRange::new(byte_pos, byte_pos))
             .start()
             .get();
-        self.mutate_text_props(CharPos0::new(char_offset), |props| {
+        let wal_range = EmacsByteRange::new(byte_pos, self.storage.borrow().metrics.emacs_byte_end());
+        self.mutate_text_props_wal(CharPos0::new(char_offset), Some(wal_range), |props| {
             props.merge_missing_shifted_at_char_offset(other, CharLen::new(char_offset))
         });
     }
@@ -2369,6 +2726,7 @@ impl BufferText {
     /// whose own tick guard already refuses a stale one.
     pub(crate) fn adjust_text_props_for_insert_at(&self, pos: CharPos0, len: CharLen) {
         let mut storage = self.storage.borrow_mut();
+        storage.prop_tree_synced_key = None;
         if storage.text_props.is_empty() {
             return;
         }
@@ -2440,6 +2798,7 @@ impl BufferText {
     /// can be answered without touching it.
     pub(crate) fn adjust_text_props_for_delete_range(&self, range: CharRange) {
         let mut storage = self.storage.borrow_mut();
+        storage.prop_tree_synced_key = None;
         if storage.text_props.is_empty() {
             return;
         }
@@ -2452,7 +2811,9 @@ impl BufferText {
         old_len: CharLen,
         new_len: CharLen,
     ) {
-        Rc::make_mut(&mut self.storage.borrow_mut().text_props)
+        let mut storage = self.storage.borrow_mut();
+        storage.prop_tree_synced_key = None;
+        Rc::make_mut(&mut storage.text_props)
             .adjust_for_replace_at_char_pos(start, old_len, new_len);
     }
 
@@ -2467,6 +2828,8 @@ impl BufferText {
     pub(crate) fn trace_text_prop_roots_with(&self, visit: &mut dyn FnMut(Value)) {
         let storage = self.storage.borrow();
         storage.text_props.for_each_root(&mut *visit);
+        storage.prop_dict.for_each_root(&mut *visit);
+        storage.prop_tree.for_each_escaped_root(&mut *visit);
         let epoch = storage.content_epoch;
         let tick = storage.text_props.syntax_prop_tick();
         for entry in storage.syntax_byte_run_memo.borrow_mut().iter_mut() {
@@ -2529,6 +2892,51 @@ impl BufferText {
         unsafe { self.chain_splice_at_head(marker_ptr) };
     }
 
+    /// 若 GC 在上次访问后实际摘除过死亡 Marker，则从存活 `markers_head` 链安全对账 `marker_table`。
+    fn ensure_marker_table_reconciled(storage: &mut BufferTextStorage) {
+        let gc_epoch = neovm_value::gc_marker_unchain_epoch();
+        if storage.marker_table.seen_gc_epoch() == gc_epoch {
+            return;
+        }
+        let mut live = Vec::new();
+        let mut curr = storage.markers_head;
+        unsafe {
+            while !curr.is_null() {
+                live.push(curr);
+                curr = (*curr).data.next_marker_ptr();
+            }
+            storage.marker_table.reconcile_live_ptrs(&live);
+        }
+        if storage.marker_lazy_registered {
+            unregister_lazy_marker_storage(&storage.marker_owner_bufs);
+            neovm_value::marker_lazy_tables_dec();
+            storage.marker_lazy_registered = false;
+        }
+    }
+
+    fn note_marker_lazy_state(&self, storage: &mut BufferTextStorage, became_pending: bool) {
+        if became_pending && !storage.marker_lazy_registered {
+            let weak = Rc::downgrade(&self.storage);
+            register_lazy_marker_storage(&storage.marker_owner_bufs, &weak);
+            neovm_value::marker_lazy_tables_inc();
+            storage.marker_lazy_registered = true;
+        } else if !storage.marker_table.has_pending_lazy() && storage.marker_lazy_registered {
+            unregister_lazy_marker_storage(&storage.marker_owner_bufs);
+            neovm_value::marker_lazy_tables_dec();
+            storage.marker_lazy_registered = false;
+        }
+    }
+
+    fn flush_marker_table_if_pending(&self, storage: &mut BufferTextStorage) {
+        Self::ensure_marker_table_reconciled(storage);
+        if storage.marker_table.has_pending_lazy() {
+            unsafe {
+                storage.marker_table.flush_all_to_objs();
+            }
+        }
+        self.note_marker_lazy_state(storage, false);
+    }
+
     /// Walk the chain and invoke `f` with each node's raw pointer. The pdump
     /// needs the node identity, not only the payload, to assign dump-local
     /// marker ids from one table shared with Lisp marker Values.
@@ -2541,6 +2949,10 @@ impl BufferText {
         &self,
         mut f: F,
     ) {
+        {
+            let mut storage = self.storage.borrow_mut();
+            self.flush_marker_table_if_pending(&mut storage);
+        }
         let storage = self.storage.borrow();
         let mut curr = storage.markers_head;
         unsafe {
@@ -2557,31 +2969,9 @@ impl BufferText {
         &self,
         range: TextEditRange,
     ) -> Vec<(neovm_value::value::Value, i64)> {
-        let from1 = range.char_start().to_lisp().as_i64();
-        let to1 = range.char_end().to_lisp().as_i64();
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        let mut adjustments = Vec::new();
-        unsafe {
-            while !curr.is_null() {
-                let data = &(*curr).data;
-                let charpos1 = marker_data_anchor(data).char_pos().to_lisp().as_i64();
-                if from1 <= charpos1 && charpos1 <= to1 {
-                    let target = if data.insertion_type() { to1 } else { from1 };
-                    let adjustment = target - charpos1;
-                    if adjustment != 0 {
-                        adjustments.push((
-                            neovm_value::value::Value::from_veclike_ptr(
-                                curr as *const neovm_value::tagged::header::VecLikeHeader,
-                            ),
-                            adjustment,
-                        ));
-                    }
-                }
-                curr = data.next_marker_ptr();
-            }
-        }
-        adjustments
+        let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
+        unsafe { storage.marker_table.adjustments_for_delete(range) }
     }
 
     /// GNU `attach_marker's position write (src/marker.c): `m->charpos' and
@@ -2594,6 +2984,8 @@ impl BufferText {
         marker: *mut neovm_value::tagged::header::MarkerObj,
         position: TextPositionAnchor,
     ) {
+        let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
         // SAFETY: `marker` is a live GC-owned MarkerObj that the caller has
         // established is on THIS buffer's chain, so the heap still owns the
         // allocation and the write targets chain-owned fields only.
@@ -2601,6 +2993,7 @@ impl BufferText {
             set_marker_data_anchor(&mut (*marker).data, position);
             (*marker).data.set_last_position_valid(true);
         }
+        storage.marker_table.move_entry(marker, position);
     }
 
     /// Read a chained marker's position anchor and insertion type directly
@@ -2615,6 +3008,12 @@ impl BufferText {
     ) -> Option<(TextPositionAnchor, InsertionType)> {
         if marker.is_null() {
             return None;
+        }
+        let storage = self.storage.borrow();
+        if storage.marker_table.has_pending_lazy() {
+            unsafe {
+                let _ = storage.marker_table.sync_one_marker(marker);
+            }
         }
         // SAFETY: the caller obtained `marker` from a live buffer-chain node
         // (or from a Lisp marker Value the chain keeps alive); only the
@@ -2645,6 +3044,14 @@ impl BufferText {
         marker: *mut neovm_value::tagged::header::MarkerObj,
     ) -> bool {
         let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
+        if storage.marker_table.has_pending_lazy() {
+            unsafe {
+                let _ = storage.marker_table.sync_one_marker(marker);
+            }
+        }
+        let _ = storage.marker_table.remove_ptr(marker);
+        self.note_marker_lazy_state(&mut storage, false);
         let mut prev: *mut neovm_value::tagged::header::MarkerObj = std::ptr::null_mut();
         let mut curr = storage.markers_head;
         // SAFETY: `curr` walks live chain-owned MarkerObj pointers from
@@ -2682,7 +3089,11 @@ impl BufferText {
         &self,
         marker: *mut neovm_value::tagged::header::MarkerObj,
     ) -> bool {
-        let storage = self.storage.borrow();
+        let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
+        if storage.marker_table.resolve_ptr(marker).is_some() {
+            return true;
+        }
         let mut curr = storage.markers_head;
         // SAFETY: chain walks live chain-owned MarkerObj pointers until null.
         unsafe {
@@ -2701,7 +3112,8 @@ impl BufferText {
     /// character-to-byte conversion while this resynchronization is in flight.
     /// The caller exclusively owns this buffer's mutation, as for other edits.
     pub(crate) fn resync_marker_byte_positions(&self) {
-        let storage = self.storage.borrow();
+        let mut storage = self.storage.borrow_mut();
+        self.flush_marker_table_if_pending(&mut storage);
         let mut markers = Vec::new();
         let mut curr = storage.markers_head;
         // SAFETY: every non-null chain node is a live chain-owned MarkerObj;
@@ -2713,11 +3125,16 @@ impl BufferText {
             }
             markers.sort_unstable_by_key(|marker| (**marker).data.charpos);
             let mut cursor = storage.rope.cursor();
-            for marker in markers {
+            for &marker in &markers {
                 let position = (*marker).data.charpos;
                 let byte = EmacsBytePos::new(cursor.char_to_byte(position.get()));
-                set_marker_data_anchor(&mut (*marker).data, TextPositionAnchor::new(position, byte));
+                set_marker_data_anchor(
+                    &mut (*marker).data,
+                    TextPositionAnchor::new(position, byte),
+                );
             }
+            // 重建空间索引以匹配新字节坐标
+            storage.marker_table.reconcile_live_ptrs(&markers);
         }
     }
 
@@ -2729,26 +3146,14 @@ impl BufferText {
         if extent.emacs_bytes().is_empty() {
             return;
         }
-        let insert_delta = TextExtentDelta::insertion(extent);
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: `curr` walks live chain-owned MarkerObj pointers from
-        // `markers_head` until null. Each non-null node was spliced in via
-        // `chain_splice_at_head`, so its `data.next_marker` is a valid
-        // chain link or null.
-        unsafe {
-            while !curr.is_null() {
-                let data = &mut (*curr).data;
-                let marker_byte_pos = marker_data_byte_pos(data);
-                if marker_byte_pos > insert_pos {
-                    apply_marker_data_delta(data, insert_delta);
-                } else if marker_byte_pos == insert_pos && data.insertion_type() {
-                    // insertion_type == true means "after" in GNU terms.
-                    apply_marker_data_delta(data, insert_delta);
-                }
-                curr = data.next_marker_ptr();
-            }
+        let mut storage = self.storage.borrow_mut();
+        if storage.markers_head.is_null() && storage.marker_table.is_empty() {
+            return;
         }
+        Self::ensure_marker_table_reconciled(&mut storage);
+        let became_pending =
+            unsafe { storage.marker_table.adjust_for_insert(insert_pos, extent, false) };
+        self.note_marker_lazy_state(&mut storage, became_pending);
     }
 
     /// Like normal insert marker adjustment, but ignores `insertion_type` for
@@ -2764,46 +3169,27 @@ impl BufferText {
         if extent.emacs_bytes().is_empty() {
             return;
         }
-        let insert_delta = TextExtentDelta::insertion(extent);
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: same invariant as adjust_markers_for_insert.
-        unsafe {
-            while !curr.is_null() {
-                let data = &mut (*curr).data;
-                if marker_data_byte_pos(data) > insert_pos {
-                    apply_marker_data_delta(data, insert_delta);
-                }
-                curr = data.next_marker_ptr();
-            }
+        let mut storage = self.storage.borrow_mut();
+        if storage.markers_head.is_null() && storage.marker_table.is_empty() {
+            return;
         }
+        Self::ensure_marker_table_reconciled(&mut storage);
+        let became_pending =
+            unsafe { storage.marker_table.adjust_for_insert(insert_pos, extent, true) };
+        self.note_marker_lazy_state(&mut storage, became_pending);
     }
 
     pub(crate) fn adjust_markers_for_delete_range(&self, range: TextEditRange) {
         if range.is_empty() {
             return;
         }
-        let delete_delta = TextExtentDelta::deletion(range.extent());
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: same invariant as adjust_markers_for_insert.
-        unsafe {
-            while !curr.is_null() {
-                let data = &mut (*curr).data;
-                let marker_byte_pos = marker_data_byte_pos(data);
-                // GNU-equivalent for coherent anchors (GNU `insdel.c:262-273`
-                // compares charpos `> to`, collapsing `(from, to]` to `from`);
-                // for incoherent anchors at `end`, comparing bytepos collapses
-                // directly to `start_anchor` so checked delta arithmetic does
-                // not underflow.
-                if marker_byte_pos > range.byte_end() {
-                    apply_marker_data_delta(data, delete_delta);
-                } else if marker_byte_pos > range.byte_start() {
-                    set_marker_data_anchor(data, range.start_anchor());
-                }
-                curr = data.next_marker_ptr();
-            }
+        let mut storage = self.storage.borrow_mut();
+        if storage.markers_head.is_null() && storage.marker_table.is_empty() {
+            return;
         }
+        Self::ensure_marker_table_reconciled(&mut storage);
+        let became_pending = unsafe { storage.marker_table.adjust_for_delete(range) };
+        self.note_marker_lazy_state(&mut storage, became_pending);
     }
 
     pub(crate) fn adjust_markers_for_replace_range(
@@ -2815,46 +3201,23 @@ impl BufferText {
             self.adjust_markers_for_insert_extent(old_range.byte_start(), new_extent);
             return;
         }
-
-        let replace_delta = TextExtentDelta::replacement(old_range.extent(), new_extent);
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: same invariant as adjust_markers_for_insert.
-        unsafe {
-            while !curr.is_null() {
-                let data = &mut (*curr).data;
-                let marker_byte_pos = marker_data_byte_pos(data);
-                // Match GNU `insdel.c:367-376` (`adjust_markers_for_replace`):
-                // markers with `bytepos >= prev_to_byte` shift by
-                // `(diff_chars, diff_bytes)`, and markers strictly inside
-                // `(from_byte, prev_to_byte)` collapse to `(from, from_byte)`.
-                if marker_byte_pos >= old_range.byte_end() {
-                    apply_marker_data_delta(data, replace_delta);
-                } else if marker_byte_pos > old_range.byte_start() {
-                    set_marker_data_anchor(data, old_range.start_anchor());
-                }
-                curr = data.next_marker_ptr();
-            }
+        let mut storage = self.storage.borrow_mut();
+        if storage.markers_head.is_null() && storage.marker_table.is_empty() {
+            return;
         }
+        Self::ensure_marker_table_reconciled(&mut storage);
+        let became_pending =
+            unsafe { storage.marker_table.adjust_for_replace(old_range, new_extent) };
+        self.note_marker_lazy_state(&mut storage, became_pending);
     }
 
     pub(crate) fn advance_markers_at_position(&self, pos: EmacsBytePos, extent: TextExtent) {
         if extent.emacs_bytes().is_empty() {
             return;
         }
-        let insert_delta = TextExtentDelta::insertion(extent);
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: same invariant as adjust_markers_for_insert.
-        unsafe {
-            while !curr.is_null() {
-                let data = &mut (*curr).data;
-                if marker_data_byte_pos(data) == pos {
-                    apply_marker_data_delta(data, insert_delta);
-                }
-                curr = data.next_marker_ptr();
-            }
-        }
+        let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
+        unsafe { storage.marker_table.advance_at_position(pos, extent) };
     }
 
     /// Unlink every chain node whose `LispMarker.buffer` is in `killed`.
@@ -2865,9 +3228,13 @@ impl BufferText {
     /// and sibling-indirect markers stay attached).
     pub(crate) fn remove_markers_for_buffers(&self, killed: &std::collections::HashSet<BufferId>) {
         let mut storage = self.storage.borrow_mut();
+        // 先刷齐所有懒偏移，确保被摘除 Marker 的 `marker-last-position` 严格保留 GNU 语义
+        self.flush_marker_table_if_pending(&mut storage);
         storage.mode_line_clipped.retain(|id| !killed.contains(id));
+        storage.marker_owner_bufs.retain(|id| !killed.contains(id));
         let mut prev: *mut neovm_value::tagged::header::MarkerObj = std::ptr::null_mut();
         let mut curr = storage.markers_head;
+        let mut remaining_live = Vec::new();
         // SAFETY: `curr` walks live chain-owned MarkerObj pointers installed
         // via `chain_splice_at_head`; `prev` is the previous node (null at the
         // head). Writes go to chain links and the leaving marker's fields.
@@ -2892,10 +3259,12 @@ impl BufferText {
                     // `marker-last-position` keeps GNU semantics across
                     // kill-buffer (cf. unchain_marker, marker.c:684).
                 } else {
+                    remaining_live.push(curr);
                     prev = curr;
                 }
                 curr = next;
             }
+            storage.marker_table.reconcile_live_ptrs(&remaining_live);
         }
     }
 
@@ -2904,7 +3273,17 @@ impl BufferText {
     /// `struct buffer_text`, then rewrites each marker's `buffer` slot to
     /// the new owning buffer.
     pub(crate) fn retarget_markers_for_buffer_swap(&self, from: BufferId, to: BufferId) {
-        let storage = self.storage.borrow();
+        let mut storage = self.storage.borrow_mut();
+        self.flush_marker_table_if_pending(&mut storage);
+        storage.wal.record_reset();
+        for id in storage.marker_owner_bufs.iter_mut() {
+            if *id == from {
+                *id = to;
+            }
+        }
+        if !storage.marker_owner_bufs.contains(&to) {
+            storage.marker_owner_bufs.push(to);
+        }
         let mut curr = storage.markers_head;
         // SAFETY: same intrusive-chain invariant as `chain_unlink`; each node
         // was linked through this BufferText and remains live while present.
@@ -2952,8 +3331,9 @@ impl BufferText {
         marker: *mut neovm_value::tagged::header::MarkerObj,
     ) {
         let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
         let old_head = storage.markers_head;
-        unsafe {
+        let (anchor, maybe_buf_id) = unsafe {
             // SAFETY: `marker` must be a live MarkerObj allocated via
             // TaggedHeap::alloc_marker and not currently on any other chain
             // (see precondition above). Writing through the pointer is sound
@@ -2963,18 +3343,27 @@ impl BufferText {
                 (*marker).data.next_marker_ptr().is_null(),
                 "chain_splice_at_head: marker is already on a chain"
             );
-            // `chained` must agree with the link state it summarises, or the
-            // O(1) "is this marker chained?" test that replaced a chain walk
-            // would answer wrongly. Checked here so the whole debug suite
-            // proves the bit rather than assuming it.
             debug_assert!(
                 !(*marker).data.chained(),
                 "chain_splice_at_head: marker is already flagged chained"
             );
             (*marker).data.set_next_marker(old_head);
             (*marker).data.set_chained(true);
-        }
+            (marker_data_anchor(&(*marker).data), (*marker).data.buffer_id())
+        };
         storage.markers_head = marker;
+        if let Some(buf_id) = maybe_buf_id {
+            if !storage.marker_owner_bufs.contains(&buf_id) {
+                storage.marker_owner_bufs.push(buf_id);
+                if storage.marker_lazy_registered {
+                    let weak = Rc::downgrade(&self.storage);
+                    register_lazy_marker_storage(&[buf_id], &weak);
+                }
+            }
+        }
+        storage
+            .marker_table
+            .insert_entry(MarkerEntry::new(anchor, marker));
     }
 
     /// Unlink `marker` from this buffer's chain. Silent no-op if not present.
@@ -2987,6 +3376,14 @@ impl BufferText {
     #[doc(hidden)]
     pub fn chain_unlink(&self, marker: *mut neovm_value::tagged::header::MarkerObj) {
         let mut storage = self.storage.borrow_mut();
+        Self::ensure_marker_table_reconciled(&mut storage);
+        if storage.marker_table.has_pending_lazy() {
+            unsafe {
+                let _ = storage.marker_table.sync_one_marker(marker);
+            }
+        }
+        let _ = storage.marker_table.remove_ptr(marker);
+        self.note_marker_lazy_state(&mut storage, false);
         let mut prev: *mut neovm_value::tagged::header::MarkerObj = std::ptr::null_mut();
         let mut curr = storage.markers_head;
         // SAFETY: `curr` walks live chain-owned MarkerObj pointers installed

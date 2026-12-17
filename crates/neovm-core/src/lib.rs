@@ -1,5 +1,9 @@
 pub use neovm_display::display_evaluation;
 pub use neovm_edit::buffer;
+pub use neovm_edit::mv;
+pub use neovm_edit::mv_pool;
+pub use neovm_value::define_soa_summary;
+pub use neovm_value::sum_tree;
 pub(crate) use neovm_text::code_conversion_workspace;
 pub mod emacs_core;
 pub use neovm_display::face;
