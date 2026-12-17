@@ -47,7 +47,7 @@ pub use telemetry::{DomainStats, VallocTelemetry};
 pub fn global_telemetry() -> VallocTelemetry {
     VallocTelemetry {
         gc_domain: GcBlockHeap::global().stats(),
-        aux_domain: DomainStats::default(),
+        aux_domain: AuxiliaryHeap::global().pressure_stats().domain,
         jit_domain: JitCodeHeap::global().stats(),
     }
 }
