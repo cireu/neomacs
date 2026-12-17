@@ -1071,18 +1071,6 @@ pub struct TaggedHeap {
     compiled_observation_exclusion_37: Cell<u8>,
     compiled_observation_exclusion_38: Cell<u8>,
     compiled_observation_exclusion_39: Cell<u8>,
-    /// GEN1 card-table base address, one native-endian word in byte Cells
-    /// after the exclusion words for the same reason: compiled cons stores
-    /// read it (`HEAP_JIT_CARD_TABLE`) without moving any older offset.
-    /// Published once, by `install_card_table`, before any GEN1 leaf runs.
-    card_table_base_0: Cell<u8>,
-    card_table_base_1: Cell<u8>,
-    card_table_base_2: Cell<u8>,
-    card_table_base_3: Cell<u8>,
-    card_table_base_4: Cell<u8>,
-    card_table_base_5: Cell<u8>,
-    card_table_base_6: Cell<u8>,
-    card_table_base_7: Cell<u8>,
     /// Concurrent-mark launches on this heap, mod 2^16. A `StoppedWorldProof`
     /// snapshots it at mint, so a marker launched (and perhaps already
     /// finished) inside a proof's body fails the proof's next use even when
@@ -1154,8 +1142,7 @@ pub struct TaggedHeap {
     /// Trailing and feature-gated so default builds keep identical layout/cost.
     #[cfg(feature = "gc-memory-telemetry")]
     stopped_telemetry_overlay: Option<Vec<memory_inventory::BufferInventory>>,
-    /// WebKit Riptide 风格并发 GC 运行时状态（仅 `gc-riptide` 特性下启用，置于尾部零影响默认布局）。
-    #[cfg(feature = "gc-riptide")]
+    /// WebKit Riptide 风格并发 GC 运行时状态（置于尾部保持前段固定偏移不变）。
     pub(crate) riptide: crate::tagged::riptide::RiptideState,
 }
 
@@ -1436,23 +1423,13 @@ impl TaggedHeap {
             compiled_observation_exclusion_37: Cell::new(0),
             compiled_observation_exclusion_38: Cell::new(0),
             compiled_observation_exclusion_39: Cell::new(0),
-            card_table_base_0: Cell::new(0),
-            card_table_base_1: Cell::new(0),
-            card_table_base_2: Cell::new(0),
-            card_table_base_3: Cell::new(0),
-            card_table_base_4: Cell::new(0),
-            card_table_base_5: Cell::new(0),
-            card_table_base_6: Cell::new(0),
-            card_table_base_7: Cell::new(0),
             reclaim: qsbr_reclaim::ReclaimRegistry::new(),
             active_reclaim_mark_cycle: None,
-            #[cfg(feature = "gc-riptide")]
             riptide: crate::tagged::riptide::RiptideState::new(),
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
         }
-        heap.install_card_table();
         // The census's remembered-set probe widens the window compiled code
         // tests from the start (the thread-local mirror follows when the heap
         // is installed, `set_tagged_heap`).
@@ -1799,14 +1776,8 @@ impl TaggedHeap {
                 self.current_mutator_gc_mut().remset.push(owner);
             }
         } else if owner.is_cons() {
-            // An old owned cons is remembered by its card alone, as
-            // compiled stores do; the minor traces its dirty cards.
-            if self
-                .old_cons_trailer(owner)
-                .is_some_and(|(trailer, index)| trailer.age_is_old(index))
-            {
-                self.mark_owner_card(owner.gc_cons_ptr() as usize);
-            }
+            // 老年代自有 Cons 统一由 Riptide 写屏障降灰并登记到 MarkBuffer。
+            self.riptide_note_bulk_write(owner);
         } else if let Some(addr) = Self::value_heap_addr(owner) {
             let header = unsafe { &*(addr as *const GcHeader) };
             if !header.tenured {
@@ -2577,14 +2548,6 @@ mod incremental;
 mod reclamation;
 use reclamation::ReclamationMode;
 
-mod card_table;
-#[cfg_attr(not(feature = "jit"), allow(unused_imports))]
-#[doc(hidden)]
-pub use card_table::{
-    CARD_CHUNK_SHIFT, CARD_DIRTY, CARD_INDEX_MASK, CARD_SHIFT, CHUNK_SUMMARY_OFFSET,
-    HEAP_JIT_CARD_TABLE,
-};
-use card_table::{CardSlots, CardTable, ChunkCards};
 mod cons_block_trailer;
 use cons_block_trailer::*;
 mod collection_observed;
@@ -2667,11 +2630,6 @@ mod mutator_gc;
 use mutator_gc::MutatorGcState;
 
 mod knobs;
-#[cfg_attr(not(feature = "jit"), allow(unused_imports))]
-#[doc(hidden)]
-pub use knobs::card_tag_filter_on;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use knobs::with_card_tag_filter_for_test;
 
 mod chunk_map;
 use chunk_map::{CHUNK_CLASS_COUNT, ChunkClass, ChunkEntry, ChunkMap, HeapChunkMap, PageSnapshot};
@@ -2867,9 +2825,6 @@ mod vec_scan_tests;
 #[path = "gc/tests/age_mirror_test.rs"]
 mod age_mirror_tests;
 #[cfg(test)]
-#[path = "gc/tests/card_table_test.rs"]
-mod card_table_tests;
-#[cfg(test)]
 #[path = "gc/tests/generational_test.rs"]
 mod generational_tests;
 
@@ -2891,14 +2846,6 @@ pub(crate) use generational_major_tests::run_generational_major_test;
 #[path = "gc/tests/generational_pacing_test.rs"]
 mod generational_pacing_tests;
 
-#[cfg(test)]
-#[path = "gc/tests/major_symbol_preimage_test.rs"]
-mod major_symbol_preimage_tests;
-
-#[cfg(test)]
-#[path = "gc/tests/satb_gc_stress_test.rs"]
-mod satb_gc_stress_tests;
-
 /// Young-block tracking, stopped-world flag roles, and verifier mutations.
 #[cfg(test)]
 #[path = "gc/tests/cons_young_tracking_test.rs"]
@@ -2907,7 +2854,6 @@ mod cons_young_tracking_tests;
 #[path = "gc/young_registry.rs"]
 mod young_registry;
 
-#[cfg(feature = "gc-riptide")]
 #[path = "gc/riptide_bridge.rs"]
 mod riptide_bridge;
 

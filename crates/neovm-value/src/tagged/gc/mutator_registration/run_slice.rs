@@ -203,11 +203,20 @@ impl<'brand> RunSlice<'brand, '_> {
                 crate::tagged::mutate::ConsJournalPolicy::Record,
             );
         });
-        if !stored.is_fixnum() {
-            self.allocation
-                .registry
-                .cons_catalog
-                .mark_published_cons_card(ptr as usize);
+        if crate::tagged::riptide::needs_barrier_child(stored) {
+            // 并行 slice 无主线程 TaggedHeap TLS：直接对存活自有 Cons 块尾状态执行原子降灰，
+            // 同时记入 `major_cons_writes` 供停止世界收集器在 `trace_collection_work_world_stopped` 展开并恢复黑态。
+            if super::super::cons_blocks::ConsBlock::ptr_is_cell_aligned(ptr) {
+                let block_base = super::super::cons_blocks::ConsBlock::block_base_for_ptr(ptr);
+                let idx = super::super::cons_blocks::ConsBlock::index_of_ptr(ptr);
+                // SAFETY: `cons_ptr(owner)` 已验证为本堆所属存活 ConsCell 且通过对齐校验。
+                let trailer =
+                    unsafe { super::super::cons_block_trailer::ConsBlockTrailer::from_block_base(block_base) };
+                let _ = crate::tagged::riptide::try_re_grey_atomic(
+                    trailer.riptide_state(idx),
+                    crate::tagged::riptide::DEFAULT_BLACK_THRESHOLD,
+                );
+            }
             self.allocation.hot.major_cons_writes.push(owner);
         }
         Ok(())

@@ -1708,7 +1708,12 @@ impl TaggedHeap {
         }
         for word in work.remembered.iter().chain(&work.cons_writes) {
             // SAFETY: same world-stopped collector authority before sweep.
-            self.push_value_children_to_gray(unsafe { word.value() }, "parallel-written-owner");
+            let owner = unsafe { word.value() };
+            if self.generational.verify {
+                self.riptide.verify_drained_dirty.insert(owner.bits());
+            }
+            self.riptide_restore_black_state(owner);
+            self.push_value_children_to_gray(owner, "parallel-written-owner");
         }
         for &bits in work.mapped.iter().chain(&work.written_owners) {
             self.push_value_children_to_gray(

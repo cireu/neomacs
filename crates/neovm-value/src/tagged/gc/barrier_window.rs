@@ -14,8 +14,7 @@
 //! - **EMPTY** otherwise.
 //!
 //! An owner at address `a` needs the out-of-line barrier iff
-//! `a.wrapping_sub(lo) < len`, or it is a non-cons owner that is tenured and
-//! not yet remembered (see `barrier_gate`). With generations disabled,
+//! `a.wrapping_sub(lo) < len`, or its 1-byte Riptide state is `>= POSSIBLY_BLACK`.
 //! a cons outside the window is stored inline. Rust cons stores use a
 //! separate protocol mirror, equal to this window with generations disabled
 //! and ALL otherwise. Immediate slot stores use the ordinary window instead;
@@ -901,6 +900,7 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn is_remembered_for_test(&self, owner: TaggedValue) -> bool {
         self.mapped_remembered.contains(&owner.bits())
+            || (!owner.is_cons() && self.riptide_owner_is_dirty(owner))
             || self
                 .generational
                 .r_seed

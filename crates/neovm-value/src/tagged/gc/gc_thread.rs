@@ -109,11 +109,10 @@ pub(super) struct ConcurrentClaimJob {
     /// First-partition jobs also carry true; their non-cons promo addresses
     /// are discarded by the coordinator before legacy permanent promotion.
     pub(super) major: bool,
-    /// 真并发 Eden（Concurrent Minor）标志：仅在 `gc-riptide` 模式下启用。
+    /// 真并发 Eden（Concurrent Minor）标志。
     /// 为 `true` 时 `major` 必为 `false`（`scope() == CollectionScope::Young`），
     /// 后台线程跳过老年代 Cons（`is_old`）与老年代非 Cons（`tenured`），
     /// 同时将 claim 到的年轻非 Cons 存活对象记入 `promo` 交由 Final STW 晋升。
-    #[cfg(feature = "gc-riptide")]
     pub(super) eden: bool,
     /// OWNERSHIP SNAPSHOT (`chunk_map::PageSnapshot`): the cons blocks and
     /// claimable STRING, FLOAT, VECTOR and BYTECODE arena pages that existed
@@ -1448,7 +1447,6 @@ pub(super) unsafe fn run_concurrent_mark_with_reclaim(
     reclaim: Option<&std::sync::Arc<super::qsbr_reclaim::ReclaimRegistry>>,
     job: ConcurrentMarkJob,
 ) {
-    #[cfg(feature = "gc-riptide")]
     if job.claims.eden {
         // Minor GC 保活全部符号（`is_value_marked` 恒返 true），无需收集 `logs.symbols`（`SYMBOLS = false`）。
         // SAFETY: upheld by caller contract.
@@ -1497,7 +1495,6 @@ pub(super) unsafe fn run_concurrent_mark_enabled_with_reclaim(
 ) {
     // ON requires transitive bare-symbol handoff even in GEN0. This election
     // happens once, outside every classification and child-routing loop.
-    #[cfg(feature = "gc-riptide")]
     if job.job.claims.eden {
         // Minor GC 保活全部符号，传 `SYMBOLS = false` 避免后台收集与 Final STW 插入数万条 SymId。
         // SAFETY: upheld by caller contract.
@@ -2699,32 +2696,22 @@ fn store_without_heap<R>(f: impl FnOnce(&super::super::collection_reads::StoreSt
 /// gate.
 #[inline(always)]
 pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
-    #[cfg(feature = "gc-riptide")]
-    {
-        if owner.is_heap_object() {
-            // 纯 Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer，
-            // 彻底旁路旧 SATB / GEN1 barrier_gate。
-            // SAFETY: 仅记录脏对象至本线程 RiptideMarkBuffer，不触发 GC 也不修改 Lisp 对象载荷。
+    if owner.is_heap_object() {
+        let ptr = TAGGED_HEAP.with(Cell::get);
+        if !ptr.is_null() {
+            // 纯 Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer。
+            // SAFETY: 当前线程已安装存活堆，仅记录脏对象至私有 MarkBuffer，不触发 GC 或修改 Lisp 载荷。
             unsafe {
-                with_tagged_heap(|heap| heap.riptide_note_bulk_write(owner));
+                (*ptr).riptide_note_bulk_write(owner);
             }
         }
-        // 仅在并发 Hash 突变协议或测试观测模式开启时回落旧记录
-        if (kind == HeapWriteKind::HashTableData && concurrent_hash_mutation_active())
-            || TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get())
-                != WriteTrackingMode::Disabled
-        {
-            note_heap_write_slow(owner, kind, None, None);
-        }
-        return;
     }
-    #[cfg(not(feature = "gc-riptide"))]
-    if barrier_gate(owner) {
-        if owner.is_cons() {
-            note_cons_write_slow(owner, kind, None, None);
-        } else {
-            note_heap_write_slow(owner, kind, None, None);
-        }
+    // 仅在并发 Hash 突变协议、写追踪模式或 census remset 探针开启时回落慢路径记录
+    if (kind == HeapWriteKind::HashTableData && concurrent_hash_mutation_active())
+        || TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get()) != WriteTrackingMode::Disabled
+        || census_remset_probe_on()
+    {
+        note_heap_write_slow(owner, kind, None, None);
     }
 }
 
@@ -2736,250 +2723,24 @@ pub(crate) fn note_heap_slot_write_in_store(
     slot: usize,
     value: TaggedValue,
 ) -> bool {
-    #[cfg(feature = "gc-riptide")]
-    {
-        // 纯 Riptide 3 指令软件写屏障热路径：彻底旁路旧 SATB / GEN1 cons_window / region_book / card_table！
-        if owner.is_heap_object() && crate::tagged::riptide::needs_barrier_child(value) {
-            let ptr = store.heap.get();
-            if !ptr.is_null() {
-                // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
-                unsafe {
-                    (*ptr).riptide_note_slot_write(owner, value);
-                }
-            }
-        }
-        if TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get()) != WriteTrackingMode::Disabled {
-            note_heap_write_slow(owner, kind, Some(slot), Some(value));
-        }
-        return false;
-    }
-    #[cfg(not(feature = "gc-riptide"))]
-    {
-        if owner.is_cons() {
-        let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-        // The precomputed mirror comes first: in GEN0 it equals the real
-        // window, so a miss is exactly pre-b125's plain store and the hot
-        // path pays one address test. In GEN1 the mirror is ALL, so every
-        // cons store enters the filter below — where main called the cons
-        // slow path unconditionally.
-        if !store.windows.cons_window.get().covers(addr) {
-            return false;
-        }
-        // A real-window hit takes the full barrier in both generations: an
-        // immediate overwrite still needs its preimage during SATB. GEN0's
-        // mirror equals the real window, so a GEN0 owner admitted above
-        // always hits here; only GEN1 can miss.
-        if store.windows.window.get().covers(addr) {
-            note_heap_write_slow(owner, kind, Some(slot), Some(value));
-            return true;
-        }
-        // The missed real window and ALL mirror prove an installed GEN1
-        // heap (a GEN0 mirror would have hit above). Uninstall clears both
-        // mirrors. No allocation, callback or safe point can change the
-        // installation. An immediate creates no old-to-young edge, so only
-        // a pointer value reaches the owner check below.
-        if value.is_fixnum() {
-            return false;
-        }
-        // Only the zero-old-count certificate stays inline: the old-owner
-        // tail is outlined, because every inline store site carrying it
-        // grew past the setters' outline thresholds and absorbed the whole
-        // barrier instead (b122: specbind_cached +133 instructions, setcdr
-        // call sites inlined away). Young-block stores — the hot
-        // generational case — still return without any call.
+    let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
+    let hit_real_window = owner.is_cons() && store.windows.window.get().covers(addr);
+    // 纯 Riptide 3 指令软件写屏障热路径：检查 1 字节状态并写私有 MarkBuffer。
+    if owner.is_heap_object() && crate::tagged::riptide::needs_barrier_child(value) {
         let ptr = store.heap.get();
-        // SAFETY: the protocol proof above establishes a live installed
-        // heap, borrowed only for non-allocating atomic metadata accesses.
-        let heap = unsafe { &*ptr };
-        if !heap.region_book.no_old_cons_block_contains(addr) {
-            generation_only_old_cons_store(heap, owner, addr);
-        }
-        return false;
-    }
-    if owner.is_heap_object()
-        && (store
-            .windows
-            .window
-            .get()
-            .covers(owner.bits() & !crate::tagged::value::TAG_MASK)
-            || unsafe {
-                GcHeader::needs_remembering(
-                    (owner.bits() & !crate::tagged::value::TAG_MASK) as *const GcHeader,
-                )
-            })
-    {
-        let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-        // Preserve GEN0's persistent owner bookkeeping. GEN0's mirror equals
-        // the real window, so its length is never ALL: one length test and
-        // the admitted GEN0 store reaches the full barrier, as before b125.
-        // An ALL mirror proves GEN1 installed, where an immediate outside
-        // the real window creates no old-to-young edge and needs no
-        // bookkeeping; real-window writes retain it.
-        if store.windows.cons_window.get().len() == usize::MAX {
-            if value.is_fixnum() && !store.windows.window.get().covers(addr) {
-                return false;
+        if !ptr.is_null() {
+            // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
+            unsafe {
+                (*ptr).riptide_note_slot_write(owner, value);
             }
         }
+    }
+    if TAGGED_HEAP_WRITE_TRACKING_MODE.with(|mode| mode.get()) != WriteTrackingMode::Disabled
+        || census_remset_probe_on()
+    {
         note_heap_write_slow(owner, kind, Some(slot), Some(value));
     }
-    false
-    }
-}
-
-/// Old-owner tail of the generation-only cons store: prove ownership, read
-/// the age byte, mark the owner's card. Outlined from every store site —
-/// reached only when GEN1 is installed and the canonical zero-old-count
-/// certificate failed, so the owner's block may hold old cells. Scalar
-/// arguments travel in registers; nothing here constructs a record.
-#[cold]
-#[inline(never)]
-fn generation_only_old_cons_store(heap: &TaggedHeap, owner: TaggedValue, addr: usize) {
-    if generation_only_cons_is_old(heap, owner) {
-        heap.mark_owner_card(addr);
-    }
-}
-
-/// Bulk stores and non-cons slot stores retain the legacy window/header
-/// gate. Cons slot stores take their mirror-first path above instead.
-#[inline(always)]
-fn barrier_gate(owner: TaggedValue) -> bool {
-    if !owner.is_heap_object() {
-        return false;
-    }
-    let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-    let window = if owner.is_cons() {
-        TAGGED_HEAP_CONS_BARRIER_WINDOW.with(|w| w.get())
-    } else {
-        TAGGED_HEAP_BARRIER_WINDOW.with(|w| w.get())
-    };
-    if window.covers(addr) {
-        return true;
-    }
-    // SAFETY: a non-cons heap value points at a live GcHeader-prefixed
-    // object. Promotion is stop-the-world; remember_owner claims the logged
-    // byte atomically. Cons owners never read a header.
-    !owner.is_cons() && unsafe { GcHeader::needs_remembering(addr as *const GcHeader) }
-}
-
-/// Test an owned cons's atomic age byte after the real window refused it.
-/// Slot stores already require a live, well-formed ConsCell: they dereference
-/// this same owner immediately after the barrier. Foreign conses are valid
-/// inputs, so ownership must still precede every trailer access. This query
-/// does not record a Lisp read; setters own that policy. No arm safepoints.
-#[inline(always)]
-fn generation_only_cons_is_old(heap: &TaggedHeap, owner: TaggedValue) -> bool {
-    let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-    // Reuse the canonical allocator's zero-old-count certificate from the
-    // current grant. Its young-work flag alone is insufficient: mixed blocks
-    // contain old owners too. All collector entries close this certificate
-    // before changing ages/counts, even when survivors remain young. No
-    // owner memory, registry or allocator mutex is read on this fast path.
-    if heap.region_book.no_old_cons_block_contains(addr) {
-        return false;
-    }
-    let cur = heap.jit.cons_cur();
-    let ptr = addr as *const ConsCell;
-    let base = ConsBlock::block_base_for_ptr(ptr);
-    // An open region's cursor belongs to a live owned block, even when it
-    // equals its limit (the payload ends before the block boundary). Every
-    // collector entry closes regions before releasing storage. This proves
-    // ownership, not youth: old cells can share the region's block.
-    if cur == 0 || ConsBlock::block_base_for_ptr(cur as *const ConsCell) != base {
-        let owned = match heap.chunk_map.as_ref() {
-            Some(map) => map.get(ptr as usize).is(ChunkClass::Cons),
-            // SAFETY: `ptr` was decoded from a live `TaggedValue` cons cell
-            // owned by this mutator; this leaf cannot safepoint.
-            None => return unsafe { generation_only_registered_cons_is_old(heap, ptr) },
-        };
-        if !owned {
-            return false;
-        }
-    }
-    // A live cell in this owned block necessarily has payload-cell geometry.
-    // Foreign eight-aligned cells fail ownership above, before any trailer read.
-    #[cfg(debug_assertions)]
-    debug_assert!(generation_only_cons_cell_offset(addr).is_some());
-    // SAFETY: ownership plus the slot store's live ConsCell contract proves
-    // the payload index. Release and promotion require mutator exclusion,
-    // and this leaf has no safe point.
-    let trailer = unsafe { ConsBlockTrailer::from_block_base(base) };
-    trailer.age_is_old((addr & (CONS_BLOCK_ALIGN - 1)) / size_of::<ConsCell>())
-}
-
-/// Debug/test witness for the owned slot-store input invariant.
-#[cfg(any(debug_assertions, any(test, feature = "test-support")))]
-#[inline(always)]
-fn generation_only_cons_cell_offset(addr: usize) -> Option<usize> {
-    let offset = addr & (CONS_BLOCK_ALIGN - 1);
-    if offset < CONS_CELLS_BYTES && offset & (size_of::<ConsCell>() - 1) == 0 {
-        Some(offset)
-    } else {
-        None
-    }
-}
-
-/// Keep registry lookup temporaries inside the map-off fallback. Carrying
-/// its base and index across `contains_key` otherwise adds callee-saved
-/// registers to every setter, including the GEN0 immediate fast path.
-///
-/// # Safety
-/// If `ptr` falls inside a cons block registered in `heap`, it must point to a
-/// live, properly aligned [`ConsCell`] payload slot and no concurrent GC
-/// release or promotion may race with this call.
-#[cold]
-#[inline(never)]
-unsafe fn generation_only_registered_cons_is_old(heap: &TaggedHeap, ptr: *const ConsCell) -> bool {
-    let base = ConsBlock::block_base_for_ptr(ptr);
-    if !heap.cons_block_index_by_base.contains_key(&base) {
-        return false;
-    }
-    let addr = ptr as usize;
-    #[cfg(debug_assertions)]
-    debug_assert!(generation_only_cons_cell_offset(addr).is_some());
-    // SAFETY: the registry proves ownership; the caller's live ConsCell input
-    // proves payload geometry. This leaf cannot safepoint.
-    let trailer = unsafe { ConsBlockTrailer::from_block_base(base) };
-    trailer.age_is_old((addr & (CONS_BLOCK_ALIGN - 1)) / size_of::<ConsCell>())
-}
-
-/// Dispatch cons writes admitted by the protocol mirror. A real-window hit
-/// retains the full barrier, including immediate-overwrite preimage capture.
-/// Otherwise admission proves GEN1: its mirror is ALL, whereas GEN0's mirror
-/// equals the real window. A generation-only store marks its owner's card
-/// and stops there, before constructing a record or reading census,
-/// tracking or concurrent state.
-#[cold]
-#[inline(never)]
-fn note_cons_write_slow(
-    owner: TaggedValue,
-    kind: HeapWriteKind,
-    slot: Option<usize>,
-    value: Option<TaggedValue>,
-) {
-    let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-    if !TAGGED_HEAP_BARRIER_WINDOW.with(|w| w.get().covers(addr)) {
-        // GEN1 outside the window: an old owner marks its card, as compiled
-        // stores do, with one Relaxed byte store. Characters share fixnum
-        // encoding and create no edge; a symbol's liveness rides on the card
-        // like any heap value.
-        if !value.is_some_and(TaggedValue::is_fixnum) {
-            // SAFETY: generational card-marking barrier; checks cons trailer
-            // age and marks a card byte only — never collects, re-enters
-            // `with_tagged_heap`, mints HeapRef/HeapMut, or mutates payloads.
-            unsafe {
-                with_tagged_heap(|heap| {
-                    if heap
-                        .old_cons_trailer(owner)
-                        .is_some_and(|(trailer, index)| trailer.age_is_old(index))
-                    {
-                        heap.mark_owner_card(addr);
-                    }
-                })
-            };
-        }
-        return;
-    }
-    note_heap_write_slow(owner, kind, slot, value);
+    hit_real_window
 }
 
 /// 2048-bit (2-hash) Bloom filter of mapped (pdump) cons-cell addresses folded
@@ -3237,7 +2998,6 @@ pub(crate) fn note_root_overwrite_while_marking(pre_image: TaggedValue) {
 }
 
 /// Riptide 并发标记期间根槽位新值写入屏障（Dijkstra 根屏障）。
-#[cfg(feature = "gc-riptide")]
 #[inline]
 pub(crate) fn note_riptide_root_write(new_value: TaggedValue) {
     if !crate::tagged::riptide::needs_barrier_child(new_value) {
@@ -3318,10 +3078,6 @@ mod canonical_cons_block_barrier_tests;
 #[cfg(test)]
 #[path = "tests/cons_payload_alignment_test.rs"]
 mod cons_payload_alignment_tests;
-
-#[cfg(test)]
-#[path = "tests/inline_cons_owner_test.rs"]
-mod inline_cons_owner_tests;
 
 #[cfg(test)]
 #[path = "tests/inline_slot_barrier_test.rs"]

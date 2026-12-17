@@ -47,8 +47,6 @@ jemalloc-profiling = [
 # dispatch cut ~60%), so it ships on by default. Build `--no-default-features`
 # (plus the features you want) to get the interpreter-only binary.
 jit = ["neovm-core/jit"]
-# Riptide 风格并发分代 GC（含真并发 Eden）
-gc-riptide = ["neovm-core/gc-riptide"]
 # 行级持久化 Scene IR + Instanced GPU 渲染后端
 renderer-scene-ir = ["neomacs-display-runtime/renderer-scene-ir"]
 # Opt-in GC inventory plus statistics from an already-selected jemalloc.

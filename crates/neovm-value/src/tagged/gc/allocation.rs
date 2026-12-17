@@ -23,7 +23,6 @@ impl TaggedHeap {
         // this heap owns, reserved for this allocation by the open region.
         let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
         let val = ConsCell::init_fresh_release(slot, car, cdr);
-        #[cfg(feature = "gc-riptide")]
         if self.concurrent_mark_running() {
             // 空闲期槽位天然为 DEFINITELY_WHITE，仅并发标记期进入冷路径登记含非立即数子引用的新 Cons。
             self.riptide_note_newborn_cons_concurrent(val, car, cdr);
@@ -52,7 +51,6 @@ impl TaggedHeap {
     #[inline]
     pub fn list_from_slice(&mut self, values: &[TaggedValue]) -> TaggedValue {
         let mut acc = TaggedValue::NIL;
-        #[cfg(feature = "gc-riptide")]
         let concurrent = self.concurrent_mark_running();
         for &value in values.iter().rev() {
             let cell = self.take_cons_cell();
@@ -60,7 +58,6 @@ impl TaggedHeap {
             // reserved, fully initialized before it is published.
             let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
             let next = ConsCell::init_fresh_release(slot, value, acc);
-            #[cfg(feature = "gc-riptide")]
             if concurrent {
                 self.riptide_note_newborn_cons_concurrent(next, value, acc);
             }
@@ -219,7 +216,6 @@ impl TaggedHeap {
             registered,
             "page vector allocated twice (bitmap/registry out of sync)"
         );
-        #[cfg(feature = "gc-riptide")]
         self.riptide.young_vectors.push(ptr as usize);
         // SAFETY: `ptr` was just allocated on this heap with an initialized `GcHeader`.
         unsafe { self.note_black_born(ptr.cast()) };
@@ -720,7 +716,6 @@ impl TaggedHeap {
             value,
             super::HeapWriteKind::ContinuationPayload,
         ));
-        #[cfg(feature = "gc-riptide")]
         if self.concurrent_mark_running() {
             self.riptide.barrier.record_dirty_bits_in_mode(value.bits(), true);
         }

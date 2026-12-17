@@ -11,7 +11,6 @@ pub mod bytecode;
 pub mod collection_reads;
 mod cons_cell;
 pub mod gc;
-#[cfg(feature = "gc-riptide")]
 pub mod riptide;
 pub mod header;
 pub mod heap_ref;

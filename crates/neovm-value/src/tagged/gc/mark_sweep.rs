@@ -270,8 +270,18 @@ impl TaggedHeap {
         }
         self.generational.major_in_progress = !self.is_minor_collection();
         self.generational.promo.clear();
+        self.riptide.verify_drained_dirty.clear();
         if self.generational.major_in_progress {
             self.reset_generational_remembered_world_stopped(stopped);
+            if stw_entry {
+                // STW Full 周期全程无并发 Mutator：仅恢复空闲期降灰对象黑态并清空脏缓冲，
+                // 避免全堆刷白扫描，同时保持 `age` 与 `old` 镜像语义完整。
+                self.riptide_begin_stw_full_cycle();
+            } else {
+                // 并发 Major 周期在清空 mark 位图并开始 seed_root 之前统一重置非永久对象的
+                // Riptide 状态并清空空闲期老年代脏缓冲，确保后台 Marker 按 Steele 协议标黑。
+                let _ = self.riptide_begin_cycle(true);
+            }
         }
         for mutator in self.mutators_mut() {
             debug_assert!(mutator.black_cons_region_start.is_none());
@@ -597,7 +607,6 @@ impl TaggedHeap {
         //    page walk inside `scan_permanents_for_young_children`.
         self.scan_permanents_for_young_children();
         self.clear_black_births_world_stopped(stopped);
-        #[cfg(feature = "gc-riptide")]
         self.riptide.young_vectors.clear();
     }
 
@@ -2010,12 +2019,6 @@ impl TaggedHeap {
         //    garbage-collect); the mutator blocks until the GC thread finishes,
         //    so heap access is exclusive (no concurrency hazard here). --
         let mark_t0 = std::time::Instant::now();
-        #[cfg(feature = "gc-riptide")]
-        {
-            // STW Full 周期：全堆从根重扫，重置非永久对象状态并清空空闲期老年代脏缓冲（不把历史脏对象当根推入 gray_queue；
-            // 永久/pdump 映射对象记住集已由 `begin_collection_with -> seed_mapped_remembered` 完整覆盖）。
-            let _ = self.riptide_begin_cycle(true);
-        }
         self.mark_all_on_gc_thread();
         // Ephemeron fixpoint, doomed finalizers, weak sweep, and the three
         // explicit reclaims. The order lives in one method so the incremental
@@ -2036,7 +2039,6 @@ impl TaggedHeap {
         }
 
         self.finalize_collection(stopped, mark_us, bytes_before, t0);
-        #[cfg(feature = "gc-riptide")]
         self.riptide_finish_cycle();
     }
 
@@ -2240,7 +2242,6 @@ impl TaggedHeap {
         // scanning it cannot change the result.
         if !self.is_minor_collection() {
             for &tptr in &self.always_swept_weak_tables {
-                #[cfg(feature = "gc-riptide")]
                 {
                     // `always_swept_weak_tables` 同时登记了永久/映射弱表与首次分区晋升的普通可回收老年代弱表。
                     // Full/Major GC 下，仅当该弱表自身存活（永久/映射对象或已被主标记标活）时才参与弱表不动点；

@@ -79,14 +79,7 @@ impl TaggedHeap {
     /// # Safety
     /// `header` must point to a live, initialized `GcHeader` allocated on this heap.
     pub(super) unsafe fn note_black_born(&mut self, header: *mut GcHeader) {
-        #[cfg(feature = "gc-riptide")]
         if self.concurrent_mark_running() {
-            // SAFETY: caller guarantees `header` points to a newly initialized live heap object.
-            unsafe { self.record_black_born_major(header) };
-            return;
-        }
-        #[cfg(not(feature = "gc-riptide"))]
-        if self.generational.major_in_progress {
             // SAFETY: caller guarantees `header` points to a newly initialized live heap object.
             unsafe { self.record_black_born_major(header) };
         }
@@ -108,7 +101,6 @@ impl TaggedHeap {
         // unpublished header and its payload before calling the log hook.
         debug_assert!(unsafe { (*header).is_marked_at(self.mark_parity) });
         debug_assert!(!unsafe { (*header).tenured });
-        #[cfg(feature = "gc-riptide")]
         unsafe {
             // 并发标记（Major 与 Eden）期间黑分配的非 Cons 对象标记为 POSSIBLY_BLACK，
             // 确保并发窗口内对其槽位的后续修改能被 Riptide 写屏障捕获。
@@ -121,11 +113,7 @@ impl TaggedHeap {
     #[inline(never)]
     pub(super) fn note_black_cons_region_start(&mut self, first: *mut ConsCell) {
         debug_assert!(self.current_mutator_gc().black_cons_region_start.is_none());
-        #[cfg(feature = "gc-riptide")]
-        let active = self.concurrent_mark_running();
-        #[cfg(not(feature = "gc-riptide"))]
-        let active = self.generational.major_in_progress && self.concurrent_mark_running();
-        if active {
+        if self.concurrent_mark_running() {
             debug_assert!(self.mark_in_progress);
             self.current_mutator_gc_mut().black_cons_region_start = Some(first as usize);
         }
@@ -135,11 +123,7 @@ impl TaggedHeap {
     #[inline(never)]
     pub(super) fn note_black_float_region_start(&mut self, first: *mut FloatObj) {
         debug_assert!(self.current_mutator_gc().black_float_region_start.is_none());
-        #[cfg(feature = "gc-riptide")]
-        let active = self.concurrent_mark_running();
-        #[cfg(not(feature = "gc-riptide"))]
-        let active = self.generational.major_in_progress && self.concurrent_mark_running();
-        if active {
+        if self.concurrent_mark_running() {
             debug_assert!(self.mark_in_progress);
             self.current_mutator_gc_mut().black_float_region_start = Some(first as usize);
         }
@@ -183,11 +167,7 @@ impl TaggedHeap {
         &mut self,
         _stopped: &StoppedWorldProof<'_>,
     ) {
-        #[cfg(feature = "gc-riptide")]
-        let should_trace = self.mark_in_progress;
-        #[cfg(not(feature = "gc-riptide"))]
-        let should_trace = self.is_generational_major_marking();
-        if !should_trace {
+        if !self.mark_in_progress {
             return;
         }
         assert!(

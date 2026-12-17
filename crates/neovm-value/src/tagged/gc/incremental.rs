@@ -90,7 +90,6 @@ impl TaggedHeap {
         if self.partition_dump && self.dump_blackened {
             self.seed_mapped_remembered();
         }
-        #[cfg(feature = "gc-riptide")]
         {
             // [Concurrent-Only] Final Mark 收口：执行 membarrier 握手并排空所有脏对象至 gray_queue。
             let _ = self.riptide_drain_dirty_into_gray_queue(
@@ -149,9 +148,7 @@ impl TaggedHeap {
         // double hand-out). Also I1: `sweep_in_progress` flips below.
         self.close_alloc_regions();
         self.trace_black_born_children_world_stopped(stopped);
-        if self.generational.major_in_progress || cfg!(feature = "gc-riptide") {
-            self.incremental_drain_all();
-        }
+        self.incremental_drain_all();
         // Same post-mark adapters as `complete_collection`: doomed finalizers,
         // the weak sweep, and the three explicit reclaims. The main mark has
         // drained — the termination handshake already traced the deferred
@@ -196,7 +193,6 @@ impl TaggedHeap {
         let unchain_t0 = std::time::Instant::now();
         #[cfg(feature = "gc-memory-telemetry")]
         memory_telemetry::observe(self, memory_telemetry::Phase::FinalMark);
-        #[cfg(feature = "gc-riptide")]
         self.riptide_finish_cycle();
         self.promote_survivors_world_stopped(stopped);
         self.unchain_dead_markers();
@@ -1442,7 +1438,6 @@ impl TaggedHeap {
                     );
                 }
             }
-            self.rebuild_card_slot_blocks();
         }
 
         let _ = self.cons_allocator.take_completed_sweep_freed();
@@ -1568,7 +1563,6 @@ impl TaggedHeap {
                 map.set(block.base_addr(), ChunkEntry::new(ChunkClass::Cons, index));
             }
         }
-        self.rebuild_card_slot_blocks();
         let released = old_len - self.cons_blocks.len();
         debug_assert_eq!(released, empty.len());
         released
@@ -1649,7 +1643,6 @@ impl TaggedHeap {
                 );
             }
         }
-        self.rebuild_card_slot_blocks();
 
         old_len - self.cons_blocks.len()
     }

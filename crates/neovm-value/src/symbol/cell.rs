@@ -702,7 +702,6 @@ pub(crate) fn store_plist_head(symbol: &mut LispSymbol, plist: Value, kind: Plis
     match kind {
         PlistStore::Runtime => {
             crate::tagged::gc::note_root_overwrite(previous);
-            #[cfg(feature = "gc-riptide")]
             crate::tagged::gc::note_riptide_root_write(plist);
         }
         PlistStore::Construction => {
@@ -1283,7 +1282,6 @@ impl<'a> CellWrite<'a> {
         {
             crate::tagged::gc::note_root_overwrite_while_marking(old);
         }
-        #[cfg(feature = "gc-riptide")]
         if self.seq.is_some() {
             let is_plain = match tag {
                 NewTag::Keep => self.sym.flags.redirect() == SymbolRedirect::Plainval,

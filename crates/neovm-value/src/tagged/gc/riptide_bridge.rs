@@ -1,4 +1,4 @@
-//! `TaggedHeap` 与 Riptide GC 引擎的桥接层（仅在 `feature = "gc-riptide"` 下编译）。
+//! `TaggedHeap` 与 Riptide GC 引擎的桥接层。
 //!
 //! 明确划清两条职责边界：
 //! - **一、全时期核心（Always-On / STW）**：
@@ -64,9 +64,27 @@ impl TaggedHeap {
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
         if owner.is_cons() {
             if addr < self.dump_addr_lo || addr >= self.dump_addr_hi {
-                let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
-                let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
-                // SAFETY: 非映射区且本堆管理的 Cons 位于 64 KiB 对齐的 ConsBlock 内。
+                // 空闲期若地址落在全年轻块（无老 cell）的快速证书内，直接零访存跳过。
+                if !concurrent && self.region_book.no_old_cons_block_contains(addr) {
+                    return;
+                }
+                let ptr = addr as *const ConsCell;
+                let block_base = ConsBlock::block_base_for_ptr(ptr);
+                // O(1) 归属校验：先比对打开的分配游标，再查 chunk_map（关闭时回退 base 表），
+                // 防止外源/伪造 Cons 越界读取不存在的 64 KiB 块尾侧表。
+                let cur = self.jit.cons_cur();
+                let owned = (cur != 0
+                    && ConsBlock::block_base_for_ptr(cur as *const ConsCell) == block_base)
+                    || match self.chunk_map.as_ref() {
+                        Some(map) => map.get(addr).is(ChunkClass::Cons),
+                        None => self.cons_block_index_by_base.contains_key(&block_base),
+                    };
+                if !owned {
+                    return;
+                }
+                debug_assert!(ConsBlock::ptr_is_cell_aligned(ptr));
+                let idx = ConsBlock::index_of_ptr(ptr);
+                // SAFETY: 已证明 `block_base` 属于本堆存活的 64 KiB 对齐 ConsBlock。
                 let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
                 let _ = self.riptide.barrier.barrier_cons_slot_in_mode(
                     owner,
@@ -175,14 +193,12 @@ impl TaggedHeap {
                 .record_bulk_dirty_dedup(owner.bits(), true);
         }
         if owner.is_cons() {
-            if addr < self.dump_addr_lo || addr >= self.dump_addr_hi {
-                let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
-                let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
-                // SAFETY: 非映射区 Cons 位于 64 KiB 对齐 ConsBlock 内。
-                let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
+            if let Some((trailer, idx)) = self.old_cons_trailer(owner) {
+                let state_slot = trailer.riptide_state(idx) as *const std::sync::atomic::AtomicU8;
+                // SAFETY: `trailer` 来自本堆持有的 ConsBlock，`riptide.barrier` 与 `cons_blocks` 字段不重叠。
                 let _ = self.riptide.barrier.barrier_cons_bulk_in_mode(
                     owner,
-                    trailer.riptide_state(idx),
+                    unsafe { &*state_slot },
                     concurrent,
                 );
             }
@@ -273,6 +289,23 @@ impl TaggedHeap {
         kind
     }
 
+    /// 启动 STW Full 回收周期：无需全堆刷白（STW 无并发 Mutator），仅排空空闲期脏缓冲并将
+    /// 曾被降灰的老年代对象恢复为 `POSSIBLY_BLACK`（不推入 `gray_queue`，由全量根集决定存活）。
+    pub fn riptide_begin_stw_full_cycle(&mut self) {
+        self.riptide.scheduler.begin_cycle(
+            RiptideCycleKind::Full,
+            self.bytes_since_gc(),
+            self.gc_threshold,
+        );
+        let mut drained = Vec::new();
+        let _ = self.riptide.barrier.drain_all_into(|v| drained.push(v));
+        for val in drained {
+            if val.is_heap_object() {
+                self.riptide_restore_black_state(val);
+            }
+        }
+    }
+
     /// 启动 STW Minor（Sticky Eden）回收周期：绝不重置老年代黑对象状态。
     pub fn riptide_begin_eden_cycle(&mut self) {
         self.riptide.scheduler.begin_cycle(
@@ -304,6 +337,9 @@ impl TaggedHeap {
                 continue;
             }
             // 先恢复为 POSSIBLY_BLACK 再展开子引用（Steele 顺序）
+            if self.generational.verify {
+                self.riptide.verify_drained_dirty.insert(val.bits());
+            }
             self.riptide_restore_black_state(val);
             // 也把对象自身推入队列（应对并发根写入的新值或新生灰对象本身尚未打 mark bit）
             self.gray_queue.push(val);
@@ -341,22 +377,58 @@ impl TaggedHeap {
 
     /// 排空脏对象时把被降灰的父对象恢复为 `POSSIBLY_BLACK`（O(1) 无哈希表查询）。
     #[inline(always)]
-    fn riptide_restore_black_state(&self, val: TaggedValue) {
+    pub(super) fn riptide_restore_black_state(&self, val: TaggedValue) {
         let addr = val.bits() & !crate::tagged::value::TAG_MASK;
         if addr >= self.dump_addr_lo && addr < self.dump_addr_hi && self.owner_is_mapped(val) {
             return;
         }
         if val.is_cons() {
-            let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
-            let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
-            // SAFETY: 非映射区脏 Cons 位于本堆 64 KiB 对齐 ConsBlock 内。
-            let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
-            marker_blacken_before_scan(trailer.riptide_state(idx));
-        } else {
-            let header = addr as *const GcHeader;
+            if let Some((trailer, idx)) = self.old_cons_trailer(val) {
+                marker_blacken_before_scan(trailer.riptide_state(idx));
+            }
+        } else if let Some(heap_addr) = Self::value_heap_addr(val) {
+            let header = heap_addr as *const GcHeader;
             // SAFETY: 非映射区非 Cons 脏对象头部有效。
             marker_blacken_before_scan(unsafe { &(*header).riptide_state });
         }
+    }
+
+    /// 检查 `owner` 在当前 Riptide 写屏障下是否已处于待重扫脏态（供验证器与单元测试使用）：
+    /// - 映射/永久对象查 `mapped_remembered`；
+    /// - 自有 Cons 查块尾 `riptide_state == POSSIBLY_GREY` 或并行 `major_cons_writes`；
+    /// - 自有非 Cons 堆对象查 `GcHeader::riptide_state == POSSIBLY_GREY` 或 `mapped_remembered`。
+    pub(crate) fn riptide_owner_is_dirty(&self, owner: TaggedValue) -> bool {
+        if !owner.is_heap_object() {
+            return false;
+        }
+        if self.owner_is_mapped(owner) {
+            return self.mapped_remembered.contains(&owner.bits());
+        }
+        if owner.is_cons() {
+            if let Some((trailer, idx)) = self.old_cons_trailer(owner) {
+                if trailer.riptide_state(idx).load(Ordering::Relaxed)
+                    == crate::tagged::riptide::POSSIBLY_GREY
+                {
+                    return true;
+                }
+            }
+            return self.mutators().any(|m| {
+                m.major_cons_writes
+                    .iter()
+                    .any(|v| v.bits() == owner.bits())
+            });
+        }
+        if let Some(addr) = Self::value_heap_addr(owner)
+            && self.owns_heap_value_object(owner, addr)
+        {
+            let header = addr as *const GcHeader;
+            // SAFETY: 已确认 `owner` 属于本堆存活非 Cons 对象，头部有效。
+            return unsafe {
+                (*header).riptide_state.load(Ordering::Relaxed)
+                    == crate::tagged::riptide::POSSIBLY_GREY
+            } || self.mapped_remembered.contains(&owner.bits());
+        }
+        false
     }
 
     /// 本轮回收完成，更新调度器存活基线与统计信息。

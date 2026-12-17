@@ -2197,7 +2197,6 @@ impl ConsStopAll<'_> {
     /// 真并发 Eden 期间 Mutator 可能在非起始块或新建块上切出黑 Cons，
     /// 在 Final STW 晋升前将这些新进入 `pending` 的块吸收到 `mark_work` 一并晋升与清扫。
     /// 因起始 `mark_work` 块的 `young` 标志在晋升前保持为 `true`，`pending` 与 `mark_work` 严格不相交。
-    #[cfg(feature = "gc-riptide")]
     pub(super) fn absorb_concurrent_minor_pending(
         &mut self,
         logs: &mut StoppedYoungLogs<'_>,

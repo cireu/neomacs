@@ -206,13 +206,5 @@ const _: () = {
     assert!(offset_of!(TaggedHeap, compiled_observation_exclusion_37) == 4562);
     assert!(offset_of!(TaggedHeap, compiled_observation_exclusion_38) == 4563);
     assert!(offset_of!(TaggedHeap, compiled_observation_exclusion_39) == 4564);
-    assert!(offset_of!(TaggedHeap, card_table_base_0) == 4565);
-    assert!(offset_of!(TaggedHeap, card_table_base_1) == 4566);
-    assert!(offset_of!(TaggedHeap, card_table_base_2) == 4567);
-    assert!(offset_of!(TaggedHeap, card_table_base_3) == 4568);
-    assert!(offset_of!(TaggedHeap, card_table_base_4) == 4569);
-    assert!(offset_of!(TaggedHeap, card_table_base_5) == 4570);
-    assert!(offset_of!(TaggedHeap, card_table_base_6) == 4571);
-    assert!(offset_of!(TaggedHeap, card_table_base_7) == 4572);
-    assert!(offset_of!(TaggedHeap, store) == 4576);
+    assert!(offset_of!(TaggedHeap, store) == 4568);
 };

@@ -94,12 +94,8 @@ pub struct GcHeader {
     /// byte of its own, so the mutator's store cannot race the GC thread's
     /// claim-time `tenured` read. Occupies padding too (byte 3).
     pub remembered: AtomicU8,
-    /// Byte 4：在 `gc-riptide` 下作为 Riptide 单字节三态机（White/Grey/Black/PermanentBlack）；
-    /// 默认构建下保持为保留零字节。
-    #[cfg(feature = "gc-riptide")]
+    /// Byte 4：Riptide 单字节三态机（White/Grey/Black/PermanentBlack），由 JIT 与软件写屏障直接读取。
     pub riptide_state: AtomicU8,
-    #[cfg(not(feature = "gc-riptide"))]
-    reserved_type_tag: u8,
     /// Byte 5: object flags ([`HeaderFlags`], P3.0 §3.1's `flags` byte;
     /// P3.2 L2 adds its layout flags here). Written only before the object
     /// is published.
@@ -321,10 +317,7 @@ const _: () = assert!(std::mem::offset_of!(GcHeader, marked) == 0);
 const _: () = assert!(std::mem::offset_of!(GcHeader, kind) == 1);
 const _: () = assert!(std::mem::offset_of!(GcHeader, tenured) == 2);
 const _: () = assert!(std::mem::offset_of!(GcHeader, remembered) == 3);
-#[cfg(feature = "gc-riptide")]
 const _: () = assert!(std::mem::offset_of!(GcHeader, riptide_state) == 4);
-#[cfg(not(feature = "gc-riptide"))]
-const _: () = assert!(std::mem::offset_of!(GcHeader, reserved_type_tag) == 4);
 const _: () = assert!(std::mem::offset_of!(GcHeader, flags) == 5);
 const _: () = assert!(std::mem::offset_of!(GcHeader, generation) == 6);
 const _: () = assert!(std::mem::offset_of!(GcHeader, collection_observed) == 7);
@@ -367,10 +360,7 @@ impl GcHeader {
             kind,
             tenured: false,
             remembered: AtomicU8::new(RememberedState::Unlogged as u8),
-            #[cfg(feature = "gc-riptide")]
             riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
-            #[cfg(not(feature = "gc-riptide"))]
-            reserved_type_tag: 0,
             flags: HeaderFlags::NONE,
             generation: GenBits::NONE,
             collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
@@ -482,7 +472,6 @@ impl GcHeader {
     pub(crate) fn make_permanent(&mut self, _resident: &ImageResident) {
         self.tenured = true;
         self.generation = self.generation.with_permanent();
-        #[cfg(feature = "gc-riptide")]
         self.riptide_state
             .store(crate::tagged::riptide::PERMANENT_BLACK, Ordering::Release);
     }
@@ -493,7 +482,6 @@ impl GcHeader {
     #[inline]
     pub(crate) fn promote_to_old_generation(&mut self) {
         self.tenured = true;
-        #[cfg(feature = "gc-riptide")]
         crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
     }
 
@@ -565,12 +553,11 @@ impl GcHeader {
         self.marked.store(parity.byte(), Ordering::Relaxed);
     }
 
-    /// STW 标记路径专用：写入当前周期 mark parity，并在 `gc-riptide` 下将对象
+    /// STW 标记路径专用：写入当前周期 mark parity，并将对象
     /// `riptide_state` 置为 `POSSIBLY_BLACK`（确保 Full/Major GC 标记已晋升老年代
     /// 对象后写屏障立即可用，不遗留白态）。
     #[inline]
     pub(crate) fn mark_for_gc(&self, parity: MarkParity) {
-        #[cfg(feature = "gc-riptide")]
         crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
         self.marked.store(parity.byte(), Ordering::Relaxed);
     }
@@ -593,7 +580,6 @@ impl GcHeader {
     #[inline]
     pub(crate) fn mark_claim_at(&self, parity: MarkParity) -> bool {
         let claimed = self.marked.swap(parity.byte(), Ordering::Relaxed) != parity.byte();
-        #[cfg(feature = "gc-riptide")]
         if claimed {
             crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
         }
