@@ -72,6 +72,8 @@ pub use hash_mutation::HashTableWrite;
 pub mod jit_runtime;
 pub mod positions;
 pub mod scratch_bridge;
+pub mod prop_dict;
+pub mod prop_tree;
 pub mod text_props;
 
 // Re-export tagged types for downstream use.
@@ -4295,7 +4297,44 @@ impl TaggedValue {
             None
         }
     }
+}
 
+/// 当前存在挂起 `lazy_shift` 的 `MarkerTable` 数量（绝大多数时候为 0，快路径 1 条原子读跳过）。
+static PENDING_LAZY_MARKER_TABLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// 由 `neovm-edit` 安装的单 Marker 按需 O(log M) 懒偏移同步回调。
+static MARKER_LAZY_SYNC_HOOK: std::sync::OnceLock<
+    fn(crate::value::buffer_vocab::BufferId, *mut MarkerObj),
+> = std::sync::OnceLock::new();
+
+/// 安装 `MarkerTable` 懒偏移按需同步回调（重复安装幂等）。
+pub fn install_marker_lazy_sync_hook(
+    hook: fn(crate::value::buffer_vocab::BufferId, *mut MarkerObj),
+) {
+    let _ = MARKER_LAZY_SYNC_HOOK.set(hook);
+}
+
+#[inline]
+pub fn marker_lazy_tables_inc() {
+    PENDING_LAZY_MARKER_TABLES.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub fn marker_lazy_tables_dec() {
+    PENDING_LAZY_MARKER_TABLES.fetch_sub(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn sync_marker_if_lazy_pending(ptr: *const MarkerObj) {
+    if PENDING_LAZY_MARKER_TABLES.load(std::sync::atomic::Ordering::Acquire) != 0
+        && let Some(hook) = MARKER_LAZY_SYNC_HOOK.get()
+        && let Some(buf_id) = unsafe { (*ptr).data.buffer_id() }
+    {
+        hook(buf_id, ptr as *mut MarkerObj);
+    }
+}
+
+impl Value {
     /// Get the marker data from a marker value.
     ///
     /// Tied to this `Value` place. A later collection does not conflict with
@@ -4303,6 +4342,7 @@ impl TaggedValue {
     pub fn as_marker_data(&self) -> Option<&crate::heap_types::LispMarker> {
         if self.is_marker() {
             let ptr = self.as_veclike_ptr().unwrap() as *const MarkerObj;
+            sync_marker_if_lazy_pending(ptr);
             Some(unsafe { &(*ptr).data })
         } else {
             None
@@ -4314,6 +4354,10 @@ impl TaggedValue {
         self,
         f: impl FnOnce(&mut crate::heap_types::LispMarker) -> R,
     ) -> Option<R> {
+        if self.is_marker() {
+            let ptr = self.as_veclike_ptr().unwrap() as *const MarkerObj;
+            sync_marker_if_lazy_pending(ptr);
+        }
         mutate::with_marker_data_mut(self, f)
     }
 

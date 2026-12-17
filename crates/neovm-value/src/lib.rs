@@ -31,8 +31,10 @@ pub mod quit;
 pub mod random;
 pub mod runtime_root;
 pub mod sequence_copy;
+pub mod shared_slab;
 pub mod string_pos_cache;
 pub mod strings_core;
+pub mod sum_tree;
 pub mod symbol;
 pub mod system_vocab;
 pub mod tagged;
@@ -62,6 +64,10 @@ pub use error::format_hook::{EvalErrorFormatter, install_eval_error_formatter};
 // B3 root PC2 pub use line (peer 01:3xZ): hidden like install_eval_hooks.
 #[doc(hidden)]
 pub use heap_types::install_string_bytes_changed_hook;
+pub use tagged::gc::gc_marker_unchain_epoch;
+pub use value::{
+    install_marker_lazy_sync_hook, marker_lazy_tables_dec, marker_lazy_tables_inc,
+};
 pub use symbol::function_cell_observer::{
     FunctionCellObserver, FunctionEpochMoveSink, install_function_cell_observer,
     install_function_epoch_move_sink,

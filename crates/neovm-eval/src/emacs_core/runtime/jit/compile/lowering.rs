@@ -1160,12 +1160,25 @@ fn emit_inline_string_aref(
     fb.ins().brif(ok, load, &[], slow, &[]);
     fb.switch_to_block(load);
     fb.seal_block(load);
-    let data = fb.ins().load(
+    // 40B LispString 统一支持 Heap / Static / CoW Slab / 14B Inline SSO：
+    // 字节 39 ∈ 0x80..=0x8E => (tag ^ 0x80) < 0x7f 为 true（内联区起始于 object + base + 24）；
+    // 字节 39 == 0x00（Heap/Static）或 0xFF（CoW Slab）=> 为 false（从 offset 24 读指针）。
+    let sso_tag = fb.ins().uload8(
+        types::I64,
+        flags,
+        object,
+        (base + LispString::JIT_SSO_TAG_OFFSET) as i32,
+    );
+    let sso_norm = fb.ins().bxor_imm_u(sso_tag, 0x80);
+    let is_sso = icmp_imm_p(fb, IntCC::UnsignedLessThan, sso_norm, 0x7f);
+    let inline_data = iadd_imm_p(fb, object, (base + LispString::JIT_DATA_OFFSET) as i64);
+    let heap_data = fb.ins().load(
         types::I64,
         flags,
         object,
         (base + LispString::JIT_DATA_OFFSET) as i32,
     );
+    let data = fb.ins().select(is_sso, inline_data, heap_data);
     let at = fb.ins().iadd(data, i);
     let byte = fb.ins().uload8(types::I64, flags, at, 0);
     let shifted = ishl_imm_p(fb, byte, FIXNUM_SHIFT as i64);
@@ -1311,7 +1324,18 @@ fn emit_inline_string_aset(
     let code = sshr_imm_p(fb, value, FIXNUM_SHIFT as i64);
     // Unsigned: a negative index or code is out of range too.
     let in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, size);
-    let owned = icmp_imm_p(fb, IntCC::NotEqual, capacity, 0);
+    // Heap Owned (`capacity > 0`) 与 14B Inline SSO (`(byte39 ^ 0x80) < 0x7f`) 均可零分配原地写；
+    // Static (`0`) 与 CoW SharedByteSlab (`byte39 == 0xFF`, `capacity < 0`) 均退回慢路径脱离共享。
+    let heap_owned = icmp_imm_p(fb, IntCC::SignedGreaterThan, capacity, 0);
+    let sso_tag = fb.ins().uload8(
+        types::I64,
+        flags,
+        object,
+        (base + LispString::JIT_SSO_TAG_OFFSET) as i32,
+    );
+    let sso_norm = fb.ins().bxor_imm_u(sso_tag, 0x80);
+    let is_sso = icmp_imm_p(fb, IntCC::UnsignedLessThan, sso_norm, 0x7f);
+    let owned = fb.ins().bor(heap_owned, is_sso);
     let store = if observed {
         let basic_ok = fb.ins().band(in_range, owned);
         emit_observed_string_aset_admission(
@@ -1346,12 +1370,14 @@ fn emit_inline_string_aset(
     };
     fb.switch_to_block(store);
     fb.seal_block(store);
-    let data = fb.ins().load(
+    let inline_data = iadd_imm_p(fb, object, (base + LispString::JIT_DATA_OFFSET) as i64);
+    let heap_data = fb.ins().load(
         rt.ptr_ty,
         flags,
         object,
         (base + LispString::JIT_DATA_OFFSET) as i32,
     );
+    let data = fb.ins().select(is_sso, inline_data, heap_data);
     let at = fb.ins().iadd(data, i);
     if super::jit_gen0_collection_journal_eager() {
         let record = rt
