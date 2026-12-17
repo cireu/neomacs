@@ -347,6 +347,40 @@ impl<B: VmBackend> DataPageSharingPool<B> {
         });
     }
 
+    /// 将已经发生过子页级 `decommit` 的空页整页 `decommit` 并直接归入 `Decommitted` 冷槽，
+    /// 严格维护 `empty_committed` 热池中每一张页都必须 100% 全页已提交的不变量（防止 Windows AV）。
+    ///
+    /// # Safety
+    /// `ptr` 必须是由本池分配的 64 KiB 页基址，且当前无任何并发读写者访问该页。
+    pub unsafe fn retire_page_decommitted_now(&self, ptr: NonNull<u8>) {
+        let addr = ptr.as_ptr() as usize;
+        debug_assert_eq!(addr % DEFAULT_PAGE_BYTES, 0);
+
+        if !self.config.dual_view_ro_enforcer {
+            // Windows 允许对含部分已 decommit 子页的 64 KiB 区间再次整块调用 MEM_DECOMMIT，
+            // Linux 允许整块 madvise(MADV_DONTNEED) + mprotect(PROT_NONE)。
+            let _ = unsafe { self.backend.decommit(ptr, DEFAULT_PAGE_BYTES) };
+        } else {
+            let _ = unsafe {
+                self.backend
+                    .protect(ptr, DEFAULT_PAGE_BYTES, PageAccess::NoAccess)
+            };
+        }
+
+        let (_, _, meta) = unsafe { SegmentHeader::page_meta_writable_unchecked(addr) };
+        meta.set_owner_index(PageMeta::NO_OWNER_INDEX);
+        meta.set_owner_kind(PageOwnerKind::FreeDecommitted);
+        meta.set_ro_protected(false);
+        meta.set_state(PageState::Decommitted);
+
+        let mut inner = self.inner.lock();
+        self.stats.sub_live(DEFAULT_PAGE_BYTES);
+        self.stats.sub_committed(DEFAULT_PAGE_BYTES);
+        self.stats.add_decommitted(DEFAULT_PAGE_BYTES);
+        self.stats.record_scavenge(DEFAULT_PAGE_BYTES);
+        inner.decommitted.push(addr);
+    }
+
     /// 协作式推进一轮 Scavenger：
     /// 1. 检查 `GracePending` 中已通过 `gate` 安全门闩的页，晋升至 `EmptyCommitted`；
     /// 2. 在 `budget_pages` 预算内，将超出热保留水位或闲置超时的冷页批量 `decommit` 归还 OS。

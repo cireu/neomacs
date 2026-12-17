@@ -374,4 +374,34 @@ mod tests {
         }
         assert_eq!(aux.pressure_stats().live_bytes, 0);
     }
+
+    #[test]
+    fn bitfit_subpage_decommit_then_gc_reuse_has_no_av() {
+        // 回归测试：Bitfit 中对象释放触发 4 KiB 子页 decommit 后，整页变空归还共享池，
+        // 再被 GC 域按 64 KiB 清零块复用时绝不能遗留 decommitted 空洞触发 Windows AV。
+        let gc = GcBlockHeap::new(PoolConfig::default(), VallocDebugConfig::default());
+        let aux = AuxiliaryHeap::new(gc.shared_pool(), 0);
+
+        let b1 = aux.alloc(4096, 64).expect("alloc bitfit subpage 0");
+        let b2 = aux.alloc(4096, 64).expect("alloc bitfit subpage 1");
+        unsafe {
+            std::ptr::write_bytes(b1.as_ptr(), 0xAA, 4096);
+            std::ptr::write_bytes(b2.as_ptr(), 0xBB, 4096);
+            // 释放 b1 触发子页 0 decommit；随后释放 b2 使整页变空归还共享池。
+            aux.dealloc(b1);
+            aux.dealloc(b2);
+        }
+
+        // GC 域从同一共享池重新拿一块 64 KiB 清零页，并整页读写全部 64 KiB。
+        let cons_block = gc
+            .alloc_64k_block(PageOwnerKind::GcCons, 0, true)
+            .expect("reuse page as zeroed cons block");
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(cons_block.as_ptr(), DEFAULT_PAGE_BYTES);
+            assert!(slice.iter().all(|&b| b == 0));
+            slice[0] = 0x55;
+            slice[DEFAULT_PAGE_BYTES - 1] = 0x66;
+            gc.retire_64k_block_immediate(cons_block);
+        }
+    }
 }
