@@ -423,7 +423,7 @@ impl HashTableMutationGuard<'_> {
     pub(crate) fn clone_on_first_write(
         &mut self,
         storage: &mut HashTableStorage,
-        retired: &mut Vec<Vec<Option<HashTableEntry>>>,
+        retired: &mut Vec<crate::value::AuxVec<Option<HashTableEntry>>>,
     ) -> bool {
         match self.policy {
             HashTableScanPolicy::AlwaysClone => {}

@@ -943,6 +943,12 @@ impl HashTableStorageCapacities {
     }
 }
 
+/// 托管于 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 的变长容器别名，与标准库容器保持零额外尺寸。
+pub(crate) type AuxVec<T> = allocator_api2::vec::Vec<T, neovm_valloc::AuxiliaryAllocator>;
+pub(crate) type AuxBox<T> = allocator_api2::boxed::Box<T, neovm_valloc::AuxiliaryAllocator>;
+pub(crate) type AuxFxHashMap<K, V> =
+    hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher, neovm_valloc::AuxiliaryAllocator>;
+
 /// Compact backing store for a Lisp hash table.
 ///
 /// The hash index files each entry under the hash computed when it was made
@@ -953,11 +959,11 @@ impl HashTableStorageCapacities {
 ///
 /// The sealed authority word is not stored here. It lives on the hash-table
 /// object, so cloning or replacing this storage cannot clear a live writer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HashTableStorage {
     index: HashIndex,
-    slots: Vec<Option<HashTableEntry>>,
-    free_slots: Vec<usize>,
+    slots: AuxVec<Option<HashTableEntry>>,
+    free_slots: AuxVec<usize>,
     /// What the table's user-defined hash function last answered for each
     /// stored key.
     ///
@@ -967,7 +973,7 @@ pub struct HashTableStorage {
     /// GNU stores each key's hash and compares integers, which is why its
     /// lookup is flat where ours grew with the table. Stale entries (for keys
     /// since removed) are harmless: only keys still in the index are consulted.
-    user_hashes: rustc_hash::FxHashMap<HashKey, i64>,
+    user_hashes: AuxFxHashMap<HashKey, i64>,
     /// The reverse of `user_hashes`: which stored keys carry a given hash.
     ///
     /// This is GNU's bucket vector plus next-chain (`hash_find_with_hash`,
@@ -985,7 +991,7 @@ pub struct HashTableStorage {
     /// every removal path drops the memo: `remove`, `remove_by_value`,
     /// `clear`, `retain` and `retain_entries` (the weak-table sweep, which
     /// frees slots itself and is the one that would otherwise be missed).
-    user_buckets: rustc_hash::FxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+    user_buckets: AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
     /// Dump entries not yet hydrated into `index`/`slots` (GNU pdumper's
     /// hash_rehash_needed, lazily: most loaded tables are never touched at
     /// startup, so the loader parks decoded entries here and the FIRST
@@ -995,7 +1001,7 @@ pub struct HashTableStorage {
     /// enumerations that bypass them branch on [`Self::pending_entries`].
     /// Weak tables are hydrated eagerly at load so the weak sweep never
     /// sees a pending table.
-    pending: Option<Box<PendingHashEntries>>,
+    pending: Option<AuxBox<PendingHashEntries>>,
     /// The compiled plan `switch` dispatches through when this table is a
     /// jump table (`switch_plan.rs`). Built on the table's second dispatch;
     /// dropped by every mutation.
@@ -1011,6 +1017,15 @@ pub struct HashTableStorage {
     pub(crate) switch_epoch: u64,
 }
 
+impl Default for HashTableStorage {
+    fn default() -> Self {
+        Self::with_index_and_slots(
+            HashIndex::default(),
+            AuxVec::new_in(neovm_valloc::AuxiliaryAllocator),
+        )
+    }
+}
+
 impl Clone for HashTableStorage {
     fn clone(&self) -> Self {
         Self {
@@ -1019,7 +1034,10 @@ impl Clone for HashTableStorage {
             free_slots: self.free_slots.clone(),
             user_hashes: self.user_hashes.clone(),
             user_buckets: self.user_buckets.clone(),
-            pending: self.pending.clone(),
+            pending: self
+                .pending
+                .as_ref()
+                .map(|b| AuxBox::new_in((**b).clone(), neovm_valloc::AuxiliaryAllocator)),
             switch_plan: self.switch_plan.clone(),
             switch_epoch: self.switch_epoch,
         }
@@ -1028,7 +1046,7 @@ impl Clone for HashTableStorage {
 
 /// Dump entries parked in `HashTableStorage::pending`: each tuple is
 /// (hash key, value, key snapshot when the key object differs).
-type PendingHashEntries = Vec<(HashKey, Value, Option<Value>)>;
+type PendingHashEntries = AuxVec<(HashKey, Value, Option<Value>)>;
 
 /// Where `puthash` puts a key: the slot of the entry it already has, or --
 /// when it has none -- the hash a new entry for it is filed under, so the
@@ -1074,7 +1092,7 @@ impl std::ops::Index<&HashKey> for HashTableStorage {
     }
 }
 
-fn vec_storage_bytes<T>(values: &Vec<T>) -> usize {
+fn vec_storage_bytes<T>(values: &AuxVec<T>) -> usize {
     values.capacity().saturating_mul(size_of::<T>())
 }
 
@@ -1083,7 +1101,7 @@ impl HashTableStorage {
         capacity: crate::alloc::HashTableSize,
     ) -> Result<Self, crate::error::Flow> {
         use crate::alloc::AllocLen;
-        let mut slots = Vec::new();
+        let mut slots = AuxVec::new_in(neovm_valloc::AuxiliaryAllocator);
         slots
             .try_reserve_exact(capacity.capacity())
             .map_err(|_| crate::alloc::memory_exhausted())?;
@@ -1096,17 +1114,23 @@ impl HashTableStorage {
     fn with_capacity(capacity: usize) -> Self {
         Self::with_index_and_slots(
             HashIndex::with_capacity(capacity),
-            Vec::with_capacity(capacity),
+            AuxVec::with_capacity_in(capacity, neovm_valloc::AuxiliaryAllocator),
         )
     }
 
-    fn with_index_and_slots(index: HashIndex, slots: Vec<Option<HashTableEntry>>) -> Self {
+    fn with_index_and_slots(index: HashIndex, slots: AuxVec<Option<HashTableEntry>>) -> Self {
         Self {
             index,
             slots,
-            free_slots: Vec::new(),
-            user_hashes: rustc_hash::FxHashMap::default(),
-            user_buckets: rustc_hash::FxHashMap::default(),
+            free_slots: AuxVec::new_in(neovm_valloc::AuxiliaryAllocator),
+            user_hashes: AuxFxHashMap::with_hasher_in(
+                Default::default(),
+                neovm_valloc::AuxiliaryAllocator,
+            ),
+            user_buckets: AuxFxHashMap::with_hasher_in(
+                Default::default(),
+                neovm_valloc::AuxiliaryAllocator,
+            ),
             pending: None,
             switch_plan: switch_plan::SwitchPlanCache::default(),
             switch_epoch: 0,
@@ -1117,12 +1141,18 @@ impl HashTableStorage {
         self.index.len()
     }
 
-    fn set_pending(&mut self, entries: PendingHashEntries) {
-        self.pending = Some(Box::new(entries));
+    fn set_pending(&mut self, entries: Vec<(HashKey, Value, Option<Value>)>) {
+        let mut aux_entries =
+            AuxVec::with_capacity_in(entries.len(), neovm_valloc::AuxiliaryAllocator);
+        aux_entries.extend(entries);
+        self.pending = Some(AuxBox::new_in(
+            aux_entries,
+            neovm_valloc::AuxiliaryAllocator,
+        ));
     }
 
     fn take_pending(&mut self) -> Option<PendingHashEntries> {
-        self.pending.take().map(|b| *b)
+        self.pending.take().map(AuxBox::into_inner)
     }
 
     /// Parked dump entries awaiting hydration, for the GC enumerations that
@@ -1578,8 +1608,8 @@ impl HashTableStorage {
     #[cold]
     #[inline(never)]
     fn clear_user_hash_maps(
-        hashes: &mut rustc_hash::FxHashMap<HashKey, i64>,
-        buckets: &mut rustc_hash::FxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+        hashes: &mut AuxFxHashMap<HashKey, i64>,
+        buckets: &mut AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
     ) {
         hashes.clear();
         buckets.clear();
@@ -1709,7 +1739,7 @@ impl HashTableStorage {
     /// The collector owns the returned original until every snapshot reader
     /// has joined and the cycle's termination has completed.
     #[inline]
-    pub(crate) fn clone_slots_for_concurrent_mark(&mut self) -> Vec<Option<HashTableEntry>> {
+    pub(crate) fn clone_slots_for_concurrent_mark(&mut self) -> AuxVec<Option<HashTableEntry>> {
         let replacement = self.slots.clone();
         std::mem::replace(&mut self.slots, replacement)
     }
@@ -1868,8 +1898,8 @@ impl HashTableStorage {
 
 /// Forget `key`'s remembered user hash in both memo maps.
 fn forget_user_hash_in(
-    user_hashes: &mut rustc_hash::FxHashMap<HashKey, i64>,
-    user_buckets: &mut rustc_hash::FxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+    user_hashes: &mut AuxFxHashMap<HashKey, i64>,
+    user_buckets: &mut AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
     key: &HashKey,
 ) {
     if let Some(hash) = user_hashes.remove(key)
@@ -2788,9 +2818,18 @@ impl LispHashTable {
     /// triples: one insert (one hash) per entry, no temporary maps. The
     /// pdump loader's path — its dump format stores entries pre-sorted.
     pub fn rebuild_from_ordered_entries(&mut self, entries: Vec<(HashKey, Value, Option<Value>)>) {
+        self.rebuild_from_ordered_entries_iter(entries);
+    }
+
+    fn rebuild_from_ordered_entries_iter<I>(&mut self, entries: I)
+    where
+        I: IntoIterator<Item = (HashKey, Value, Option<Value>)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let iter = entries.into_iter();
         self.data.clear();
-        self.data.reserve(entries.len());
-        for (hash_key, value, snapshot) in entries {
+        self.data.reserve(iter.len());
+        for (hash_key, value, snapshot) in iter {
             // An `equal` table files a structural key under the hash of its
             // key OBJECT, so one must stand in for a missing snapshot.
             let key = match snapshot {
@@ -2820,7 +2859,7 @@ impl LispHashTable {
     #[cold]
     pub(crate) fn hydrate_pending(&mut self) {
         if let Some(entries) = self.data.take_pending() {
-            self.rebuild_from_ordered_entries(entries);
+            self.rebuild_from_ordered_entries_iter(entries);
         }
     }
 
