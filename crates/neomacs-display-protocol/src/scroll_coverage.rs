@@ -322,22 +322,24 @@ impl ScrollCoverage {
                 .fonts
                 .iter()
                 .all(|(id, font)| fonts.get(id).is_none_or(|base| base == font))
-            && self.char_fonts.iter().all(|(face, chars)| {
-                chars.iter().all(|(ch, glyph)| {
-                    char_fonts
-                        .get(face)
-                        .and_then(|table| table.get(ch))
-                        .is_none_or(|base| base == glyph)
-                })
-            })
-            && self.shaped_clusters.iter().all(|(face, clusters)| {
-                clusters.iter().all(|(text, glyphs)| {
-                    shaped_clusters
-                        .get(face)
-                        .and_then(|table| table.get(text))
-                        .is_none_or(|base| base == glyphs)
-                })
-            })
+            && (self.char_fonts.ptr_eq(char_fonts)
+                || self.char_fonts.iter().all(|(face, chars)| {
+                    char_fonts.get(face).is_none_or(|table| {
+                        table.ptr_eq(chars)
+                            || chars
+                                .iter()
+                                .all(|(ch, glyph)| table.get(ch).is_none_or(|base| base == glyph))
+                    })
+                }))
+            && (self.shaped_clusters.ptr_eq(shaped_clusters)
+                || self.shaped_clusters.iter().all(|(face, clusters)| {
+                    shaped_clusters.get(face).is_none_or(|table| {
+                        table.ptr_eq(clusters)
+                            || clusters.iter().all(|(text, glyphs)| {
+                                table.get(text).is_none_or(|base| base == glyphs)
+                            })
+                    })
+                }))
     }
 
     /// Auxiliary publication (Aux v2) may introduce self-closed additive
@@ -707,20 +709,48 @@ impl ScrollSurface {
                 }
             }
         }
-        if !frame.char_fonts.ptr_eq(&self.coverage.char_fonts) {
+        if frame.char_fonts.is_empty() {
+            frame.char_fonts = self.coverage.char_fonts.clone();
+        } else if !frame.char_fonts.ptr_eq(&self.coverage.char_fonts) {
             for (face, chars) in &self.coverage.char_fonts {
-                let table = frame.char_fonts.entry(*face).or_default();
-                for (ch, glyph) in chars {
-                    table.entry(*ch).or_insert(*glyph);
+                match frame.char_fonts.get(face) {
+                    None => {
+                        frame.char_fonts.insert(*face, chars.clone());
+                    }
+                    Some(existing) if existing.ptr_eq(chars) => {}
+                    Some(existing)
+                        if !chars.keys().any(|ch| !existing.contains_key(ch)) => {}
+                    Some(_) => {
+                        let table = frame.char_fonts.entry(*face).or_default();
+                        for (ch, glyph) in chars {
+                            if !table.contains_key(ch) {
+                                table.insert(*ch, *glyph);
+                            }
+                        }
+                    }
                 }
             }
         }
-        if !frame.shaped_clusters.ptr_eq(&self.coverage.shaped_clusters) {
+        if frame.shaped_clusters.is_empty() {
+            frame.shaped_clusters = self.coverage.shaped_clusters.clone();
+        } else if !frame.shaped_clusters.ptr_eq(&self.coverage.shaped_clusters) {
             for (face, clusters) in &self.coverage.shaped_clusters {
-                let table = frame.shaped_clusters.entry(*face).or_default();
-                for (text, glyphs) in clusters {
-                    if !table.contains_key(text.as_ref()) {
-                        table.insert(text.clone(), glyphs.clone());
+                match frame.shaped_clusters.get(face) {
+                    None => {
+                        frame.shaped_clusters.insert(*face, clusters.clone());
+                    }
+                    Some(existing) if existing.ptr_eq(clusters) => {}
+                    Some(existing)
+                        if !clusters
+                            .keys()
+                            .any(|text| !existing.contains_key(text.as_ref())) => {}
+                    Some(_) => {
+                        let table = frame.shaped_clusters.entry(*face).or_default();
+                        for (text, glyphs) in clusters {
+                            if !table.contains_key(text.as_ref()) {
+                                table.insert(text.clone(), glyphs.clone());
+                            }
+                        }
                     }
                 }
             }

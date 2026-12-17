@@ -1,10 +1,10 @@
 //! 写时复制（CoW）共享哈希表封装。
 //!
 //! 用于 `FrameDisplayState`、`FrameGlyphBuffer`、`ScrollCoverageSnapshot` 等帧级快照
-//! 之间以 O(1) 的 `Arc::clone` 共享只读大表（faces、fonts、char_fonts、
-//! shaped_clusters、fringe_bitmaps），消除每帧物化（`materialize`）与辅助快照拷贝时的
-//! 整表深拷贝开销。独占持有时（`Arc::strong_count == 1`）所有写操作直接原地修改，
-//! 零拷贝开销。
+//! 之间以 O(1) 的 `Arc::clone` 共享只读表（faces、fonts、fringe_bitmaps；
+//! `char_fonts` 与 `shaped_clusters` 已改用持久化 `imbl::OrdMap`），消除每帧物化
+//! （`materialize`）与辅助快照拷贝时的整表深拷贝开销。独占持有时（`Arc::strong_count == 1`）
+//! 所有写操作直接原地修改，零拷贝开销。
 
 use std::borrow::Borrow;
 use std::collections::hash_map::{

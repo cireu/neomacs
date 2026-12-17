@@ -244,13 +244,10 @@ fn frame_font_bindings_identity(
         font.glyph_advance.hash(&mut hasher);
     }
 
-    let mut char_faces: Vec<_> = char_fonts.iter().collect();
-    char_faces.sort_unstable_by_key(|(face_id, _)| face_id.get());
-    for (face_id, by_char) in char_faces {
+    // `CharFontTable` 与内层 `FaceCharFontMap` 均为有序 `OrdMap`，天然按 `FaceId` 与 `char` 升序遍历。
+    for (face_id, by_char) in char_fonts {
         face_id.hash(&mut hasher);
-        let mut chars: Vec<_> = by_char.iter().collect();
-        chars.sort_unstable_by_key(|(ch, _)| **ch);
-        for (ch, glyph) in chars {
+        for (ch, glyph) in by_char {
             ch.hash(&mut hasher);
             glyph.resolved_font_id.hash(&mut hasher);
             glyph.glyph_id.hash(&mut hasher);
@@ -258,13 +255,10 @@ fn frame_font_bindings_identity(
         }
     }
 
-    let mut shaped_faces: Vec<_> = shaped_clusters.iter().collect();
-    shaped_faces.sort_unstable_by_key(|(face_id, _)| face_id.get());
-    for (face_id, by_text) in shaped_faces {
+    // `ShapedClusterTable` 与内层 `FaceShapedClusterMap` 均为有序 `OrdMap`，天然按 `FaceId` 与簇文本升序遍历。
+    for (face_id, by_text) in shaped_clusters {
         face_id.hash(&mut hasher);
-        let mut clusters: Vec<_> = by_text.iter().collect();
-        clusters.sort_unstable_by_key(|(start, _)| *start);
-        for (text, glyphs) in clusters {
+        for (text, glyphs) in by_text {
             text.hash(&mut hasher);
             resolved_glyph_stream_identity(glyphs).hash(&mut hasher);
         }
@@ -2052,16 +2046,44 @@ impl WgpuGlyphAtlas {
         shaped_clusters: &ShapedClusterTable,
     ) {
         self.install_resolved_fonts(fonts.values());
-        for (face_id, by_char) in char_fonts {
-            let entry = self.frame_char_fonts.entry(*face_id).or_default();
-            for (ch, glyph) in by_char {
-                entry.entry(*ch).or_insert(*glyph);
+        if self.frame_char_fonts.is_empty() {
+            self.frame_char_fonts = char_fonts.clone();
+        } else if !self.frame_char_fonts.ptr_eq(char_fonts) {
+            for (face_id, by_char) in char_fonts {
+                match self.frame_char_fonts.get(face_id) {
+                    None => {
+                        self.frame_char_fonts.insert(*face_id, by_char.clone());
+                    }
+                    Some(existing) if existing.ptr_eq(by_char) => {}
+                    Some(_) => {
+                        let entry = self.frame_char_fonts.entry(*face_id).or_default();
+                        for (ch, glyph) in by_char {
+                            if !entry.contains_key(ch) {
+                                entry.insert(*ch, *glyph);
+                            }
+                        }
+                    }
+                }
             }
         }
-        for (face_id, by_text) in shaped_clusters {
-            let entry = self.frame_shaped_clusters.entry(*face_id).or_default();
-            for (text, glyphs) in by_text {
-                entry.entry(text.clone()).or_insert_with(|| glyphs.clone());
+        if self.frame_shaped_clusters.is_empty() {
+            self.frame_shaped_clusters = shaped_clusters.clone();
+        } else if !self.frame_shaped_clusters.ptr_eq(shaped_clusters) {
+            for (face_id, by_text) in shaped_clusters {
+                match self.frame_shaped_clusters.get(face_id) {
+                    None => {
+                        self.frame_shaped_clusters.insert(*face_id, by_text.clone());
+                    }
+                    Some(existing) if existing.ptr_eq(by_text) => {}
+                    Some(_) => {
+                        let entry = self.frame_shaped_clusters.entry(*face_id).or_default();
+                        for (text, glyphs) in by_text {
+                            if !entry.contains_key(text.as_ref()) {
+                                entry.insert(text.clone(), glyphs.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         self.frame_font_bindings_identity =

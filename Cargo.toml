@@ -192,6 +192,8 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 memchr = "2"
 rustc-hash = "2"
 hashbrown = "0.17"
+# 持久化有序 B+ 树容器（启用 serde 与无弱引用的 triomphe::Arc 共享指针）
+imbl = { version = "7.1", features = ["serde", "triomphe"] }
 num_enum = "0.7.6"
 enum_dispatch = "0.3.13"
 enumset = "1.1.14"
