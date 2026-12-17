@@ -438,6 +438,12 @@ pub(super) fn recipe(name: &str) -> Option<BootstrapCodecRecipe> {
             encoding: encoding_rs::GBK,
             source_charset: Some(intern("chinese-gb2312")),
         },
+        // 仅在未加载 mule-conf.el 定义 big5 字符集的 pre-bootstrap 上下文作为回退；
+        // 正常运行时 CharsetCodec::Big5 严格优先于 NativeFallback，不影响 #1011 的 eight-bit 语义。
+        "chinese-big5" => R::EncodingRs {
+            encoding: encoding_rs::BIG5,
+            source_charset: Some(intern("big5")),
+        },
         "chinese-gbk" => R::EncodingRs {
             encoding: encoding_rs::GBK,
             source_charset: Some(intern("chinese-gbk")),
