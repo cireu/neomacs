@@ -6367,10 +6367,7 @@ impl FontMetricsService {
         &mut self,
         selection: RealizedFaceFontSelection<'_>,
         ascii_mask: [u64; 2],
-        by_char: &mut rustc_hash::FxHashMap<
-            char,
-            neomacs_display_protocol::font::ResolvedCharGlyph,
-        >,
+        by_char: &mut neomacs_display_protocol::font::FaceCharFontMap,
         frame_fonts: &mut neomacs_display_protocol::font::ResolvedFontTable,
     ) {
         let family = if selection.family.trim().is_empty() {
@@ -6421,9 +6418,6 @@ impl FontMetricsService {
                 }
             }
             if !missing_any {
-                let ascii_count =
-                    (ascii_mask[0].count_ones() + ascii_mask[1].count_ones()) as usize;
-                by_char.reserve(ascii_count);
                 for word_idx in 0..2 {
                     let mut bits = ascii_mask[word_idx];
                     while bits != 0 {
@@ -6467,8 +6461,6 @@ impl FontMetricsService {
         // Compute which bits are missing from the cached table.
         let mut missing_mask = [0u64; 2];
         if let Some(table) = self.realized_ascii_char_glyph_cache.get(&style_key) {
-            let ascii_count = (ascii_mask[0].count_ones() + ascii_mask[1].count_ones()) as usize;
-            by_char.reserve(ascii_count);
             for word_idx in 0..2 {
                 let mut bits = ascii_mask[word_idx];
                 while bits != 0 {
@@ -6547,8 +6539,6 @@ impl FontMetricsService {
         }
 
         if let Some(table) = self.realized_ascii_char_glyph_cache.get(&style_key) {
-            let ascii_count = (ascii_mask[0].count_ones() + ascii_mask[1].count_ones()) as usize;
-            by_char.reserve(ascii_count);
             for word_idx in 0..2 {
                 let mut bits = ascii_mask[word_idx];
                 while bits != 0 {
@@ -6576,10 +6566,7 @@ impl FontMetricsService {
         &mut self,
         ch: char,
         selection: RealizedFaceFontSelection<'_>,
-        by_char: &mut rustc_hash::FxHashMap<
-            char,
-            neomacs_display_protocol::font::ResolvedCharGlyph,
-        >,
+        by_char: &mut neomacs_display_protocol::font::FaceCharFontMap,
         frame_fonts: &mut neomacs_display_protocol::font::ResolvedFontTable,
         out_fallbacks: Option<&mut Vec<crate::font::fallback_order::FallbackAnswerStamp>>,
     ) {
@@ -7195,16 +7182,48 @@ fn realize_char_fonts_into(
     // Pass 2a: resolve and publish ASCII chars grouped by FaceId (one cache
     // lookup per face in steady state, zero foundry locks or swash re-encodes).
     for (face_id, ascii_mask) in ascii_by_face {
+        // 先只读过滤已在目标表且对应字体已注册的 ASCII 字符，
+        // 稳态命中 FrameBodyFontCache 时完全避免触碰 `entry()` 触发路径拷贝。
+        let unresolved_mask = if let Some(existing) = target_char_fonts.get(&face_id) {
+            let mut remaining = [0u64; 2];
+            for word_idx in 0..2 {
+                let mut bits = ascii_mask[word_idx];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let ch = char::from((word_idx * 64 + tz) as u8);
+                    let already_bound = existing
+                        .get(&ch)
+                        .is_some_and(|glyph| target_fonts.contains_key(&glyph.resolved_font_id));
+                    if !already_bound {
+                        remaining[word_idx] |= 1u64 << tz;
+                    }
+                }
+            }
+            remaining
+        } else {
+            ascii_mask
+        };
+        if (unresolved_mask[0] | unresolved_mask[1]) == 0 {
+            continue;
+        }
         let Some(face) = state.faces.get(&face_id) else {
             continue;
         };
         let selection = protocol_face_font_selection(svc, face_id, face);
         let by_char = target_char_fonts.entry(face_id).or_default();
-        svc.realize_face_ascii_char_glyphs(selection, ascii_mask, by_char, target_fonts);
+        svc.realize_face_ascii_char_glyphs(selection, unresolved_mask, by_char, target_fonts);
     }
 
     // Pass 2b: resolve and publish non-ASCII chars via fallback-stamped cache.
     for (face_id, repr) in wanted_non_ascii {
+        // 已存在的字符直接只读跳过，避免无意义的持久化树路径拷贝。
+        if target_char_fonts
+            .get(&face_id)
+            .is_some_and(|by_char| by_char.contains_key(&repr))
+        {
+            continue;
+        }
         let Some(face) = state.faces.get(&face_id) else {
             continue;
         };

@@ -8,7 +8,6 @@
 
 use crate::face::FrameFaceMap;
 use crate::types::FaceId;
-use rustc_hash::FxHashMap as HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
@@ -1083,6 +1082,9 @@ pub struct ResolvedGlyph {
     pub cluster_end: u32,
 }
 
+/// 单个 Face 下的已排版组合簇映射（持久化有序 B+ 树，按簇文本升序）。
+pub type FaceShapedClusterMap = imbl::OrdMap<Box<str>, Vec<ResolvedGlyph>>;
+
 /// Per-frame shaped composed-cluster table: `face_id → cluster text →
 /// shaped glyphs`.
 ///
@@ -1091,7 +1093,9 @@ pub struct ResolvedGlyph {
 /// this publishes the exact shaped output — glyph ids in exact fonts — so
 /// the render thread rasterizes those glyphs instead of re-shaping the
 /// cluster text and risking a different font or cluster segmentation.
-pub type ShapedClusterTable = crate::shared_map::SharedFxMap<FaceId, HashMap<Box<str>, Vec<ResolvedGlyph>>>;
+///
+/// 双层均采用持久化 `imbl::OrdMap`，兼顾路径拷贝结构共享、天然升序遍历与 `ptr_eq` 剪枝。
+pub type ShapedClusterTable = imbl::OrdMap<FaceId, FaceShapedClusterMap>;
 
 /// Exact layout answer for one visible scalar under one face.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1102,13 +1106,18 @@ pub struct ResolvedCharGlyph {
     pub advance_px: f32,
 }
 
+/// 单个 Face 下的标量字符字形映射（持久化有序 B+ 树，免哈希且按 `char` 升序）。
+pub type FaceCharFontMap = imbl::OrdMap<char, ResolvedCharGlyph>;
+
 /// Per-frame character glyph table: `face_id → scalar → exact font/glyph`.
 ///
 /// This is the layout side's projection of GNU's realized face/fontset lookup
 /// for characters actually on screen. Both primary and fallback characters
 /// carry the exact glyph index, so rendering performs neither font selection
 /// nor a second charmap lookup.
-pub type CharFontTable = crate::shared_map::SharedFxMap<FaceId, HashMap<char, ResolvedCharGlyph>>;
+///
+/// 双层均采用持久化 `imbl::OrdMap`，避免 `FrameBodyFontCache` 命中后增量写入触发整表深拷贝。
+pub type CharFontTable = imbl::OrdMap<FaceId, FaceCharFontMap>;
 
 /// One coherent, borrowed projection of every font binding needed to draw a
 /// frame.

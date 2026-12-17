@@ -444,3 +444,116 @@ fn monospace_glyphs_preserve_wide_ligature_and_zero_width_advances() {
         policy
     );
 }
+
+#[test]
+fn char_font_table_preserves_structural_sharing_sorted_order_and_json_wire_format() {
+    let body_face = FaceId::new(10);
+    let chrome_face = FaceId::new(2);
+    let g_a = ResolvedCharGlyph {
+        resolved_font_id: ResolvedFontId(1),
+        glyph_id: ResolvedGlyphId::new(65),
+        advance_px: 8.0,
+    };
+    let g_han = ResolvedCharGlyph {
+        resolved_font_id: ResolvedFontId(2),
+        glyph_id: ResolvedGlyphId::new(42_000),
+        advance_px: 16.0,
+    };
+    let g_mode = ResolvedCharGlyph {
+        resolved_font_id: ResolvedFontId(1),
+        glyph_id: ResolvedGlyphId::new(45),
+        advance_px: 8.0,
+    };
+
+    let mut cached_body = CharFontTable::default();
+    cached_body
+        .entry(body_face)
+        .or_default()
+        .insert('好', g_han);
+    cached_body.entry(body_face).or_default().insert('a', g_a);
+
+    // 模拟 FrameBodyFontCache 命中后，仅向 chrome face 增量写入字符。
+    let mut frame_table = cached_body.clone();
+    assert!(frame_table.ptr_eq(&cached_body));
+    frame_table
+        .entry(chrome_face)
+        .or_default()
+        .insert('-', g_mode);
+
+    // 外层已分叉，但未改动的正文 face 内层表依然保持指针级共享。
+    assert!(!frame_table.ptr_eq(&cached_body));
+    assert!(
+        frame_table
+            .get(&body_face)
+            .expect("body face")
+            .ptr_eq(cached_body.get(&body_face).expect("cached body face"))
+    );
+
+    // 验证天然升序遍历：FaceId 与 char 均按升序输出。
+    let faces: Vec<FaceId> = frame_table.keys().copied().collect();
+    assert_eq!(faces, vec![chrome_face, body_face]);
+    let body_chars: Vec<char> = frame_table[&body_face].keys().copied().collect();
+    assert_eq!(body_chars, vec!['a', '好']);
+
+    // 验证 JSON 线格式与回环反序列化兼容性。
+    let json_str = serde_json::to_string(&frame_table).expect("serialize char_fonts");
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("parse json");
+    assert_eq!(json_val["10"]["好"]["glyph_id"], 42_000);
+    let decoded: CharFontTable = serde_json::from_str(&json_str).expect("deserialize char_fonts");
+    assert_eq!(decoded, frame_table);
+}
+
+#[test]
+fn shaped_cluster_table_preserves_structural_sharing_sorted_order_and_str_lookup() {
+    let body_face = FaceId::new(8);
+    let chrome_face = FaceId::new(3);
+    let glyph = ResolvedGlyph {
+        resolved_font_id: ResolvedFontId(5),
+        glyph_id: ResolvedGlyphId::new(101),
+        x: 0.0,
+        y: 0.0,
+        x_advance: 12.0,
+        cluster_start: 0,
+        cluster_end: 3,
+    };
+
+    let mut cached_body = ShapedClusterTable::default();
+    cached_body
+        .entry(body_face)
+        .or_default()
+        .insert("z\u{301}".into(), vec![glyph.clone()]);
+    cached_body
+        .entry(body_face)
+        .or_default()
+        .insert("a\u{301}".into(), vec![glyph.clone()]);
+
+    let mut frame_table = cached_body.clone();
+    frame_table
+        .entry(chrome_face)
+        .or_default()
+        .insert("e\u{301}".into(), vec![glyph.clone()]);
+
+    assert!(
+        frame_table
+            .get(&body_face)
+            .expect("body clusters")
+            .ptr_eq(cached_body.get(&body_face).expect("cached body clusters"))
+    );
+
+    let faces: Vec<FaceId> = frame_table.keys().copied().collect();
+    assert_eq!(faces, vec![chrome_face, body_face]);
+    let clusters: Vec<&str> = frame_table[&body_face]
+        .keys()
+        .map(Box::as_ref)
+        .collect();
+    assert_eq!(clusters, vec!["a\u{301}", "z\u{301}"]);
+    assert_eq!(
+        frame_table[&chrome_face].get("e\u{301}"),
+        Some(&vec![glyph])
+    );
+
+    let json_str = serde_json::to_string(&frame_table).expect("serialize shaped_clusters");
+    let decoded: ShapedClusterTable =
+        serde_json::from_str(&json_str).expect("deserialize shaped_clusters");
+    assert_eq!(decoded, frame_table);
+}

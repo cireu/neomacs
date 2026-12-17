@@ -21,6 +21,7 @@ neomacs-allocator = { workspace = true, optional = true, features = ["profiling"
 neovm-display-identity.workspace = true
 static_assertions.workspace = true
 rustc-hash.workspace = true
+imbl.workspace = true
 bitflags.workspace = true
 num_enum.workspace = true
 serde.workspace = true
