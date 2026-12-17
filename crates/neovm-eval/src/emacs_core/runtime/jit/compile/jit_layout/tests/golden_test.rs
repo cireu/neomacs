@@ -536,19 +536,18 @@ fn heap_words_are_where_compiled_code_reads_them() {
         GcHeaderByte::Kind,
         GcHeaderByte::Tenured,
         GcHeaderByte::Remembered,
-        GcHeaderByte::TypeTag,
+        GcHeaderByte::RiptideState,
         GcHeaderByte::Flags,
         GcHeaderByte::Gen,
         GcHeaderByte::CollectionObserved,
     ];
     for (i, byte) in bytes.iter().enumerate() {
         assert_eq!(byte.offset(), i);
-        assert_eq!(byte.is_reserved(), matches!(i, 4 | 5), "{byte:?}");
+        assert_eq!(byte.is_reserved(), i == 5, "{byte:?}");
     }
-    // A fresh young object's generation byte is live and zero; the reserved
-    // bytes are zero.
+    // 新分配年轻对象的 Riptide 状态字节为 DEFINITELY_WHITE(0)，保留字节也为 0。
     for byte in [
-        GcHeaderByte::TypeTag,
+        GcHeaderByte::RiptideState,
         GcHeaderByte::Flags,
         GcHeaderByte::Gen,
         GcHeaderByte::CollectionObserved,

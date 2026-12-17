@@ -117,12 +117,6 @@ pub(crate) fn inline_heap_sites() -> u32 {
 pub(crate) static INLINE_HEAP_STORES_EMITTED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// GEN1 card marks emitted by cons stores. Compile-time instrumentation
-/// only: no mutator data or runtime cache.
-#[cfg(debug_assertions)]
-pub(crate) static GENERATIONAL_CARD_MARKS_EMITTED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 fn note_inline_site() {
     INLINE_HEAP_SITES.with(|c| c.set(c.get() + 1));
 }
@@ -342,45 +336,32 @@ fn emit_cons_store_barrier_core(
         }
         return;
     }
-    // Card-mark Stage A S3: an OLD owner marks its card. Young and old
-    // cells share blocks (sticky marks, no copying), so a young owner's
-    // mark would make the minor trace every old cell of that card; the
-    // owner's old bit keeps the dirty cards to the S1 owner set. A fixnum
-    // tag filter in front only skips false-dirty cards; it stays behind
-    // its knob.
+    // Riptide 3 指令软件写屏障（Cons 版本）：
+    // 1. 若写入值为 fixnum，不会产生老→新堆引用，跳过状态检查；
+    // 2. 否则读块尾 1 字节 Riptide 状态（`CONS_AGE_OFFSET + cell_idx`），
+    //    仅当 `state >= POSSIBLY_BLACK (2)` 时跳 slow（slow 负责写入 + 降灰为 1 并入 MarkBuffer）；
+    //    White(0) 或已降灰 Grey(1) 直接内联写入，同一周期内重复写零慢路径、零侧表写。
     let store = fb.create_block();
-    if class.is_none() && neovm_value::tagged::gc::card_tag_filter_on() {
-        let age = fb.create_block();
+    if class.is_none() {
+        let check_state = fb.create_block();
         let immediate = super::lowering::fixnum_tag_test(fb, value);
-        fb.ins().brif(immediate, store, &[], age, &[]);
-        fb.switch_to_block(age);
-        fb.seal_block(age);
+        fb.ins().brif(immediate, store, &[], check_state, &[]);
+        fb.switch_to_block(check_state);
+        fb.seal_block(check_state);
     }
-    let mark = fb.create_block();
-    let old = emit_cons_old_bit(fb, owner);
-    fb.ins().brif(old, mark, &[], store, &[]);
-    fb.switch_to_block(mark);
-    fb.seal_block(mark);
-    emit_card_mark(fb, heap, owner);
-    fb.ins().jump(store, &[]);
+    let needs_barrier = emit_cons_riptide_black_check(fb, owner);
+    fb.ins().brif(needs_barrier, slow, &[], store, &[]);
     fb.switch_to_block(store);
     fb.seal_block(store);
     if journal {
         emit_collection_write(fb, rt, owner, TAG_CONS);
     }
-    #[cfg(debug_assertions)]
-    GENERATIONAL_CARD_MARKS_EMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The age byte of the untagged, owned OWNER cell in its block trailer
-/// (nonzero when old): one byte load at the cell's index past the age
-/// offset. Ages change only at a stop-all promotion, which a safe point
-/// inside this leaf may run, so the byte is reloaded at every store. Mapped
-/// cells never get here: the window refused them.
-fn emit_cons_old_bit(fb: &mut FunctionBuilder, owner: ClifValue) -> ClifValue {
-    use super::jit_layout::heap::{CONS_AGE_OFFSET, CONS_BLOCK_BYTES, ConsAge};
-    // A block is 64 KiB, so the cell's block offset is the owner's low half
-    // word: one zero-extending move instead of a copy and a mask.
+/// 读取非映射区自有 Cons 槽位在块尾的 1 字节 Riptide 状态并判断是否 `>= POSSIBLY_BLACK (2)`。
+fn emit_cons_riptide_black_check(fb: &mut FunctionBuilder, owner: ClifValue) -> ClifValue {
+    use super::jit_layout::heap::{CONS_AGE_OFFSET, CONS_BLOCK_BYTES, POSSIBLY_BLACK};
+    // 64 KiB 对齐块内偏移即低 16 位：单次零扩展 + 右移 4 位定位 cell 下标。
     const _: () = assert!(CONS_BLOCK_BYTES == 1 << u16::BITS);
     let base = band_imm_p(fb, owner, !((CONS_BLOCK_BYTES - 1) as i64));
     let low = fb.ins().ireduce(types::I16, owner);
@@ -391,53 +372,17 @@ fn emit_cons_old_bit(fb: &mut FunctionBuilder, owner: ClifValue) -> ClifValue {
         std::mem::size_of::<ConsCell>().trailing_zeros() as i64,
     );
     let address = fb.ins().iadd(base, index);
-    let age = fb.ins().load(
+    let state = fb.ins().load(
         types::I8,
         MemFlagsData::trusted(),
         address,
         CONS_AGE_OFFSET as i32,
     );
-    // A compare against the young age lets the load fold into it.
     fb.ins()
-        .icmp_imm_u(IntCC::NotEqual, age, i64::from(ConsAge::Young as u8))
+        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, state, i64::from(POSSIBLY_BLACK))
 }
 
-/// Mark the GEN1 card of the untagged OWNER in HEAP's card table,
-/// `card[(owner >> CARD_SHIFT) & CARD_INDEX_MASK] = CARD_DIRTY`, and its
-/// chunk's summary byte, with no slow path. The table address is loaded from the heap, not
-/// baked, so AOT and preloaded code stay valid; it is fixed for the heap's
-/// life, which `install_card_table` publishes before any GEN1 leaf runs.
-/// The mark precedes the store and no safe point separates them, so a
-/// stop-all card clear can never fall between the two.
-fn emit_card_mark(fb: &mut FunctionBuilder, heap: ClifValue, owner: ClifValue) {
-    use super::jit_layout::heap::{
-        CARD_CHUNK_SHIFT, CARD_DIRTY, CARD_INDEX_MASK, CARD_SHIFT, CHUNK_SUMMARY_OFFSET,
-        HEAP_JIT_CARD_TABLE,
-    };
-    let table = fb.ins().load(
-        types::I64,
-        MemFlagsData::new().with_notrap().with_readonly(),
-        heap,
-        HEAP_JIT_CARD_TABLE as i32,
-    );
-    let card = ushr_imm_p(fb, owner, CARD_SHIFT as i64);
-    let card = band_imm_p(fb, card, CARD_INDEX_MASK as i64);
-    let address = fb.ins().iadd(table, card);
-    let dirty = fb.ins().iconst(types::I8, CARD_DIRTY as i64);
-    fb.ins().store(MemFlagsData::trusted(), dirty, address, 0);
-    // The chunk summary byte, so the minor reads cards of dirty chunks only.
-    let chunk = ushr_imm_p(fb, card, CARD_CHUNK_SHIFT as i64);
-    let summary = fb.ins().iadd(table, chunk);
-    fb.ins().store(
-        MemFlagsData::trusted(),
-        dirty,
-        summary,
-        CHUNK_SUMMARY_OFFSET as i32,
-    );
-}
-
-/// The non-cons half of the same store sequence. The OFF arm emits the
-/// original window and adjacent tenured/remembered-byte test verbatim.
+/// Riptide 3 指令软件写屏障（非 Cons 容器槽位版本：Vector / Record 等）。
 fn emit_slot_store_barrier(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
@@ -447,8 +392,7 @@ fn emit_slot_store_barrier(
     value_proof: StoredValueProof,
     slow: Block,
 ) {
-    use super::jit_layout::heap::GC_HEADER_TENURED_OFFSET;
-    use neovm_value::tagged::header::GcHeader;
+    use super::jit_layout::heap::{GC_HEADER_RIPTIDE_STATE_OFFSET, POSSIBLY_BLACK};
     emit_barrier_window_check(fb, rt, heap, owner, slow, NativeStoreOwner::Slots);
     let journal = gen1_journals_every_store();
     let class = value_proof.class_of(fb, value);
@@ -469,20 +413,21 @@ fn emit_slot_store_barrier(
     } else {
         None
     };
-    let pair = fb.ins().uload16(
+    // 读 1 字节 GcHeader::riptide_state（偏移 4）：仅 >= POSSIBLY_BLACK (2) 时跳 slow 降灰入队。
+    let state = fb.ins().uload8(
         types::I64,
         MemFlagsData::trusted(),
         owner,
-        GC_HEADER_TENURED_OFFSET as i32,
+        GC_HEADER_RIPTIDE_STATE_OFFSET as i32,
     );
-    let needs_remembering = icmp_imm_p(
+    let needs_barrier = icmp_imm_p(
         fb,
-        IntCC::Equal,
-        pair,
-        GcHeader::NEEDS_REMEMBERING_U16 as i64,
+        IntCC::UnsignedGreaterThanOrEqual,
+        state,
+        i64::from(POSSIBLY_BLACK),
     );
     let store = immediate_store.unwrap_or_else(|| fb.create_block());
-    fb.ins().brif(needs_remembering, slow, &[], store, &[]);
+    fb.ins().brif(needs_barrier, slow, &[], store, &[]);
     fb.switch_to_block(store);
     fb.seal_block(store);
     if journal {
