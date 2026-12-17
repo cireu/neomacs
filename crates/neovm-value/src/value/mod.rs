@@ -4363,11 +4363,12 @@ pub fn marker_lazy_tables_dec() {
     PENDING_LAZY_MARKER_TABLES.fetch_sub(1, std::sync::atomic::Ordering::Release);
 }
 
+/// 若当前线程存在挂起惰性偏移的 `MarkerTable`，按需将单个 `MarkerObj` 同步至最新坐标。
 #[inline]
-fn sync_marker_if_lazy_pending(ptr: *const MarkerObj) {
+pub(crate) fn sync_marker_if_lazy_pending(ptr: *const MarkerObj) {
     if PENDING_LAZY_MARKER_TABLES.load(std::sync::atomic::Ordering::Acquire) != 0
         && let Some(hook) = MARKER_LAZY_SYNC_HOOK.get()
-        && let Some(buf_id) = unsafe { (*ptr).data.buffer_id() }
+        && let Some(buf_id) = unsafe { (*ptr).buffer_id() }
     {
         hook(buf_id, ptr as *mut MarkerObj);
     }
@@ -4381,8 +4382,7 @@ impl Value {
     pub fn as_marker_data(&self) -> Option<&crate::heap_types::LispMarker> {
         if self.is_marker() {
             let ptr = self.as_veclike_ptr().unwrap() as *const MarkerObj;
-            sync_marker_if_lazy_pending(ptr);
-            Some(unsafe { &(*ptr).data })
+            Some(unsafe { (*ptr).data() })
         } else {
             None
         }
@@ -4393,10 +4393,6 @@ impl Value {
         self,
         f: impl FnOnce(&mut crate::heap_types::LispMarker) -> R,
     ) -> Option<R> {
-        if self.is_marker() {
-            let ptr = self.as_veclike_ptr().unwrap() as *const MarkerObj;
-            sync_marker_if_lazy_pending(ptr);
-        }
         mutate::with_marker_data_mut(self, f)
     }
 
@@ -4863,7 +4859,8 @@ impl Value {
             let ptr = self.as_veclike_ptr().unwrap() as *const MarkerObj;
             // SAFETY: `self.is_marker()` verified the header tag; `'h` is tied
             // to `_heap` under the Phase 1c `*_in` invariant (a)–(c).
-            Some(unsafe { &(*ptr).data })
+            // 通过 `MarkerObj::data()` 自动同步挂起的 `MarkerTable` 惰性偏移。
+            Some(unsafe { (*ptr).data() })
         } else {
             None
         }

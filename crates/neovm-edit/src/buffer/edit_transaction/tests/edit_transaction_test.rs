@@ -78,7 +78,7 @@ fn marker_anchor_for_test(marker: &Value) -> TextPositionAnchor {
         .expect("marker should have a veclike ptr")
         as *const neovm_value::tagged::header::MarkerObj;
     // SAFETY: `marker` roots `marker_ptr` for the duration of this read.
-    let data = unsafe { &(*marker_ptr).data };
+    let data = unsafe { (*marker_ptr).data() };
     TextPositionAnchor::new(data.charpos, data.bytepos)
 }
 

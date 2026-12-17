@@ -24,7 +24,7 @@ fn mk(heap: &mut TaggedHeap, id: u64) -> TaggedValue {
 }
 fn mk_id(v: TaggedValue) -> usize {
     let obj = unsafe { &*(v.as_veclike_ptr().unwrap() as *const MarkerObj) };
-    obj.data.charpos.get()
+    obj.data().charpos.get()
 }
 
 /// THE MARKER-SPECIFIC INVARIANT (the one place the other arenas offer no
@@ -72,7 +72,7 @@ fn dead_chained_marker_is_unchained_before_its_slot_is_freed_and_reused() {
         "the fresh marker reuses the freed slot"
     );
     assert!(
-        unsafe { (*fresh_ptr).data.next_marker_ptr().is_null() },
+        unsafe { (*fresh_ptr).next_marker_ptr().is_null() },
         "a reused slot must be fully rewritten — no stale chain link",
     );
     assert_eq!(mk_id(fresh), 3);

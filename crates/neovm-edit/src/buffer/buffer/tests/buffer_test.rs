@@ -447,3 +447,82 @@ fn long_line_refresh_rearms_on_real_character_insert_and_widen() {
     );
     assert!(buf4.long_line_optimizations_p());
 }
+
+#[test]
+fn save_restriction_and_mark_respect_lazy_marker_table_shifts() {
+    crate::test_utils::init_test_tracing();
+    let mut mgr = manager_with_text_backend(BufferTextBackendKind::Rope);
+    let buf_id = mgr.current_buffer_id().expect("scratch buffer");
+
+    // 写入带中文多字节内容和尾部 "\n\n" 留白的正文，并注册 > 32 个 Marker 激活 MarkerShiftTree 惰性偏移。
+    let initial = "XX正文：**Eden GC**、还是 **Full GC**、还是用户显式 \n\n";
+    let body_end_byte = initial.len() - 2; // 排除末尾 "\n\n"
+    let mut rooted_markers = Vec::new();
+    {
+        let buf = mgr.get_mut(buf_id).expect("buffer");
+        buf.insert(initial);
+        buf.widen();
+        // 注册 48 个 Marker（超过 MARKER_SMALL_CAP=32），触发 32 叉树惰性偏移模式。
+        for i in 0..48usize {
+            let pos = (i % 10).min(body_end_byte);
+            rooted_markers.push(register_marker_for_test(buf, pos, InsertionType::Before));
+        }
+        // 外层 narrow：排除头部 "XX"(2B) 和尾部 "\n\n"(2B)。
+        buf.narrow_to_emacs_byte_range(EmacsByteRange::new(
+            EmacsBytePos::new(2),
+            EmacsBytePos::new(body_end_byte),
+        ));
+        // 设置 mark 并移动一次，校验 `set_mark` 同步更新 `MarkerTable`。
+        buf.set_mark_emacs_byte_pos(EmacsBytePos::new(2));
+        buf.set_mark_emacs_byte_pos(EmacsBytePos::new(body_end_byte));
+    }
+
+    // 模拟外层 narrow 下进入 `save-restriction`，内部再 narrow 并删除 8 字节（四个 "**"）。
+    let saved = mgr
+        .save_current_restriction_state()
+        .expect("saved restriction");
+    {
+        let buf = mgr.get_mut(buf_id).expect("buffer");
+        let star1 = buf
+            .buffer_string()
+            .find("**Eden")
+            .expect("first bold marker");
+        let abs_star1 = 2 + star1;
+        buf.narrow_to_emacs_byte_range(EmacsByteRange::new(
+            EmacsBytePos::new(abs_star1),
+            EmacsBytePos::new(body_end_byte),
+        ));
+        // 删除 8 字节："**"(2) * 4
+        for _ in 0..4 {
+            let s = buf.buffer_string();
+            let rel = s.find("**").expect("bold delimiter");
+            let base = buf.point_min_emacs_byte_pos().get();
+            buf.delete_emacs_byte_range(EmacsByteRange::new(
+                EmacsBytePos::new(base + rel),
+                EmacsBytePos::new(base + rel + 2),
+            ));
+        }
+    }
+
+    // 退出 `save-restriction`：尾部边界必须精确收缩 8 字节，绝不能把外部 "\n\n" 吸进 narrow！
+    mgr.restore_saved_restriction_state(saved);
+    let buf = mgr.get(buf_id).expect("buffer");
+    let expected_end = body_end_byte - 8;
+    assert_eq!(buf.point_min_emacs_byte_pos().get(), 2);
+    assert_eq!(
+        buf.point_max_emacs_byte_pos().get(),
+        expected_end,
+        "save-restriction 恢复时必须同步 MarkerTable 惰性偏移，不得漏入尾部 \\n\\n"
+    );
+    assert!(
+        !buf.buffer_string().ends_with('\n'),
+        "narrow 末尾不应包含外部 \\n\\n: {:?}",
+        buf.buffer_string()
+    );
+    assert_eq!(
+        buf.mark_emacs_byte_pos().map(EmacsBytePos::get),
+        Some(expected_end),
+        "set_mark 移动后经惰性删除应准确停在 expected_end"
+    );
+    drop(rooted_markers);
+}

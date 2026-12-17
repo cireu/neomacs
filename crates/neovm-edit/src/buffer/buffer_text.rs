@@ -1952,23 +1952,38 @@ impl BufferText {
     where
         F: FnMut(TextPositionAnchor) -> TextPositionAnchor,
     {
-        let storage = self.storage.borrow();
-        let mut curr = storage.markers_head;
-        // SAFETY: `curr` walks live chain-owned MarkerObj pointers from
-        // `markers_head` until null. Each non-null node was spliced in via
-        // `chain_splice_at_head`, so its `data.next_marker` is a valid
-        // chain link or null.
-        unsafe {
-            while !curr.is_null() {
-                // Copy the anchor and the next link out before the closure.
-                // The closure may read this marker through another `MarkerRef`,
-                // and that read must not alias a live `&mut` of the same node.
-                let old_position = marker_data_anchor(&(*curr).data);
-                let next = (*curr).data.next_marker_ptr();
-                let new_position = remap(old_position);
-                set_marker_data_anchor(&mut (*curr).data, new_position);
-                curr = next;
+        // 先冲刷挂起的惰性偏移，确保闭包看到的 `old_position` 为最新坐标。
+        {
+            let mut storage = self.storage.borrow_mut();
+            self.flush_marker_table_if_pending(&mut storage);
+        }
+        let mut remapped = Vec::new();
+        {
+            let storage = self.storage.borrow();
+            let mut curr = storage.markers_head;
+            // SAFETY: `curr` walks live chain-owned MarkerObj pointers from
+            // `markers_head` until null. Each non-null node was spliced in via
+            // `chain_splice_at_head`, so its `data.next_marker` is a valid
+            // chain link or null.
+            unsafe {
+                while !curr.is_null() {
+                    // Copy the anchor and the next link out before the closure.
+                    // The closure may read this marker through another `MarkerRef`,
+                    // and that read must not alias a live `&mut` of the same node.
+                    // 前方已执行 `flush_marker_table_if_pending`，此处节点坐标为最新权威值。
+                    let old_position = marker_data_anchor((*curr).raw_data_unsynced());
+                    let next = (*curr).next_marker_ptr();
+                    let new_position = remap(old_position);
+                    set_marker_data_anchor((*curr).raw_data_unsynced_mut(), new_position);
+                    remapped.push((curr, new_position));
+                    curr = next;
+                }
             }
+        }
+        if !remapped.is_empty() {
+            let mut storage = self.storage.borrow_mut();
+            // 用重映射后的新坐标重建 `marker_table` 空间索引，确保后续惰性同步返回一致位置。
+            storage.marker_table.rebuild_from_anchors(&remapped);
         }
     }
 
@@ -2881,12 +2896,10 @@ impl BufferText {
         // sound for the heap's lifetime. The chain precondition is
         // enforced by `chain_splice_at_head`'s debug_assert below.
         unsafe {
-            (*marker_ptr).data.attach_to(buffer_id);
-            set_marker_data_anchor(&mut (*marker_ptr).data, position);
-            (*marker_ptr).data.set_last_position_valid(true);
-            (*marker_ptr)
-                .data
-                .set_insertion_type(insertion_type == InsertionType::After);
+            (*marker_ptr).attach_to(buffer_id);
+            set_marker_data_anchor((*marker_ptr).raw_data_unsynced_mut(), position);
+            (*marker_ptr).set_last_position_valid(true);
+            (*marker_ptr).set_insertion_type(insertion_type == InsertionType::After);
         }
         // SAFETY: `register_marker`'s contract is this splice's contract.
         unsafe { self.chain_splice_at_head(marker_ptr) };
@@ -2903,7 +2916,7 @@ impl BufferText {
         unsafe {
             while !curr.is_null() {
                 live.push(curr);
-                curr = (*curr).data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
             storage.marker_table.reconcile_live_ptrs(&live);
         }
@@ -2958,7 +2971,7 @@ impl BufferText {
         unsafe {
             while !curr.is_null() {
                 f(curr);
-                curr = (*curr).data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
         }
     }
@@ -2990,8 +3003,8 @@ impl BufferText {
         // established is on THIS buffer's chain, so the heap still owns the
         // allocation and the write targets chain-owned fields only.
         unsafe {
-            set_marker_data_anchor(&mut (*marker).data, position);
-            (*marker).data.set_last_position_valid(true);
+            set_marker_data_anchor((*marker).raw_data_unsynced_mut(), position);
+            (*marker).set_last_position_valid(true);
         }
         storage.marker_table.move_entry(marker, position);
     }
@@ -3019,16 +3032,16 @@ impl BufferText {
         // (or from a Lisp marker Value the chain keeps alive); only the
         // payload's own fields are read.
         unsafe {
-            let data = &(*marker).data;
-            if !data.chained() {
+            if !(*marker).chained() {
                 return None;
             }
-            let ins = if data.insertion_type() {
+            let ins = if (*marker).insertion_type() {
                 InsertionType::After
             } else {
                 InsertionType::Before
             };
-            Some((marker_data_anchor(data), ins))
+            // 上方已在持锁期间按需完成 `sync_one_marker(marker)`，此处读取权威坐标。
+            Some((marker_data_anchor((*marker).raw_data_unsynced()), ins))
         }
     }
 
@@ -3062,16 +3075,16 @@ impl BufferText {
             while !curr.is_null() {
                 #[cfg(test)]
                 MARKER_UNLINK_VISITS.with(|visits| visits.set(visits.get() + 1));
-                let next = (*curr).data.next_marker_ptr();
+                let next = (*curr).next_marker_ptr();
                 if curr == marker {
                     if prev.is_null() {
                         storage.markers_head = next;
                     } else {
-                        (*prev).data.set_next_marker(next);
+                        (*prev).set_next_marker(next);
                     }
-                    (*curr).data.set_next_marker(std::ptr::null_mut());
-                    (*curr).data.set_chained(false);
-                    (*curr).data.detach();
+                    (*curr).set_next_marker(std::ptr::null_mut());
+                    (*curr).set_chained(false);
+                    (*curr).detach();
                     return true;
                 }
                 prev = curr;
@@ -3101,7 +3114,7 @@ impl BufferText {
                 if curr == marker {
                     return true;
                 }
-                curr = (*curr).data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
         }
         false
@@ -3121,15 +3134,15 @@ impl BufferText {
         unsafe {
             while !curr.is_null() {
                 markers.push(curr);
-                curr = (*curr).data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
-            markers.sort_unstable_by_key(|marker| (**marker).data.charpos);
+            markers.sort_unstable_by_key(|marker| (**marker).raw_data_unsynced().charpos);
             let mut cursor = storage.rope.cursor();
             for &marker in &markers {
-                let position = (*marker).data.charpos;
+                let position = (*marker).raw_data_unsynced().charpos;
                 let byte = EmacsBytePos::new(cursor.char_to_byte(position.get()));
                 set_marker_data_anchor(
-                    &mut (*marker).data,
+                    (*marker).raw_data_unsynced_mut(),
                     TextPositionAnchor::new(position, byte),
                 );
             }
@@ -3240,9 +3253,8 @@ impl BufferText {
         // head). Writes go to chain links and the leaving marker's fields.
         unsafe {
             while !curr.is_null() {
-                let next = (*curr).data.next_marker_ptr();
-                let data = &mut (*curr).data;
-                let belongs_to_killed = data
+                let next = (*curr).next_marker_ptr();
+                let belongs_to_killed = (*curr)
                     .buffer_id()
                     .map(|id| killed.contains(&id))
                     .unwrap_or(false);
@@ -3250,11 +3262,11 @@ impl BufferText {
                     if prev.is_null() {
                         storage.markers_head = next;
                     } else {
-                        (*prev).data.set_next_marker(next);
+                        (*prev).set_next_marker(next);
                     }
-                    data.set_next_marker(std::ptr::null_mut());
-                    data.set_chained(false);
-                    data.detach();
+                    (*curr).set_next_marker(std::ptr::null_mut());
+                    (*curr).set_chained(false);
+                    (*curr).detach();
                     // Preserve charpos/bytepos and last_position_valid so
                     // `marker-last-position` keeps GNU semantics across
                     // kill-buffer (cf. unchain_marker, marker.c:684).
@@ -3289,11 +3301,10 @@ impl BufferText {
         // was linked through this BufferText and remains live while present.
         unsafe {
             while !curr.is_null() {
-                let data = &mut (*curr).data;
-                if data.buffer_id() == Some(from) {
-                    data.attach_to(to);
+                if (*curr).buffer_id() == Some(from) {
+                    (*curr).attach_to(to);
                 }
-                curr = data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
         }
     }
@@ -3340,16 +3351,19 @@ impl BufferText {
             // because the heap retains ownership for the lifetime of the
             // MarkerObj.
             debug_assert!(
-                (*marker).data.next_marker_ptr().is_null(),
+                (*marker).next_marker_ptr().is_null(),
                 "chain_splice_at_head: marker is already on a chain"
             );
             debug_assert!(
-                !(*marker).data.chained(),
+                !(*marker).chained(),
                 "chain_splice_at_head: marker is already flagged chained"
             );
-            (*marker).data.set_next_marker(old_head);
-            (*marker).data.set_chained(true);
-            (marker_data_anchor(&(*marker).data), (*marker).data.buffer_id())
+            (*marker).set_next_marker(old_head);
+            (*marker).set_chained(true);
+            (
+                marker_data_anchor((*marker).raw_data_unsynced()),
+                (*marker).buffer_id(),
+            )
         };
         storage.markers_head = marker;
         if let Some(buf_id) = maybe_buf_id {
@@ -3394,15 +3408,15 @@ impl BufferText {
             while !curr.is_null() {
                 #[cfg(test)]
                 MARKER_UNLINK_VISITS.with(|visits| visits.set(visits.get() + 1));
-                let next = (*curr).data.next_marker_ptr();
+                let next = (*curr).next_marker_ptr();
                 if curr == marker {
                     if prev.is_null() {
                         storage.markers_head = next;
                     } else {
-                        (*prev).data.set_next_marker(next);
+                        (*prev).set_next_marker(next);
                     }
-                    (*curr).data.set_next_marker(std::ptr::null_mut());
-                    (*curr).data.set_chained(false);
+                    (*curr).set_next_marker(std::ptr::null_mut());
+                    (*curr).set_chained(false);
                     return;
                 }
                 prev = curr;
@@ -3424,7 +3438,7 @@ impl BufferText {
         unsafe {
             while !curr.is_null() {
                 out.push(curr);
-                curr = (*curr).data.next_marker_ptr();
+                curr = (*curr).next_marker_ptr();
             }
         }
         out

@@ -83,10 +83,10 @@ fn chained_flag_tracks_chain_membership_through_splice_and_unlink() {
         .map(|_| {
             let ptr = alloc_marker_for_test(&mut heap);
             // A marker that has never been spliced is not chained.
-            assert!(!unsafe { (*ptr).data.chained() });
+            assert!(!unsafe { (*ptr).chained() });
             unsafe { bt.chain_splice_at_head(ptr) };
             assert!(
-                unsafe { (*ptr).data.chained() },
+                unsafe { (*ptr).chained() },
                 "splicing must flag the marker chained"
             );
             ptr
@@ -96,24 +96,24 @@ fn chained_flag_tracks_chain_membership_through_splice_and_unlink() {
     // Unlinking the TAIL is the case a null `next_marker` cannot tell apart
     // from "never chained", which is the whole reason the bit exists.
     let tail = markers[0];
-    assert!(unsafe { (*tail).data.next_marker_ptr().is_null() });
+    assert!(unsafe { (*tail).next_marker_ptr().is_null() });
     bt.chain_unlink(tail);
     assert!(
-        !unsafe { (*tail).data.chained() },
+        !unsafe { (*tail).chained() },
         "unlinking the tail must clear the flag"
     );
     for &ptr in &markers[1..] {
-        assert!(unsafe { (*ptr).data.chained() }, "survivors stay chained");
+        assert!(unsafe { (*ptr).chained() }, "survivors stay chained");
     }
 
     // Unlinking an absent marker leaves every flag alone.
     bt.chain_unlink(tail);
-    assert!(!unsafe { (*tail).data.chained() });
+    assert!(!unsafe { (*tail).chained() });
 
     // And a cleared marker can be spliced again, which is what
     // `chain_splice_at_head`'s debug assertion checks.
     unsafe { bt.chain_splice_at_head(tail) };
-    assert!(unsafe { (*tail).data.chained() });
+    assert!(unsafe { (*tail).chained() });
 }
 
 /// The remap closure may read the marker it is remapping. The anchor is
@@ -129,7 +129,7 @@ fn remap_marker_anchors_lets_the_closure_read_the_marker() {
     let before = crate::buffer::TextPositionAnchor::from_usize(2, 2);
     let after = crate::buffer::TextPositionAnchor::from_usize(5, 5);
     unsafe {
-        super::set_marker_data_anchor(&mut (*ptr).data, before);
+        super::set_marker_data_anchor((*ptr).raw_data_unsynced_mut(), before);
         bt.chain_splice_at_head(ptr);
     }
     // SAFETY: `ptr` is the live heap marker this test just allocated. The
