@@ -432,4 +432,181 @@ mod tests {
         // 注：单测可能与其他并发用例共享 global()，因此不要求严格回到 before，但至少释放了本次大块。
         let _ = before;
     }
+
+    #[test]
+    fn bitfit_dealloc_keeps_page_committed_until_empty_then_reuses_hot() {
+        let gc = GcBlockHeap::new(PoolConfig::default(), VallocDebugConfig::default());
+        let aux = AuxiliaryHeap::new(gc.shared_pool(), 0);
+
+        let b1 = aux.alloc(4096, 64).expect("alloc bitfit 1");
+        let b2 = aux.alloc(4096, 64).expect("alloc bitfit 2");
+        unsafe {
+            std::ptr::write_bytes(b1.as_ptr(), 0x11, 4096);
+            std::ptr::write_bytes(b2.as_ptr(), 0x22, 4096);
+            // 释放 b1 时整页未空：绝不在热路径对 4 KiB 子页同步调用 MEM_DECOMMIT。
+            aux.dealloc(b1);
+        }
+
+        #[cfg(all(windows, not(miri)))]
+        assert_eq!(
+            unsafe { gc.pool().backend().query_residency(b1) },
+            OsPageResidency::Committed,
+            "Bitfit partial free must keep subpage committed to avoid soft page fault storms"
+        );
+
+        // 再次申请 4 KiB 应直接复用同一片已提交虚拟地址区间（零重新 commit）。
+        let b3 = aux.alloc(4096, 64).expect("realloc bitfit");
+        assert_eq!(b3, b1);
+        unsafe {
+            std::ptr::write_bytes(b3.as_ptr(), 0x33, 4096);
+            aux.dealloc(b3);
+            aux.dealloc(b2);
+        }
+        assert_eq!(aux.pressure_stats().live_bytes, 0);
+        // 整页变空后进入共享池热池，统计中不应出现同步 decommit。
+        assert_eq!(aux.pressure_stats().domain.decommitted_bytes, 0);
+    }
+
+    #[test]
+    fn large_aux_alloc_reuses_hot_cache_and_scavenges_on_expiry() {
+        let registry = Arc::new(SegmentRegistry::new());
+        let pool = Arc::new(DataPageSharingPool::new(PoolConfig::default(), registry));
+        let aux = AuxiliaryHeap::new(pool, 0);
+
+        // 32 KiB 属于中大对象（<= 256 KiB）：释放后进入延迟热复用缓存，再次申请应零 syscall 命中原块。
+        let (p1, cap1) = aux.alloc_usable(32 * 1024, 4096).expect("alloc 32k");
+        assert_eq!(cap1, 32 * 1024);
+        unsafe {
+            std::ptr::write_bytes(p1.as_ptr(), 0x5A, cap1);
+            aux.dealloc(p1);
+        }
+        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
+
+        let (p2, cap2) = aux.alloc_usable(32 * 1024, 4096).expect("reuse 32k");
+        assert_eq!(p2, p1, "medium-large allocation should hit delayed hot cache");
+        assert_eq!(cap2, 32 * 1024);
+        assert_eq!(aux.large_cache_bytes(), 0);
+
+        unsafe { aux.dealloc(p2) };
+        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
+
+        // 未到期前 scavenge(force=false) 保留热块。
+        let now = std::time::Instant::now();
+        assert_eq!(aux.scavenge_large_cache_at(now, false), (0, 0));
+        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
+
+        // 超过延迟窗口后归还 OS。
+        let later = now + aux_heap::AUX_LARGE_CACHE_DELAY + Duration::from_millis(10);
+        assert_eq!(aux.scavenge_large_cache_at(later, false), (1, 32 * 1024));
+        assert_eq!(aux.large_cache_bytes(), 0);
+
+        // 超出中大对象上限（512 KiB > 256 KiB）直接归还 OS，不滞留缓存。
+        let huge = aux.alloc(512 * 1024, 4096).expect("alloc 512k");
+        unsafe { aux.dealloc(huge) };
+        assert_eq!(aux.large_cache_bytes(), 0);
+    }
+
+    #[test]
+    fn scavenger_coalesces_contiguous_pages_into_single_decommit_call() {
+        struct RecordingVmBackend {
+            inner: OsVmBackend,
+            decommit_calls: Mutex<Vec<(usize, usize)>>,
+        }
+
+        impl VmBackend for RecordingVmBackend {
+            fn os_page_size(&self) -> usize {
+                self.inner.os_page_size()
+            }
+            fn allocation_granularity(&self) -> usize {
+                self.inner.allocation_granularity()
+            }
+            fn reserve_aligned(
+                &self,
+                bytes: usize,
+                align: usize,
+                executable: bool,
+            ) -> std::io::Result<VmReservation> {
+                self.inner.reserve_aligned(bytes, align, executable)
+            }
+            unsafe fn commit(
+                &self,
+                ptr: std::ptr::NonNull<u8>,
+                bytes: usize,
+                access: PageAccess,
+            ) -> std::io::Result<()> {
+                unsafe { self.inner.commit(ptr, bytes, access) }
+            }
+            unsafe fn decommit(&self, ptr: std::ptr::NonNull<u8>, bytes: usize) -> std::io::Result<()> {
+                self.decommit_calls
+                    .lock()
+                    .unwrap()
+                    .push((ptr.as_ptr() as usize, bytes));
+                unsafe { self.inner.decommit(ptr, bytes) }
+            }
+            unsafe fn protect(
+                &self,
+                ptr: std::ptr::NonNull<u8>,
+                bytes: usize,
+                access: PageAccess,
+            ) -> std::io::Result<()> {
+                unsafe { self.inner.protect(ptr, bytes, access) }
+            }
+            unsafe fn release(&self, reservation: VmReservation) -> std::io::Result<()> {
+                unsafe { self.inner.release(reservation) }
+            }
+            fn map_dual_view(
+                &self,
+                bytes: usize,
+                align: usize,
+                primary_access: PageAccess,
+            ) -> std::io::Result<DualViewMapping> {
+                self.inner.map_dual_view(bytes, align, primary_access)
+            }
+            unsafe fn unmap_dual_view(&self, mapping: DualViewMapping) -> std::io::Result<()> {
+                unsafe { self.inner.unmap_dual_view(mapping) }
+            }
+            unsafe fn flush_icache(&self, ptr: std::ptr::NonNull<u8>, bytes: usize) {
+                unsafe { self.inner.flush_icache(ptr, bytes) }
+            }
+            unsafe fn query_residency(&self, ptr: std::ptr::NonNull<u8>) -> OsPageResidency {
+                unsafe { self.inner.query_residency(ptr) }
+            }
+        }
+
+        let backend = RecordingVmBackend {
+            inner: OsVmBackend::new(),
+            decommit_calls: Mutex::new(Vec::new()),
+        };
+        let cfg = PoolConfig {
+            hot_reserve_pages: 0,
+            scavenge_delay: Duration::from_millis(0),
+            default_budget_pages: 16,
+            ..PoolConfig::default()
+        };
+        let pool = DataPageSharingPool::with_backend(backend, cfg, Arc::new(SegmentRegistry::new()));
+
+        let mut pages = Vec::new();
+        for i in 0..4u32 {
+            pages.push(
+                pool.alloc_page(PageOwnerKind::GcCons, i, false)
+                    .expect("alloc contiguous page"),
+            );
+        }
+        // 故意乱序退休（3, 1, 0, 2），验证 Scavenger 先按地址排序再合并为单次 256 KiB decommit。
+        for &idx in &[3usize, 1, 0, 2] {
+            unsafe { pool.retire_page_immediate(pages[idx]) };
+        }
+
+        let report = pool.scavenge_aggressive(ScavengeGate::default(), 16);
+        assert_eq!(report.decommitted_pages, 4);
+        assert_eq!(report.reclaimed_bytes, 4 * DEFAULT_PAGE_BYTES);
+
+        let calls = pool.backend().decommit_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "4 contiguous 64 KiB pages should coalesce into a single decommit call, got: {calls:?}"
+        );
+        assert_eq!(calls[0].1, 4 * DEFAULT_PAGE_BYTES);
+    }
 }
