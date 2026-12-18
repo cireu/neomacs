@@ -4,9 +4,9 @@
 //! - **小对象（`<= 2 KiB`）**：Segregated Size Class（等长槽位 + 页内占用位图，按大小类分桶管理，
 //!   释放时通过 64 MiB 对齐段头 `PageOwnerKind::AuxSegregated` O(1) 定位页，**零 per-object HashMap**）；
 //! - **中对象（`2 KiB < size <= 16 KiB`）**：Bitfit（64B granule 双位图：`alloc_bitmap` + `end_bitmap`，
-//!   释放时通过 `SegmentHeader` + `end_bitmap` O(1) 还原长度、零 per-object HashMap，
-//!   完整 4 KiB 子页变空时直接子页级 `decommit`）；
-//! - **大对象（`> 16 KiB`）**：独立 4 KiB 对齐 Large 分配，释放后直接归还 OS；
+//!   释放时通过 `SegmentHeader` + `end_bitmap` O(1) 还原长度、零 per-object HashMap；
+//!   参考 libpas 与 mimalloc 策略，不在 `dealloc` 热路径逐 4 KiB 同步 `decommit`，整页变空后归还共享热池由 Scavenger 延迟批量合并回收）；
+//! - **大对象（`> 16 KiB`）**：独立 4 KiB 对齐 Large 分配；对 `<= 256 KiB` 中大对象提供有界延迟热复用缓存（避免高频 `VirtualAlloc`/`VirtualFree` 软页错误风暴），超大或过期块在互斥锁外归还 OS；
 //! - **可选 `gwp-asan` 采样护栏**：每 `1/N` 次将分配放入前后夹 `NoAccess` 保护页的采样槽（右对齐抓写越界），
 //!   释放后立刻置 `NoAccess` 抓 UAF；
 //! - **精确原子字节记账**：`live_bytes()` / `pressure_stats()` 可直接驱动 Riptide `SpaceTimeScheduler`。
@@ -16,6 +16,7 @@ use std::io;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -39,6 +40,16 @@ pub const AUX_BITFIT_MAX_BYTES: usize = 16 * 1024;
 const AUX_BITFIT_GRANULE: usize = 64;
 const AUX_BITFIT_GRANULES_PER_PAGE: usize = DEFAULT_PAGE_BYTES / AUX_BITFIT_GRANULE; // 1024
 const AUX_BITFIT_WORDS: usize = AUX_BITFIT_GRANULES_PER_PAGE / 64; // 16
+
+/// 中大对象（`16 KiB < size <= 256 KiB`）延迟热复用缓存上限与回收延迟。
+///
+/// 对标 mimalloc purge delay 与 libpas scavenger：避免高频分配/释放 20~256 KiB 字符串/缓冲时
+/// 反复陷入 `VirtualAlloc(MEM_COMMIT)` + `VirtualFree(MEM_RELEASE)` 引发软页错误风暴。
+pub const AUX_LARGE_CACHE_MAX_OBJECT_BYTES: usize = 256 * 1024;
+pub const AUX_LARGE_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const AUX_LARGE_CACHE_DELAY: Duration = Duration::from_millis(1000);
+
+static GLOBAL_AUX_HEAP: OnceLock<AuxiliaryHeap<OsVmBackend>> = OnceLock::new();
 
 /// `AuxiliaryHeap` 压力统计（供 Riptide `SpaceTimeScheduler` 直接消费）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,8 +148,6 @@ struct BitfitAuxPage {
     /// bit = 1 表示该 granule 是某对象的最后一个 granule（libpas 同款 2-bit/granule 编码，O(1) 定位对象尾）。
     end_bitmap: [u64; AUX_BITFIT_WORDS],
     used_granules: usize,
-    /// 记录哪些 4 KiB 子页已被子页级 `decommit`（16 个 4 KiB 子页对应 16 bits）。
-    decommitted_subpages: u16,
 }
 
 // SAFETY: 由 `AuxInner` 互斥锁保护。
@@ -151,7 +160,6 @@ impl BitfitAuxPage {
             alloc_bitmap: [0; AUX_BITFIT_WORDS],
             end_bitmap: [0; AUX_BITFIT_WORDS],
             used_granules: 0,
-            decommitted_subpages: 0,
         }
     }
 
@@ -241,6 +249,15 @@ struct LargeAuxAlloc {
 // SAFETY: 由 `AuxInner` 互斥锁保护。
 unsafe impl Send for LargeAuxAlloc {}
 
+struct CachedLargeAlloc {
+    resv: VmReservation,
+    size: usize,
+    freed_at: Instant,
+}
+
+// SAFETY: 由 `AuxInner` 互斥锁保护。
+unsafe impl Send for CachedLargeAlloc {}
+
 struct AuxInner {
     /// 每个 Segregated 大小类的活跃非满页列表（页基址），实现 O(1) 热路径查找。
     seg_active_by_class: [Vec<usize>; NUM_SEGREGATED_CLASSES],
@@ -250,6 +267,9 @@ struct AuxInner {
     bitfit: HashMap<usize, BitfitAuxPage>,
     /// 大对象（> 16 KiB）独立映射表。
     large: HashMap<usize, LargeAuxAlloc>,
+    /// 中大对象（16 KiB < size <= 256 KiB）延迟热复用缓存（FIFO/就近命中，超时或超限后锁外释放）。
+    large_cache: Vec<CachedLargeAlloc>,
+    large_cache_bytes: usize,
     /// GWP-ASan 采样槽表。
     gwp_live: HashMap<usize, GuardedSampleSlot>,
     /// 已释放但暂留 `NoAccess` 的采样槽（延迟释放以抓 UAF）。
@@ -272,8 +292,7 @@ impl AuxiliaryHeap<OsVmBackend> {
     ///   `DataPageSharingPool`，跨 Cons / 11 类 ObjectPage / String / Vector 互通复用 64 KiB 物理页；
     /// - 若启用了 `dual-barrier`（域 1 为 RO 双视图），则为域 2 自动分配独立 RW 共享池以免干扰。
     pub fn global() -> &'static Self {
-        static GLOBAL: OnceLock<AuxiliaryHeap<OsVmBackend>> = OnceLock::new();
-        GLOBAL.get_or_init(|| {
+        GLOBAL_AUX_HEAP.get_or_init(|| {
             let debug = VallocDebugConfig::from_env();
             let gc = GcBlockHeap::global();
             let pool = if gc.debug_config().dual_mapped_barrier {
@@ -288,6 +307,12 @@ impl AuxiliaryHeap<OsVmBackend> {
             };
             AuxiliaryHeap::new(pool, debug.gwp_asan_sample_rate)
         })
+    }
+
+    /// 若全局 `AuxiliaryHeap` 已经初始化则返回引用，避免 Scavenger 在纯 GC 场景中被动初始化域 2。
+    #[inline]
+    pub fn try_global() -> Option<&'static Self> {
+        GLOBAL_AUX_HEAP.get()
     }
 }
 
@@ -304,6 +329,8 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                 segregated: HashMap::new(),
                 bitfit: HashMap::new(),
                 large: HashMap::new(),
+                large_cache: Vec::new(),
+                large_cache_bytes: 0,
                 gwp_live: HashMap::new(),
                 gwp_quarantine: Vec::new(),
             }),
@@ -328,6 +355,58 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
     /// GC 周期结束时重置本轮新增外部分配计数。
     pub fn reset_alloc_since_gc(&self) {
         self.alloc_since_gc.store(0, Ordering::Relaxed);
+    }
+
+    /// 返回当前滞留在中大对象延迟复用缓存中的已提交字节数。
+    pub fn large_cache_bytes(&self) -> usize {
+        self.inner.lock().large_cache_bytes
+    }
+
+    /// 协作式清理中大对象延迟缓存（归还超时或全部缓存的独立 VM 映射给 OS，在互斥锁外执行 syscall）。
+    pub fn scavenge_large_cache(&self, force: bool) -> (usize, usize) {
+        self.scavenge_large_cache_at(Instant::now(), force)
+    }
+
+    /// 在指定时间点 `now` 清理中大对象延迟缓存，返回 `(释放块数, 归还字节数)`。
+    pub fn scavenge_large_cache_at(&self, now: Instant, force: bool) -> (usize, usize) {
+        let to_release = {
+            let mut inner = self.inner.lock();
+            self.drain_expired_large_cache_locked(&mut inner, now, force)
+        };
+        let count = to_release.len();
+        let mut bytes = 0usize;
+        let backend = self.pool.backend();
+        for item in to_release {
+            bytes += item.size;
+            let _ = unsafe { backend.release(item.resv) };
+        }
+        (count, bytes)
+    }
+
+    fn drain_expired_large_cache_locked(
+        &self,
+        inner: &mut AuxInner,
+        now: Instant,
+        force: bool,
+    ) -> Vec<CachedLargeAlloc> {
+        let mut evicted = Vec::new();
+        let mut idx = 0usize;
+        while idx < inner.large_cache.len() {
+            let expired = force
+                || now.saturating_duration_since(inner.large_cache[idx].freed_at)
+                    >= AUX_LARGE_CACHE_DELAY;
+            if expired {
+                let item = inner.large_cache.remove(idx);
+                inner.large_cache_bytes = inner.large_cache_bytes.saturating_sub(item.size);
+                self.stats.sub_committed(item.size);
+                self.stats.sub_reserved(item.resv.aligned_len);
+                self.stats.record_scavenge(item.size);
+                evicted.push(item);
+            } else {
+                idx += 1;
+            }
+        }
+        evicted
     }
 
     /// 分配一段至少 `size` 字节、`align` 对齐的变长 Payload 缓冲。
@@ -384,6 +463,7 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                     }
                 }
 
+                drop(inner);
                 let page_ptr = self
                     .pool
                     .alloc_page(PageOwnerKind::AuxSegregated, class_idx as u32, false)?;
@@ -391,6 +471,7 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                 let mut page = SegregatedPage::new(page_ptr, class_idx);
                 let ptr = page.alloc_slot().expect("fresh segregated page has slot");
                 let still_has_free = page.has_free_slot();
+                let mut inner = self.inner.lock();
                 inner.segregated.insert(page_base, page);
                 if still_has_free {
                     inner.seg_active_by_class[class_idx].push(page_base);
@@ -402,27 +483,13 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             }
         }
 
-        // 3. 中对象（<= 16 KiB）：Bitfit（双位图 O(1) 释放 + 4 KiB 子页 decommit）。
+        // 3. 中对象（<= 16 KiB）：Bitfit（双位图 O(1) 释放；整页保持已提交，空页交由共享热池与 Scavenger 延迟批量回收）。
         if req_size <= AUX_BITFIT_MAX_BYTES && eff_align <= AUX_BITFIT_MAX_BYTES {
             let need_g = align_up(req_size, AUX_BITFIT_GRANULE) / AUX_BITFIT_GRANULE;
             let align_g = (eff_align / AUX_BITFIT_GRANULE).max(1);
-            let backend = self.pool.backend();
 
             for page in inner.bitfit.values_mut() {
                 if let Some(start_g) = page.find_run(need_g, align_g) {
-                    let first_sub = (start_g * AUX_BITFIT_GRANULE) / 4096;
-                    let last_sub = ((start_g + need_g) * AUX_BITFIT_GRANULE - 1) / 4096;
-                    for sub in first_sub..=last_sub {
-                        if (page.decommitted_subpages & (1u16 << sub)) != 0 {
-                            let sub_ptr = unsafe {
-                                NonNull::new_unchecked(page.base.as_ptr().add(sub * 4096))
-                            };
-                            unsafe { backend.commit(sub_ptr, 4096, PageAccess::ReadWrite)? };
-                            page.decommitted_subpages &= !(1u16 << sub);
-                            self.stats.sub_decommitted(4096);
-                            self.stats.add_committed(4096);
-                        }
-                    }
                     page.mark_alloc(start_g, need_g);
                     let ptr = unsafe {
                         NonNull::new_unchecked(page.base.as_ptr().add(start_g * AUX_BITFIT_GRANULE))
@@ -434,11 +501,13 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                 }
             }
 
+            drop(inner);
             let page_ptr = self.pool.alloc_page(PageOwnerKind::AuxBitfit, 0, false)?;
             let page_base = page_ptr.as_ptr() as usize;
             let mut page = BitfitAuxPage::new(page_ptr);
             page.mark_alloc(0, need_g);
             let bytes = need_g * AUX_BITFIT_GRANULE;
+            let mut inner = self.inner.lock();
             inner.bitfit.insert(page_base, page);
             self.stats.add_committed(DEFAULT_PAGE_BYTES);
             self.stats.add_live(bytes);
@@ -446,23 +515,65 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             return Ok((page_ptr, bytes));
         }
 
-        // 4. 大对象（> 16 KiB）：直接从后端按 OS 页保留并提交。
-        let os_page = self.pool.backend().os_page_size().max(4096);
+        // 4. 大对象（> 16 KiB）：先尝试命中中大对象延迟复用缓存（零 syscall），未命中则在锁外向 OS 申请。
         let mapped_len = align_up(req_size, os_page);
-        let resv = self
-            .pool
-            .backend()
-            .reserve_aligned(mapped_len, eff_align.max(os_page), false)?;
-        if let Err(err) = unsafe {
-            self.pool
-                .backend()
-                .commit(resv.aligned_base, mapped_len, PageAccess::ReadWrite)
-        } {
-            let _ = unsafe { self.pool.backend().release(resv) };
+        let eff_large_align = eff_align.max(os_page);
+        let max_reuse_len = mapped_len.saturating_mul(2);
+        let mut best_idx: Option<usize> = None;
+        let mut best_size = usize::MAX;
+        for (idx, cached) in inner.large_cache.iter().enumerate() {
+            let base_addr = cached.resv.aligned_base.as_ptr() as usize;
+            if cached.size >= mapped_len
+                && cached.size <= max_reuse_len
+                && base_addr % eff_large_align == 0
+                && cached.size <= best_size
+            {
+                best_size = cached.size;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            let cached = inner.large_cache.remove(idx);
+            inner.large_cache_bytes = inner.large_cache_bytes.saturating_sub(cached.size);
+            let ptr = cached.resv.aligned_base;
+            let addr = ptr.as_ptr() as usize;
+            let usable = cached.size;
+            inner.large.insert(
+                addr,
+                LargeAuxAlloc {
+                    resv: cached.resv,
+                    size: usable,
+                },
+            );
+            self.stats.add_live(usable);
+            self.stats.record_pool_reuse();
+            self.alloc_since_gc.fetch_add(usable, Ordering::Relaxed);
+            return Ok((ptr, usable));
+        }
+
+        // 慢路径未命中缓存：顺带摘除已超时的缓存条目，解锁后在锁外完成释放与新映射。
+        let expired = if inner.large_cache.is_empty() {
+            Vec::new()
+        } else {
+            self.drain_expired_large_cache_locked(&mut inner, Instant::now(), false)
+        };
+        drop(inner);
+
+        let backend = self.pool.backend();
+        for item in expired {
+            let _ = unsafe { backend.release(item.resv) };
+        }
+
+        let resv = backend.reserve_aligned(mapped_len, eff_large_align, false)?;
+        if let Err(err) = unsafe { backend.commit(resv.aligned_base, mapped_len, PageAccess::ReadWrite) }
+        {
+            let _ = unsafe { backend.release(resv) };
             return Err(err);
         }
         let ptr = resv.aligned_base;
         let addr = ptr.as_ptr() as usize;
+        let aligned_len = resv.aligned_len;
+        let mut inner = self.inner.lock();
         inner.large.insert(
             addr,
             LargeAuxAlloc {
@@ -470,7 +581,7 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                 size: mapped_len,
             },
         );
-        self.stats.add_reserved(resv.aligned_len);
+        self.stats.add_reserved(aligned_len);
         self.stats.add_committed(mapped_len);
         self.stats.add_live(mapped_len);
         self.alloc_since_gc.fetch_add(mapped_len, Ordering::Relaxed);
@@ -489,112 +600,123 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             .lookup_page_meta(addr)
             .map(|(_, _, meta)| meta.owner_kind());
 
-        let mut inner = self.inner.lock();
-        match owner_in_seg {
-            Some(PageOwnerKind::AuxSegregated) => {
-                let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
-                let mut empty_base: Option<(NonNull<u8>, usize)> = None;
-                let mut reactivate: Option<(usize, usize)> = None;
-                if let Some(page) = inner.segregated.get_mut(&page_base) {
-                    let was_full = !page.has_free_slot();
-                    if page.free_slot(addr) {
-                        self.stats.sub_live(page.slot_size);
-                        if page.used_slots == 0 {
-                            empty_base = Some((page.base, page.class_idx));
-                        } else if was_full {
-                            reactivate = Some((page.class_idx, page_base));
+        let mut retire_page: Option<NonNull<u8>> = None;
+        let mut release_resvs: Vec<VmReservation> = Vec::new();
+        let mut gwp_protect: Option<(NonNull<u8>, usize)> = None;
+
+        {
+            let mut inner = self.inner.lock();
+            match owner_in_seg {
+                Some(PageOwnerKind::AuxSegregated) => {
+                    let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
+                    let mut empty_base: Option<(NonNull<u8>, usize)> = None;
+                    let mut reactivate: Option<(usize, usize)> = None;
+                    if let Some(page) = inner.segregated.get_mut(&page_base) {
+                        let was_full = !page.has_free_slot();
+                        if page.free_slot(addr) {
+                            self.stats.sub_live(page.slot_size);
+                            if page.used_slots == 0 {
+                                empty_base = Some((page.base, page.class_idx));
+                            } else if was_full {
+                                reactivate = Some((page.class_idx, page_base));
+                            }
                         }
                     }
+                    if let Some((class_idx, base)) = reactivate {
+                        inner.seg_active_by_class[class_idx].push(base);
+                    }
+                    if let Some((base, class_idx)) = empty_base {
+                        inner.segregated.remove(&page_base);
+                        inner.seg_active_by_class[class_idx].retain(|&b| b != page_base);
+                        self.stats.sub_committed(DEFAULT_PAGE_BYTES);
+                        retire_page = Some(base);
+                    }
                 }
-                if let Some((class_idx, base)) = reactivate {
-                    inner.seg_active_by_class[class_idx].push(base);
-                }
-                if let Some((base, class_idx)) = empty_base {
-                    inner.segregated.remove(&page_base);
-                    inner.seg_active_by_class[class_idx].retain(|&b| b != page_base);
-                    self.stats.sub_committed(DEFAULT_PAGE_BYTES);
-                    unsafe { self.pool.retire_page_immediate(base) };
-                }
-            }
-            Some(PageOwnerKind::AuxBitfit) => {
-                let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
-                let start_g = (addr - page_base) / AUX_BITFIT_GRANULE;
-                let mut empty_page: Option<(NonNull<u8>, usize)> = None;
-                if let Some(page) = inner.bitfit.get_mut(&page_base) {
-                    if let Some(count_g) = page.free_run_from(start_g) {
-                        let bytes = count_g * AUX_BITFIT_GRANULE;
-                        self.stats.sub_live(bytes);
-                        if page.used_granules == 0 {
-                            let decomm_subs = page.decommitted_subpages.count_ones() as usize;
-                            if decomm_subs > 0 {
-                                self.stats.sub_decommitted(decomm_subs * 4096);
+                Some(PageOwnerKind::AuxBitfit) => {
+                    let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
+                    let start_g = (addr - page_base) / AUX_BITFIT_GRANULE;
+                    let mut empty_page: Option<NonNull<u8>> = None;
+                    if let Some(page) = inner.bitfit.get_mut(&page_base) {
+                        if let Some(count_g) = page.free_run_from(start_g) {
+                            let bytes = count_g * AUX_BITFIT_GRANULE;
+                            self.stats.sub_live(bytes);
+                            if page.used_granules == 0 {
+                                empty_page = Some(page.base);
                             }
-                            empty_page = Some((page.base, decomm_subs));
+                        }
+                    }
+                    if let Some(base) = empty_page {
+                        inner.bitfit.remove(&page_base);
+                        self.stats.sub_committed(DEFAULT_PAGE_BYTES);
+                        retire_page = Some(base);
+                    }
+                }
+                _ => {
+                    // 不在 64 MiB 数据段内：大对象（> 16 KiB）或 GWP-ASan 采样槽。
+                    if let Some(large) = inner.large.remove(&addr) {
+                        self.stats.sub_live(large.size);
+                        if large.size <= AUX_LARGE_CACHE_MAX_OBJECT_BYTES
+                            && !self.pool.config().quarantine_no_access
+                        {
+                            let now = Instant::now();
+                            // 先清理已过期的老条目，避免高周转但未超总容量时长期滞留提交量。
+                            for item in self.drain_expired_large_cache_locked(&mut inner, now, false)
+                            {
+                                release_resvs.push(item.resv);
+                            }
+                            inner.large_cache_bytes += large.size;
+                            inner.large_cache.push(CachedLargeAlloc {
+                                resv: large.resv,
+                                size: large.size,
+                                freed_at: now,
+                            });
+                            while inner.large_cache_bytes > AUX_LARGE_CACHE_MAX_TOTAL_BYTES {
+                                let evicted = inner.large_cache.remove(0);
+                                inner.large_cache_bytes =
+                                    inner.large_cache_bytes.saturating_sub(evicted.size);
+                                self.stats.sub_committed(evicted.size);
+                                self.stats.sub_reserved(evicted.resv.aligned_len);
+                                self.stats.record_scavenge(evicted.size);
+                                release_resvs.push(evicted.resv);
+                            }
                         } else {
-                            // 子页级 `decommit`：若完整 4 KiB 子页全空，立即按 4 KiB 归还 OS。
-                            let first_sub = (start_g * AUX_BITFIT_GRANULE) / 4096;
-                            let last_sub = ((start_g + count_g) * AUX_BITFIT_GRANULE - 1) / 4096;
-                            for sub in first_sub..=last_sub {
-                                if page.alloc_bitmap[sub] == 0
-                                    && (page.decommitted_subpages & (1u16 << sub)) == 0
-                                {
-                                    let sub_ptr = unsafe {
-                                        NonNull::new_unchecked(page.base.as_ptr().add(sub * 4096))
-                                    };
-                                    if unsafe { self.pool.backend().decommit(sub_ptr, 4096) }
-                                        .is_ok()
-                                    {
-                                        page.decommitted_subpages |= 1u16 << sub;
-                                        self.stats.sub_committed(4096);
-                                        self.stats.add_decommitted(4096);
-                                        self.stats.record_scavenge(4096);
-                                    }
-                                }
-                            }
+                            self.stats.sub_committed(large.size);
+                            self.stats.sub_reserved(large.resv.aligned_len);
+                            self.stats.record_scavenge(large.size);
+                            release_resvs.push(large.resv);
                         }
-                    }
-                }
-                if let Some((base, decomm_subs)) = empty_page {
-                    inner.bitfit.remove(&page_base);
-                    let remaining_committed = DEFAULT_PAGE_BYTES - decomm_subs * 4096;
-                    if remaining_committed > 0 {
-                        self.stats.sub_committed(remaining_committed);
-                    }
-                    if decomm_subs > 0 {
-                        // 带子页空洞的页严禁进 `empty_committed` 热池，整页 decommit 归入冷槽。
-                        unsafe { self.pool.retire_page_decommitted_now(base) };
+                    } else if let Some(slot) = inner.gwp_live.remove(&addr) {
+                        self.stats.sub_live(slot.size);
+                        gwp_protect = Some((slot.payload_page, slot.payload_bytes));
+                        inner.gwp_quarantine.push(slot);
+                        if inner.gwp_quarantine.len() > 32 {
+                            let evicted = inner.gwp_quarantine.remove(0);
+                            self.stats.sub_committed(evicted.payload_bytes);
+                            self.stats.sub_reserved(evicted.resv.aligned_len);
+                            release_resvs.push(evicted.resv);
+                        }
                     } else {
-                        unsafe { self.pool.retire_page_immediate(base) };
+                        debug_assert!(false, "AuxiliaryHeap::dealloc called on unknown pointer");
                     }
                 }
             }
-            _ => {
-                // 不在 64 MiB 数据段内：大对象（> 16 KiB）或 GWP-ASan 采样槽。
-                if let Some(large) = inner.large.remove(&addr) {
-                    self.stats.sub_live(large.size);
-                    self.stats.sub_committed(large.size);
-                    self.stats.sub_reserved(large.resv.aligned_len);
-                    self.stats.record_scavenge(large.size);
-                    let _ = unsafe { self.pool.backend().release(large.resv) };
-                } else if let Some(slot) = inner.gwp_live.remove(&addr) {
-                    self.stats.sub_live(slot.size);
-                    let _ = unsafe {
-                        self.pool.backend().protect(
-                            slot.payload_page,
-                            slot.payload_bytes,
-                            PageAccess::NoAccess,
-                        )
-                    };
-                    inner.gwp_quarantine.push(slot);
-                    if inner.gwp_quarantine.len() > 32 {
-                        let evicted = inner.gwp_quarantine.remove(0);
-                        self.stats.sub_committed(evicted.payload_bytes);
-                        self.stats.sub_reserved(evicted.resv.aligned_len);
-                        let _ = unsafe { self.pool.backend().release(evicted.resv) };
-                    }
-                } else {
-                    debug_assert!(false, "AuxiliaryHeap::dealloc called on unknown pointer");
-                }
+        }
+
+        // 所有 OS VM 系统调用及共享池归还均在释放 `AuxInner` 锁后执行，消除锁嵌套与持锁 syscall。
+        if let Some(base) = retire_page {
+            unsafe { self.pool.retire_page_immediate(base) };
+        }
+        if let Some((payload_page, payload_bytes)) = gwp_protect {
+            let _ = unsafe {
+                self.pool
+                    .backend()
+                    .protect(payload_page, payload_bytes, PageAccess::NoAccess)
+            };
+        }
+        if !release_resvs.is_empty() {
+            let backend = self.pool.backend();
+            for resv in release_resvs {
+                let _ = unsafe { backend.release(resv) };
             }
         }
     }
@@ -642,15 +764,15 @@ impl<B: VmBackend> Drop for AuxiliaryHeap<B> {
             unsafe { self.pool.retire_page_immediate(page.base) };
         }
         for (_, page) in inner.bitfit.drain() {
-            if page.decommitted_subpages != 0 {
-                unsafe { self.pool.retire_page_decommitted_now(page.base) };
-            } else {
-                unsafe { self.pool.retire_page_immediate(page.base) };
-            }
+            unsafe { self.pool.retire_page_immediate(page.base) };
         }
         for (_, large) in inner.large.drain() {
             let _ = unsafe { self.pool.backend().release(large.resv) };
         }
+        for cached in inner.large_cache.drain(..) {
+            let _ = unsafe { self.pool.backend().release(cached.resv) };
+        }
+        inner.large_cache_bytes = 0;
         for (_, slot) in inner.gwp_live.drain() {
             let _ = unsafe { self.pool.backend().release(slot.resv) };
         }

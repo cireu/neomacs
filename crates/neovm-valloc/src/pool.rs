@@ -63,8 +63,8 @@ pub struct PoolConfig {
 impl Default for PoolConfig {
     fn default() -> Self {
         Self {
-            // 默认保留 32 页（2 MiB）热缓冲避免高频抖动，空闲超过 1 秒平滑归还 OS。
-            hot_reserve_pages: 32,
+            // 默认保留 64 页（4 MiB）热缓冲避免高频抖动，空闲超过 1 秒平滑批量合并归还 OS。
+            hot_reserve_pages: 64,
             scavenge_delay: Duration::from_millis(1000),
             default_budget_pages: 64,
             quarantine_no_access: false,
@@ -451,13 +451,15 @@ impl<B: VmBackend> DataPageSharingPool<B> {
             }
         }
 
-        // 2. 在预算内将最冷的 `EmptyCommitted` 页批量 `decommit`。
+        // 2. 在预算内从热池队头摘出本轮需要 `decommit` 的冷页（随后释放互斥锁，
+        //    按地址排序并将同 Segment 内连续页合并为单次 OS 批量 `decommit`，对标 libpas / mimalloc）。
         let max_decommit = if budget_pages == 0 {
             self.config.default_budget_pages
         } else {
             budget_pages
         };
-        while report.decommitted_pages < max_decommit {
+        let mut candidates: Vec<HotEmptyPage> = Vec::new();
+        while candidates.len() < max_decommit {
             let should_decommit = match inner.empty_committed.front() {
                 None => false,
                 Some(oldest) => {
@@ -473,34 +475,79 @@ impl<B: VmBackend> DataPageSharingPool<B> {
             let Some(cold) = inner.empty_committed.pop_front() else {
                 break;
             };
-            let page_ptr = NonNull::new(cold.addr as *mut u8).expect("empty addr non-null");
-            let (_, _, meta) = unsafe { SegmentHeader::page_meta_writable_unchecked(cold.addr) };
+            candidates.push(cold);
+        }
+        drop(inner);
 
-            if !self.config.dual_view_ro_enforcer {
-                if unsafe { self.backend.decommit(page_ptr, DEFAULT_PAGE_BYTES) }.is_err() {
-                    // 罕见情况下 decommit 失败则退回热池，绝不丢失页所有权。
-                    inner.empty_committed.push_back(cold);
+        if candidates.is_empty() {
+            return report;
+        }
+
+        // 按虚拟地址升序排序，合并同 64 MiB Segment 内连续 64 KiB 页区间，大幅减少
+        // Windows `VirtualFree(MEM_DECOMMIT)` 系统调用次数与内核 VAD 锁争用。
+        candidates.sort_unstable_by_key(|p| p.addr);
+
+        let mut succeeded: Vec<usize> = Vec::with_capacity(candidates.len());
+        let mut failed: Vec<HotEmptyPage> = Vec::new();
+        let seg_mask = !(DEFAULT_SEGMENT_BYTES - 1);
+
+        let mut run_start = 0usize;
+        while run_start < candidates.len() {
+            let base_addr = candidates[run_start].addr;
+            let base_seg = base_addr & seg_mask;
+            let mut run_end = run_start + 1;
+            while run_end < candidates.len() {
+                let prev = candidates[run_end - 1].addr;
+                let curr = candidates[run_end].addr;
+                if curr == prev + DEFAULT_PAGE_BYTES && (curr & seg_mask) == base_seg {
+                    run_end += 1;
+                } else {
                     break;
                 }
-            } else {
-                // 双视图模式将主视图置为 NoAccess 标记为未分配态。
-                let _ = unsafe {
-                    self.backend
-                        .protect(page_ptr, DEFAULT_PAGE_BYTES, PageAccess::NoAccess)
-                };
             }
 
-            meta.set_owner_kind(PageOwnerKind::FreeDecommitted);
-            meta.set_state(PageState::Decommitted);
-            meta.set_ro_protected(false);
-            self.stats.sub_pool_committed(DEFAULT_PAGE_BYTES);
-            self.stats.sub_committed(DEFAULT_PAGE_BYTES);
-            self.stats.add_decommitted(DEFAULT_PAGE_BYTES);
-            self.stats.record_scavenge(DEFAULT_PAGE_BYTES);
-            inner.decommitted.push(cold.addr);
+            let run_pages = run_end - run_start;
+            let run_bytes = run_pages * DEFAULT_PAGE_BYTES;
+            let run_ptr = NonNull::new(base_addr as *mut u8).expect("empty run addr non-null");
+            let run_ok = if !self.config.dual_view_ro_enforcer {
+                unsafe { self.backend.decommit(run_ptr, run_bytes) }.is_ok()
+            } else {
+                // 双视图模式将主视图置为 NoAccess 标记为未分配态。
+                let _ = unsafe { self.backend.protect(run_ptr, run_bytes, PageAccess::NoAccess) };
+                true
+            };
 
-            report.decommitted_pages += 1;
-            report.reclaimed_bytes += DEFAULT_PAGE_BYTES;
+            if run_ok {
+                for cold in &candidates[run_start..run_end] {
+                    let (_, _, meta) =
+                        unsafe { SegmentHeader::page_meta_writable_unchecked(cold.addr) };
+                    meta.set_owner_kind(PageOwnerKind::FreeDecommitted);
+                    meta.set_state(PageState::Decommitted);
+                    meta.set_ro_protected(false);
+                    succeeded.push(cold.addr);
+                }
+            } else {
+                failed.extend_from_slice(&candidates[run_start..run_end]);
+            }
+
+            run_start = run_end;
+        }
+
+        if !succeeded.is_empty() {
+            let reclaimed = succeeded.len() * DEFAULT_PAGE_BYTES;
+            self.stats.sub_pool_committed(reclaimed);
+            self.stats.sub_committed(reclaimed);
+            self.stats.add_decommitted(reclaimed);
+            self.stats.record_scavenge(reclaimed);
+            report.decommitted_pages += succeeded.len();
+            report.reclaimed_bytes += reclaimed;
+        }
+
+        let mut inner = self.inner.lock();
+        inner.decommitted.extend(succeeded);
+        for cold in failed {
+            // 罕见情况下 decommit 失败则退回热池，绝不丢失页所有权。
+            inner.empty_committed.push_back(cold);
         }
 
         report
