@@ -67,6 +67,7 @@ impl CodegenContract {
             BuildProfile::ReleasePgo | BuildProfile::ReleasePgoProfiling => Ok(Self),
             BuildProfile::Release
             | BuildProfile::ReleaseFast
+            | BuildProfile::DevFast
             | BuildProfile::Profiling
             | BuildProfile::Dev
             | BuildProfile::Debug

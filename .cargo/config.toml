@@ -1,5 +1,7 @@
 [alias]
 xtask = "run -p xtask --"
+dev-fast = "build --profile dev-fast"
+test-fast = "test --profile dev-fast"
 
 [env]
 # Cargo does not expose the workspace root to member crates. Resolve this

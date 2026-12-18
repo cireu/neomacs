@@ -551,6 +551,22 @@ incremental = true
 debug = false
 strip = "none"
 
+# 极速日常开发编译配置（默认开发与流畅体验使用）：
+# 工作区成员 opt-level = 2 + 关闭调试符号与断言 + 256 并行代码生成单元，
+# 兼顾接近 O3 的流畅运行速度与远快于 O3 的增量编译/lld-link 链接速度；
+# 第三方依赖与构建脚本从 `dev` 继承 `opt-level = 3` / `debug = false`，
+# 且独立输出到 `target/dev-fast`，与 `release-fast` / `release` 产物互不干扰。
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 2
+debug = false
+strip = "none"
+incremental = true
+codegen-units = 256
+lto = false
+debug-assertions = false
+overflow-checks = false
+
 [patch.crates-io]
 # Never vendor dependencies into this repository. Every patched crate is forked
 # into the `neomacs-deps` organization (https://github.com/neomacs-deps), and
