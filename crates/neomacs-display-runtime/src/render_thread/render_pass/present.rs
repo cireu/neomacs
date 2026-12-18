@@ -127,6 +127,39 @@ impl RenderApp {
             Err(failure) => {
                 #[cfg(feature = "video")]
                 renderer.cancel_video_surface_render();
+                if matches!(
+                    failure,
+                    super::surface::FrameRenderFailure::SurfaceOutdated
+                        | super::surface::FrameRenderFailure::SurfaceLost
+                ) && !self.device_lost.is_latched()
+                {
+                    let mut reconfigured = false;
+                    let mut consecutive_outdated = 0u32;
+                    if let (Some(gpu), Some(ws)) =
+                        (self.gpu.as_ref(), self.frame_windows.get_mut(emacs_frame_id))
+                        && let crate::render_thread::frame_windows::FrameLifecycle::Active {
+                            native,
+                            ..
+                        } = &mut ws.lifecycle
+                    {
+                        reconfigured =
+                            native.reconfigure_surface_after_loss(&gpu.device, &gpu.instance);
+                        if matches!(failure, super::surface::FrameRenderFailure::SurfaceOutdated) {
+                            native.consecutive_surface_outdated =
+                                native.consecutive_surface_outdated.saturating_add(1);
+                            consecutive_outdated = native.consecutive_surface_outdated;
+                        }
+                    }
+                    if matches!(failure, super::surface::FrameRenderFailure::SurfaceOutdated) {
+                        return super::surface::outdated_submission_result(
+                            reconfigured,
+                            consecutive_outdated,
+                        );
+                    }
+                    if !reconfigured {
+                        return SubmissionResult::Timeout;
+                    }
+                }
                 return failure.submission_result();
             }
         };
@@ -157,6 +190,12 @@ impl RenderApp {
             .frame_windows
             .get_mut(emacs_frame_id)
             .map(|window_state| {
+                if let crate::render_thread::frame_windows::FrameLifecycle::Active {
+                    native, ..
+                } = &mut window_state.lifecycle
+                {
+                    native.consecutive_surface_outdated = 0;
+                }
                 let child_frame_ids = window_state
                     .render
                     .compositor

@@ -259,6 +259,8 @@ impl RenderApp {
                 .restore_videos_after_device_loss(std::mem::take(&mut self.pending_video_recovery));
         }
 
+        let cached_refresh_rate =
+            GuiFrameNativeWindowState::query_window_refresh_rate(window.as_ref());
         self.frame_windows
             .populate_primary_native(GuiFrameNativeWindowState {
                 window_chrome: Default::default(),
@@ -271,6 +273,8 @@ impl RenderApp {
                 width: pending_width,
                 height: pending_height,
                 scale_factor: pending_scale_factor,
+                cached_refresh_rate,
+                consecutive_surface_outdated: 0,
                 chrome: {
                     let primary = self.frame_windows.primary_window().unwrap();
                     primary.lifecycle.chrome().clone()

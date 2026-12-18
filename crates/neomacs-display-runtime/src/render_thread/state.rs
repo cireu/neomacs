@@ -1176,6 +1176,8 @@ pub(super) struct RenderApp {
     pub(super) shared_monitors: Option<SharedMonitorInfo>,
     pub(super) monitors_populated: bool,
     pub(super) last_monitor_snapshot: Vec<MonitorInfo>,
+    /// 上一次向 OS 轮询显示器拓扑快照的时间戳（用于节流，避免每轮 `about_to_wait` 都触发 Win32 `EnumDisplayMonitors` 内核锁）。
+    pub(super) last_monitor_refresh: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     pub(super) x11_monitor_tracker: Option<super::x11_monitors::X11MonitorTracker>,
     pub(super) debug_first_frame_readback_pending: bool,
@@ -1391,6 +1393,7 @@ impl RenderApp {
             shared_monitors: Some(shared_monitors),
             monitors_populated: false,
             last_monitor_snapshot: Vec::new(),
+            last_monitor_refresh: None,
             #[cfg(target_os = "linux")]
             x11_monitor_tracker: None,
             debug_first_frame_readback_pending: std::env::var_os(

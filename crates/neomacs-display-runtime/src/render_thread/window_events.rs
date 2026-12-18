@@ -296,11 +296,15 @@ impl RenderApp {
                 );
 
                 self.apply_native_surface_resize(window_id, size);
+                if let Some(ws) = self.frame_windows.get_by_winit_mut(window_id) {
+                    ws.refresh_cached_refresh_rate();
+                }
             }
 
             WindowEvent::Moved(position) => {
                 let emacs_fid = self.emacs_frame_for_window_event(window_id);
                 if let Some(ws) = self.frame_windows.get_by_winit_mut(window_id) {
+                    ws.refresh_cached_refresh_rate();
                     ws.publish_moved_position(&self.comms, emacs_fid, position.x, position.y);
                 }
             }
@@ -846,6 +850,7 @@ impl RenderApp {
                         scale_factor,
                         effective_scale
                     );
+                    ws.refresh_cached_refresh_rate();
                     ws.pending_scale_factor = Some(scale_factor);
                 }
             }
