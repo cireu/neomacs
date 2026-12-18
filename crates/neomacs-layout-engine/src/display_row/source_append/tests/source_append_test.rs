@@ -2105,7 +2105,7 @@ fn buffer_invisible_text_render_request_appends_ellipsis_and_captures_cursor() {
 #[test]
 fn buffer_selective_display_context_skips_carriage_return_tail_to_newline() {
     let text = b"a\rb\nc";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 1, 8);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 1, 8, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(2, 1);
 
     assert!(context.hides_carriage_return_tail('\r'));
@@ -2122,7 +2122,7 @@ fn buffer_selective_display_context_skips_carriage_return_tail_to_newline() {
 
 #[test]
 fn buffer_selective_display_context_reports_carriage_return_tail_marker() {
-    let context = BufferSourceSelectiveDisplayContext::new(b"a\rb", 1, 8);
+    let context = BufferSourceSelectiveDisplayContext::new(b"a\rb", 1, 8, crate::unicode::EmacsTextStorage::Multibyte);
 
     assert_eq!(
         context.carriage_return_tail_marker('\r'),
@@ -2148,7 +2148,7 @@ fn buffer_selective_display_line_tail_marker_builds_active_ellipsis_request() {
 #[test]
 fn buffer_selective_display_context_reports_exhausted_carriage_return_tail() {
     let text = b"a\rhidden";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 1, 8);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 1, 8, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(2, 1);
 
     let action = context.skip_rest_of_line_after_carriage_return(&mut position);
@@ -2168,7 +2168,7 @@ fn buffer_selective_display_context_skips_hidden_indented_lines() {
     // `position_indentation >= selective_display`; with `selective_display = 2`,
     // indents 2 and 4 are hidden while indent 1 remains visible.
     let text = b"  hidden\n\talso\n visible\n";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(0, 0);
     let mut line_numbers = LineNumberRenderState::new(true, 7, 9);
 
@@ -2190,7 +2190,7 @@ fn buffer_selective_display_context_skips_hidden_indented_lines() {
 #[test]
 fn buffer_selective_display_context_applies_hidden_indented_lines_after_line_break() {
     let text = b"  hidden\n\talso\n visible\n";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(0, 0);
     let mut line_numbers = LineNumberRenderState::new(true, 7, 9);
 
@@ -2211,7 +2211,7 @@ fn buffer_selective_display_context_applies_hidden_indented_lines_after_line_bre
 #[test]
 fn buffer_selective_display_context_apply_hidden_indented_lines_noops_when_disabled() {
     let text = b"  visible\n";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 0, 4);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 0, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(0, 0);
     let mut line_numbers = LineNumberRenderState::new(true, 7, 9);
 
@@ -2226,7 +2226,7 @@ fn buffer_selective_display_context_apply_hidden_indented_lines_noops_when_disab
 #[test]
 fn buffer_selective_display_context_keeps_visible_indented_line() {
     let text = b" visible\n";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(0, 0);
 
     let hidden_lines = context.skip_hidden_indented_lines_after_line_break(&mut position);
@@ -2240,7 +2240,7 @@ fn buffer_selective_display_context_hides_equal_indent_and_trailing_blank_lines(
     // GNU `indented_beyond_p` (src/indent.c:1097-1106): indent == selective_display
     // is hidden, and blank lines inherit the preceding non-empty line's indentation.
     let text = b"hdr\n  eq\n\n one\n";
-    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4);
+    let context = BufferSourceSelectiveDisplayContext::new(text, 2, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut position = DisplaySourceTextPosition::new(b"hdr\n".len(), b"hdr\n".len() as i64);
 
     let hidden_lines = context.skip_hidden_indented_lines_after_line_break(&mut position);
@@ -2254,7 +2254,7 @@ fn buffer_selective_display_context_hides_equal_indent_and_trailing_blank_lines(
     // A blank line following a visible header inherits the header's indent (0 < 2)
     // and therefore stays visible.
     let visible_blank = b"hdr\n\n  eq\n one\n";
-    let vis_context = BufferSourceSelectiveDisplayContext::new(visible_blank, 2, 4);
+    let vis_context = BufferSourceSelectiveDisplayContext::new(visible_blank, 2, 4, crate::unicode::EmacsTextStorage::Multibyte);
     let mut vis_pos = DisplaySourceTextPosition::new(b"hdr\n".len(), b"hdr\n".len() as i64);
     let vis_hidden = vis_context.skip_hidden_indented_lines_after_line_break(&mut vis_pos);
     assert_eq!(vis_hidden.hidden_line_count(), 0);
@@ -2728,7 +2728,7 @@ fn buffer_text_source_step_char_consumes_multibyte_text_cursor() {
     let mut position = DisplaySourceTextPosition::new("a".len(), 4);
 
     let source_char = position
-        .consume_step_char("a界b".as_bytes())
+        .consume_step_char("a界b".as_bytes(), crate::unicode::EmacsTextStorage::Multibyte)
         .expect("source char");
 
     assert_eq!(source_char.ch(), '界');
@@ -3350,6 +3350,7 @@ fn buffer_text_truncation_skip_action_consumes_source_step_char_and_reaches_newl
     let action = BufferSourceTruncationSkipAction::consume_source_step_char_and_rest_of_line(
         text,
         &mut position,
+        crate::unicode::EmacsTextStorage::Multibyte,
     );
 
     assert!(action.reached_line_break());
@@ -3369,6 +3370,7 @@ fn buffer_text_truncation_skip_action_consumes_to_text_end_without_newline() {
     let action = BufferSourceTruncationSkipAction::consume_source_step_char_and_rest_of_line(
         text,
         &mut position,
+        crate::unicode::EmacsTextStorage::Multibyte,
     );
 
     assert!(!action.reached_line_break());
@@ -3388,6 +3390,7 @@ fn buffer_text_truncation_skip_action_counts_multibyte_chars() {
     let action = BufferSourceTruncationSkipAction::consume_source_step_char_and_rest_of_line(
         text,
         &mut position,
+        crate::unicode::EmacsTextStorage::Multibyte,
     );
 
     assert!(action.reached_line_break());
@@ -3407,6 +3410,7 @@ fn buffer_text_truncation_skip_action_applies_transition_state() {
     let action = BufferSourceTruncationSkipAction::consume_source_step_char_and_rest_of_line(
         text,
         &mut position,
+        crate::unicode::EmacsTextStorage::Multibyte,
     );
     let mut line_numbers = LineNumberRenderState::new(true, 5, 8);
     let mut row_extend = DisplayRowScopedValue::inactive();

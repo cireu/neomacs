@@ -1056,7 +1056,9 @@ fn display_source_text_position_tracks_and_resets_dpvec_index() {
     pos.set_dpvec_index(2);
     assert_eq!(pos.dpvec_index(), 2);
 
-    let peek = pos.peek_step_char(text).expect("peek newline");
+    let peek = pos
+        .peek_step_char(text, EmacsTextStorage::Multibyte)
+        .expect("peek newline");
     assert_eq!(peek.ch(), '\n');
     assert_eq!(pos.dpvec_index(), 2);
     assert_eq!(pos.charpos(), 1);
@@ -1066,7 +1068,9 @@ fn display_source_text_position_tracks_and_resets_dpvec_index() {
     let moved_char = pos.with_charpos(2);
     assert_eq!(moved_char.dpvec_index(), 0);
 
-    let consumed = pos.consume_step_char(text).expect("consume newline");
+    let consumed = pos
+        .consume_step_char(text, EmacsTextStorage::Multibyte)
+        .expect("consume newline");
     assert_eq!(consumed.ch(), '\n');
     assert_eq!(pos.charpos(), 2);
     assert_eq!(pos.dpvec_index(), 0);
@@ -4210,9 +4214,13 @@ fn after_overlay_resume_without_an_insertion_preserves_fresh_box_start() {
 /// end of the text.
 #[test]
 fn consume_until_line_break_matches_the_per_char_walk() {
-    fn per_char(mut position: DisplaySourceTextPosition, text: &[u8]) -> (bool, usize, i64) {
+    fn per_char(
+        mut position: DisplaySourceTextPosition,
+        text: &[u8],
+        storage: EmacsTextStorage,
+    ) -> (bool, usize, i64) {
         while position.byte_idx() < text.len() {
-            let Some(source_char) = position.consume_step_char(text) else {
+            let Some(source_char) = position.consume_step_char(text, storage) else {
                 break;
             };
             if source_char.ch() == '\n' {
@@ -4262,14 +4270,16 @@ fn consume_until_line_break_matches_the_per_char_walk() {
             (0..=text.len() + 1).collect()
         };
         for byte_idx in starts {
-            let start = DisplaySourceTextPosition::new(byte_idx, 40);
-            let mut position = start;
-            let found = position.consume_until_line_break(text);
-            assert_eq!(
-                (found, position.byte_idx(), position.charpos()),
-                per_char(start, text),
-                "long text from byte {byte_idx}"
-            );
+            for storage in [EmacsTextStorage::Multibyte, EmacsTextStorage::Unibyte] {
+                let start = DisplaySourceTextPosition::new(byte_idx, 40);
+                let mut position = start;
+                let found = position.consume_until_line_break(text, storage);
+                assert_eq!(
+                    (found, position.byte_idx(), position.charpos()),
+                    per_char(start, text, storage),
+                    "long text from byte {byte_idx} ({storage:?})"
+                );
+            }
         }
     }
 }

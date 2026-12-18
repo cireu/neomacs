@@ -15,6 +15,17 @@ pub(crate) enum EmacsTextStorage {
     Multibyte,
 }
 
+impl EmacsTextStorage {
+    /// 根据缓冲区/字符串的 `multibyte` 标志构造对应的存储编码语义。
+    pub(crate) const fn from_multibyte(multibyte: bool) -> Self {
+        if multibyte {
+            Self::Multibyte
+        } else {
+            Self::Unibyte
+        }
+    }
+}
+
 /// Decode one character without narrowing Emacs's 22-bit character domain to
 /// Rust's Unicode-only [`char`].
 pub(crate) fn decode_emacs_char(

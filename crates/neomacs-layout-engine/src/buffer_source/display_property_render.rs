@@ -19,6 +19,7 @@ use crate::display_source_progress::DisplaySourceProgressState;
 use crate::frame_face_arena::FrameFaceAttempt;
 use crate::neovm_bridge::LayoutBufferView;
 use crate::types::WindowParams;
+use crate::unicode::EmacsTextStorage;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BufferDisplayPropertyTextReplacementOutcome {
@@ -296,8 +297,10 @@ impl<'a, 'face> BufferDisplayPropertyTextReplacementRenderContext<'a, 'face> {
         );
         let text_start_byte = self.request.text_start_byte;
         let text = self.request.text;
+        let storage = EmacsTextStorage::from_multibyte(buffer.layout_is_multibyte());
         outcome.apply_to_progress_with_newline_counter(
             text,
+            storage,
             progress,
             line_numbers,
             |start_byte, end_byte| {
@@ -326,6 +329,7 @@ impl<'a, 'face> BufferDisplayPropertyTextReplacementRenderContext<'a, 'face> {
     ) {
         let text_start_byte = self.request.text_start_byte;
         let text = self.request.text;
+        let storage = EmacsTextStorage::from_multibyte(buffer.layout_is_multibyte());
         BufferDisplayPropertyTextReplacementOutcome {
             replacement,
             skip_to: self.request.replacement.descriptor().resume_charpos(),
@@ -336,6 +340,7 @@ impl<'a, 'face> BufferDisplayPropertyTextReplacementRenderContext<'a, 'face> {
         }
         .apply_to_progress_with_newline_counter(
             text,
+            storage,
             progress,
             line_numbers,
             |start_byte, end_byte| {
@@ -485,7 +490,12 @@ impl BufferDisplayPropertyTextReplacementOutcome {
         self.replacement.end_position()
     }
 
-    fn skip_covered_buffer_text(self, text: &[u8], position: &mut DisplaySourceTextPosition) {
+    fn skip_covered_buffer_text(
+        self,
+        text: &[u8],
+        storage: EmacsTextStorage,
+        position: &mut DisplaySourceTextPosition,
+    ) {
         if let Some(end_byte_idx) = self.skip_to_byte_idx
             && end_byte_idx >= position.byte_idx()
             && self.skip_to >= position.charpos()
@@ -496,7 +506,7 @@ impl BufferDisplayPropertyTextReplacementOutcome {
             position.advance_to(end_byte_idx, self.skip_to);
             return;
         }
-        position.skip_chars_until(text, self.skip_to);
+        position.skip_chars_until(text, self.skip_to, storage);
     }
 
     fn capture_cursor_info_if_point(
@@ -535,9 +545,10 @@ impl BufferDisplayPropertyTextReplacementOutcome {
     fn walk_update(
         self,
         text: &[u8],
+        storage: EmacsTextStorage,
         mut source_position: DisplaySourceTextPosition,
     ) -> BufferDisplayPropertyTextReplacementWalkUpdate {
-        self.skip_covered_buffer_text(text, &mut source_position);
+        self.skip_covered_buffer_text(text, storage, &mut source_position);
         BufferDisplayPropertyTextReplacementWalkUpdate::new(self.end_position(), source_position)
     }
 
@@ -579,6 +590,7 @@ impl BufferDisplayPropertyTextReplacementOutcome {
         );
         self.apply_to_progress_with_newline_counter(
             text,
+            EmacsTextStorage::Multibyte,
             progress,
             line_numbers,
             |start_byte, end_byte| {
@@ -591,12 +603,13 @@ impl BufferDisplayPropertyTextReplacementOutcome {
     fn apply_to_progress_with_newline_counter(
         self,
         text: &[u8],
+        storage: EmacsTextStorage,
         progress: &mut DisplaySourceProgressState<'_>,
         line_numbers: &mut LineNumberRenderState,
         count_newlines: impl FnOnce(usize, usize) -> i64,
     ) {
         let start_byte = progress.byte_idx();
-        let walk_update = self.walk_update(text, progress.source_position());
+        let walk_update = self.walk_update(text, storage, progress.source_position());
         progress.apply_row_position(walk_update.row_position());
         progress.apply_source_position(walk_update.source_position());
         if line_numbers.is_enabled() {

@@ -162,6 +162,7 @@ pub(super) struct RoutedLineScan {
 /// becomes the cluster's last char, a tab's stretch glyph clears it.
 pub(super) fn routed_line_scan(
     tty_glyphless: crate::neovm_bridge::TtyGlyphlessCharDisplay,
+    storage: EmacsTextStorage,
     text: &[u8],
     byte_idx: usize,
     fit: RowRouteFit<'_>,
@@ -224,10 +225,16 @@ pub(super) fn routed_line_scan(
                 if idx >= text.len() || text[idx] == b'\n' {
                     return Err(RouteRefusal::Replacement);
                 }
-                let (ch, consumed) = decode_utf8(&text[idx..]);
-                if consumed == 0 || ch.len_utf8() != consumed {
-                    return Err(RouteRefusal::ScanChar);
-                }
+                let consumed = match storage {
+                    EmacsTextStorage::Unibyte => 1,
+                    EmacsTextStorage::Multibyte => {
+                        let (ch, consumed) = decode_utf8(&text[idx..]);
+                        if consumed == 0 || ch.len_utf8() != consumed {
+                            return Err(RouteRefusal::ScanChar);
+                        }
+                        consumed
+                    }
+                };
                 char_len += 1;
                 idx += consumed;
             }
@@ -274,6 +281,11 @@ pub(super) fn routed_line_scan(
             merge_target = RoutedScanMergeTarget::None;
             next_anchor.next();
             continue;
+        }
+        // Unibyte 缓冲区中 >= 0x80 的原始字节必须走标准八进制/display-table 管线，
+        // 绝不可被快路径按 UTF-8 解码成 Unicode 字符。
+        if storage == EmacsTextStorage::Unibyte && text[idx] >= 0x80 {
+            return Err(RouteRefusal::ScanChar);
         }
         let (ch, consumed) = decode_utf8(&text[idx..]);
         // Reject malformed UTF-8 (decode yields U+FFFD over fewer bytes than
