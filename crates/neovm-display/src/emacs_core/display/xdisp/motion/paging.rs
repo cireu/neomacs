@@ -115,6 +115,13 @@ fn failure(message: &str) -> Flow {
     signal(LispCondition::Error, vec![Value::string(message)])
 }
 
+/// 单行实际覆盖到的最远 buffer 位置：右截断行取 `truncated_end_buffer_pos`，
+/// 普通行取 `end_buffer_pos`，与 `window_output` / `prepared_viewports` 口径保持一致。
+#[inline]
+fn row_covered_end(row: &DisplayRowSnapshot) -> Option<LispCharPos1> {
+    row.truncated_end_buffer_pos.or(row.end_buffer_pos)
+}
+
 /// Row production is shared with redisplay, but these owned rows do not become
 /// the visible frame. Expand coverage, not the live viewport.
 struct RowMeasurer {
@@ -224,7 +231,7 @@ impl RowMeasurer {
                 .ok_or_else(|| failure("Scroll row producer disappeared"))?;
             let rows = snapshot_text_rows(&snapshot);
             let accessible = self.accessible(eval)?;
-            let last_end = rows.last().and_then(|row| row.end_buffer_pos);
+            let last_end = rows.last().and_then(row_covered_end);
             let cur_progress = (start, rows.len(), last_end);
             let made_no_progress = prev_progress == Some(cur_progress);
             prev_progress = Some(cur_progress);
@@ -232,11 +239,25 @@ impl RowMeasurer {
                 snapshot_row_index_for_pos_or_truncated_line(&rows, origin, accessible.end_lisp())
             {
                 let goal = rows[index].y.saturating_add(delta);
-                if goal >= rows.last().expect("origin row").y
-                    && rows.last().and_then(|row| row.end_buffer_pos) != Some(accessible.end_lisp())
-                {
+                let reached_eob = last_end == Some(accessible.end_lisp());
+                if goal >= rows.last().expect("origin row").y && !reached_eob && !made_no_progress {
                     // The requested pixel falls beyond measured coverage.
                 } else {
+                    if goal >= rows.last().expect("origin row").y
+                        && !reached_eob
+                        && made_no_progress
+                    {
+                        tracing::warn!(
+                            "Forward scroll pixel measurement stalled before EOB (origin={:?}, start={:?}, delta={}, height={}, rows={}, last_end={:?}, accessible_end={:?}); settling on measured rows",
+                            origin,
+                            start,
+                            delta,
+                            height,
+                            rows.len(),
+                            last_end,
+                            accessible.end_lisp(),
+                        );
+                    }
                     let mut target = rows.iter().rposition(|row| row.y <= goal).unwrap_or(0);
                     if delta > 0 {
                         while target + 1 < rows.len()
@@ -245,7 +266,7 @@ impl RowMeasurer {
                             target += 1;
                         }
                         let last = rows.last().expect("origin row");
-                        if last.end_buffer_pos == Some(accessible.end_lisp())
+                        if reached_eob
                             && (goal >= last.y.saturating_add(last.height)
                                 || rows[target].start_buffer_pos <= Some(origin))
                         {
@@ -403,7 +424,7 @@ impl RowMeasurer {
             let accessible = self.accessible(eval)?;
             let outcome = {
                 let rows = snapshot_text_rows(&snapshot);
-                let last_end = rows.last().and_then(|row| row.end_buffer_pos);
+                let last_end = rows.last().and_then(row_covered_end);
                 let cur_progress = (start, rows.len(), last_end);
                 let made_no_progress = prev_progress == Some(cur_progress);
                 prev_progress = Some(cur_progress);
@@ -533,6 +554,18 @@ impl RowMeasurer {
                         chunks_rev.clear();
                         let (next_start, stepped) =
                             self.backtrack_bounded(eval, start, lines, extra_budget)?;
+                        if next_start == start && stepped == 0 {
+                            let fallback = snapshot_text_rows(&snapshot)
+                                .first()
+                                .and_then(|row| row.start_buffer_pos)
+                                .unwrap_or(start);
+                            chunks_rev.push(snapshot);
+                            chunks_rev.reverse();
+                            return Ok((
+                                ScrollTarget::from_position(fallback, accessible.end_lisp()),
+                                chunks_rev,
+                            ));
+                        }
                         start = next_start;
                         backtracked_lines = backtracked_lines.saturating_add(stepped);
                         budget_height = budget_height.checked_mul(2).ok_or_else(|| {
@@ -1324,7 +1357,7 @@ fn finish_eob_scroll_check(
             .last()
     });
     if let Some((first, last)) = first.zip(last_visible)
-        && last.end_buffer_pos == Some(accessible_end)
+        && row_covered_end(last) == Some(accessible_end)
     {
         let top = last.y - first.y - hidden_top;
         let bottom = top + last.height;
@@ -1376,7 +1409,7 @@ fn fresh_current_viewport_snapshot(
         return None;
     }
     let covered = last.y.saturating_add(last.height).saturating_sub(first.y);
-    if covered < required_height && last.end_buffer_pos != Some(accessible_end) {
+    if covered < required_height && row_covered_end(last) != Some(accessible_end) {
         return None;
     }
     Some(snapshot)
@@ -1911,7 +1944,7 @@ fn resolve_candidate_point_from_spliced_snapshots(
             .collect();
         let last = entries.last()?;
         if last.top + last.row.height < height
-            && last.row.end_buffer_pos != Some(accessible.end_lisp())
+            && row_covered_end(last.row) != Some(accessible.end_lisp())
         {
             return None;
         }
@@ -1949,7 +1982,7 @@ fn resolve_candidate_point_from_spliced_snapshots(
         let last_reused = *reused_rows.last()?;
         let covered_bottom = (last_reused.y - base_y).saturating_add(last_reused.height);
         let complete =
-            covered_bottom >= height || last_reused.end_buffer_pos == Some(accessible.end_lisp());
+            covered_bottom >= height || row_covered_end(last_reused) == Some(accessible.end_lisp());
         let entries: Vec<CandidateRow<'_>> = reused_rows
             .iter()
             .map(|row| CandidateRow {
@@ -2144,7 +2177,8 @@ fn resolve_candidate_point_from_spliced_snapshots(
         }
     }
     let last = entries.last()?;
-    if last.top + last.row.height < height && last.row.end_buffer_pos != Some(accessible.end_lisp())
+    if last.top + last.row.height < height
+        && row_covered_end(last.row) != Some(accessible.end_lisp())
     {
         return None;
     }
@@ -2361,6 +2395,8 @@ fn select_candidate_point(
 #[cfg(test)]
 mod tests {
     use super::ScrollAmount;
+    use crate::window::DisplayFrameManagerExt;
+    use crate::window::display::WindowDisplayContextExt;
     use neovm_value::value::Value;
 
     #[test]
@@ -2524,5 +2560,155 @@ mod tests {
             .expect("remapped row 1 overlay string");
         assert_eq!(eval.materialize(root_b).expect("mat b").value(), hint_b);
         assert_eq!(cp_b, 4);
+    }
+
+    fn make_text_row(
+        row: i64,
+        y: i64,
+        start: i64,
+        end: i64,
+        truncated_end: Option<i64>,
+    ) -> crate::window::DisplayRowSnapshot {
+        crate::window::DisplayRowSnapshot {
+            row,
+            y,
+            height: 20,
+            extra_line_spacing: 0,
+            start_x: 0,
+            start_col: 0,
+            end_x: 800,
+            end_col: 100,
+            start_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(start)),
+            end_buffer_pos: Some(neovm_edit::buffer::LispCharPos1::new(end)),
+            end_source: crate::window::DisplayRowEndSource::Buffer,
+            leading_skip: crate::window::DisplayRowLeadingSkip::None,
+            truncated_end_buffer_pos: truncated_end.map(neovm_edit::buffer::LispCharPos1::new),
+            fringe: Default::default(),
+        }
+    }
+
+    #[test]
+    fn forward_pixel_measurement_stops_on_truncated_eob_row_without_doubling() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut eval = crate::test_utils::unit_context();
+        eval.set_variable("noninteractive", Value::NIL);
+        let buf = eval.edit.buffers.create_buffer("*paging-trunc-eob*");
+        eval.edit.buffers.set_current(buf);
+        let content = format!("line1\nline2\n{}", "x".repeat(400));
+        eval.edit.buffers.get_mut(buf).expect("buf").insert(&content);
+        let z = 13 + 400; // 413
+        let fid = eval.frame_manager_mut().create_frame("F1", 800, 600, buf);
+        let wid = eval.frame_manager().get(fid).expect("frame").selected_window;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_ref = Rc::clone(&calls);
+        eval.install_window_layout_query(move |_eval, _fid, _wid, _scope| {
+            let n = calls_ref.get() + 1;
+            calls_ref.set(n);
+            let rows = vec![
+                make_text_row(0, 0, 1, 7, None),
+                make_text_row(1, 20, 7, 13, None),
+                // 右截断末行：屏幕只显示到 160，实际覆盖至 EOB (413)
+                make_text_row(2, 40, 13, 160, Some(z)),
+            ];
+            let snap = crate::window::WindowDisplaySnapshot {
+                window_id: wid,
+                rows,
+                ..crate::window::WindowDisplaySnapshot::default()
+            };
+            crate::window::WindowLayoutQueryOutcome::Ready(
+                crate::window::WindowLayoutQuery::new(
+                    neovm_edit::buffer::LispCharPos1::new(z),
+                    Some(snap),
+                ),
+            )
+        })
+        .expect("install query");
+
+        let measurer = super::RowMeasurer {
+            frame: fid,
+            window: wid,
+            buffer: buf,
+        };
+        let empty = super::SnapshotTextRows::Borrowed(&[]);
+        let target = measurer
+            .pixels(&mut eval, neovm_edit::buffer::LispCharPos1::ONE, 700, 20, &empty)
+            .expect("truncated EOB row must settle without doubling height to overflow");
+        assert!(
+            matches!(target, super::ScrollTarget::EndOfBuffer),
+            "truncated EOB row must resolve to EndOfBuffer"
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "must settle in 1 query without height doubling"
+        );
+    }
+
+    #[test]
+    fn forward_pixel_measurement_stops_when_coverage_stalls_before_eob() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut eval = crate::test_utils::unit_context();
+        eval.set_variable("noninteractive", Value::NIL);
+        let buf = eval.edit.buffers.create_buffer("*paging-stall*");
+        eval.edit.buffers.set_current(buf);
+        eval.edit
+            .buffers
+            .get_mut(buf)
+            .expect("buf")
+            .insert(&"line\n".repeat(100));
+        let fid = eval.frame_manager_mut().create_frame("F1", 800, 600, buf);
+        let wid = eval.frame_manager().get(fid).expect("frame").selected_window;
+
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_ref = Rc::clone(&calls);
+        eval.install_window_layout_query(move |_eval, _fid, _wid, _scope| {
+            let n = calls_ref.get() + 1;
+            calls_ref.set(n);
+            // 无论请求多大的 height，布局始终只产出前 3 行（模拟提前截断/无进展场景）
+            let rows = vec![
+                make_text_row(0, 0, 1, 6, None),
+                make_text_row(1, 20, 6, 11, None),
+                make_text_row(2, 40, 11, 16, None),
+            ];
+            let snap = crate::window::WindowDisplaySnapshot {
+                window_id: wid,
+                rows,
+                ..crate::window::WindowDisplaySnapshot::default()
+            };
+            crate::window::WindowLayoutQueryOutcome::Ready(
+                crate::window::WindowLayoutQuery::new(
+                    neovm_edit::buffer::LispCharPos1::new(16),
+                    Some(snap),
+                ),
+            )
+        })
+        .expect("install query");
+
+        let measurer = super::RowMeasurer {
+            frame: fid,
+            window: wid,
+            buffer: buf,
+        };
+        let empty = super::SnapshotTextRows::Borrowed(&[]);
+        let target = measurer
+            .pixels(&mut eval, neovm_edit::buffer::LispCharPos1::ONE, 700, 20, &empty)
+            .expect("stalled pixel measurement must terminate instead of doubling forever");
+        assert!(
+            matches!(
+                target,
+                super::ScrollTarget::Row(pos) if pos == neovm_edit::buffer::LispCharPos1::new(11)
+            ),
+            "stalled forward scroll must settle on last measured row"
+        );
+        assert!(
+            calls.get() <= 2,
+            "must stop immediately on made_no_progress, got {} queries",
+            calls.get()
+        );
     }
 }

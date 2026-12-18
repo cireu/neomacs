@@ -841,3 +841,26 @@ fn measurement_pixels_reserves_estimated_rows_while_keeping_pixel_ceiling_914() 
     assert_eq!(scaled_tty_geometry.display_text_rows, 3);
     assert_eq!(scaled_tty_geometry.matrix_body_rows, 3);
 }
+
+#[test]
+fn measurement_pixels_caps_initial_matrix_preallocation_for_huge_extent() {
+    let mut params = window_params();
+    params.window_system = true;
+    params.char_height = 16.0;
+    params.smallest_opened_font_height = Some(16);
+    // 复现 23 次翻倍后的超大像素高度：原先会一次性预分配 4.03 亿行（3080 MB × 2）
+    params.measurement_pixels = std::num::NonZeroUsize::new(6_459_228_160);
+    let request = geometry_request(&params, 8.0, 16.0, 0.0, 0.0, 0.0);
+    let geometry = request.into_geometry(LineNumberFieldLayout::new(0, params.char_width));
+    assert_eq!(geometry.max_rows, 6_459_228_160);
+    assert!(
+        geometry.display_text_rows <= 512,
+        "measurement_pixels 使用 Growing 网格，不应一次性预分配过多空行: got {}",
+        geometry.display_text_rows
+    );
+    assert!(
+        geometry.matrix_body_rows <= 512,
+        "matrix_body_rows 不应随巨型 measurement_pixels 无上限预分配: got {}",
+        geometry.matrix_body_rows
+    );
+}
