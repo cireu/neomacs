@@ -33,6 +33,8 @@ pub enum SceneBackendKind {
     Native,
     /// 纯无头 WGPU 离屏纹理渲染后端（不创建任何 OS 窗口）。
     WgpuOffscreen,
+    /// 零 GPU 纯 CPU 软件光栅化渲染后端（直接消费 Scene Graph IR v3 输出像素 PNG）。
+    CpuRaster,
     /// 零 GPU 纯 CPU Scene IR 消费后端（仅导出结构化 JSON，供 CI/LLM 断言）。
     SceneDump,
 }
@@ -43,6 +45,7 @@ impl SceneBackendKind {
         match self {
             Self::Native => "native",
             Self::WgpuOffscreen => "offscreen",
+            Self::CpuRaster => "cpu",
             Self::SceneDump => "dump",
         }
     }
@@ -187,6 +190,7 @@ impl SceneBackendConfig {
             cfg.kind = match lower.as_str() {
                 "native" | "window" | "winit" | "default" => SceneBackendKind::Native,
                 "offscreen" | "wgpu-offscreen" | "headless" => SceneBackendKind::WgpuOffscreen,
+                "cpu" | "software" | "cpu-raster" | "soft" => SceneBackendKind::CpuRaster,
                 "dump" | "scene-dump" | "json" | "null" => SceneBackendKind::SceneDump,
                 _ => SceneBackendKind::Native,
             };

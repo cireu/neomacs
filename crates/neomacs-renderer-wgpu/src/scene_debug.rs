@@ -99,13 +99,16 @@ pub fn build_debug_quad_instances(rects: &[SceneDebugRect], out: &mut Vec<QuadIn
             continue;
         }
         let (fill, border, bw) = r.kind.style(r.intensity);
+        let bc = [border.r, border.g, border.b, border.a];
         out.push(QuadInstance {
             bounds: [r.bounds.x, r.bounds.y, r.bounds.width, r.bounds.height],
             fill_color: [fill.r, fill.g, fill.b, fill.a],
-            border_color: [border.r, border.g, border.b, border.a],
+            border_color: bc,
             border_widths: [bw; 4],
             corner_radii: [0.0; 4],
             kind_params: [QuadKind::RoundedBox as u8 as f32, 0.0, 0.0, 0.0],
+            border_color2: bc,
+            meta: [0, 1.0f32.to_bits(), 0, 0],
         });
     }
 }
@@ -138,11 +141,13 @@ impl WgpuRenderer {
         // 确保 SceneRendererState 已初始化以复用 `sr.pipelines`
         if self.scene_renderer.is_none() {
             let uniform_layout = self.draw_parameters_bind_group_layout();
+            let image_layout = self.image_bind_group_layout();
             self.scene_renderer = Some(SceneRendererState::new(
                 &self.device,
                 self.surface_format,
                 uniform_layout,
                 &self.glyph_bind_group_layout,
+                image_layout,
             ));
         }
 
@@ -176,13 +181,16 @@ impl WgpuRenderer {
 
             let bg = Color::new(0.05, 0.06, 0.08, 0.84).srgb_to_linear();
             let border = Color::new(0.42, 0.48, 0.58, 0.90).srgb_to_linear();
+            let bc = [border.r, border.g, border.b, border.a];
             quads.push(QuadInstance {
                 bounds: [badge_x, badge_y, badge_w, badge_h],
                 fill_color: [bg.r, bg.g, bg.b, bg.a],
-                border_color: [border.r, border.g, border.b, border.a],
+                border_color: bc,
                 border_widths: [1.0; 4],
                 corner_radii: [4.0; 4],
                 kind_params: [QuadKind::RoundedBox as u8 as f32, 0.0, 0.0, 0.0],
+                border_color2: bc,
+                meta: [0, 1.0f32.to_bits(), 0, 0],
             });
             Some((badge_x, badge_y, padding, char_width, line_height, line_spacing))
         } else {
@@ -239,6 +247,7 @@ impl WgpuRenderer {
                             fg_color: text_color,
                             bg_color: [0.0; 4],
                             blend_params: entry.blend().to_shader_params(),
+                            meta: [0, 1.0f32.to_bits(), 0, 0],
                         });
                         let mat = entry.material_kind();
                         if let Some(last) = hud_batches.last_mut()
@@ -292,6 +301,7 @@ impl WgpuRenderer {
         {
             pass.set_pipeline(sr.quad_pipeline());
             pass.set_bind_group(0, draw.binding(), &[]);
+            pass.set_bind_group(1, sr.identity_transform_bind_group(), &[]);
             pass.set_vertex_buffer(0, slice);
             pass.draw(0..6, 0..quad_count);
         }
@@ -312,6 +322,7 @@ impl WgpuRenderer {
                 pass.set_pipeline(pl);
                 pass.set_bind_group(0, draw.binding(), &[]);
                 pass.set_bind_group(1, bg_tex, &[]);
+                pass.set_bind_group(2, sr.identity_transform_bind_group(), &[]);
                 pass.draw(0..6, range.clone());
             }
         }

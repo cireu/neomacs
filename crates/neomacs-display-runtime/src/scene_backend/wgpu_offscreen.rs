@@ -14,6 +14,7 @@ use crate::thread_comm::{AssetCommand, ImageStateEvent};
 use image::{Rgba, RgbaImage};
 use neomacs_display_protocol::geometry::{DeviceScale, GeometrySize, LogicalPixels};
 use neomacs_display_protocol::present_mapping::{DrawableSurface, PresentMapping, PresentationExtent};
+use neomacs_display_protocol::scene_graph::TransformSlotAllocator;
 use neomacs_display_protocol::scene_ir::FrameScene;
 use neomacs_renderer_wgpu::{FrameRowDamage, ImageDecoder, WgpuGlyphAtlas, WgpuRenderer};
 use std::num::NonZeroU32;
@@ -25,6 +26,8 @@ const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrg
 pub struct WgpuOffscreenSceneBackend {
     renderer: WgpuRenderer,
     glyph_atlas: WgpuGlyphAtlas,
+    transform_allocator: TransformSlotAllocator,
+    frame_gen: u64,
     target_texture: wgpu::Texture,
     target_view: wgpu::TextureView,
     physical_width: u32,
@@ -83,6 +86,8 @@ impl WgpuOffscreenSceneBackend {
         Ok(Self {
             renderer,
             glyph_atlas,
+            transform_allocator: TransformSlotAllocator::new(),
+            frame_gen: 0,
             target_texture,
             target_view,
             physical_width,
@@ -166,7 +171,15 @@ impl SceneIrBackend for WgpuOffscreenSceneBackend {
         let extent = PresentationExtent::new(scene.presentation_id, content_size);
         let present_mapping = PresentMapping::top_left_clip(surface, extent);
 
-        let graph = scene.to_scene_graph(None, 0.0, cursor_visible, 0);
+        self.frame_gen = self.frame_gen.saturating_add(1);
+        let graph = scene.to_scene_graph_with_allocator(
+            &mut self.transform_allocator,
+            None,
+            0.0,
+            cursor_visible,
+            self.frame_gen,
+            self.scale_factor,
+        );
         let stats = self.renderer.render_scene_graph(
             &self.target_view,
             &graph,

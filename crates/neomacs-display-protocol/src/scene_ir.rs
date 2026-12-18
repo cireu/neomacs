@@ -136,6 +136,51 @@ pub struct RowSceneNode {
     pub bounds: Rect,
     pub clip_rect: Option<Rect>,
     pub primitives: RowPrimitives,
+    /// 预构建的纯局部坐标不可变子场景（跨帧 `Arc` 零拷贝挂载到 `CacheNode`）。
+    pub sub_scene: Arc<crate::scene_graph::SubScene>,
+}
+
+impl RowSceneNode {
+    /// 构造不可变单行节点，并一次性生成局部坐标 `Arc<SubScene>` 供后续帧 O(1) 复用。
+    pub fn new(
+        id: RowSceneId,
+        content_hash: u64,
+        bounds: Rect,
+        clip_rect: Option<Rect>,
+        primitives: RowPrimitives,
+    ) -> Self {
+        let sub_scene = crate::scene_graph::SubScene::from_row_primitives(bounds, &primitives);
+        Self {
+            id,
+            content_hash,
+            bounds,
+            clip_rect,
+            primitives,
+            sub_scene,
+        }
+    }
+}
+
+/// 文本线装饰样式（覆盖 GNU Emacs 全部 5 种下划线样式以及上划线/删除线）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DecorationStyle {
+    Line,
+    Wave { amplitude: f32, wavelength: f32 },
+    Dots,
+    Dashes,
+    Double,
+}
+
+/// 独立文本线装饰原语。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DecorationPrimitive {
+    pub x0: f32,
+    pub x1: f32,
+    pub y: f32,
+    pub thickness: f32,
+    pub color: Color,
+    pub style: DecorationStyle,
+    pub clip_rect: Option<Rect>,
 }
 
 /// 单行原语已按严格 Z-order 预分桶，渲染线程无需再做 4 遍全帧扫描。
@@ -151,7 +196,9 @@ pub struct RowPrimitives {
     /// Layer 3: 文字字形与 Fringe 位图（渲染端按 Atlas Page 分桶 Instanced Draw）
     pub text_glyphs: Vec<SceneTextGlyph>,
     pub fringes: Vec<FringePrimitive>,
-    /// Layer 4: 下划线（含波浪线）、删除线、上划线
+    /// Layer 4: 独立线装饰（直线 / 波浪 / 点线 / 虚线 / 双线 / 上划线 / 删除线）
+    pub decorations: Vec<DecorationPrimitive>,
+    /// 兼容保留的旧装饰矩形列表
     pub decoration_quads: Vec<QuadPrimitive>,
 }
 
@@ -592,38 +639,55 @@ fn push_frame_glyph_into_row<'a>(
             if underline != UnderlineStyle::None {
                 let col = ul_color.unwrap_or(fg);
                 let geom = ul_pos.resolve(y, height, baseline, ul_thick);
-                if underline == UnderlineStyle::Wave {
-                    prims.decoration_quads.push(QuadPrimitive::wave(
-                        Rect::new(x, geom.top_y - 2.0, width, geom.thickness + 4.0),
-                        clip_rect,
-                        col,
-                        2.0,
-                        8.0,
-                        geom.thickness.max(1.0),
-                    ));
+                let thickness = geom.thickness.max(1.0);
+                let style = match underline {
+                    UnderlineStyle::Wave => DecorationStyle::Wave {
+                        amplitude: 2.0,
+                        wavelength: 8.0,
+                    },
+                    UnderlineStyle::Double => DecorationStyle::Double,
+                    UnderlineStyle::Dotted => DecorationStyle::Dots,
+                    UnderlineStyle::Dashed => DecorationStyle::Dashes,
+                    UnderlineStyle::Line | UnderlineStyle::None => DecorationStyle::Line,
+                };
+                let deco_y = if matches!(style, DecorationStyle::Wave { .. }) {
+                    geom.top_y + thickness * 0.5
                 } else {
-                    prims.decoration_quads.push(QuadPrimitive::solid(
-                        Rect::new(x, geom.top_y, width, geom.thickness.max(1.0)),
-                        clip_rect,
-                        col,
-                    ));
-                }
+                    geom.top_y
+                };
+                prims.decorations.push(DecorationPrimitive {
+                    x0: x,
+                    x1: x + width,
+                    y: deco_y,
+                    thickness,
+                    color: col,
+                    style,
+                    clip_rect,
+                });
             }
             if strike {
                 let col = strike_color.unwrap_or(fg);
-                prims.decoration_quads.push(QuadPrimitive::solid(
-                    Rect::new(x, y + height * 0.5, width, 1.0),
+                prims.decorations.push(DecorationPrimitive {
+                    x0: x,
+                    x1: x + width,
+                    y: y + height * 0.5,
+                    thickness: 1.0,
+                    color: col,
+                    style: DecorationStyle::Line,
                     clip_rect,
-                    col,
-                ));
+                });
             }
             if overline {
                 let col = ol_color.unwrap_or(fg);
-                prims.decoration_quads.push(QuadPrimitive::solid(
-                    Rect::new(x, y, width, 1.0),
+                prims.decorations.push(DecorationPrimitive {
+                    x0: x,
+                    x1: x + width,
+                    y,
+                    thickness: 1.0,
+                    color: col,
+                    style: DecorationStyle::Line,
                     clip_rect,
-                    col,
-                ));
+                });
             }
         }
         FrameGlyph::Stretch {
@@ -942,13 +1006,13 @@ impl FrameDisplayState {
                     );
                 },
             );
-            let node = Arc::new(RowSceneNode {
-                id: row_id,
-                content_hash: hash,
+            let node = Arc::new(RowSceneNode::new(
+                row_id,
+                hash,
                 bounds,
-                clip_rect: Some(bounds),
-                primitives: prims,
-            });
+                Some(bounds),
+                prims,
+            ));
             build_stats.rebuilt_rows += 1;
             next_cache.insert(
                 row_id,
@@ -1092,13 +1156,13 @@ impl FrameDisplayState {
                         self.char_height
                     };
                     build_stats.rebuilt_rows += 1;
-                    Arc::new(RowSceneNode {
-                        id: row_id,
-                        content_hash: hash,
-                        bounds: Rect::new(row_bounds.x, row_y, row_bounds.width, row_h),
-                        clip_rect: row_clip,
-                        primitives: prims,
-                    })
+                    Arc::new(RowSceneNode::new(
+                        row_id,
+                        hash,
+                        Rect::new(row_bounds.x, row_y, row_bounds.width, row_h),
+                        row_clip,
+                        prims,
+                    ))
                 };
 
                 next_cache.insert(
