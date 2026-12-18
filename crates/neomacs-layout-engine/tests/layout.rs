@@ -25,5 +25,8 @@ mod neovm_bridge_minibuffer;
 #[path = "text_extent.rs"]
 mod text_extent;
 
+#[path = "unibyte_truncate_walk.rs"]
+mod unibyte_truncate_walk;
+
 #[path = "xdisp_body_view_mv.rs"]
 mod xdisp_body_view_mv;

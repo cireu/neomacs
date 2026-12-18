@@ -84,6 +84,7 @@ pub(super) fn plan_plain_row_classified_with_glyphless<B: LayoutBufferView>(
     //   tail the inclusive upper bound is one past the last char — GNU
     //   places the EOB cursor on that row (xdisp.c:26811, first ends_at_zv
     //   row wins).
+    let storage = EmacsTextStorage::from_multibyte(buffer.layout_is_multibyte());
     let mut line_byte_len = 0usize;
     let mut line_char_len = 0usize;
     while line_char_len < policy.scan_window_chars.max(1) {
@@ -91,7 +92,7 @@ pub(super) fn plan_plain_row_classified_with_glyphless<B: LayoutBufferView>(
             None | Some(&b'\n') => break,
             Some(&byte) => {
                 line_byte_len += 1;
-                if (byte & 0xC0) != 0x80 {
+                if storage == EmacsTextStorage::Unibyte || (byte & 0xC0) != 0x80 {
                     line_char_len += 1;
                 }
             }
@@ -165,6 +166,7 @@ pub(super) fn plan_plain_row_classified_with_glyphless<B: LayoutBufferView>(
     // policy owns that edge).
     let scan = routed_line_scan(
         tty_glyphless,
+        storage,
         row.text,
         row.byte_idx,
         fit,
