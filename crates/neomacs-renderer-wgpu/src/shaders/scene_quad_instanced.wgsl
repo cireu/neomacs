@@ -3,6 +3,8 @@
 // - kind=0: 实心矩形（背景、选区、下划线、删除线、光标）
 // - kind=1: 圆角填充/边框矩形（Box face、圆角滚动条、Child-frame 边框）
 // - kind=2: 波浪下划线（Wave underline，片元级抗锯齿正弦波，无需 CPU 拆几十个 1px 矩形！）
+// - kind=3: 纵向线性渐变矩形（fill_color -> border_color，承载 bg_gradient 零回退）
+// - kind=4: SDF 柔和外阴影（ChildFrame / PopupMenu / Tooltip 零离屏投影）
 
 struct Uniforms {
     screen_size: vec2<f32>,
@@ -100,8 +102,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.fill_color.rgb, in.fill_color.a * uniforms.content_alpha);
     }
 
+    if kind > 3.5 {
+        // kind=4: SDF 柔和外阴影（bounds 含四周外扩 blur_sigma，零离屏高斯近似）
+        let sigma = max(in.kind_params.y, 1.0);
+        let half_size = in.rect_size * 0.5;
+        let inner_half = max(half_size - vec2<f32>(sigma, sigma), vec2<f32>(0.5, 0.5));
+        let p = in.local_pos - half_size;
+        let dist = sd_rounded_box(p, inner_half, in.corner_radii);
+        // 盒外平滑衰减，盒内保持完整阴影基底
+        let t = clamp(dist / sigma, 0.0, 1.0);
+        let falloff = (1.0 - t) * (1.0 - t);
+        let a = in.fill_color.a * falloff * uniforms.content_alpha;
+        if a <= 0.001 {
+            discard;
+        }
+        return vec4<f32>(in.fill_color.rgb, a);
+    }
+
+    if kind > 2.5 {
+        // kind=3: 纵向线性渐变（fill_color -> border_color）
+        let t = clamp(in.local_pos.y / max(in.rect_size.y, 1.0), 0.0, 1.0);
+        let c = mix(in.fill_color, in.border_color, t);
+        return vec4<f32>(c.rgb, c.a * uniforms.content_alpha);
+    }
+
     if kind > 1.5 {
-        // 波浪下划线（SDF 正弦波，1 个 Instance 替代原 CPU 拆几十个 1px 小块）
+        // kind=2: 波浪下划线（SDF 正弦波，1 个 Instance 替代原 CPU 拆几十个 1px 小块）
         let amp = max(in.kind_params.y, 0.5);
         let wavelength = max(in.kind_params.z, 2.0);
         let thickness = max(in.kind_params.w, 1.0);

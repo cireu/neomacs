@@ -4,12 +4,16 @@
 //! 路径），用单次 Instanced Draw Call 同时绘制全部半透明填充 + 抗锯齿细边框与 HUD 底板；
 //! 文本行复用 `WgpuRenderer::render_overlay_glyphs`，并在上传前重置 `arenas.glyph` 游标。
 
-use crate::glyph_atlas::{GlyphAtlasHandle, GlyphKey, SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity};
+use crate::glyph_atlas::{
+    AnyAtlasEntry, GlyphKey, SubpixelRequest, WgpuGlyphAtlas, glyph_font_identity,
+    types::GlyphMaterialKind,
+};
 use crate::renderer::WgpuRenderer;
-use crate::scene_renderer::{QuadInstance, SceneRendererState};
+use crate::scene_renderer::{GlyphInstance, QuadInstance, SceneRendererState};
 use cosmic_text::SubpixelBin;
 use neomacs_display_protocol::scene_ir::QuadKind;
 use neomacs_display_protocol::types::{Color, FaceId, Rect};
+use std::ops::Range;
 
 /// Scene IR 调试高亮语义分类（决定配色与边框粗细）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,17 +111,16 @@ pub fn build_debug_quad_instances(rects: &[SceneDebugRect], out: &mut Vec<QuadIn
 }
 
 impl WgpuRenderer {
-    /// 将 Scene IR 调试高亮框与可选右上角 HUD 叠加绘制到目标视图（`LoadOp::Load`）。
-    ///
-    /// 调用方须确保在主场景、Chrome 与 frame_post 均已提交后再调用，从而对主路径零观察者效应、
-    /// 不污染离屏纹理且不被后处理着色器扭曲。
-    pub fn render_scene_debug_overlay(
+    /// 将 Scene IR 调试高亮框与可选右上角 HUD 直接录制到调用方的 `CommandEncoder`（单 Pass、0 额外 `queue.submit`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_scene_debug_overlay(
         &mut self,
+        encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         rects: &[SceneDebugRect],
         hud_lines: &[String],
         hud_top_offset: f32,
-        glyph_atlas: Option<&mut WgpuGlyphAtlas>,
+        mut glyph_atlas: Option<&mut WgpuGlyphAtlas>,
         surface_width: u32,
         surface_height: u32,
     ) {
@@ -132,7 +135,7 @@ impl WgpuRenderer {
         let logical_w = surface_width as f32 / sf;
         let logical_h = surface_height as f32 / sf;
 
-        // 确保 SceneRendererState 已初始化以复用 `sr.pipelines.quad`
+        // 确保 SceneRendererState 已初始化以复用 `sr.pipelines`
         if self.scene_renderer.is_none() {
             let uniform_layout = self.draw_parameters_bind_group_layout();
             self.scene_renderer = Some(SceneRendererState::new(
@@ -186,64 +189,22 @@ impl WgpuRenderer {
             None
         };
 
-        // 1. 单次 Instanced Draw 提交全部调试高亮框与 HUD 底板
-        if !quads.is_empty() {
-            let quad_count = quads.len() as u32;
-            let quad_bytes = quads.len() * std::mem::size_of::<QuadInstance>();
-            let uploaded = {
-                let sr = self.scene_renderer.as_mut().unwrap();
-                sr.upload_debug_quads(&self.device, &self.queue, &quads)
-            };
-            if uploaded {
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("Scene Debug Overlay Encoder"),
-                        });
-                {
-                    let sr = self.scene_renderer.as_ref().unwrap();
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Scene Debug Overlay Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    if let Some(slice) = sr.debug_quad_slice(quad_bytes) {
-                        pass.set_pipeline(sr.quad_pipeline());
-                        pass.set_bind_group(0, draw.binding(), &[]);
-                        pass.set_vertex_buffer(0, slice);
-                        pass.draw(0..6, 0..quad_count);
-                    }
-                }
-                self.submit_command_buffers([encoder.finish()]);
-            }
-        }
-
-        // 2. 如有 HUD 文本，重置 glyph arena 游标（防止 Scene IR 下无限增长）后一次性绘制
+        // 收集 HUD 文本为 Instanced GlyphInstance（按 Atlas 页合并批次，零依赖旧 overlay 管线）
+        let mut hud_glyphs: Vec<GlyphInstance> = Vec::new();
+        let mut hud_batches: Vec<(GlyphMaterialKind, AnyAtlasEntry, Range<u32>)> = Vec::new();
         if let Some((badge_x, badge_y, padding, char_width, line_height, line_spacing)) = hud_layout
-            && let Some(atlas) = glyph_atlas
+            && let Some(atlas) = glyph_atlas.as_deref_mut()
         {
-            self.reset_glyph_arena();
             let font_size_bits = 0.0_f32.to_bits();
-            let mut overlay_glyphs: Vec<(GlyphAtlasHandle, f32, f32, [f32; 4])> = Vec::new();
+            let ascent = (line_height * 0.8).round();
             for (li, line) in hud_lines.iter().enumerate() {
                 let text_color = match li {
-                    0 => [0.98, 0.88, 0.25, 1.0], // 标题行：浅黄
-                    1 => [0.35, 0.98, 0.55, 1.0], // 耗时行：亮绿
-                    2 => [0.85, 0.92, 1.00, 1.0], // 行缓存统计：浅蓝白
-                    _ => [0.78, 0.82, 0.88, 1.0], // 图例行：浅灰
+                    0 => [0.98, 0.88, 0.25, 1.0],
+                    1 => [0.35, 0.98, 0.55, 1.0],
+                    2 => [0.85, 0.92, 1.00, 1.0],
+                    _ => [0.78, 0.82, 0.88, 1.0],
                 };
-                let y = badge_y + padding + li as f32 * (line_height + line_spacing);
+                let baseline_y = badge_y + padding + li as f32 * (line_height + line_spacing) + ascent;
                 for (ci, ch) in line.chars().enumerate() {
                     if ch == ' ' {
                         continue;
@@ -263,17 +224,129 @@ impl WgpuRenderer {
                         None,
                         SubpixelRequest::Disabled,
                     ) {
-                        overlay_glyphs.push((
-                            handle,
-                            badge_x + padding + ci as f32 * char_width,
-                            y,
-                            text_color,
-                        ));
+                        let entry = handle.entry;
+                        let metrics = entry.metrics();
+                        let uv = entry.uv();
+                        let rect = entry.rect();
+                        let gx = badge_x + padding + ci as f32 * char_width + metrics.bearing_x / sf;
+                        let gy = baseline_y - metrics.bearing_y / sf;
+                        let gw = rect.width() as f32 / sf;
+                        let gh = rect.height() as f32 / sf;
+                        let idx = hud_glyphs.len() as u32;
+                        hud_glyphs.push(GlyphInstance {
+                            dst_rect: [gx, gy, gw, gh],
+                            atlas_uv: [uv.min()[0], uv.min()[1], uv.max()[0], uv.max()[1]],
+                            fg_color: text_color,
+                            bg_color: [0.0; 4],
+                            blend_params: entry.blend().to_shader_params(),
+                        });
+                        let mat = entry.material_kind();
+                        if let Some(last) = hud_batches.last_mut()
+                            && last.0 == mat
+                            && last.1.binding_id_value() == entry.binding_id_value()
+                            && last.2.end == idx
+                        {
+                            last.2.end = idx + 1;
+                        } else {
+                            hud_batches.push((mat, entry, idx..(idx + 1)));
+                        }
                     }
                 }
             }
-            self.render_overlay_glyphs(view, &mut overlay_glyphs, atlas, &draw);
         }
+
+        let quad_count = quads.len() as u32;
+        let quad_bytes = quads.len() * std::mem::size_of::<QuadInstance>();
+        let glyph_bytes = hud_glyphs.len() * std::mem::size_of::<GlyphInstance>();
+        let (has_quads, has_glyphs) = {
+            let sr = self.scene_renderer.as_mut().unwrap();
+            let hq = !quads.is_empty() && sr.upload_debug_quads(&self.device, &self.queue, &quads);
+            let hg = !hud_glyphs.is_empty()
+                && sr.upload_debug_glyphs(&self.device, &self.queue, &hud_glyphs);
+            (hq, hg)
+        };
+        if !has_quads && !has_glyphs {
+            return;
+        }
+
+        let sr = self.scene_renderer.as_ref().unwrap();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Scene Debug Overlay Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        if has_quads
+            && let Some(slice) = sr.debug_quad_slice(quad_bytes)
+        {
+            pass.set_pipeline(sr.quad_pipeline());
+            pass.set_bind_group(0, draw.binding(), &[]);
+            pass.set_vertex_buffer(0, slice);
+            pass.draw(0..6, 0..quad_count);
+        }
+
+        if has_glyphs
+            && let Some(atlas) = glyph_atlas.as_deref()
+            && let Some(slice) = sr.debug_glyph_slice(glyph_bytes)
+        {
+            pass.set_vertex_buffer(0, slice);
+            for (material, entry, range) in &hud_batches {
+                let Ok(bg_tex) = atlas.atlas_bind_group(*entry) else {
+                    continue;
+                };
+                let pl = match material {
+                    GlyphMaterialKind::ColorRgba => &sr.pipelines.glyph_color,
+                    _ => &sr.pipelines.glyph_transparent,
+                };
+                pass.set_pipeline(pl);
+                pass.set_bind_group(0, draw.binding(), &[]);
+                pass.set_bind_group(1, bg_tex, &[]);
+                pass.draw(0..6, range.clone());
+            }
+        }
+    }
+
+    /// 将 Scene IR 调试高亮框与可选右上角 HUD 叠加绘制到目标视图（`LoadOp::Load`）。
+    pub fn render_scene_debug_overlay(
+        &mut self,
+        view: &wgpu::TextureView,
+        rects: &[SceneDebugRect],
+        hud_lines: &[String],
+        hud_top_offset: f32,
+        mut glyph_atlas: Option<&mut WgpuGlyphAtlas>,
+        surface_width: u32,
+        surface_height: u32,
+    ) {
+        if rects.is_empty() && hud_lines.is_empty() {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Scene Debug Overlay Encoder"),
+            });
+        self.encode_scene_debug_overlay(
+            &mut encoder,
+            view,
+            rects,
+            hud_lines,
+            hud_top_offset,
+            glyph_atlas,
+            surface_width,
+            surface_height,
+        );
+        self.submit_command_buffers([encoder.finish()]);
     }
 }
 

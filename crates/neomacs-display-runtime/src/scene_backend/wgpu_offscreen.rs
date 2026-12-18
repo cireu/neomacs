@@ -166,9 +166,10 @@ impl SceneIrBackend for WgpuOffscreenSceneBackend {
         let extent = PresentationExtent::new(scene.presentation_id, content_size);
         let present_mapping = PresentMapping::top_left_clip(surface, extent);
 
-        let stats = self.renderer.render_frame_scene(
+        let graph = scene.to_scene_graph(None, 0.0, cursor_visible, 0);
+        let stats = self.renderer.render_scene_graph(
             &self.target_view,
-            scene,
+            &graph,
             &mut self.glyph_atlas,
             present_mapping,
             cursor_visible,

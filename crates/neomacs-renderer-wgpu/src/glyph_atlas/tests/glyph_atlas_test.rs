@@ -384,7 +384,7 @@ fn rasterize_result_to_pixels_rejects_mismatched_alpha_length() {
         blend: GlyphCoverageBlend::Standard,
     };
 
-    let err = WgpuGlyphAtlas::rasterize_result_to_pixels(&result).unwrap_err();
+    let err = WgpuGlyphAtlas::rasterize_result_to_pixels(result).unwrap_err();
     assert!(matches!(
         err,
         GlyphAtlasError::PixelDataLength {
@@ -409,7 +409,7 @@ fn rasterize_result_to_pixels_rejects_zero_size() {
         blend: GlyphCoverageBlend::Standard,
     };
 
-    let err = WgpuGlyphAtlas::rasterize_result_to_pixels(&result).unwrap_err();
+    let err = WgpuGlyphAtlas::rasterize_result_to_pixels(result).unwrap_err();
     assert_eq!(err, GlyphAtlasError::ZeroSize);
 }
 
@@ -905,10 +905,10 @@ fn atlas_sampling_policy_selects_distinct_wgpu_bind_groups() {
         blend: GlyphCoverageBlend::Standard,
     };
     let linear = atlas
-        .rasterize_result_to_atlas_entry(&device, &queue, &result(GlyphSampling::Linear))
+        .rasterize_result_to_atlas_entry(&device, &queue, result(GlyphSampling::Linear))
         .expect("linear entry");
     let nearest = atlas
-        .rasterize_result_to_atlas_entry(&device, &queue, &result(GlyphSampling::Nearest))
+        .rasterize_result_to_atlas_entry(&device, &queue, result(GlyphSampling::Nearest))
         .expect("nearest entry");
 
     assert_eq!(linear.sampling(), GlyphSampling::Linear);

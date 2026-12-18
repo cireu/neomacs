@@ -68,6 +68,8 @@ impl EntryAnimation {
 pub(crate) struct ChildFrameEntry {
     pub frame_id: u64,
     pub frame: FrameGlyphBuffer,
+    /// 该子帧的不可变 Scene IR（统一纳入主帧 15 节点 `SceneGraph` 单 Encoder 渲染）。
+    pub scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
     /// Last applied native opacity; GNU nil retains this across payloads.
     pub applied_frame_alpha: f32,
     /// Computed absolute position on screen (from parent_x/parent_y)
@@ -508,6 +510,14 @@ impl ChildFrameManager {
     /// an identical child-frame snapshot still refreshes liveness, but it must
     /// not look like a new frame install to face-cache and dirty-redraw logic.
     pub fn update_frame(&mut self, buf: FrameGlyphBuffer) -> bool {
+        self.update_frame_with_scene(buf, None)
+    }
+
+    pub fn update_frame_with_scene(
+        &mut self,
+        buf: FrameGlyphBuffer,
+        frame_scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
+    ) -> bool {
         let frame_id = buf.frame_placement.frame();
         let outer = buf.frame_placement.outer_in_parent();
         let abs_x = outer.x();
@@ -535,8 +545,32 @@ impl ChildFrameManager {
             .retain(|dying| dying.entry.frame_id != frame_id.get());
 
         let glyph_count = buf.glyphs.len();
+        let scene_unchanged = match (existing.as_ref().and_then(|e| e.scene.as_ref()), frame_scene.as_ref()) {
+            (None, None) => true,
+            (Some(old_s), Some(new_s)) => {
+                old_s.windows.len() == new_s.windows.len()
+                    && old_s.cursors == new_s.cursors
+                    && old_s.background == new_s.background
+                    && old_s.size_px == new_s.size_px
+                    && old_s.windows.iter().zip(new_s.windows.iter()).all(|(a, b)| {
+                        a.outer_bounds == b.outer_bounds
+                            && a.body_rows.len() == b.body_rows.len()
+                            && a.body_rows
+                                .iter()
+                                .zip(b.body_rows.iter())
+                                .all(|(ra, rb)| ra.content_hash == rb.content_hash)
+                            && a.chrome_rows.len() == b.chrome_rows.len()
+                            && a.chrome_rows
+                                .iter()
+                                .zip(b.chrome_rows.iter())
+                                .all(|(ra, rb)| ra.content_hash == rb.content_hash)
+                    })
+            }
+            _ => false,
+        };
         if let Some(entry) = existing
             && entry.frame == buf
+            && scene_unchanged
         {
             entry.last_updated = self.frame_counter;
             tracing::debug!(
@@ -592,6 +626,7 @@ impl ChildFrameManager {
             ChildFrameEntry {
                 frame_id: frame_id.get(),
                 frame: buf,
+                scene: frame_scene,
                 applied_frame_alpha,
                 abs_x: placed.root_relative().x(),
                 abs_y: placed.root_relative().y(),

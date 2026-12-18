@@ -91,6 +91,9 @@ pub struct ActiveDynamicSurfaces {
     pub videos: Vec<VideoId>,
     pub texture_webviews: Vec<WebViewId>,
     pub shader_surfaces: Vec<SurfaceId>,
+    /// 视口内可见的动图序列（WebP 动图 / GIF / APNG / 动效 SVG / 软解小视频贴纸），
+    /// 供渲染线程自主推进播放时钟，滚出视口即自动停表、零 Elisp/Layout 唤醒。
+    pub animated_images: Vec<ImageId>,
 }
 
 /// 单个 Emacs 窗口的独立场景容器节点。
@@ -157,6 +160,8 @@ pub enum QuadKind {
     Solid = 0,
     RoundedBox = 1,
     WaveUnderline = 2,
+    LinearGradient = 3,
+    DropShadow = 4,
 }
 
 /// 统一 SDF 矩形原语（背景 / 选区 / 边框 / 圆角 / 波浪下划线 / 光标）。
@@ -206,6 +211,47 @@ impl QuadPrimitive {
             corner_radii: [0.0; 4],
             kind: QuadKind::WaveUnderline,
             wave_params: [amplitude, wavelength, thickness],
+        }
+    }
+
+    /// 纵向线性渐变矩形（顶部 `top_color` → 底部 `bottom_color`，复用于 `bg_gradient`）。
+    #[inline]
+    pub fn linear_gradient(
+        bounds: Rect,
+        clip_rect: Option<Rect>,
+        top_color: Color,
+        bottom_color: Color,
+    ) -> Self {
+        Self {
+            bounds,
+            clip_rect,
+            fill_color: top_color,
+            border_color: bottom_color,
+            border_widths: [0.0; 4],
+            corner_radii: [0.0; 4],
+            kind: QuadKind::LinearGradient,
+            wave_params: [0.0; 3],
+        }
+    }
+
+    /// SDF 柔和外阴影矩形（`bounds` 需包含外扩 `blur_sigma` 边距，零离屏绘制 ChildFrame/Menu 阴影）。
+    #[inline]
+    pub fn drop_shadow(
+        bounds: Rect,
+        clip_rect: Option<Rect>,
+        color: Color,
+        corner_radii: [f32; 4],
+        blur_sigma: f32,
+    ) -> Self {
+        Self {
+            bounds,
+            clip_rect,
+            fill_color: color,
+            border_color: Color::TRANSPARENT,
+            border_widths: [0.0; 4],
+            corner_radii,
+            kind: QuadKind::DropShadow,
+            wave_params: [blur_sigma.max(0.5), 0.0, 0.0],
         }
     }
 }

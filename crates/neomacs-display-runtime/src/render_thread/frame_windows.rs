@@ -18,7 +18,7 @@ use winit::window::{
 };
 
 use super::cursor::{CursorState, CursorTarget};
-pub(crate) use super::frame_compositor::{FrameCompositor, RetainedCursorCell, RetainedStatic};
+pub(crate) use super::frame_compositor::FrameCompositor;
 use super::frame_sched::RenderWork;
 use super::geometry_hints::apply_window_geometry_hints;
 use super::state::{
@@ -4238,9 +4238,6 @@ impl GuiFrameWindowManager {
             // Glyph atlas textures (recreated against the new device by
             // populate_glyph_atlas / recreate_secondary_native_surfaces).
             render.compositor.glyph_atlas = None;
-            // Retained cursorless scene: texture + view + bind group.
-            render.compositor.retained_static = None;
-            render.compositor.retained_scroll = None;
             // Composition ring plus every running transition's leased
             // source picture.
             clear_frame_transition_textures(&mut render.compositor.transitions);

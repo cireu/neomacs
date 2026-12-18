@@ -42,6 +42,7 @@ libc.workspace = true
 resvg.workspace = true
 svgtypes.workspace = true
 simplecss.workspace = true
+tiny-skia.workspace = true
 neomacs-display-protocol.workspace = true
 neomacs-font-materializer.workspace = true
 neomacs-video = { workspace = true, optional = true }

@@ -4230,6 +4230,7 @@ dependencies = [
  "swash",
  "tempfile",
  "thiserror 2.0.20",
+ "tiny-skia",
  "tracing",
  "tracing-test",
  "wgpu",

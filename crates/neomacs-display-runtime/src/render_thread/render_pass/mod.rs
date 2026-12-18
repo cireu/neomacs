@@ -1,61 +1,26 @@
-//! The draw order for one frame.
+//! 单帧 GPU 渲染主调度（全仓唯一渲染通道：15 节点 Compositional Scene Graph + 单 Encoder 直画）。
 //!
-//! Owns: the *sequence*, and only the sequence — acquire the surface, sample
-//! the pane motion, pick a composition strategy, draw through it, and return a
-//! [`RenderedFrameSurface`] for `present` to hand to the platform. Each phase
-//! lives in a submodule with its own charter:
-//!
-//! - `surface` — getting the swapchain texture, and naming how that fails.
-//! - `composition_targets` — the offscreen textures a frame composes through.
-//! - `retained_static`, `full_render` — the three composition strategies: the
-//!   compositor-only fast path, and the two that run the glyph pipeline.
-//! - `scene` — the editor's own picture: glyphs, child frames, content overlays.
-//! - `chrome` — the window-level overlays drawn over it.
-//! - `present` — handing the result to the platform and publishing what it
-//!   says about the screen.
-//!
-//! Must not: know how any single phase draws. When a body here grows past
-//! "call the phase, check the outcome", it belongs in a phase.
-//!
-//! Three orderings are load-bearing, and each is commented where it happens
-//! because the `?` between them is what makes it matter:
-//!
-//! 1. The frame itself is materialized *after* the surface is acquired.
-//!    Acquisition has several early returns, so taking the frame first is work
-//!    thrown away outright on any lost, outdated or occluded surface.
-//! 2. The pane-layout sample runs *after* acquisition too, for a stronger
-//!    reason: it advances the motion and produces the projection hit testing
-//!    will answer from. Sampling above the early returns would leave a
-//!    projection describing a frame nobody composed.
-//! 3. The continuity drain runs *after* the surface-loss paths — it is in
-//!    `full_render::detect_transitions`, below every `?` here. An observation
-//!    dropped on one of those returns would lose the scroll measured at
-//!    install, with no later chance to plan it.
-//!
-//! All three are enforced by [`surface::SurfaceAcquired`], which only
-//! `surface::acquire_current_texture` can construct and which each of the three
-//! phases requires. Moving one of them above acquisition does not compile.
+//! 流程清晰极简：
+//! 1. 准备必要的离屏辅助目标（仅在开启全帧 `frame_post` 或窗口非不透明/有内容边距时申请）；
+//! 2. 获取 Swapchain Surface；
+//! 3. 调用 [`scene_graph_pass::render_unified_scene_graph`] 将 Root Frame + 全部 Child Frame
+//!    （`corfu` / `pyim` / `posframe`）+ 背景渐变 + `idle_dim` + 可选同 Encoder 调试屏
+//!    合并录制进单个 `CommandEncoder` 并单次提交；
+//! 4. 返回 [`RenderedFrameSurface`] 交由 `present` 提交展示。
 
-// Several render entry points carry the recurring `bg_gradient` RGB-pair tuple
-// parameter, which mirrors the renderer-wgpu API surface; a local type alias
-// would not be reused, so the type-complexity lint is allowed module-wide.
 #![allow(clippy::type_complexity)]
 
 pub(in crate::render_thread) mod chrome;
 mod composition_targets;
-mod full_render;
 mod present;
-mod retained_scroll;
-mod retained_static;
-pub(super) use retained_scroll::RetainedScroll;
-mod scene;
 pub(super) mod scene_debug;
+mod scene_graph_pass;
 pub(in crate::render_thread) use scene_debug::SceneDebugOverlayState;
 pub(in crate::render_thread) mod surface;
 
 use self::surface::FrameRenderFailure;
 use super::RenderApp;
-use super::frame_sched::{Damage, DemandReasonSet, LayerMask, RenderWork};
+use super::frame_sched::DemandReasonSet;
 use super::frame_windows::{
     FrameLifecycle, GuiFrameNativeWindowState, GuiFrameRenderState, GuiFrameWindowState,
 };
@@ -63,15 +28,6 @@ use super::state::{ChildFrameStyle, ToolbarResources};
 use crate::core::types::DisplayFrameId;
 use neomacs_renderer_wgpu::{SnapshotSize, WgpuRenderer};
 
-/// A frame drawn and ready to present.
-///
-/// `projection` rides here rather than being stored when it is computed. It
-/// describes where the panes were placed *in this frame*, and it is the answer
-/// hit testing must give — so it becomes visible only once the pixels it
-/// describes have actually been presented. Publishing it at sample time
-/// instead would leave it describing a frame that a later `?` abandoned, and a
-/// pointer event arriving before the next successful render would resolve
-/// against pixels nobody saw.
 /// 单次渲染 pass 内部各子阶段耗时与统计快照（供 `present.rs` 写入分段耗时日志）。
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct RenderPassTiming {
@@ -99,14 +55,6 @@ struct RenderedFrameSurface {
     pass_timing: RenderPassTiming,
 }
 
-/// Build the inline `Copy` summary of the last-presented render-thread state
-/// that this render pass is about to hand to `queue().present(...)`.
-///
-/// Captures ONLY the render-thread state not owned by `neomacs::cursor_geometry`
-/// (monotonic present sequence, composition strategy, scale/surface size,
-/// blink/visibility/inverse-video, smooth-cursor animation override, and
-/// input-scroll prediction). Zero heap allocation; committed onto
-/// `GuiFrameRenderState` only after `queue().present(...)`.
 fn build_last_presented_frame_summary(
     render: &GuiFrameRenderState,
     native: &GuiFrameNativeWindowState,
@@ -155,29 +103,14 @@ fn build_last_presented_frame_summary(
     }
 }
 
-/// The inputs one frame's content draw needs that are fixed for the whole
-/// frame, whichever composition strategy runs.
-///
-/// Bundled rather than threaded positionally because two of the fields have
-/// the same type and different scope — `root_animated_cursor` is
-/// `animated_cursor` filtered to the root frame — and a positional list makes
-/// swapping them trivially easy to write and impossible to see. The two flags
-/// that genuinely differ per call, `cursor_visible` and `include_overlays`,
-/// stay explicit arguments for the same reason: they are the choice, not the
-/// context.
 struct FrameDrawInputs<'a> {
     present_mapping: neomacs_display_protocol::PresentMapping,
     root_animated_cursor: Option<crate::core::types::AnimatedCursor>,
-    animated_cursor: Option<crate::core::types::AnimatedCursor>,
     bg_gradient: Option<((f32, f32, f32), (f32, f32, f32))>,
     child_frame_style: &'a ChildFrameStyle,
-    scroll_indicators_enabled: bool,
-    retain_scroll_body: bool,
     toolbar: &'a ToolbarResources,
 }
 
-/// Pure native-window draw metadata needed by render-pass strategies without
-/// holding a live winit window or swapchain surface.
 #[derive(Clone, Copy)]
 pub(super) struct NativeDrawContext<'a> {
     pub(super) content_size: (u32, u32),
@@ -195,72 +128,10 @@ impl<'a> NativeDrawContext<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_frame_window_contents(
-    renderer: &mut WgpuRenderer,
-    native: NativeDrawContext<'_>,
-    render: &mut GuiFrameRenderState,
-    surface_view: &wgpu::TextureView,
-    frame: &crate::core::frame_glyphs::FrameGlyphBuffer,
-    inputs: &FrameDrawInputs<'_>,
-    cursor_visible: bool,
-    include_overlays: bool,
-) -> Result<(), FrameRenderFailure> {
-    // A disabled effect family can never drain through its own emit -- every
-    // emit returns early when its config is disabled, before it would have
-    // drained anything -- so its state would freeze and the `needs_redraw`
-    // poll below would keep demanding frames at the animation rate forever
-    // (#857). Release that state once per presented frame, before the draw
-    // that the poll then reads.
-    //
-    // The effective config, not `renderer.effects`: the emits below read
-    // `effective_phys_cursor_effects`, and a per-window cursor profile can
-    // enable a family the global config disables.
-    render
-        .compositor
-        .renderer_effects
-        .release_disabled(frame.effective_phys_cursor_effects(&renderer.effects));
-    scene::render_frame_root_glyphs(
-        renderer,
-        render,
-        surface_view,
-        frame,
-        inputs.present_mapping,
-        cursor_visible,
-        inputs.root_animated_cursor,
-        inputs.bg_gradient,
-        inputs.retain_scroll_body,
-    );
-    let renderer_effects_still_active = render.compositor.renderer_effects.needs_redraw();
-
-    if !include_overlays {
-        render.set_dirty(renderer_effects_still_active);
-        return Ok(());
-    }
-
-    chrome::render_frame_window_overlays_with_toolbar_resources(
-        renderer,
-        native,
-        render,
-        surface_view,
-        frame,
-        cursor_visible,
-        inputs.animated_cursor,
-        inputs.child_frame_style,
-        inputs.scroll_indicators_enabled,
-        inputs.toolbar,
-    )?;
-    if renderer_effects_still_active {
-        render.mark_dirty();
-    }
-    Ok(())
-}
-
 fn composition_surface(
     render: &mut GuiFrameRenderState,
     surface_state: neomacs_display_protocol::SurfaceState,
 ) -> Result<neomacs_display_protocol::DrawableSurface, FrameRenderFailure> {
-    // Native readiness precedes editor-content and scratch-admission checks.
     render.set_surface_state(surface_state);
     if matches!(
         surface_state,
@@ -280,17 +151,15 @@ fn render_frame_window_contents_to_surface(
     window_state: &mut GuiFrameWindowState,
     bg_gradient: Option<((f32, f32, f32), (f32, f32, f32))>,
     child_frame_style: &ChildFrameStyle,
-    scroll_indicators_enabled: bool,
+    _scroll_indicators_enabled: bool,
     toolbar: &ToolbarResources,
     extra_line_spacing: f32,
     extra_letter_spacing: f32,
-    compositor_only_hint: bool,
+    _compositor_only_hint: bool,
     frame_reasons: DemandReasonSet,
     render_policy: &crate::render_thread::render_quality::RenderQualityPolicy,
     device_lost: &mut crate::render_thread::device_loss::DeviceLossDetector,
 ) -> Result<RenderedFrameSurface, FrameRenderFailure> {
-    // Reserve interactive child composition before acquiring a swapchain,
-    // sampling motion, publishing projections or consuming presentation hints.
     let FrameLifecycle::Active { native, .. } = &window_state.lifecycle else {
         return Err(FrameRenderFailure::WindowNotReady);
     };
@@ -306,29 +175,20 @@ fn render_frame_window_contents_to_surface(
         &mut window_state.render,
         surface,
         &feature_plan,
-        compositor_only_hint,
-        bg_gradient.is_some() || extra_line_spacing != 0.0 || extra_letter_spacing != 0.0,
     )?;
-    window_state.render.child_opacity_src = targets.picture;
-    window_state.render.child_resize_src = targets.resize;
-    let result = render_frame_window_contents_reserved(
+    render_frame_window_contents_reserved(
         renderer,
         window_state,
         bg_gradient,
         child_frame_style,
-        scroll_indicators_enabled,
         toolbar,
         extra_line_spacing,
         extra_letter_spacing,
-        compositor_only_hint,
         frame_reasons,
         feature_plan,
         device_lost,
         targets.native,
-    );
-    window_state.render.child_opacity_src = None;
-    window_state.render.child_resize_src = None;
-    result
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -337,11 +197,9 @@ fn render_frame_window_contents_reserved(
     window_state: &mut GuiFrameWindowState,
     bg_gradient: Option<((f32, f32, f32), (f32, f32, f32))>,
     child_frame_style: &ChildFrameStyle,
-    scroll_indicators_enabled: bool,
     toolbar: &ToolbarResources,
     extra_line_spacing: f32,
     extra_letter_spacing: f32,
-    compositor_only_hint: bool,
     frame_reasons: DemandReasonSet,
     feature_plan: crate::render_thread::render_quality::RenderFeaturePlan,
     device_lost: &mut crate::render_thread::device_loss::DeviceLossDetector,
@@ -371,13 +229,7 @@ fn render_frame_window_contents_reserved(
         cursor.frame_id == DisplayFrameId::new(render.emacs_frame_id)
             && !render.compositor.input_scroll.active()
     });
-    // The slide animation is composed at draw time: emit_cursor_visual reads
-    // the interpolated rect from animated_cursor for the active window's
-    // cursor. The frame's stored cursor geometry is no longer mutated here,
-    // so the materialized frame stays a pure function of the layout snapshot.
 
-    // Targets were admitted without draining the retained frame or continuity.
-    // Validate geometry before acquisition; obscured content is not drawable.
     let native_mapping = render
         .present_mapping()
         .ok_or(FrameRenderFailure::AwaitingContent)?;
@@ -398,18 +250,6 @@ fn render_frame_window_contents_reserved(
         surface::acquire_current_texture(&native.surface, device_lost, render.emacs_frame_id)?;
     let acquire_us = acquire_t0.map_or(0, |t0| t0.elapsed().as_micros() as u64);
 
-    // Placed here, after the surface is in hand: `sample_pane_layout`
-    // advances the motion and republishes the projection, and every path
-    // above returns without drawing. Sampling before them would leave the
-    // projection describing a frame that was never composed, so a pointer
-    // event arriving before the next successful render would resolve
-    // against pixels nobody saw — the one thing the projection exists to
-    // prevent.
-    //
-    // It still runs before anything reads a pane's position, so the
-    // transform hit testing uses and the geometry this pass draws come
-    // from one sample of one motion rather than from two evaluations that
-    // could land on different sides of a frame boundary.
     let composition = render.sample_pane_layout(
         &acquired,
         renderer.frame_sample(),
@@ -418,39 +258,6 @@ fn render_frame_window_contents_reserved(
         ),
     );
     let pane_projection = composition.projection.clone();
-    let pane_blits = composition.blits;
-    if !pane_blits.is_empty() {
-        render.mark_dirty();
-    }
-    // Re-resolve what the pointer is over, but only while panes are moving.
-    //
-    // Hover is otherwise resolved when a pointer event arrives, which is
-    // correct at that instant and goes stale immediately afterwards if the
-    // pointer holds still while a pane slides under it: no event fires, so the
-    // shader keeps the `u`/`v` of a pane position that has since moved on. The
-    // projection this frame just sampled is the answer, so ask it here.
-    //
-    // Costs nothing when nothing is moving, which is almost always: an empty
-    // placement list skips it, and so does a frame with no shader surface to
-    // route to — the search reads every glyph in the frame.
-    if !pane_blits.is_empty()
-        && renderer.has_shader_surfaces()
-        && let Some((x, y)) =
-            render.root_frame_point_from_surface(render.mouse_pos.0, render.mouse_pos.1)
-        && let Some((glyphs, point)) = render.glyph_hit_target(render.emacs_frame_id, x, y)
-        && let Some((surface_id, u, v)) =
-            super::pointer_events::surface_glyph_hit_test(glyphs, point)
-    {
-        renderer.surface_mouse_hover(surface_id, u, v);
-    }
-
-    // A morph draws the composed frame once and then places it a pane at a
-    // time, which needs the frame in a texture rather than straight on the
-    // surface. The plan is what usually decides this, and it says yes for
-    // whole frames before a morph begins so the picture the morph fades *from*
-    // has been kept; the blits are a floor for the case where one is already
-    // running.
-    let need_offscreen = feature_plan.compose_offscreen || !pane_blits.is_empty();
 
     let mut frame = render
         .take_current_frame_for_render(&acquired)
@@ -487,11 +294,7 @@ fn render_frame_window_contents_reserved(
             tracing::error!(?error, "native content placement rejected");
             FrameRenderFailure::WindowNotReady
         })?;
-    // Full-frame post shader: compose the ENTIRE frame (content,
-    // transitions, overlays, cursor) into an intermediate texture and
-    // shade it into the swapchain as the LAST step, so every present is
-    // uniformly post-processed (Ghostty semantics — cursor included) and
-    // partial-damage frames cannot mix shaded and unshaded regions.
+
     let surface_size = SnapshotSize::new(native.content_size().0, native.content_size().1);
     let frame_post_src = feature_plan
         .apply_frame_post
@@ -502,6 +305,7 @@ fn render_frame_window_contents_reserved(
         .flatten();
     let frame_post_active = frame_post_src.is_some();
     let composition_view = frame_post_src.unwrap_or_else(|| surface_view.clone());
+
     let old_scale_factor = renderer.scale_factor();
     let old_width = renderer.width();
     let old_height = renderer.height();
@@ -513,287 +317,32 @@ fn render_frame_window_contents_reserved(
     let inputs = FrameDrawInputs {
         present_mapping,
         root_animated_cursor,
-        animated_cursor,
         bg_gradient,
         child_frame_style,
-        scroll_indicators_enabled,
-        retain_scroll_body: extra_line_spacing == 0.0 && extra_letter_spacing == 0.0,
         toolbar,
     };
 
-    // The retained-static fast path is a whole composition strategy; it
-    // owns its own eligibility rule and its own draw. What the draw order
-    // keeps is the decision to take it and the tail every strategy shares.
-    // Read once, so the composite and the frame-post step provably see one
-    // value. The scroll-bar highlight takes the *projected* answer rather than
-    // this raw position — the two differ whenever a pane is in motion, which is
-    // the bug that put the highlight on the wrong thumb.
     let mouse_pos = render
         .root_frame_point_from_surface(render.mouse_pos.0, render.mouse_pos.1)
         .unwrap_or((-1.0, -1.0));
     let native_draw = NativeDrawContext::from_native(native);
-    if retained_static::is_eligible(compositor_only_hint, &pane_blits, render) {
-        render.begin_presentable_render(RenderWork::CompositeOnly {
-            layers: LayerMask::CURSOR_EFFECTS,
-        });
-        let hovered_scroll_bar = render.hovered_scroll_bar(&frame);
-        let draw_result = retained_static::draw(
-            renderer,
-            native_draw,
-            render,
-            &composition_view,
-            &frame,
-            &inputs,
-            cursor_visible,
-            hovered_scroll_bar,
-        );
-        if let Err(error) = draw_result {
-            renderer.set_scale_factor(old_scale_factor);
-            renderer.resize(old_width, old_height);
-            render.mark_dirty();
-            return Err(error);
-        }
-        if frame_post_active {
-            let post_t0 = timing_on.then(std::time::Instant::now);
-            renderer.frame_post_to_view(
-                &composition_view,
-                &surface_view,
-                native.content_size().0,
-                native.content_size().1,
-                mouse_pos,
-            );
-            if let Some(t0) = post_t0 {
-                render
-                    .overlays
-                    .scene_debug
-                    .add_chrome_us(t0.elapsed().as_micros() as u64);
-            }
-        }
-        let (atlas_misses, atlas_raster_us, atlas_upload_us, atlas_upload_calls) = if timing_on {
-            render
-                .compositor
-                .glyph_atlas
-                .as_ref()
-                .map(|atlas| atlas.frame_timing_stats())
-                .unwrap_or((0, 0, 0, 0))
-        } else {
-            (0, 0, 0, 0)
-        };
-        let pass_timing = RenderPassTiming {
-            used_scene_ir: false,
-            acquire_us,
-            chrome_us: render.overlays.scene_debug.current_frame_chrome_us,
-            atlas_misses,
-            atlas_raster_us,
-            atlas_upload_us,
-            atlas_upload_calls,
-            draw_calls: renderer.glyph_stats.glyph_draw_calls as u32,
-            ..Default::default()
-        };
-        render.finish_pointer_paint_render();
-        if let Some(placement) = native_placement {
-            renderer.place_native_content_with_opacity(
-                placement,
-                frame.background,
-                render.applied_frame_alpha,
-            );
-        }
-        let next_frame_seq = render.presented_frame_seq.wrapping_add(1);
-        let last_presented_frame = build_last_presented_frame_summary(
-            render,
-            native,
-            &frame,
-            &inputs,
-            cursor_visible,
-            neomacs_display_protocol::PresentedRenderPath::RetainedStatic,
-            next_frame_seq,
-        );
-        renderer.set_scale_factor(old_scale_factor);
-        renderer.resize(old_width, old_height);
-        // Forwarded, not discarded. Eligibility requires only that this frame
-        // *places* nothing — and `sample_pane_layout` has one path that places
-        // nothing while still producing a projection: a retarget that leaves
-        // the panes already where the new layout wants them ends the motion and
-        // publishes the settled transform. Hardcoding `None` here dropped it,
-        // so hit testing went on using the morph's last mid-motion transform
-        // for every frame afterwards, until some later morph happened to
-        // publish again.
-        return Ok(RenderedFrameSurface {
-            output,
-            frame,
-            projection: pane_projection,
-            last_presented_frame,
-            pass_timing,
-        });
-    }
 
-    render.begin_presentable_render(RenderWork::RepaintLayers {
-        layers: LayerMask::all(),
-        damage: Damage::FullLayer,
-    });
-
-    // Rotated here rather than at the top of the frame: every path above
-    // returns without composing anything, and advancing for a frame that
-    // is never drawn would retire the picture a transition still needs.
-    let composition = need_offscreen
-        .then(|| composition_targets::advance_frame_composition(renderer, render, surface_size))
-        .flatten();
-    let draw_result = match composition.as_ref() {
-        Some(composition) => full_render::through_composition_ring(
-            &acquired,
-            renderer,
-            native_draw,
-            render,
-            composition,
-            &composition_view,
-            &mut frame,
-            &inputs,
-            cursor_visible,
-            feature_plan.accept_derived_effects,
-            &pane_blits,
-        ),
-        None => full_render::onto_target(
-            &acquired,
-            renderer,
-            native_draw,
-            render,
-            &composition_view,
-            &mut frame,
-            &inputs,
-            cursor_visible,
-            feature_plan.accept_derived_effects,
-            frame_post_active,
-        ),
-    };
-    if let Err(error) = draw_result {
-        renderer.set_scale_factor(old_scale_factor);
-        renderer.resize(old_width, old_height);
-        render.mark_dirty();
-        return Err(error);
-    }
-
-    if frame_post_active {
-        let post_t0 = timing_on.then(std::time::Instant::now);
-        renderer.frame_post_to_view(
-            &composition_view,
-            &surface_view,
-            native.content_size().0,
-            native.content_size().1,
-            mouse_pos,
-        );
-        if let Some(t0) = post_t0 {
-            render
-                .overlays
-                .scene_debug
-                .add_chrome_us(t0.elapsed().as_micros() as u64);
-        }
-    }
-
-    let used_scene_ir = neomacs_renderer_wgpu::scene_renderer::scene_ir_runtime_enabled()
-        && bg_gradient.is_none()
-        && render.compositor.current_scene.is_some();
-
-    // 在绘制调试屏覆盖层之前先采样本帧真实渲染指标，避免调试屏自身字形或计时污染主路径统计。
-    let (atlas_misses, atlas_raster_us, atlas_upload_us, atlas_upload_calls) = if timing_on {
-        render
-            .compositor
-            .glyph_atlas
-            .as_ref()
-            .map(|atlas| atlas.frame_timing_stats())
-            .unwrap_or((0, 0, 0, 0))
-    } else {
-        (0, 0, 0, 0)
-    };
-    let scene_stats = if used_scene_ir {
-        renderer.last_scene_stats().unwrap_or_default()
-    } else {
-        Default::default()
-    };
-    let chrome_us = render.overlays.scene_debug.current_frame_chrome_us;
-    let render_cpu_us = render_pass_t0
-        .map_or(0, |t0| t0.elapsed().as_micros() as u64)
-        .saturating_sub(acquire_us);
-
-    let mut debug_overlay_us: u64 = 0;
-    let dbg_cfg = neomacs_display_protocol::render_debug::config();
-    if used_scene_ir
-        && dbg_cfg.overlay_enabled()
-        && let Some(scene) = render.compositor.current_scene.clone()
-    {
-        let debug_t0 = std::time::Instant::now();
-        let pre = neomacs_display_protocol::slow_frame_trace::peek_pre_render(frame.presentation_id);
-        let child_rects: Vec<neomacs_display_protocol::types::Rect> = render
-            .compositor
-            .child_frames
-            .frames
-            .values()
-            .map(|entry| {
-                neomacs_display_protocol::types::Rect::new(
-                    entry.abs_x,
-                    entry.abs_y,
-                    entry.frame.width,
-                    entry.frame.height,
-                )
-            })
-            .collect();
-        let now = renderer.frame_sample().frame_time();
-        render.overlays.scene_debug.record_scene_frame(
-            dbg_cfg,
-            now,
-            render.compositor.current_scene_generation,
-            frame_reasons,
-            &scene,
-            render.compositor.current_row_damage.as_ref(),
-            renderer.last_scene_compiled_rows(),
-            scene_stats,
-            inputs.root_animated_cursor,
-            &child_rects,
-            scene_debug::SceneDebugTimingInputs {
-                layout_us: pre.layout.map_or(0, |l| l.layout_us),
-                prep_us: pre.prepare.map_or(0, |p| p.prep_us),
-                acquire_us,
-                render_cpu_us,
-                chrome_us,
-            },
-        );
-        let (debug_rects, hud_lines) =
-            render
-                .overlays
-                .scene_debug
-                .collect_draw_list(dbg_cfg, now, &scene);
-        let hud_top_offset = if render.overlays.fps.enabled { 48.0 } else { 6.0 };
-        renderer.render_scene_debug_overlay(
-            &surface_view,
-            &debug_rects,
-            &hud_lines,
-            hud_top_offset,
-            render.compositor.glyph_atlas.as_mut(),
-            native.content_size().0,
-            native.content_size().1,
-        );
-        debug_overlay_us = debug_t0.elapsed().as_micros() as u64;
-    }
-
-    let pass_timing = RenderPassTiming {
-        used_scene_ir,
+    let pass_timing = scene_graph_pass::render_unified_scene_graph(
+        renderer,
+        native_draw,
+        render,
+        &composition_view,
+        &surface_view,
+        &frame,
+        &inputs,
+        cursor_visible,
+        frame_post_active,
+        mouse_pos,
+        frame_reasons,
         acquire_us,
-        compile_us: scene_stats.compile_us,
-        pack_upload_us: scene_stats.pack_upload_us,
-        encode_submit_us: scene_stats.encode_submit_us,
-        chrome_us,
-        debug_overlay_us,
-        atlas_misses,
-        atlas_raster_us,
-        atlas_upload_us,
-        atlas_upload_calls,
-        scene_compiled_rows: scene_stats.compiled_rows,
-        scene_cached_rows: scene_stats.cached_rows,
-        draw_calls: if used_scene_ir {
-            scene_stats.draw_calls
-        } else {
-            renderer.glyph_stats.glyph_draw_calls as u32
-        },
-    };
+        render_pass_t0,
+        timing_on,
+    );
 
     render.finish_pointer_paint_render();
     if let Some(placement) = native_placement {
@@ -803,11 +352,6 @@ fn render_frame_window_contents_reserved(
             render.applied_frame_alpha,
         );
     }
-    let render_path = if render.compositor.input_scroll.active() {
-        neomacs_display_protocol::PresentedRenderPath::RetainedScroll
-    } else {
-        neomacs_display_protocol::PresentedRenderPath::FullRender
-    };
     let next_frame_seq = render.presented_frame_seq.wrapping_add(1);
     let last_presented_frame = build_last_presented_frame_summary(
         render,
@@ -815,7 +359,7 @@ fn render_frame_window_contents_reserved(
         &frame,
         &inputs,
         cursor_visible,
-        render_path,
+        neomacs_display_protocol::PresentedRenderPath::FullRender,
         next_frame_seq,
     );
     renderer.set_scale_factor(old_scale_factor);
@@ -828,7 +372,3 @@ fn render_frame_window_contents_reserved(
         pass_timing,
     })
 }
-
-#[cfg(test)]
-#[path = "tests/render_pass_test.rs"]
-mod tests;
