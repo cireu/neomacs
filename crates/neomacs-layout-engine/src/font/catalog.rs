@@ -68,6 +68,7 @@ impl FontCatalogChangeCursor {
 
 /// Result of the cheap first half of a rate-limited native catalog poll.
 #[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FontCatalogPollAction {
     /// Another service already detected and published a native change.
@@ -83,6 +84,7 @@ pub(crate) enum FontCatalogPollAction {
 /// Platform adapters retain ownership of the actual native snapshot/query.
 /// This type makes fan-out, burst coalescing, and rate limiting identical for
 /// every polling backend.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct RateLimitedFontCatalogPoller {
     changes: FontCatalogChangeCursor,
@@ -90,6 +92,7 @@ pub(crate) struct RateLimitedFontCatalogPoller {
     interval: Duration,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl RateLimitedFontCatalogPoller {
     pub(crate) fn new(counter: &FontCatalogChangeCounter, interval: Duration) -> Self {
         Self {
