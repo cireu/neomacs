@@ -8,10 +8,12 @@
 //!                                                                            └─ SceneDump (零 GPU -> JSON)
 //! ```
 
+mod cpu_raster;
 mod host;
 mod json_dump;
 mod wgpu_offscreen;
 
+pub use cpu_raster::CpuRasterSceneBackend;
 pub use host::{SceneBackendHostError, run_scene_backend_loop};
 pub use json_dump::JsonDumpSceneBackend;
 pub use wgpu_offscreen::WgpuOffscreenSceneBackend;
@@ -103,6 +105,11 @@ pub fn create_headless_scene_backend(
             )?;
             Ok(Box::new(backend))
         }
+        SceneBackendKind::CpuRaster => Ok(Box::new(CpuRasterSceneBackend::new(
+            logical_width,
+            logical_height,
+            config.scale_factor,
+        ))),
         SceneBackendKind::SceneDump => Ok(Box::new(JsonDumpSceneBackend::new(
             logical_width,
             logical_height,

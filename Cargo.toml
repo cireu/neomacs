@@ -13,6 +13,7 @@ members = [
     "crates/neomacs-melpa-tests",
     "crates/neomacs-parity-reference",
     "crates/neomacs-perf",
+    "crates/neomacs-renderer-cpu",
     "crates/neomacs-renderer-wgpu",
     "crates/neomacs-test-fonts",
     "crates/neomacs-test-env",
@@ -115,6 +116,7 @@ neomacs-layout-engine = { path = "crates/neomacs-layout-engine", default-feature
 neomacs-video = { path = "crates/neomacs-video", default-features = false }
 neomacs-video-model = { path = "crates/neomacs-video-model" }
 neomacs-webview = { path = "crates/neomacs-webview", default-features = false }
+neomacs-renderer-cpu = { path = "crates/neomacs-renderer-cpu", default-features = false }
 neomacs-renderer-wgpu = { path = "crates/neomacs-renderer-wgpu", default-features = false }
 neomacs-diagnostics = { path = "crates/neomacs-diagnostics", default-features = false }
 neomacs-perf = { path = "crates/neomacs-perf", default-features = false }

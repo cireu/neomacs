@@ -30,26 +30,35 @@ use crate::vertex::GlyphVertex;
 use neomacs_display_protocol::face::Face;
 use neomacs_display_protocol::frame_glyphs::{CursorStyle, DisplaySlotId};
 use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+use neomacs_display_protocol::scene_graph::{
+    DecorationNode, QuadNode, Transform2D, TransformId,
+};
 use neomacs_display_protocol::scene_ir::{
-    ExternalSurfaceKey, ExternalTexturePrimitive, FrameScene, ImagePrimitive, QuadKind,
-    QuadPrimitive, ResolvedNativeViewPlacement, RowSceneId, RowSceneNode, SceneTextGlyph,
+    DecorationStyle, ExternalSurfaceKey, ExternalTexturePrimitive, FrameScene, ImagePrimitive,
+    QuadKind, QuadPrimitive, ResolvedNativeViewPlacement, RowSceneId, RowSceneNode, SceneTextGlyph,
     resolve_native_view_placements,
 };
 use neomacs_display_protocol::types::{AnimatedCursor, Color, FaceId, ImageId, Rect};
 use neomacs_display_protocol::{DeviceScale, ImageGlyphPresentation, PresentMapping};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
-/// 统一 SDF 矩形 GPU 实例（96 字节，16 字节对齐），匹配 `scene_quad_instanced.wgsl`。
+/// 统一 SDF 矩形与文本装饰 GPU 实例（128 字节，16 字节对齐），匹配 `scene_quad_instanced.wgsl`。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct QuadInstance {
     pub bounds: [f32; 4],
     pub fill_color: [f32; 4],
+    /// 顶/左边框色（或渐变止色）。
     pub border_color: [f32; 4],
     pub border_widths: [f32; 4],
     pub corner_radii: [f32; 4],
     pub kind_params: [f32; 4],
+    /// 右/底边框色（用于 Emacs `:box released-button / pressed-button` 3D 双色边框）。
+    pub border_color2: [f32; 4],
+    /// `[transform_id, opacity.to_bits(), flags, _reserved]`。
+    pub meta: [u32; 4],
 }
 
 impl QuadInstance {
@@ -87,8 +96,25 @@ impl QuadInstance {
                 shader_location: 5,
                 format: wgpu::VertexFormat::Float32x4,
             },
+            wgpu::VertexAttribute {
+                offset: 96,
+                shader_location: 6,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 112,
+                shader_location: 7,
+                format: wgpu::VertexFormat::Uint32x4,
+            },
         ],
     };
+
+    #[inline]
+    pub fn with_transform_opacity(mut self, transform_id: TransformId, opacity: f32) -> Self {
+        self.meta[0] = transform_id.0;
+        self.meta[1] = opacity.clamp(0.0, 1.0).to_bits();
+        self
+    }
 
     #[inline]
     pub fn from_primitive(q: &QuadPrimitive, offset_x: f32, offset_y: f32) -> Option<Self> {
@@ -112,23 +138,250 @@ impl QuadInstance {
         if w <= 0.0 || h <= 0.0 {
             return None;
         }
+        let bc = [
+            q.border_color.r,
+            q.border_color.g,
+            q.border_color.b,
+            q.border_color.a,
+        ];
         Some(Self {
             bounds: [x, y, w, h],
             fill_color: [q.fill_color.r, q.fill_color.g, q.fill_color.b, q.fill_color.a],
-            border_color: [
-                q.border_color.r,
-                q.border_color.g,
-                q.border_color.b,
-                q.border_color.a,
-            ],
+            border_color: bc,
             border_widths: q.border_widths,
             corner_radii: q.corner_radii,
             kind_params: [
                 q.kind as u8 as f32,
-                q.wave_params[0],
-                q.wave_params[1],
+                if q.kind == QuadKind::LinearGradient {
+                    0.0
+                } else {
+                    q.wave_params[0]
+                },
+                if q.kind == QuadKind::LinearGradient {
+                    1.0
+                } else {
+                    q.wave_params[1]
+                },
                 q.wave_params[2],
             ],
+            border_color2: bc,
+            meta: [0, 1.0f32.to_bits(), 0, 0],
+        })
+    }
+
+    /// 从 IR v3 [`QuadNode`] 编译出 1~5 个 GPU 实例（支持四边任意独立配色、多向渐变与外扩阴影）。
+    pub fn push_from_quad_node(
+        q: &QuadNode,
+        transform_id: TransformId,
+        opacity: f32,
+        out: &mut Vec<Self>,
+    ) {
+        let clip_rect_fn = |bounds: Rect, clip: Option<Rect>| -> Option<Rect> {
+            let mut r = bounds;
+            if let Some(c) = clip {
+                let x0 = r.x.max(c.x);
+                let y0 = r.y.max(c.y);
+                let x1 = (r.x + r.width).min(c.x + c.width);
+                let y1 = (r.y + r.height).min(c.y + c.height);
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                r = Rect::new(x0, y0, x1 - x0, y1 - y0);
+            }
+            if r.width <= 0.0 || r.height <= 0.0 {
+                None
+            } else {
+                Some(r)
+            }
+        };
+
+        let meta = [transform_id.0, opacity.clamp(0.0, 1.0).to_bits(), 0, 0];
+        match q {
+            QuadNode::Rect {
+                bounds,
+                clip_rect,
+                fill,
+                border,
+                corner_radii,
+            } => {
+                let Some(r) = clip_rect_fn(*bounds, *clip_rect) else {
+                    return;
+                };
+                let has_radius = corner_radii.iter().any(|&v| v > 0.0);
+                if border.is_empty() && !has_radius {
+                    out.push(Self {
+                        bounds: [r.x, r.y, r.width, r.height],
+                        fill_color: [fill.r, fill.g, fill.b, fill.a],
+                        border_color: [0.0; 4],
+                        border_widths: [0.0; 4],
+                        corner_radii: [0.0; 4],
+                        kind_params: [0.0, 0.0, 0.0, 0.0],
+                        border_color2: [0.0; 4],
+                        meta,
+                    });
+                    return;
+                }
+                let is_dual_bevel = border.colors[0] == border.colors[3]
+                    && border.colors[1] == border.colors[2];
+                if is_dual_bevel || has_radius {
+                    let c_tl = border.colors[0];
+                    let c_br = border.colors[1];
+                    out.push(Self {
+                        bounds: [r.x, r.y, r.width, r.height],
+                        fill_color: [fill.r, fill.g, fill.b, fill.a],
+                        border_color: [c_tl.r, c_tl.g, c_tl.b, c_tl.a],
+                        border_widths: border.widths,
+                        corner_radii: *corner_radii,
+                        kind_params: [1.0, 0.0, 0.0, 0.0],
+                        border_color2: [c_br.r, c_br.g, c_br.b, c_br.a],
+                        meta,
+                    });
+                } else {
+                    if fill.a > 0.0 {
+                        out.push(
+                            Self::solid(r.x, r.y, r.width, r.height, *fill)
+                                .with_transform_opacity(transform_id, opacity),
+                        );
+                    }
+                    let [bt, br, bb, bl] = border.widths;
+                    if bt > 0.0 && border.colors[0].a > 0.0 {
+                        out.push(
+                            Self::solid(r.x, r.y, r.width, bt, border.colors[0])
+                                .with_transform_opacity(transform_id, opacity),
+                        );
+                    }
+                    if br > 0.0 && border.colors[1].a > 0.0 {
+                        out.push(
+                            Self::solid(r.x + r.width - br, r.y, br, r.height, border.colors[1])
+                                .with_transform_opacity(transform_id, opacity),
+                        );
+                    }
+                    if bb > 0.0 && border.colors[2].a > 0.0 {
+                        out.push(
+                            Self::solid(r.x, r.y + r.height - bb, r.width, bb, border.colors[2])
+                                .with_transform_opacity(transform_id, opacity),
+                        );
+                    }
+                    if bl > 0.0 && border.colors[3].a > 0.0 {
+                        out.push(
+                            Self::solid(r.x, r.y, bl, r.height, border.colors[3])
+                                .with_transform_opacity(transform_id, opacity),
+                        );
+                    }
+                }
+            }
+            QuadNode::Gradient {
+                bounds,
+                clip_rect,
+                start,
+                end,
+                stops,
+                corner_radii,
+            } => {
+                let Some(r) = clip_rect_fn(*bounds, *clip_rect) else {
+                    return;
+                };
+                if stops.is_empty() {
+                    return;
+                }
+                let c0 = stops[0].color;
+                let c1 = stops[stops.len() - 1].color;
+                let dx = end.x - start.x;
+                let dy = end.y - start.y;
+                out.push(Self {
+                    bounds: [r.x, r.y, r.width, r.height],
+                    fill_color: [c0.r, c0.g, c0.b, c0.a],
+                    border_color: [c1.r, c1.g, c1.b, c1.a],
+                    border_widths: [0.0; 4],
+                    corner_radii: *corner_radii,
+                    kind_params: [3.0, dx, dy, 0.0],
+                    border_color2: [c1.r, c1.g, c1.b, c1.a],
+                    meta,
+                });
+            }
+            QuadNode::BoxShadow {
+                bounds,
+                clip_rect,
+                color,
+                offset,
+                blur_sigma,
+                spread,
+                inset,
+                corner_radii,
+            } => {
+                let pad = if *inset {
+                    0.0
+                } else {
+                    blur_sigma.max(0.5) + spread.max(0.0)
+                };
+                let expanded = Rect::new(
+                    bounds.x + offset.x - pad,
+                    bounds.y + offset.y - pad,
+                    (bounds.width + pad * 2.0).max(0.0),
+                    (bounds.height + pad * 2.0).max(0.0),
+                );
+                let Some(r) = clip_rect_fn(expanded, *clip_rect) else {
+                    return;
+                };
+                out.push(Self {
+                    bounds: [r.x, r.y, r.width, r.height],
+                    fill_color: [color.r, color.g, color.b, color.a],
+                    border_color: [0.0; 4],
+                    border_widths: [0.0; 4],
+                    corner_radii: *corner_radii,
+                    kind_params: [
+                        4.0,
+                        blur_sigma.max(0.5),
+                        if *inset { 1.0 } else { 0.0 },
+                        0.0,
+                    ],
+                    border_color2: [0.0; 4],
+                    meta,
+                });
+            }
+        }
+    }
+
+    /// 从 IR v3 [`DecorationNode`] 编译为 GPU 实例（覆盖 Line / Wave / Dots / Dashes / Double）。
+    pub fn from_decoration_node(
+        d: &DecorationNode,
+        transform_id: TransformId,
+        opacity: f32,
+    ) -> Option<Self> {
+        let mut r = d.visual_bounds();
+        if let Some(c) = d.clip_rect {
+            let x0 = r.x.max(c.x);
+            let y0 = r.y.max(c.y);
+            let x1 = (r.x + r.width).min(c.x + c.width);
+            let y1 = (r.y + r.height).min(c.y + c.height);
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            r = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        }
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return None;
+        }
+        let t = d.thickness.max(1.0);
+        let kind_params = match d.style {
+            DecorationStyle::Line => [0.0, 0.0, 0.0, 0.0],
+            DecorationStyle::Wave {
+                amplitude,
+                wavelength,
+            } => [2.0, amplitude.max(0.5), wavelength.max(2.0), t],
+            DecorationStyle::Dots => [5.0, t.max(1.5), (t * 3.0).max(4.0), 0.0],
+            DecorationStyle::Dashes => [6.0, (t * 4.0).max(4.0), (t * 2.5).max(3.0), 0.0],
+            DecorationStyle::Double => [7.0, t, 0.0, 0.0],
+        };
+        Some(Self {
+            bounds: [r.x, r.y, r.width, r.height],
+            fill_color: [d.color.r, d.color.g, d.color.b, d.color.a],
+            border_color: [0.0; 4],
+            border_widths: [0.0; 4],
+            corner_radii: [0.0; 4],
+            kind_params,
+            border_color2: [0.0; 4],
+            meta: [transform_id.0, opacity.clamp(0.0, 1.0).to_bits(), 0, 0],
         })
     }
 
@@ -141,11 +394,13 @@ impl QuadInstance {
             border_widths: [0.0; 4],
             corner_radii: [0.0; 4],
             kind_params: [QuadKind::Solid as u8 as f32, 0.0, 0.0, 0.0],
+            border_color2: [0.0; 4],
+            meta: [0, 1.0f32.to_bits(), 0, 0],
         }
     }
 }
 
-/// 统一文字/Sprite GPU 实例（80 字节，16 字节对齐），匹配 `scene_glyph_instanced.wgsl`。
+/// 统一文字/Sprite GPU 实例（96 字节，16 字节对齐），匹配 `scene_glyph_instanced.wgsl`。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GlyphInstance {
@@ -154,6 +409,8 @@ pub struct GlyphInstance {
     pub fg_color: [f32; 4],
     pub bg_color: [f32; 4],
     pub blend_params: [f32; 4],
+    /// `[transform_id, opacity.to_bits(), _r2, _r3]`。
+    pub meta: [u32; 4],
 }
 
 impl GlyphInstance {
@@ -186,8 +443,20 @@ impl GlyphInstance {
                 shader_location: 4,
                 format: wgpu::VertexFormat::Float32x4,
             },
+            wgpu::VertexAttribute {
+                offset: 80,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Uint32x4,
+            },
         ],
     };
+
+    #[inline]
+    pub fn with_transform_opacity(mut self, transform_id: TransformId, opacity: f32) -> Self {
+        self.meta[0] = transform_id.0;
+        self.meta[1] = opacity.clamp(0.0, 1.0).to_bits();
+        self
+    }
 }
 
 /// Atlas 绑定分桶键：由 `(材质种类, 页编号, 采样模式)` 唯一确定一次 BindGroup 绑定。
@@ -226,6 +495,13 @@ pub(crate) struct CompiledRowKey {
 pub(crate) struct CachedCompiledRow {
     pub(crate) key: CompiledRowKey,
     pub(crate) chunk: CompiledRowChunk,
+    pub(crate) last_used_frame: u64,
+}
+
+/// Scene Graph v3 `CacheNode` 零克隆缓存条目（内部持有 `Arc<CompiledRowChunk>`）。
+pub(crate) struct CachedCompiledNodeChunk {
+    pub(crate) key: CompiledRowKey,
+    pub(crate) chunk: Arc<CompiledRowChunk>,
     pub(crate) last_used_frame: u64,
 }
 
@@ -270,6 +546,12 @@ pub struct SceneRenderStats {
     pub draw_calls: u32,
     pub bind_group_changes: u32,
     pub native_views_synced: u32,
+    /// 本帧是否命中静态拓扑复用快路径（仅上传 `transforms` 表，静态缓冲零重建/零重传）。
+    pub transform_only_frame: bool,
+    /// 累计命中的纯变换热更新帧数。
+    pub transform_only_frames_total: u64,
+    /// 本帧上传的 GPU `Transform2D` StorageBuffer 字节数。
+    pub uploaded_transform_bytes: u32,
     /// Stage 1 脏行编译 + Atlas 光栅化与合批上传耗时（微秒，仅耗时打点开启时填充）。
     pub compile_us: u64,
     /// Stage 2+3 全帧实例打包 + GPU 缓冲上传耗时（微秒，仅耗时打点开启时填充）。
@@ -330,12 +612,132 @@ impl GrowableInstanceBuffer {
     }
 }
 
+/// 局部可分离高斯模糊 Uniform 载荷（80 字节，匹配 `scene_backdrop_blur.wgsl`）。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct BlurParamsUniform {
+    pub(crate) dst_rect: [f32; 4],
+    pub(crate) uv_rect: [f32; 4],
+    pub(crate) step_and_target: [f32; 4],
+    pub(crate) size_and_radii0: [f32; 4],
+    pub(crate) radii1_and_tex: [f32; 4],
+}
+
+/// 可复用 GPU `Transform2D` StorageBuffer（按 2 的幂扩容，并持有默认恒等 BindGroup）。
+pub(crate) struct GrowableTransformStorageBuffer {
+    buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    capacity_count: usize,
+    identity_bind_group: wgpu::BindGroup,
+    _identity_buffer: wgpu::Buffer,
+}
+
+impl GrowableTransformStorageBuffer {
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
+        let init_cap = 64usize;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Scene Transform2D StorageBuffer"),
+            size: (init_cap * std::mem::size_of::<Transform2D>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group =
+            Self::make_bind_group(device, layout, &buffer, "Scene Transform2D BindGroup");
+
+        let identity_bytes = bytemuck::bytes_of(&Transform2D::IDENTITY);
+        let identity_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Scene Identity Transform2D StorageBuffer"),
+            size: identity_bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut view) = identity_buffer.slice(..).get_mapped_range_mut() {
+            view.copy_from_slice(identity_bytes);
+        }
+        identity_buffer.unmap();
+        let identity_bind_group = Self::make_bind_group(
+            device,
+            layout,
+            &identity_buffer,
+            "Scene Identity Transform2D BindGroup",
+        );
+
+        Self {
+            buffer,
+            bind_group,
+            capacity_count: init_cap,
+            identity_bind_group,
+            _identity_buffer: identity_buffer,
+        }
+    }
+
+    fn make_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        buffer: &wgpu::Buffer,
+        label: &'static str,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        })
+    }
+
+    /// 上传全帧 `Transform2D` 表并返回上传字节数（表空时自动补 1 个恒等矩阵）。
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        transforms: &[Transform2D],
+    ) -> u32 {
+        let fallback = [Transform2D::IDENTITY];
+        let slice = if transforms.is_empty() {
+            &fallback[..]
+        } else {
+            transforms
+        };
+        if slice.len() > self.capacity_count {
+            let new_cap = slice.len().next_power_of_two().max(64);
+            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Scene Transform2D StorageBuffer"),
+                size: (new_cap * std::mem::size_of::<Transform2D>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.bind_group =
+                Self::make_bind_group(device, layout, &self.buffer, "Scene Transform2D BindGroup");
+            self.capacity_count = new_cap;
+        }
+        let bytes = bytemuck::cast_slice(slice);
+        queue.write_buffer(&self.buffer, 0, bytes);
+        bytes.len() as u32
+    }
+
+    #[inline]
+    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
+    }
+
+    #[inline]
+    pub(crate) fn identity_bind_group(&self) -> &wgpu::BindGroup {
+        &self.identity_bind_group
+    }
+}
+
 pub(crate) struct ScenePipelines {
+    pub(crate) transform_layout: wgpu::BindGroupLayout,
+    pub(crate) blur_uniform_layout: wgpu::BindGroupLayout,
     pub(crate) quad: wgpu::RenderPipeline,
     pub(crate) glyph_subpixel: wgpu::RenderPipeline,
     pub(crate) glyph_grayscale: wgpu::RenderPipeline,
     pub(crate) glyph_transparent: wgpu::RenderPipeline,
     pub(crate) glyph_color: wgpu::RenderPipeline,
+    pub(crate) backdrop_blur: wgpu::RenderPipeline,
 }
 
 impl ScenePipelines {
@@ -344,7 +746,37 @@ impl ScenePipelines {
         surface_format: wgpu::TextureFormat,
         uniform_layout: &wgpu::BindGroupLayout,
         glyph_layout: &wgpu::BindGroupLayout,
+        image_layout: &wgpu::BindGroupLayout,
     ) -> Self {
+        let transform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Scene Transform2D Storage Layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let blur_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Scene Backdrop Blur Uniform Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
         let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Scene Quad Instanced Shader"),
             source: wgpu::ShaderSource::Wgsl(
@@ -353,7 +785,7 @@ impl ScenePipelines {
         });
         let quad_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Scene Quad Instanced Pipeline Layout"),
-            bind_group_layouts: &[Some(uniform_layout)],
+            bind_group_layouts: &[Some(uniform_layout), Some(&transform_layout)],
             immediate_size: 0,
         });
         let quad = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -390,7 +822,11 @@ impl ScenePipelines {
         });
         let glyph_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Scene Glyph Instanced Pipeline Layout"),
-            bind_group_layouts: &[Some(uniform_layout), Some(glyph_layout)],
+            bind_group_layouts: &[
+                Some(uniform_layout),
+                Some(glyph_layout),
+                Some(&transform_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -422,12 +858,52 @@ impl ScenePipelines {
             })
         };
 
+        let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Scene Backdrop Blur Shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shaders/scene_backdrop_blur.wgsl").into(),
+            ),
+        });
+        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene Backdrop Blur Pipeline Layout"),
+            bind_group_layouts: &[Some(&blur_uniform_layout), Some(image_layout)],
+            immediate_size: 0,
+        });
+        let backdrop_blur = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Scene Backdrop Blur Pipeline"),
+            layout: Some(&blur_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blur_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
+            transform_layout,
+            blur_uniform_layout,
             quad,
             glyph_subpixel: make_glyph_pl("Scene Glyph Subpixel Instanced", "fs_subpixel"),
             glyph_grayscale: make_glyph_pl("Scene Glyph Grayscale Instanced", "fs_grayscale"),
             glyph_transparent: make_glyph_pl("Scene Glyph Transparent Instanced", "fs_transparent"),
             glyph_color: make_glyph_pl("Scene Glyph Color Instanced", "fs_color"),
+            backdrop_blur,
         }
     }
 }
@@ -448,13 +924,41 @@ struct WindowDrawPlan {
     glyph_batches: Vec<(GlyphMaterialKind, AnyAtlasEntry, Range<u32>)>,
 }
 
+/// 静态拓扑复用签名（全项一致时本帧仅上传 `Transform2D` StorageBuffer，零重建实例缓冲）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaticFramePlanKey {
+    pub(crate) static_signature: u64,
+    pub(crate) static_gen: u64,
+    pub(crate) target_w: u32,
+    pub(crate) target_h: u32,
+    pub(crate) scale_bits: u32,
+    pub(crate) eviction_gen: u64,
+    pub(crate) subpixel: bool,
+    pub(crate) has_backdrop: bool,
+    pub(crate) has_offscreen: bool,
+    pub(crate) has_textured_media: bool,
+}
+
+/// 缓存的主 Pass 静态绘制列表（仅用于零重传纯变换热更新路径）。
+pub(crate) struct CachedStaticFramePlan {
+    pub(crate) key: StaticFramePlanKey,
+    pub(crate) quad_count: usize,
+    pub(crate) glyph_count: usize,
+    pub(crate) total_rows: u32,
+    pub(crate) ops: Vec<crate::scene_graph_renderer::StaticReplayOp>,
+}
+
 /// `WgpuRenderer` 上惰性挂载的 Scene IR / Scene Graph 渲染状态总成。
 pub struct SceneRendererState {
     pub(crate) pipelines: ScenePipelines,
     pub row_cache: CompiledRowCache,
-    pub(crate) node_cache: FxHashMap<neomacs_display_protocol::scene_graph::CacheKey, CachedCompiledRow>,
+    pub(crate) node_cache:
+        FxHashMap<neomacs_display_protocol::scene_graph::CacheKey, CachedCompiledNodeChunk>,
     pub(crate) canvas_cache: CanvasTextureCache,
     pub(crate) offscreen_pool: LocalOffscreenPool,
+    pub(crate) transform_buf: GrowableTransformStorageBuffer,
+    pub(crate) cached_static_plan: Option<CachedStaticFramePlan>,
+    pub(crate) transform_only_frames_total: u64,
     pub(crate) frame_seq: u64,
     pub(crate) quad_buf: GrowableInstanceBuffer,
     pub(crate) glyph_buf: GrowableInstanceBuffer,
@@ -479,13 +983,26 @@ impl SceneRendererState {
         surface_format: wgpu::TextureFormat,
         uniform_layout: &wgpu::BindGroupLayout,
         glyph_layout: &wgpu::BindGroupLayout,
+        image_layout: &wgpu::BindGroupLayout,
     ) -> Self {
+        let pipelines = ScenePipelines::new(
+            device,
+            surface_format,
+            uniform_layout,
+            glyph_layout,
+            image_layout,
+        );
+        let transform_buf =
+            GrowableTransformStorageBuffer::new(device, &pipelines.transform_layout);
         Self {
-            pipelines: ScenePipelines::new(device, surface_format, uniform_layout, glyph_layout),
+            pipelines,
             row_cache: CompiledRowCache::new(),
             node_cache: FxHashMap::default(),
             canvas_cache: CanvasTextureCache::new(),
             offscreen_pool: LocalOffscreenPool::new(),
+            transform_buf,
+            cached_static_plan: None,
+            transform_only_frames_total: 0,
             frame_seq: 0,
             quad_buf: GrowableInstanceBuffer::new("Scene Quad Instance Buffer"),
             glyph_buf: GrowableInstanceBuffer::new("Scene Glyph Instance Buffer"),
@@ -499,6 +1016,10 @@ impl SceneRendererState {
             last_compiled_rows: Vec::new(),
             last_native_placements: Vec::new(),
         }
+    }
+
+    pub(crate) fn identity_transform_bind_group(&self) -> &wgpu::BindGroup {
+        self.transform_buf.identity_bind_group()
     }
 
     pub(crate) fn quad_pipeline(&self) -> &wgpu::RenderPipeline {
@@ -651,6 +1172,7 @@ pub(crate) fn compile_glyph_slice_into_buckets(
                 fg_color: fg_arr,
                 bg_color: bg_arr,
                 blend_params,
+                meta: [0, 1.0f32.to_bits(), 0, 0],
             };
 
             let binding_id = entry.binding_id_value();
@@ -819,11 +1341,13 @@ impl WgpuRenderer {
         // 惰性创建 SceneRendererState（共享现有 Uniform 与 Glyph BindGroupLayout）
         if self.scene_renderer.is_none() {
             let uniform_layout = self.draw_parameters_bind_group_layout();
+            let image_layout = self.image_bind_group_layout();
             self.scene_renderer = Some(SceneRendererState::new(
                 &self.device,
                 self.surface_format,
                 uniform_layout,
                 &self.glyph_bind_group_layout,
+                image_layout,
             ));
         }
 
@@ -1371,6 +1895,7 @@ impl WgpuRenderer {
             if has_quads && !frame_bg_range.is_empty() {
                 pass.set_pipeline(&sr.pipelines.quad);
                 pass.set_bind_group(0, uniform_binding, &[]);
+                pass.set_bind_group(1, sr.identity_transform_bind_group(), &[]);
                 if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
                     pass.set_vertex_buffer(0, slice);
                     pass.draw(0..6, frame_bg_range);
@@ -1390,6 +1915,7 @@ impl WgpuRenderer {
                 if has_quads && (!plan.bg_range.is_empty() || !plan.border_range.is_empty()) {
                     pass.set_pipeline(&sr.pipelines.quad);
                     pass.set_bind_group(0, uniform_binding, &[]);
+                    pass.set_bind_group(1, sr.identity_transform_bind_group(), &[]);
                     if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
                         pass.set_vertex_buffer(0, slice);
                         if !plan.bg_range.is_empty() {
@@ -1457,6 +1983,7 @@ impl WgpuRenderer {
                             pass.set_pipeline(pl);
                             pass.set_bind_group(0, uniform_binding, &[]);
                             pass.set_bind_group(1, bg_tex, &[]);
+                            pass.set_bind_group(2, sr.identity_transform_bind_group(), &[]);
                             pass.draw(0..6, range.clone());
                             stats.draw_calls += 1;
                             stats.bind_group_changes += 1;
@@ -1468,6 +1995,7 @@ impl WgpuRenderer {
                 if has_quads && !plan.deco_range.is_empty() {
                     pass.set_pipeline(&sr.pipelines.quad);
                     pass.set_bind_group(0, uniform_binding, &[]);
+                    pass.set_bind_group(1, sr.identity_transform_bind_group(), &[]);
                     if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
                         pass.set_vertex_buffer(0, slice);
                         pass.draw(0..6, plan.deco_range.clone());
@@ -1481,6 +2009,7 @@ impl WgpuRenderer {
             if has_quads && !overlay_quad_range.is_empty() {
                 pass.set_pipeline(&sr.pipelines.quad);
                 pass.set_bind_group(0, uniform_binding, &[]);
+                pass.set_bind_group(1, sr.identity_transform_bind_group(), &[]);
                 if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
                     pass.set_vertex_buffer(0, slice);
                     pass.draw(0..6, overlay_quad_range);
@@ -1510,6 +2039,7 @@ impl WgpuRenderer {
                         pass.set_pipeline(pl);
                         pass.set_bind_group(0, uniform_binding, &[]);
                         pass.set_bind_group(1, bg_tex, &[]);
+                        pass.set_bind_group(2, sr.identity_transform_bind_group(), &[]);
                         pass.draw(0..6, range.clone());
                         stats.draw_calls += 1;
                         stats.bind_group_changes += 1;

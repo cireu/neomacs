@@ -78,6 +78,8 @@ pub(crate) struct FrameCompositor {
     pub current_row_damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
     /// 当前帧对应的不可变 `FrameScene`（仅 `renderer-scene-ir` 路径启用时填充）。
     pub current_scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
+    /// 跨帧稳定 `TransformId` 槽位分配器（供 Scene Graph IR v3 GPU `StorageBuffer` 零重传查表）。
+    pub transform_allocator: neomacs_display_protocol::scene_graph::TransformSlotAllocator,
     pub child_frames: ChildFrameManager,
     hidden_child_frames: HashSet<u64>,
     pub(super) pending_child_frame_removals_to_present: Vec<u64>,
@@ -219,6 +221,8 @@ impl FrameCompositor {
             terminal_expansion: TerminalExpansion::default(),
             current_row_damage: None,
             current_scene: None,
+            transform_allocator:
+                neomacs_display_protocol::scene_graph::TransformSlotAllocator::new(),
             child_frames: ChildFrameManager::new(),
             hidden_child_frames: HashSet::new(),
             pending_child_frame_removals_to_present: Vec::new(),

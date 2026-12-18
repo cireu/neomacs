@@ -11,7 +11,7 @@ use crate::render_thread::frame_stats;
 use crate::render_thread::frame_windows::GuiFrameRenderState;
 use crate::render_thread::state::ChildFrameStyle;
 use neomacs_display_protocol::scene_graph::{
-    ChildFrameCompositeSpec, SceneGraph, SceneGraphBuilder,
+    ChildFrameCompositeSpec, SceneGraph, SceneGraphBuilder, Volatility,
 };
 use neomacs_display_protocol::scene_ir::FrameScene;
 use neomacs_display_protocol::types::{Color, Point, Rect};
@@ -38,13 +38,14 @@ fn child_font_environment_matches(
 fn build_unified_scene_graph(
     root_scene: &FrameScene,
     frame: &crate::core::frame_glyphs::FrameGlyphBuffer,
-    render: &GuiFrameRenderState,
+    render: &mut GuiFrameRenderState,
     sample: neomacs_display_protocol::frame_time::FrameSample,
     bg_gradient: Option<((f32, f32, f32), (f32, f32, f32))>,
     child_frame_style: &ChildFrameStyle,
     cursor_visible: bool,
+    scale_factor: f32,
 ) -> (SceneGraph, ChildFrameMotionOutcome) {
-    let mut builder = SceneGraphBuilder::new();
+    let mut builder = SceneGraphBuilder::with_allocator(&mut render.compositor.transform_allocator);
     let frame_rect = Rect::new(0.0, 0.0, root_scene.size_px.width, root_scene.size_px.height);
     let mut top_nodes = Vec::with_capacity(1 + render.compositor.child_frames.frames.len());
 
@@ -206,6 +207,7 @@ fn build_unified_scene_graph(
         let border_w = child_frame_buf.border_width;
         let border_color = child_frame_buf.border_color;
         let child_node = builder.emit_child_frame(ChildFrameCompositeSpec {
+            child_id,
             scene: child_scene,
             abs_origin: Point::new(base_x, base_y + offset_y),
             clip_in_root: clip_rect,
@@ -226,11 +228,12 @@ fn build_unified_scene_graph(
         top_nodes.push(child_node);
     }
 
-    let graph_root = builder.group(frame_rect, &top_nodes, false);
-    let graph = builder.finish(
+    let graph_root = builder.group(frame_rect, &top_nodes, Volatility::Static);
+    let graph = builder.finish_with_scale(
         root_scene,
         graph_root,
         render.compositor.current_scene_generation,
+        scale_factor,
     );
     (graph, outcome)
 }
@@ -284,6 +287,7 @@ pub(super) fn render_unified_scene_graph(
         inputs.bg_gradient,
         inputs.child_frame_style,
         cursor_visible,
+        renderer.scale_factor(),
     );
 
     // 单一 CommandEncoder 录制整棵 SceneGraph（含主帧 + 所有 ChildFrame + 局部离屏 Opacity/Filter）

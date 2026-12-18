@@ -1,7 +1,6 @@
-// Scene IR 统一 Instanced 字形着色器（Alpha / ClearType Subpixel / Transparent / Color Sprite）。
-// 1 字 = 1 个 GlyphInstance（80 字节），由 Vertex Shader 自动生成 6 顶点，
-// 相比 CPU 展开 6 顶点方案减少 ~6x CPU 组装与 PCIe 顶点上传带宽，
-// 并 100% 保留与 glyph_coverage.wgsl 相同的 DirectWrite gamma-1.4 / ClearType 混合数学。
+// Scene Graph IR v3 统一 Instanced 字形着色器（Alpha / ClearType Subpixel / Transparent / Color Sprite）。
+// 通过 `@group(2) @binding(0)` 只读 `StorageBuffer<Transform2D>` 在 GPU 顶点阶段实时查表，
+// 滚动/动画帧只需更新几十字节变换表，整屏字形静态实例缓冲零重建、零重传。
 
 struct Uniforms {
     screen_size: vec2<f32>,
@@ -12,6 +11,12 @@ struct Uniforms {
     content_pivot: vec2<f32>,
 }
 
+struct Transform2D {
+    m: vec4<f32>,
+    offset: vec2<f32>,
+    _pad: vec2<f32>,
+}
+
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
 
@@ -20,8 +25,11 @@ var glyph_texture: texture_2d<f32>;
 @group(1) @binding(1)
 var glyph_sampler: sampler;
 
+@group(2) @binding(0)
+var<storage, read> transforms: array<Transform2D>;
+
 struct GlyphInstanceInput {
-    // [x, y, w, h] 逻辑屏幕坐标
+    // 局部坐标 [x, y, w, h]
     @location(0) dst_rect: vec4<f32>,
     // [u_min, v_min, u_max, v_max]
     @location(1) atlas_uv: vec4<f32>,
@@ -29,6 +37,8 @@ struct GlyphInstanceInput {
     @location(3) bg_color: vec4<f32>,
     // [mode (0=Standard, 1=DirectWrite), enhanced_contrast, contrast_boost, clear_type_level]
     @location(4) blend_params: vec4<f32>,
+    // [transform_id, opacity_bits, _r2, _r3]
+    @location(5) xf_meta: vec4<u32>,
 }
 
 struct VertexOutput {
@@ -37,6 +47,7 @@ struct VertexOutput {
     @location(1) @interpolate(flat) fg_color: vec4<f32>,
     @location(2) @interpolate(flat) bg_color: vec4<f32>,
     @location(3) @interpolate(flat) blend_params: vec4<f32>,
+    @location(4) @interpolate(flat) instance_opacity: f32,
 }
 
 fn scale_position(p: vec2<f32>) -> vec2<f32> {
@@ -61,8 +72,15 @@ fn vs_main(
         default: { corner = vec2<f32>(0.0, 1.0); }
     }
 
-    let pos = inst.dst_rect.xy + corner * inst.dst_rect.zw;
-    let scaled = scale_position(pos);
+    let local_pt = inst.dst_rect.xy + corner * inst.dst_rect.zw;
+    let xf_count = arrayLength(&transforms);
+    let xf_idx = min(inst.xf_meta.x, max(xf_count, 1u) - 1u);
+    let xf = transforms[xf_idx];
+    let world = vec2<f32>(
+        xf.m.x * local_pt.x + xf.m.y * local_pt.y + xf.offset.x,
+        xf.m.z * local_pt.x + xf.m.w * local_pt.y + xf.offset.y,
+    );
+    let scaled = scale_position(world);
     let x = (scaled.x / uniforms.screen_size.x) * 2.0 - 1.0;
     let y = 1.0 - (scaled.y / uniforms.screen_size.y) * 2.0;
 
@@ -74,6 +92,7 @@ fn vs_main(
     out.fg_color = inst.fg_color;
     out.bg_color = inst.bg_color;
     out.blend_params = inst.blend_params;
+    out.instance_opacity = bitcast<f32>(inst.xf_meta.y);
     return out;
 }
 
@@ -158,8 +177,9 @@ fn fs_subpixel(in: VertexOutput) -> @location(0) vec4<f32> {
             vec3<f32>(1.0),
         );
     }
+    let eff_a = uniforms.content_alpha * in.instance_opacity;
     let rgb = mix(bg_srgb, fg_srgb, effective * in.fg_color.a);
-    return vec4<f32>(srgb_to_linear(rgb), uniforms.content_alpha);
+    return vec4<f32>(srgb_to_linear(rgb), eff_a);
 }
 
 @fragment
@@ -174,8 +194,9 @@ fn fs_grayscale(in: VertexOutput) -> @location(0) vec4<f32> {
     if in.blend_params.x > 0.5 {
         effective = dwrite_grayscale_alpha(coverage, fg_srgb, in.blend_params);
     }
+    let eff_a = uniforms.content_alpha * in.instance_opacity;
     let rgb = mix(bg_srgb, fg_srgb, vec3<f32>(effective * in.fg_color.a));
-    return vec4<f32>(srgb_to_linear(rgb), uniforms.content_alpha);
+    return vec4<f32>(srgb_to_linear(rgb), eff_a);
 }
 
 @fragment
@@ -185,11 +206,17 @@ fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
     if in.blend_params.x > 0.5 && raw_coverage > 0.0 {
         effective = dwrite_grayscale_alpha(raw_coverage, linear_to_srgb(in.fg_color.rgb), in.blend_params);
     }
-    return vec4<f32>(in.fg_color.rgb, effective * in.fg_color.a * uniforms.content_alpha);
+    return vec4<f32>(
+        in.fg_color.rgb,
+        effective * in.fg_color.a * uniforms.content_alpha * in.instance_opacity,
+    );
 }
 
 @fragment
 fn fs_color(in: VertexOutput) -> @location(0) vec4<f32> {
     let texel = textureSample(glyph_texture, glyph_sampler, in.tex_coords);
-    return vec4<f32>(texel.rgb * in.fg_color.rgb, texel.a * in.fg_color.a * uniforms.content_alpha);
+    return vec4<f32>(
+        texel.rgb * in.fg_color.rgb,
+        texel.a * in.fg_color.a * uniforms.content_alpha * in.instance_opacity,
+    );
 }

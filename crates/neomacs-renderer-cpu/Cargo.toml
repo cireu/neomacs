@@ -1,0 +1,25 @@
+[package]
+name = "neomacs-renderer-cpu"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-WGPU SIMD CPU Scene Graph IR v3 software renderer for Neomacs"
+
+[dependencies]
+neomacs-display-protocol.workspace = true
+neomacs-font-materializer.workspace = true
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+swash.workspace = true
+wide = "1.4"
+rayon.workspace = true
+image.workspace = true
+png.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

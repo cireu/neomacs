@@ -1,20 +1,18 @@
-//! 15 节点 Compositional Scene Graph 的 WGPU 单 Encoder GPU 渲染器。
+//! Scene Graph IR v3（5 容器 + 7 叶子 + 帧级元数据）的 WGPU 单 Encoder GPU 渲染器。
 //!
 //! 架构特征：
 //! 1. **严格单 `CommandEncoder` / 单 `queue.submit`**：主场景、所有 ChildFrame、
-//!    重叠半透明 `OpacityNode` / `FilterNode` 局部离屏子 Pass 以及可选调试屏 HUD
-//!    统一录制进同一个 `CommandEncoder`，消除历史多 Pass 多次 `queue.submit` 气泡；
-//! 2. **15 节点正交完备**：
-//!    - 6 组合节点：`Group` / `Transform` / `Clip` / `Opacity` / `Filter` / `Cache`
-//!    - 8 正交叶节点：`Quad`(5种SDF) / `GlyphRun` / `Fringe` / `Image`(含动图序列)
-//!      / `GpuTexture`(ShaderSurface/WebView/Video) / `Canvas`(tiny-skia 缓存纹理)
-//!      / `NativeView`(OS原生子视图几何解析) / `Cursor`(含按 `slot_id` 精确反色重绘)
-//! 3. **局部包围盒临时离屏池 `LocalOffscreenPool`**：
-//!    仅对重叠半透明 `OpacityNode` 与 `FilterNode` 按需借出局部包围盒尺寸纹理（64px 分桶复用），
-//!    彻底消灭全屏级 `composition_ring` / `retained_static` / `retained_scroll` 显存开销；
-//! 4. **自动相邻合批 + 长会话防泄漏**：
-//!    相邻同类 `Quad` 与同页 `GlyphRun` 自动合并为单次 Instanced Draw Call；
-//!    帧末周期性按 `frame_seq` 清扫 `node_cache`、`CompiledRowCache`、`CanvasTextureCache` 与 `LocalOffscreenPool`。
+//!    `EffectNode` 局部离屏、`BackdropNode` 目标采样毛玻璃模糊以及调试屏 HUD
+//!    统一录制进同一个 `CommandEncoder`；
+//! 2. **GPU `StorageBuffer` Transform 表 + 纯变换热更新快路径**：
+//!    `QuadInstance` / `GlyphInstance` 仅携带局部坐标与跨帧稳定 `transform_id`，
+//!    由 Vertex Shader 查表 `transforms[transform_id]` 直算世界坐标；
+//!    当静态拓扑未变仅滚动/光标滑动时，跳过实例重建与静态缓冲上传，仅上传 `transforms` 表；
+//! 3. **`CacheNode(Arc<SubScene>)` 零克隆复用**：
+//!    `node_cache` 持有 `Arc<CompiledRowChunk>`，命中行 0 堆克隆；
+//! 4. **真实 `BackdropNode` 局部毛玻璃**：
+//!    仅当本帧存在 `BackdropNode` 时按需借出主目标背板纹理，切分 Pass 拷贝局部目标像素、
+//!    经 9-tap 可分离高斯模糊后按圆角 SDF 裁切回写，普通帧零额外开销直画 Swapchain。
 
 use crate::canvas_raster::CanvasCacheKey;
 use crate::glyph_atlas::{
@@ -23,36 +21,39 @@ use crate::glyph_atlas::{
 use crate::renderer::WgpuRenderer;
 use crate::renderer::fringe_paint::{fringe_bitmap_rects, fringe_ink_color, fringe_place};
 use crate::scene_helpers::{
-    clipped_media_rect, coverage_background_color, coverage_foreground_color, inline_image_rect,
-    textured_quad_vertices_tinted,
+    clipped_media_rect, inline_image_rect, textured_quad_vertices_tinted,
 };
 use crate::scene_renderer::{
-    CachedCompiledRow, CompiledRowChunk, CompiledRowKey, GlyphInstance, QuadInstance,
-    RowGlyphBucket, SceneRenderStats, SceneRendererState, compile_glyph_slice_into_buckets,
-    rect_to_scissor,
+    BlurParamsUniform, CachedCompiledNodeChunk, CachedStaticFramePlan, CompiledRowChunk,
+    CompiledRowKey, GlyphInstance, QuadInstance, RowGlyphBucket, SceneRenderStats,
+    SceneRendererState, StaticFramePlanKey, compile_glyph_slice_into_buckets, rect_to_scissor,
 };
 use crate::vertex::GlyphVertex;
-use neomacs_display_protocol::frame_glyphs::{CursorStyle, GlyphRowRole};
+use neomacs_display_protocol::frame_glyphs::{FringeBitmapKind, FringeSide, GlyphRowRole};
 use neomacs_display_protocol::scene_graph::{
-    CacheKey, FilterKind, GpuTextureSource, NodeId, OffscreenRequirement, SceneGraph, SceneNode,
-    Transform2D,
+    BackdropFilter, BackdropNode, CacheKey, ClipShape, FilterOp, NodeId, OffscreenRequirement,
+    SceneGraph, SceneNode, SubScene, TextureNode, TextureRepeat, TextureSource, Transform2D,
+    TransformId,
 };
 use neomacs_display_protocol::scene_ir::{
-    ExternalSurfaceKey, ExternalTexturePrimitive, QuadPrimitive, RowSceneId,
+    ExternalSurfaceKey, ExternalTexturePrimitive, ImagePrimitive, RowSceneId,
 };
-use neomacs_display_protocol::types::{AnimatedCursor, Color, DisplayWindowId, FaceId, ImageId, Rect};
-use neomacs_display_protocol::{DeviceScale, ImageGlyphPresentation, PresentMapping};
+use neomacs_display_protocol::types::{
+    AnimatedCursor, Color, DisplayWindowId, FaceId, ImageId, Rect,
+};
+use neomacs_display_protocol::{DeviceScale, PresentMapping};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// 局部离屏纹理池最大物理边长（与 `MAX_SURFACE_SIZE` 对齐）。
 const MAX_OFFSCREEN_DIM: u32 = 4096;
 /// 局部离屏纹理尺寸分桶粒度（像素），减少窗口微调时的重建抖动。
 const OFFSCREEN_BUCKET_PX: u32 = 64;
 
-/// 局部离屏池中的单个可复用 GPU 纹理槽位。
+/// 局部离屏池中的单个可复用 GPU 纹理槽位（支持作为渲染目标、采样源与 `copy_texture_to_texture` 源/目标）。
 pub(crate) struct LocalOffscreenSlot {
-    pub(crate) _texture: wgpu::Texture,
+    pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) width_px: u32,
@@ -61,7 +62,7 @@ pub(crate) struct LocalOffscreenSlot {
     pub(crate) last_used_frame: u64,
 }
 
-/// 局部包围盒临时离屏纹理池（供重叠半透明 `OpacityNode` 与 `FilterNode` 按需复用）。
+/// 局部包围盒临时离屏纹理池（供 `EffectNode` 局部离屏与 `BackdropNode` 毛玻璃复用）。
 #[derive(Default)]
 pub struct LocalOffscreenPool {
     slots: Vec<LocalOffscreenSlot>,
@@ -143,7 +144,10 @@ impl LocalOffscreenPool {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -163,7 +167,7 @@ impl LocalOffscreenPool {
         });
         let idx = self.slots.len();
         self.slots.push(LocalOffscreenSlot {
-            _texture: texture,
+            texture,
             view,
             bind_group,
             width_px: bucket_w,
@@ -183,6 +187,21 @@ impl LocalOffscreenPool {
 pub(crate) fn round_up_bucket(v: u32) -> u32 {
     let v = v.max(1);
     v.div_ceil(OFFSCREEN_BUCKET_PX) * OFFSCREEN_BUCKET_PX
+}
+
+/// 纯静态拓扑回放操作（仅包含 Quads / Glyphs，用于纯变换热更新零重建快路径）。
+#[derive(Clone)]
+pub(crate) enum StaticReplayOp {
+    Quads {
+        scissor: [u32; 4],
+        range: Range<u32>,
+    },
+    Glyphs {
+        scissor: [u32; 4],
+        material: GlyphMaterialKind,
+        entry: AnyAtlasEntry,
+        range: Range<u32>,
+    },
 }
 
 /// 单个 Pass 内的有序绘制命令（相邻同类命令自动合批）。
@@ -223,11 +242,25 @@ enum DrawOp {
         slot_idx: usize,
         vert_range: Range<u32>,
     },
+    /// 真实背景毛玻璃：切分当前 Pass，从主背板拷贝目标区域 → 两趟可分离高斯模糊 → 按形状裁切回写。
+    BackdropBlur {
+        scissor: [u32; 4],
+        copy_origin_px: [u32; 2],
+        copy_size_px: [u32; 2],
+        dst_rect_px: [f32; 4],
+        radii_px: [f32; 4],
+        radius_px: f32,
+        slot_a: usize,
+        slot_b: usize,
+        opacity: f32,
+    },
 }
 
 /// 一个待录制到 `CommandEncoder` 的 RenderPass（既可是主目标，也可是局部离屏子 Pass）。
 struct CompiledPass {
     offscreen_slot: Option<usize>,
+    /// 若该离屏 Pass 需要后处理高斯模糊（`EffectNode` 含 `GaussianBlur`），记录临时辅助槽位与模糊半径。
+    post_blur: Option<(usize, f32, [u32; 2])>,
     logical_w: f32,
     logical_h: f32,
     target_w: u32,
@@ -245,6 +278,7 @@ impl CompiledPass {
     ) -> Self {
         Self {
             offscreen_slot,
+            post_blur: None,
             logical_w,
             logical_h,
             target_w,
@@ -303,48 +337,6 @@ impl CompiledPass {
     }
 }
 
-/// 把 `Transform2D` 和下推不透明度应用到 `QuadInstance` 上。
-#[inline]
-fn transform_quad(mut q: QuadInstance, xf: Transform2D, opacity: f32) -> QuadInstance {
-    if !xf.is_identity() {
-        let r = xf.apply_rect(Rect::new(q.bounds[0], q.bounds[1], q.bounds[2], q.bounds[3]));
-        q.bounds = [r.x, r.y, r.width, r.height];
-        if (xf.m[0] - 1.0).abs() > 1e-4 || (xf.m[3] - 1.0).abs() > 1e-4 {
-            let s = 0.5 * (xf.m[0].abs() + xf.m[3].abs());
-            for w in &mut q.border_widths {
-                *w *= s;
-            }
-            for cr in &mut q.corner_radii {
-                *cr *= s;
-            }
-        }
-    }
-    if opacity < 0.999 {
-        q.fill_color[3] *= opacity;
-        q.border_color[3] *= opacity;
-    }
-    q
-}
-
-/// 把 `Transform2D` 和下推不透明度应用到 `GlyphInstance` 上。
-#[inline]
-fn transform_glyph(mut g: GlyphInstance, xf: Transform2D, opacity: f32) -> GlyphInstance {
-    if !xf.is_identity() {
-        let r = xf.apply_rect(Rect::new(
-            g.dst_rect[0],
-            g.dst_rect[1],
-            g.dst_rect[2],
-            g.dst_rect[3],
-        ));
-        g.dst_rect = [r.x, r.y, r.width, r.height];
-    }
-    if opacity < 0.999 {
-        g.fg_color[3] *= opacity;
-        g.bg_color[3] *= opacity;
-    }
-    g
-}
-
 #[inline]
 fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
     let x0 = a[0].max(b[0]);
@@ -355,71 +347,6 @@ fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
         return None;
     }
     Some([x0, y0, x1 - x0, y1 - y0])
-}
-
-/// 递归计算子树在局部坐标下的近似包围盒（用于 `FilterNode` 等需局部离屏的节点）。
-fn estimate_subtree_local_bbox(graph: &SceneGraph, id: NodeId) -> Option<Rect> {
-    let node = graph.node(id)?;
-    match node {
-        SceneNode::Group(g) => {
-            if g.bounds.width > 0.0 && g.bounds.height > 0.0 {
-                return Some(g.bounds);
-            }
-            let mut acc: Option<Rect> = None;
-            for &child in graph.children_of(g) {
-                if let Some(r) = estimate_subtree_local_bbox(graph, child) {
-                    acc = Some(match acc {
-                        Some(prev) => union_rect(prev, r),
-                        None => r,
-                    });
-                }
-            }
-            acc
-        }
-        SceneNode::Transform(t) => {
-            let xf = graph.transform(t.transform_id);
-            estimate_subtree_local_bbox(graph, t.child).map(|r| xf.apply_rect(r))
-        }
-        SceneNode::Clip(c) => Some(c.shape.bounding_rect()),
-        SceneNode::Opacity(o) => {
-            if o.bounds.width > 0.0 && o.bounds.height > 0.0 {
-                Some(o.bounds)
-            } else {
-                estimate_subtree_local_bbox(graph, o.child)
-            }
-        }
-        SceneNode::Filter(f) => {
-            if f.bounds.width > 0.0 && f.bounds.height > 0.0 {
-                Some(f.bounds)
-            } else {
-                estimate_subtree_local_bbox(graph, f.child)
-            }
-        }
-        SceneNode::Cache(c) => {
-            if c.bounds.width > 0.0 && c.bounds.height > 0.0 {
-                Some(c.bounds)
-            } else {
-                estimate_subtree_local_bbox(graph, c.child)
-            }
-        }
-        SceneNode::Quad(q) => Some(q.bounds),
-        SceneNode::GlyphRun(gr) => Some(gr.bounds),
-        SceneNode::Fringe(fr) => Some(fr.bounds),
-        SceneNode::Image(im) => Some(im.dst_rect),
-        SceneNode::GpuTexture(gt) => Some(gt.dst_rect),
-        SceneNode::Canvas(cv) => Some(cv.dst_rect),
-        SceneNode::NativeView(nv) => Some(nv.bounds),
-        SceneNode::Cursor(cu) => Some(Rect::new(cu.x, cu.y, cu.width, cu.height)),
-    }
-}
-
-#[inline]
-fn union_rect(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.width).max(b.x + b.width);
-    let y1 = (a.y + a.height).max(b.y + b.height);
-    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 #[inline]
@@ -440,48 +367,137 @@ fn cache_key_to_row_id(key: CacheKey) -> Option<RowSceneId> {
     })
 }
 
-/// 检查 `CacheNode` 子树是否全部为可安全扁平缓存的叶子原语（无嵌套变换/滤镜/矢量画布/动态光标）。
-fn subtree_is_cacheable_row_chunk(graph: &SceneGraph, root: NodeId) -> bool {
-    let mut stack = vec![root];
-    while let Some(nid) = stack.pop() {
-        let Some(node) = graph.node(nid) else {
-            continue;
-        };
-        match node {
-            SceneNode::Group(g) => stack.extend_from_slice(graph.children_of(g)),
-            SceneNode::Quad(_)
-            | SceneNode::Fringe(_)
-            | SceneNode::Image(_)
-            | SceneNode::GpuTexture(_)
-            | SceneNode::GlyphRun(_)
-            | SceneNode::NativeView(_) => {}
-            _ => return false,
+/// 将 1-bit 位图掩码（Fringe / XBM / `:stipple` 平铺）编码为局部坐标 `QuadInstance` 序列（零纹理切换快路径）。
+#[allow(clippy::too_many_arguments)]
+fn emit_mask1bit_quads(
+    graph: &SceneGraph,
+    dst_rect: Rect,
+    clip_rect: Option<Rect>,
+    repeat: TextureRepeat,
+    bitmap_index: u16,
+    fg: Color,
+    bg: Color,
+    side: FringeSide,
+    kind: FringeBitmapKind,
+    transform_id: TransformId,
+    opacity: f32,
+    out: &mut Vec<QuadInstance>,
+) {
+    let Some(bitmap) = graph.resources.fringe_bitmaps.get(&bitmap_index) else {
+        return;
+    };
+    if repeat == TextureRepeat::Clamp {
+        let place = fringe_place(
+            dst_rect.x,
+            dst_rect.y,
+            dst_rect.width,
+            dst_rect.height,
+            clip_rect,
+            (0.0, 0.0),
+            bitmap,
+            side,
+            kind,
+        );
+        for rect in fringe_bitmap_rects(place) {
+            if let Some(color) = fringe_ink_color(rect.ink, fg, bg) {
+                out.push(
+                    QuadInstance::solid(rect.x, rect.y, rect.width, rect.height, color)
+                        .with_transform_opacity(transform_id, opacity),
+                );
+            }
+        }
+        return;
+    }
+
+    // 平铺模式（Emacs face `:stipple`）：按位图周期平铺并在 dst_rect 内裁切
+    let bw = (bitmap.width as f32).max(1.0);
+    let bh = (bitmap.height as f32).max(1.0);
+    let eff_clip = match clip_rect {
+        Some(c) => {
+            let x0 = dst_rect.x.max(c.x);
+            let y0 = dst_rect.y.max(c.y);
+            let x1 = (dst_rect.x + dst_rect.width).min(c.x + c.width);
+            let y1 = (dst_rect.y + dst_rect.height).min(c.y + c.height);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        }
+        None => dst_rect,
+    };
+    if bg.a > 0.0 {
+        out.push(
+            QuadInstance::solid(eff_clip.x, eff_clip.y, eff_clip.width, eff_clip.height, bg)
+                .with_transform_opacity(transform_id, opacity),
+        );
+    }
+    let repeat_x = matches!(repeat, TextureRepeat::RepeatX | TextureRepeat::RepeatXY);
+    let repeat_y = matches!(repeat, TextureRepeat::RepeatY | TextureRepeat::RepeatXY);
+    let cols = if repeat_x {
+        ((eff_clip.width / bw).ceil() as usize).clamp(1, 256)
+    } else {
+        1
+    };
+    let rows = if repeat_y {
+        ((eff_clip.height / bh).ceil() as usize).clamp(1, 256)
+    } else {
+        1
+    };
+    for ry in 0..rows {
+        let ty = eff_clip.y + ry as f32 * bh;
+        if ty >= eff_clip.y + eff_clip.height {
+            break;
+        }
+        for cx in 0..cols {
+            let tx = eff_clip.x + cx as f32 * bw;
+            if tx >= eff_clip.x + eff_clip.width {
+                break;
+            }
+            let tile_rect = Rect::new(tx, ty, bw, bh);
+            let place = fringe_place(
+                tile_rect.x,
+                tile_rect.y,
+                tile_rect.width,
+                tile_rect.height,
+                Some(eff_clip),
+                (0.0, 0.0),
+                bitmap,
+                side,
+                kind,
+            );
+            for rect in fringe_bitmap_rects(place) {
+                if let Some(color) = fringe_ink_color(rect.ink, fg, Color::TRANSPARENT) {
+                    out.push(
+                        QuadInstance::solid(rect.x, rect.y, rect.width, rect.height, color)
+                            .with_transform_opacity(transform_id, opacity),
+                    );
+                }
+            }
         }
     }
-    true
 }
 
-/// 将 `CacheNode` 下的扁平叶节点子树编译为可跨帧复用的 `CompiledRowChunk`。
+/// 将 `CacheNode` 持有的局部坐标 [`SubScene`] 编译为可跨帧零克隆复用的 `Arc<CompiledRowChunk>`。
 #[allow(clippy::too_many_arguments)]
-fn compile_row_subtree_chunk(
+fn compile_subscene_chunk(
     graph: &SceneGraph,
-    child_id: NodeId,
+    sub: &SubScene,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     atlas: &mut WgpuGlyphAtlas,
     scale_factor: f32,
     enable_subpixel: bool,
     face_id_cache: &mut FxHashMap<FaceId, CachedFaceFontIdentity>,
-) -> CompiledRowChunk {
+) -> Arc<CompiledRowChunk> {
     let mut chunk = CompiledRowChunk::default();
-    let mut stack = vec![child_id];
-    let mut ordered = Vec::new();
+    let mut stack = vec![sub.root];
+    let mut ordered = Vec::with_capacity(sub.nodes.len());
     while let Some(nid) = stack.pop() {
-        let Some(node) = graph.node(nid) else {
+        let Some(node) = sub.node(nid) else {
             continue;
         };
         if let SceneNode::Group(g) = node {
-            let kids = graph.children_of(g);
+            let kids = sub.children_of(g);
             for &kid in kids.iter().rev() {
                 stack.push(kid);
             }
@@ -492,69 +508,26 @@ fn compile_row_subtree_chunk(
 
     let mut saw_glyphs = false;
     for nid in ordered {
-        let Some(node) = graph.node(nid) else {
+        let Some(node) = sub.node(nid) else {
             continue;
         };
         match node {
             SceneNode::Quad(q) => {
-                if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
-                    if saw_glyphs {
-                        chunk.deco_quads.push(inst);
-                    } else {
-                        chunk.bg_quads.push(inst);
-                    }
-                }
-            }
-            SceneNode::Fringe(fr) => {
-                if let Some(bitmap) = graph.resources.fringe_bitmaps.get(&fr.bitmap_index) {
-                    let place = fringe_place(
-                        fr.bounds.x,
-                        fr.bounds.y,
-                        fr.bounds.width,
-                        fr.bounds.height,
-                        fr.clip_rect,
-                        (0.0, 0.0),
-                        bitmap,
-                        fr.side,
-                        fr.kind,
-                    );
-                    for rect in fringe_bitmap_rects(place) {
-                        if let Some(color) = fringe_ink_color(rect.ink, fr.fg, fr.bg) {
-                            chunk.bg_quads.push(QuadInstance::solid(
-                                rect.x,
-                                rect.y,
-                                rect.width,
-                                rect.height,
-                                color,
-                            ));
-                        }
-                    }
-                }
-            }
-            SceneNode::Image(im) => {
-                chunk.images.push(*im);
-            }
-            SceneNode::GpuTexture(gt) => {
-                let surface = match gt.source {
-                    GpuTextureSource::ShaderSurface(id) => Some(ExternalSurfaceKey::ShaderSurface(id)),
-                    GpuTextureSource::Video(id) => Some(ExternalSurfaceKey::Video(id)),
-                    GpuTextureSource::WebViewTexture(id) => {
-                        Some(ExternalSurfaceKey::WebViewTexture(id))
-                    }
-                    _ => None,
+                let dst = if saw_glyphs {
+                    &mut chunk.deco_quads
+                } else {
+                    &mut chunk.bg_quads
                 };
-                if let Some(surface) = surface {
-                    chunk.external_textures.push(ExternalTexturePrimitive {
-                        surface,
-                        dst_rect: gt.dst_rect,
-                        clip_rect: None,
-                        opacity: gt.opacity,
-                        fallback_bg: gt.fallback_bg,
-                    });
+                QuadInstance::push_from_quad_node(q, TransformId(0), 1.0, dst);
+            }
+            SceneNode::Decoration(d) => {
+                if let Some(inst) = QuadInstance::from_decoration_node(d, TransformId(0), 1.0) {
+                    chunk.deco_quads.push(inst);
                 }
             }
             SceneNode::GlyphRun(gr) => {
                 saw_glyphs = true;
+                let subpx = enable_subpixel && gr.allow_subpixel;
                 compile_glyph_slice_into_buckets(
                     &gr.glyphs,
                     &graph.resources.faces,
@@ -562,18 +535,84 @@ fn compile_row_subtree_chunk(
                     queue,
                     atlas,
                     scale_factor,
-                    enable_subpixel,
+                    subpx,
                     face_id_cache,
                     &mut chunk.glyph_buckets,
                 );
             }
+            SceneNode::Texture(tex) => match tex.source {
+                TextureSource::Mask1Bit {
+                    bitmap_index,
+                    fg,
+                    bg,
+                    side,
+                    kind,
+                } => {
+                    emit_mask1bit_quads(
+                        graph,
+                        tex.dst_rect,
+                        tex.clip_rect,
+                        tex.repeat,
+                        bitmap_index,
+                        fg,
+                        bg,
+                        side,
+                        kind,
+                        TransformId(0),
+                        tex.opacity,
+                        &mut chunk.border_quads,
+                    );
+                }
+                TextureSource::Image {
+                    image_id,
+                    source_rect,
+                    presentation,
+                } => {
+                    chunk.images.push(ImagePrimitive {
+                        image_id,
+                        dst_rect: tex.dst_rect,
+                        source_rect,
+                        clip_rect: tex.clip_rect,
+                        fallback_bg: tex.fallback_bg,
+                        presentation,
+                    });
+                }
+                TextureSource::Video(id) => {
+                    chunk.external_textures.push(ExternalTexturePrimitive {
+                        surface: ExternalSurfaceKey::Video(id),
+                        dst_rect: tex.dst_rect,
+                        clip_rect: tex.clip_rect,
+                        opacity: tex.opacity,
+                        fallback_bg: tex.fallback_bg,
+                    });
+                }
+                TextureSource::WebViewTexture(id) => {
+                    chunk.external_textures.push(ExternalTexturePrimitive {
+                        surface: ExternalSurfaceKey::WebViewTexture(id),
+                        dst_rect: tex.dst_rect,
+                        clip_rect: tex.clip_rect,
+                        opacity: tex.opacity,
+                        fallback_bg: tex.fallback_bg,
+                    });
+                }
+                TextureSource::ShaderSurface(id) => {
+                    chunk.external_textures.push(ExternalTexturePrimitive {
+                        surface: ExternalSurfaceKey::ShaderSurface(id),
+                        dst_rect: tex.dst_rect,
+                        clip_rect: tex.clip_rect,
+                        opacity: tex.opacity,
+                        fallback_bg: tex.fallback_bg,
+                    });
+                }
+                TextureSource::ExternalShared(_) => {}
+            },
             _ => {}
         }
     }
-    chunk
+    Arc::new(chunk)
 }
 
-/// 将 `SceneGraph` 打包为有序 RenderPass 列表（含按需局部离屏子 Pass）的编译上下文。
+/// 遍历场景图时使用的可变上下文。
 struct GraphCompileCtx<'a> {
     graph: &'a SceneGraph,
     device: &'a wgpu::Device,
@@ -586,220 +625,202 @@ struct GraphCompileCtx<'a> {
     glyph_atlas: &'a mut WgpuGlyphAtlas,
     sr: &'a mut SceneRendererState,
     face_id_cache: FxHashMap<FaceId, CachedFaceFontIdentity>,
+    /// 本帧待上传到 GPU `StorageBuffer` 的世界变换表（槽位 0..graph.transforms.len() 跨帧稳定，
+    /// 局部离屏子 Pass 使用的相对变换追加在尾部）。
+    frame_transforms: Vec<Transform2D>,
     sf: f32,
     device_scale: DeviceScale,
     enable_subpixel: bool,
     current_frame: u64,
     eviction_gen: u64,
     scale_bits: u32,
-    cursor_visible: bool,
-    animated_cursor: Option<AnimatedCursor>,
     record_compiled: bool,
     all_textured_verts: Vec<GlyphVertex>,
     pre_passes: Vec<CompiledPass>,
-    pending_filled_cursors: Vec<(
-        neomacs_display_protocol::frame_glyphs::WindowCursor,
-        [u32; 4],
-        f32,
-    )>,
-    emitted_glyph_batches: Vec<(GlyphMaterialKind, AnyAtlasEntry, Range<u32>)>,
+    has_backdrop: bool,
+    has_offscreen: bool,
+    has_textured_media: bool,
     stats: SceneRenderStats,
 }
 
 impl<'a> GraphCompileCtx<'a> {
+    fn push_ephemeral_transform(&mut self, xf: Transform2D) -> TransformId {
+        if xf.is_identity() {
+            return TransformId(0);
+        }
+        let id = TransformId(self.frame_transforms.len() as u32);
+        self.frame_transforms.push(xf);
+        id
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn walk_node(
         &mut self,
-        node_id: NodeId,
+        id: NodeId,
         pass: &mut CompiledPass,
+        active_tid: TransformId,
         xf: Transform2D,
         scissor: [u32; 4],
         opacity: f32,
+        in_effect: bool,
     ) {
-        let Some(node) = self.graph.node(node_id) else {
-            return;
-        };
         if opacity <= 0.001 {
             return;
         }
+        let Some(node) = self.graph.node(id) else {
+            return;
+        };
         match node {
             SceneNode::Group(g) => {
-                let children = self.graph.children_of(g);
-                for &child in children {
-                    self.walk_node(child, pass, xf, scissor, opacity);
+                for &child in self.graph.children_of(g) {
+                    self.walk_node(child, pass, active_tid, xf, scissor, opacity, in_effect);
                 }
             }
             SceneNode::Transform(t) => {
-                let local = self.graph.transform(t.transform_id);
-                let next_xf = xf.compose(local);
-                self.walk_node(t.child, pass, next_xf, scissor, opacity);
+                let next_xf = xf.compose(t.local).snapped(t.snap, self.sf);
+                let next_tid = if pass.offscreen_slot.is_none() {
+                    // 主目标 Pass 直接复用跨帧稳定的 TransformId（已烘焙于 frame_transforms）
+                    let idx = t.transform_id.0 as usize;
+                    if idx < self.frame_transforms.len() {
+                        t.transform_id
+                    } else {
+                        self.push_ephemeral_transform(next_xf)
+                    }
+                } else {
+                    self.push_ephemeral_transform(next_xf)
+                };
+                self.walk_node(t.child, pass, next_tid, next_xf, scissor, opacity, in_effect);
             }
             SceneNode::Clip(c) => {
-                let clip_rect = c.shape.bounding_rect();
-                let mapped = xf.apply_rect(clip_rect);
-                let Some(next_sc) =
-                    rect_to_scissor(mapped, self.sf, pass.target_w, pass.target_h)
-                        .and_then(|sc| intersect_scissor(scissor, sc))
+                let world_r = xf.apply_rect(c.shape.bounding_rect());
+                let Some(next_sc) = rect_to_scissor(world_r, self.sf, pass.target_w, pass.target_h)
+                    .and_then(|r_sc| intersect_scissor(scissor, r_sc))
                 else {
                     return;
                 };
-                self.walk_node(c.child, pass, xf, next_sc, opacity);
+                self.walk_node(c.child, pass, active_tid, xf, next_sc, opacity, in_effect);
             }
-            SceneNode::Opacity(o) => match self.graph.offscreen_requirement(node_id) {
+            SceneNode::Effect(eff) => match self.graph.offscreen_requirement(id) {
                 OffscreenRequirement::Cull => {}
                 OffscreenRequirement::None => {
                     self.walk_node(
-                        o.child,
+                        eff.child,
                         pass,
+                        active_tid,
                         xf,
                         scissor,
-                        opacity * o.alpha.clamp(0.0, 1.0),
+                        opacity * eff.alpha.clamp(0.0, 1.0),
+                        in_effect || eff.alpha < 0.999,
                     );
                 }
-                OffscreenRequirement::LocalBbox(local_bbox) => {
+                OffscreenRequirement::LocalBbox(mut local_bbox) => {
+                    self.has_offscreen = true;
+                    let mut blur_radius = 0.0f32;
+                    let mut tint = [1.0, 1.0, 1.0, (opacity * eff.alpha).clamp(0.0, 1.0)];
+                    for f in &eff.filters {
+                        match f {
+                            FilterOp::GaussianBlur { radius_px } if *radius_px > 0.0 => {
+                                blur_radius = blur_radius.max(radius_px.clamp(0.0, 32.0));
+                            }
+                            FilterOp::ColorMatrix(m) => {
+                                tint = [
+                                    (m[0] + m[4]).clamp(0.0, 2.0),
+                                    (m[6] + m[9]).clamp(0.0, 2.0),
+                                    (m[12] + m[14]).clamp(0.0, 2.0),
+                                    ((m[18] + m[19]) * tint[3]).clamp(0.0, 1.0),
+                                ];
+                            }
+                            _ => {}
+                        }
+                    }
+                    if blur_radius > 0.0 {
+                        local_bbox = Rect::new(
+                            local_bbox.x - blur_radius,
+                            local_bbox.y - blur_radius,
+                            local_bbox.width + blur_radius * 2.0,
+                            local_bbox.height + blur_radius * 2.0,
+                        );
+                    }
                     self.emit_offscreen_subtree(
-                        o.child,
+                        eff.child,
                         local_bbox,
-                        [1.0, 1.0, 1.0, (opacity * o.alpha).clamp(0.0, 1.0)],
+                        tint,
+                        blur_radius,
                         pass,
                         xf,
                         scissor,
                     );
                 }
             },
-            SceneNode::Filter(f) => {
-                let Some(mut local_bbox) = (if f.bounds.width > 0.0 && f.bounds.height > 0.0 {
-                    Some(f.bounds)
-                } else {
-                    estimate_subtree_local_bbox(self.graph, f.child)
-                }) else {
-                    self.walk_node(f.child, pass, xf, scissor, opacity);
-                    return;
-                };
-                let mut tint = [1.0, 1.0, 1.0, opacity];
-                match f.kind {
-                    FilterKind::GaussianBlur { radius_px }
-                    | FilterKind::BackdropBlur { radius_px } => {
-                        let pad = radius_px.clamp(0.0, 32.0);
-                        local_bbox = Rect::new(
-                            local_bbox.x - pad,
-                            local_bbox.y - pad,
-                            local_bbox.width + pad * 2.0,
-                            local_bbox.height + pad * 2.0,
-                        );
-                    }
-                    FilterKind::ColorMatrix(m) => {
-                        tint = [
-                            (m[0] + m[4]).clamp(0.0, 2.0),
-                            (m[6] + m[9]).clamp(0.0, 2.0),
-                            (m[12] + m[14]).clamp(0.0, 2.0),
-                            ((m[18] + m[19]) * opacity).clamp(0.0, 1.0),
-                        ];
-                    }
-                    FilterKind::ShaderPass(_) => {}
-                }
-                self.emit_offscreen_subtree(f.child, local_bbox, tint, pass, xf, scissor);
-            }
             SceneNode::Cache(c) => {
-                if subtree_is_cacheable_row_chunk(self.graph, c.child) {
-                    self.stats.total_rows += 1;
-                    let expected = CompiledRowKey {
-                        content_hash: c.content_hash,
-                        atlas_eviction_gen: self.eviction_gen,
-                        scale_bits: self.scale_bits,
-                        subpixel: self.enable_subpixel,
-                    };
-                    let hit = if let Some(cached) = self.sr.node_cache.get_mut(&c.key)
-                        && cached.key == expected
-                    {
-                        cached.last_used_frame = self.current_frame;
-                        true
-                    } else {
-                        false
-                    };
-
-                    if hit {
-                        self.stats.cached_rows += 1;
-                    } else {
-                        self.stats.compiled_rows += 1;
-                        if self.record_compiled
-                            && let Some(row_id) = cache_key_to_row_id(c.key)
-                        {
-                            self.sr.last_compiled_rows.push(row_id);
-                        }
-                        let chunk = compile_row_subtree_chunk(
-                            self.graph,
-                            c.child,
-                            self.device,
-                            self.queue,
-                            self.glyph_atlas,
-                            self.sf,
-                            self.enable_subpixel,
-                            &mut self.face_id_cache,
-                        );
-                        let final_gen = self.glyph_atlas.eviction_generation();
-                        self.sr.node_cache.insert(
-                            c.key,
-                            CachedCompiledRow {
-                                key: CompiledRowKey {
-                                    atlas_eviction_gen: final_gen,
-                                    ..expected
-                                },
-                                chunk,
-                                last_used_frame: self.current_frame,
-                            },
-                        );
-                    }
-
-                    if let Some(chunk) = self.sr.node_cache.get(&c.key).map(|e| e.chunk.clone()) {
-                        self.emit_compiled_row_chunk(&chunk, pass, xf, scissor, opacity);
-                    }
+                self.stats.total_rows += 1;
+                let subpx_ok =
+                    self.enable_subpixel && opacity >= 0.999 && !in_effect && xf.is_pure_translation();
+                let expected = CompiledRowKey {
+                    content_hash: c.content_hash,
+                    atlas_eviction_gen: self.eviction_gen,
+                    scale_bits: self.scale_bits,
+                    subpixel: subpx_ok,
+                };
+                let cached_arc = if let Some(entry) = self.sr.node_cache.get_mut(&c.key)
+                    && entry.key == expected
+                {
+                    entry.last_used_frame = self.current_frame;
+                    self.stats.cached_rows += 1;
+                    Arc::clone(&entry.chunk)
                 } else {
-                    self.walk_node(c.child, pass, xf, scissor, opacity);
-                }
+                    self.stats.compiled_rows += 1;
+                    if self.record_compiled
+                        && let Some(row_id) = cache_key_to_row_id(c.key)
+                    {
+                        self.sr.last_compiled_rows.push(row_id);
+                    }
+                    let chunk = compile_subscene_chunk(
+                        self.graph,
+                        &c.payload,
+                        self.device,
+                        self.queue,
+                        self.glyph_atlas,
+                        self.sf,
+                        subpx_ok,
+                        &mut self.face_id_cache,
+                    );
+                    let final_gen = self.glyph_atlas.eviction_generation();
+                    self.sr.node_cache.insert(
+                        c.key,
+                        CachedCompiledNodeChunk {
+                            key: CompiledRowKey {
+                                atlas_eviction_gen: final_gen,
+                                ..expected
+                            },
+                            chunk: Arc::clone(&chunk),
+                            last_used_frame: self.current_frame,
+                        },
+                    );
+                    chunk
+                };
+                self.emit_compiled_chunk(&cached_arc, pass, active_tid, xf, scissor, opacity);
             }
             SceneNode::Quad(q) => {
-                if let Some(inst) = QuadInstance::from_primitive(q, 0.0, 0.0) {
-                    let start = self.sr.quad_scratch.len() as u32;
-                    self.sr
-                        .quad_scratch
-                        .push(transform_quad(inst, xf, opacity));
-                    let end = self.sr.quad_scratch.len() as u32;
-                    pass.push_quad_range(scissor, start..end);
-                }
+                let start = self.sr.quad_scratch.len() as u32;
+                QuadInstance::push_from_quad_node(q, active_tid, opacity, &mut self.sr.quad_scratch);
+                let end = self.sr.quad_scratch.len() as u32;
+                pass.push_quad_range(scissor, start..end);
             }
-            SceneNode::Fringe(fr) => {
-                if let Some(bitmap) = self.graph.resources.fringe_bitmaps.get(&fr.bitmap_index) {
-                    let place = fringe_place(
-                        fr.bounds.x,
-                        fr.bounds.y,
-                        fr.bounds.width,
-                        fr.bounds.height,
-                        fr.clip_rect,
-                        (0.0, 0.0),
-                        bitmap,
-                        fr.side,
-                        fr.kind,
-                    );
+            SceneNode::Decoration(d) => {
+                if let Some(inst) = QuadInstance::from_decoration_node(d, active_tid, opacity) {
                     let start = self.sr.quad_scratch.len() as u32;
-                    for rect in fringe_bitmap_rects(place) {
-                        if let Some(color) = fringe_ink_color(rect.ink, fr.fg, fr.bg) {
-                            let inst = QuadInstance::solid(
-                                rect.x,
-                                rect.y,
-                                rect.width,
-                                rect.height,
-                                color,
-                            );
-                            self.sr
-                                .quad_scratch
-                                .push(transform_quad(inst, xf, opacity));
-                        }
-                    }
+                    self.sr.quad_scratch.push(inst);
                     let end = self.sr.quad_scratch.len() as u32;
                     pass.push_quad_range(scissor, start..end);
                 }
             }
             SceneNode::GlyphRun(gr) => {
+                let subpx_ok = self.enable_subpixel
+                    && gr.allow_subpixel
+                    && opacity >= 0.999
+                    && !in_effect
+                    && xf.is_pure_translation();
                 let mut buckets: Vec<RowGlyphBucket> = Vec::new();
                 compile_glyph_slice_into_buckets(
                     &gr.glyphs,
@@ -808,36 +829,25 @@ impl<'a> GraphCompileCtx<'a> {
                     self.queue,
                     self.glyph_atlas,
                     self.sf,
-                    self.enable_subpixel,
+                    subpx_ok,
                     &mut self.face_id_cache,
                     &mut buckets,
                 );
-                self.emit_glyph_buckets(&buckets, pass, xf, scissor, opacity);
+                self.emit_glyph_buckets(&buckets, pass, active_tid, scissor, opacity);
             }
-            SceneNode::Image(im) => {
-                self.emit_image_primitive(im, pass, xf, scissor, opacity);
-            }
-            SceneNode::GpuTexture(gt) => {
-                self.emit_gpu_texture(
-                    gt.source,
-                    gt.dst_rect,
-                    None,
-                    gt.uv_rect,
-                    gt.fallback_bg,
-                    pass,
-                    xf,
-                    scissor,
-                    opacity * gt.opacity.clamp(0.0, 1.0),
-                );
+            SceneNode::Texture(tex) => {
+                self.emit_texture_node(tex, pass, active_tid, xf, scissor, opacity);
             }
             SceneNode::Canvas(cv) => {
+                self.has_textured_media = true;
+                let eff_scale = (self.sf * xf.effective_scale()).clamp(0.5, 8.0);
                 if let Some(key) = self.sr.canvas_cache.ensure_and_key(
                     self.device,
                     self.queue,
                     self.image_bind_group_layout,
                     self.image_sampler,
                     cv,
-                    self.sf,
+                    eff_scale,
                     self.current_frame,
                 ) {
                     let mapped = xf.apply_rect(cv.dst_rect);
@@ -864,60 +874,86 @@ impl<'a> GraphCompileCtx<'a> {
                     }
                 }
             }
-            SceneNode::NativeView(_) => {
-                // OS 原生子视图摆放列表已在 Stage 1 开头经 `graph.resolve_native_views()` 精确解析。
+            SceneNode::Backdrop(bd) => {
+                self.emit_backdrop_node(bd, pass, xf, scissor, opacity);
             }
-            SceneNode::Cursor(c) => {
-                if !self.cursor_visible {
-                    return;
-                }
-                let (cx, cy, cw, ch) = if c.active
-                    && let Some(anim) = self.animated_cursor.as_ref()
-                    && anim.window_id == c.window_id
-                {
-                    (anim.x, anim.y, anim.width.max(1.0), anim.height.max(1.0))
-                } else {
-                    (c.x, c.y, c.width, c.height)
-                };
-                let start = self.sr.quad_scratch.len() as u32;
-                let mut push_cursor_quad = |x: f32, y: f32, w: f32, h: f32| {
-                    let inst = QuadInstance::solid(x, y, w, h, c.color);
-                    self.sr
-                        .quad_scratch
-                        .push(transform_quad(inst, xf, opacity));
-                };
-                match c.style {
-                    CursorStyle::FilledBox => {
-                        push_cursor_quad(cx, cy, cw, ch);
-                        self.pending_filled_cursors
-                            .push((c.clone(), scissor, opacity));
-                    }
-                    CursorStyle::Bar(bw) => {
-                        let w = CursorStyle::bar_paint_width(bw, cw);
-                        push_cursor_quad(cx, cy, w, ch);
-                    }
-                    CursorStyle::Hbar(hh) => {
-                        let w = CursorStyle::hbar_paint_width(cw);
-                        push_cursor_quad(cx, cy + ch - hh, w, hh);
-                    }
-                    CursorStyle::Hollow => {
-                        push_cursor_quad(cx, cy, cw, 1.0);
-                        push_cursor_quad(cx, cy + ch - 1.0, cw, 1.0);
-                        push_cursor_quad(cx, cy, 1.0, ch);
-                        push_cursor_quad(cx + cw - 1.0, cy, 1.0, ch);
-                    }
-                }
-                let end = self.sr.quad_scratch.len() as u32;
-                pass.push_quad_range(scissor, start..end);
+            SceneNode::NativeView(_) => {
+                // OS 原生子视图几何与降级状态已在帧开头由 `graph.resolve_native_views()` 解析。
             }
         }
     }
 
+    fn emit_backdrop_node(
+        &mut self,
+        bd: &BackdropNode,
+        pass: &mut CompiledPass,
+        xf: Transform2D,
+        scissor: [u32; 4],
+        opacity: f32,
+    ) {
+        let radius_px = match bd.filter {
+            BackdropFilter::Blur { radius_px } => radius_px.clamp(0.0, 32.0),
+            BackdropFilter::ColorMatrix(_) => 0.0,
+        };
+        if radius_px <= 0.05 {
+            return;
+        }
+        let world_r = xf.apply_rect(bd.shape.bounding_rect());
+        let Some(sc) = rect_to_scissor(world_r, self.sf, pass.target_w, pass.target_h)
+            .and_then(|s| intersect_scissor(scissor, s))
+        else {
+            return;
+        };
+        let [cx, cy, cw, ch] = sc;
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let slot_a = self.sr.offscreen_pool.acquire(
+            self.device,
+            self.surface_format,
+            self.image_bind_group_layout,
+            self.image_sampler,
+            cw,
+            ch,
+            self.current_frame,
+        );
+        let slot_b = self.sr.offscreen_pool.acquire(
+            self.device,
+            self.surface_format,
+            self.image_bind_group_layout,
+            self.image_sampler,
+            cw,
+            ch,
+            self.current_frame,
+        );
+        let radii_px = match bd.shape {
+            ClipShape::Rect(_) => [0.0; 4],
+            ClipShape::RoundedRect { radii, .. } => {
+                let s = self.sf * xf.effective_scale();
+                [radii[0] * s, radii[1] * s, radii[2] * s, radii[3] * s]
+            }
+        };
+        self.has_backdrop = true;
+        pass.ops.push(DrawOp::BackdropBlur {
+            scissor: sc,
+            copy_origin_px: [cx, cy],
+            copy_size_px: [cw, ch],
+            dst_rect_px: [cx as f32, cy as f32, cw as f32, ch as f32],
+            radii_px,
+            radius_px: radius_px * self.sf,
+            slot_a,
+            slot_b,
+            opacity,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_offscreen_subtree(
         &mut self,
         child_id: NodeId,
         local_bbox: Rect,
         tint: [f32; 4],
+        blur_radius: f32,
         parent_pass: &mut CompiledPass,
         xf: Transform2D,
         scissor: [u32; 4],
@@ -948,20 +984,47 @@ impl<'a> GraphCompileCtx<'a> {
             let s = self.sr.offscreen_pool.slot(slot_idx).unwrap();
             (s.width_px, s.height_px)
         };
-        let tex_logical_w = tex_w as f32 / self.sf;
-        let tex_logical_h = tex_h as f32 / self.sf;
+        let sub_logical_w = tex_w as f32 / self.sf;
+        let sub_logical_h = tex_h as f32 / self.sf;
+        let mut sub_pass = CompiledPass::new(
+            Some(slot_idx),
+            sub_logical_w,
+            sub_logical_h,
+            tex_w,
+            tex_h,
+        );
+        if blur_radius > 0.05 {
+            let tmp_slot = self.sr.offscreen_pool.acquire(
+                self.device,
+                self.surface_format,
+                self.image_bind_group_layout,
+                self.image_sampler,
+                req_w_px,
+                req_h_px,
+                self.current_frame,
+            );
+            sub_pass.post_blur = Some((tmp_slot, blur_radius * self.sf, [req_w_px, req_h_px]));
+        }
 
-        let mut sub_pass =
-            CompiledPass::new(Some(slot_idx), tex_logical_w, tex_logical_h, tex_w, tex_h);
         let sub_xf = Transform2D::translate(-bx0, -by0).compose(xf);
-        let sub_scissor = [0, 0, req_w_px.min(tex_w), req_h_px.min(tex_h)];
-        self.walk_node(child_id, &mut sub_pass, sub_xf, sub_scissor, 1.0);
+        let sub_tid = self.push_ephemeral_transform(sub_xf);
+        self.walk_node(
+            child_id,
+            &mut sub_pass,
+            sub_tid,
+            sub_xf,
+            [0, 0, req_w_px.min(tex_w), req_h_px.min(tex_h)],
+            1.0,
+            true,
+        );
         self.pre_passes.push(sub_pass);
 
-        let u_max = (bw / tex_logical_w).clamp(0.0, 1.0);
-        let v_max = (bh / tex_logical_h).clamp(0.0, 1.0);
+        let u_max = (bw / sub_logical_w).clamp(0.0, 1.0);
+        let v_max = (bh / sub_logical_h).clamp(0.0, 1.0);
         let start = self.all_textured_verts.len() as u32;
-        let verts = textured_quad_vertices_tinted(bx0, by0, bw, bh, 0.0, u_max, 0.0, v_max, tint);
+        let verts = textured_quad_vertices_tinted(
+            bx0, by0, bw, bh, 0.0, u_max, 0.0, v_max, tint,
+        );
         self.all_textured_verts.extend_from_slice(&verts);
         let end = self.all_textured_verts.len() as u32;
         parent_pass.ops.push(DrawOp::OffscreenBlit {
@@ -971,36 +1034,37 @@ impl<'a> GraphCompileCtx<'a> {
         });
     }
 
-    fn emit_compiled_row_chunk(
+    fn emit_compiled_chunk(
         &mut self,
         chunk: &CompiledRowChunk,
         pass: &mut CompiledPass,
+        active_tid: TransformId,
         xf: Transform2D,
         scissor: [u32; 4],
         opacity: f32,
     ) {
-        if !chunk.bg_quads.is_empty() {
+        if !chunk.bg_quads.is_empty() || !chunk.border_quads.is_empty() {
             let start = self.sr.quad_scratch.len() as u32;
             for &q in &chunk.bg_quads {
-                self.sr.quad_scratch.push(transform_quad(q, xf, opacity));
+                self.sr
+                    .quad_scratch
+                    .push(q.with_transform_opacity(active_tid, opacity));
             }
-            let end = self.sr.quad_scratch.len() as u32;
-            pass.push_quad_range(scissor, start..end);
-        }
-        if !chunk.border_quads.is_empty() {
-            let start = self.sr.quad_scratch.len() as u32;
             for &q in &chunk.border_quads {
-                self.sr.quad_scratch.push(transform_quad(q, xf, opacity));
+                self.sr
+                    .quad_scratch
+                    .push(q.with_transform_opacity(active_tid, opacity));
             }
             let end = self.sr.quad_scratch.len() as u32;
             pass.push_quad_range(scissor, start..end);
         }
+
         for img in &chunk.images {
             self.emit_image_primitive(img, pass, xf, scissor, opacity);
         }
         for ext in &chunk.external_textures {
-            self.emit_gpu_texture(
-                GpuTextureSource::from(ext.surface),
+            self.emit_external_texture(
+                TextureSource::from(ext.surface),
                 ext.dst_rect,
                 ext.clip_rect,
                 Rect::new(0.0, 0.0, 1.0, 1.0),
@@ -1011,11 +1075,15 @@ impl<'a> GraphCompileCtx<'a> {
                 opacity * ext.opacity.clamp(0.0, 1.0),
             );
         }
-        self.emit_glyph_buckets(&chunk.glyph_buckets, pass, xf, scissor, opacity);
+
+        self.emit_glyph_buckets(&chunk.glyph_buckets, pass, active_tid, scissor, opacity);
+
         if !chunk.deco_quads.is_empty() {
             let start = self.sr.quad_scratch.len() as u32;
             for &q in &chunk.deco_quads {
-                self.sr.quad_scratch.push(transform_quad(q, xf, opacity));
+                self.sr
+                    .quad_scratch
+                    .push(q.with_transform_opacity(active_tid, opacity));
             }
             let end = self.sr.quad_scratch.len() as u32;
             pass.push_quad_range(scissor, start..end);
@@ -1026,7 +1094,7 @@ impl<'a> GraphCompileCtx<'a> {
         &mut self,
         buckets: &[RowGlyphBucket],
         pass: &mut CompiledPass,
-        xf: Transform2D,
+        active_tid: TransformId,
         scissor: [u32; 4],
         opacity: f32,
     ) {
@@ -1035,71 +1103,131 @@ impl<'a> GraphCompileCtx<'a> {
                 continue;
             }
             let start = self.sr.glyph_scratch.len() as u32;
-            for &gi in &bucket.instances {
+            for &g in &bucket.instances {
                 self.sr
                     .glyph_scratch
-                    .push(transform_glyph(gi, xf, opacity));
+                    .push(g.with_transform_opacity(active_tid, opacity));
             }
-            self.sr
-                .glyph_slot_scratch
-                .extend_from_slice(&bucket.slot_ids);
             let end = self.sr.glyph_scratch.len() as u32;
-            let range = start..end;
-            self.emitted_glyph_batches
-                .push((bucket.material, bucket.sample_entry, range.clone()));
-            pass.push_glyph_range(scissor, bucket.material, bucket.sample_entry, range);
+            pass.push_glyph_range(scissor, bucket.material, bucket.sample_entry, start..end);
+        }
+    }
+
+    fn emit_texture_node(
+        &mut self,
+        tex: &TextureNode,
+        pass: &mut CompiledPass,
+        active_tid: TransformId,
+        xf: Transform2D,
+        scissor: [u32; 4],
+        opacity: f32,
+    ) {
+        let eff_opacity = opacity * tex.opacity.clamp(0.0, 1.0);
+        match tex.source {
+            TextureSource::Mask1Bit {
+                bitmap_index,
+                fg,
+                bg,
+                side,
+                kind,
+            } => {
+                let start = self.sr.quad_scratch.len() as u32;
+                emit_mask1bit_quads(
+                    self.graph,
+                    tex.dst_rect,
+                    tex.clip_rect,
+                    tex.repeat,
+                    bitmap_index,
+                    fg,
+                    bg,
+                    side,
+                    kind,
+                    active_tid,
+                    eff_opacity,
+                    &mut self.sr.quad_scratch,
+                );
+                let end = self.sr.quad_scratch.len() as u32;
+                pass.push_quad_range(scissor, start..end);
+            }
+            TextureSource::Image {
+                image_id,
+                source_rect,
+                presentation,
+            } => {
+                let img = ImagePrimitive {
+                    image_id,
+                    dst_rect: tex.dst_rect,
+                    source_rect,
+                    clip_rect: tex.clip_rect,
+                    fallback_bg: tex.fallback_bg,
+                    presentation,
+                };
+                self.emit_image_primitive(&img, pass, xf, scissor, eff_opacity);
+            }
+            source @ (TextureSource::Video(_)
+            | TextureSource::WebViewTexture(_)
+            | TextureSource::ShaderSurface(_)
+            | TextureSource::ExternalShared(_)) => {
+                self.emit_external_texture(
+                    source,
+                    tex.dst_rect,
+                    tex.clip_rect,
+                    tex.uv_rect,
+                    tex.fallback_bg,
+                    pass,
+                    xf,
+                    scissor,
+                    eff_opacity,
+                );
+            }
         }
     }
 
     fn emit_image_primitive(
         &mut self,
-        img: &neomacs_display_protocol::scene_ir::ImagePrimitive,
+        img: &ImagePrimitive,
         pass: &mut CompiledPass,
         xf: Transform2D,
         scissor: [u32; 4],
         opacity: f32,
     ) {
-        if matches!(img.presentation, ImageGlyphPresentation::FailedPlaceholder) {
-            let r = img.dst_rect;
-            let col = Color::WHITE;
-            let start = self.sr.quad_scratch.len() as u32;
-            for edge in [
-                Rect::new(r.x, r.y, r.width, r.height.min(1.0)),
-                Rect::new(r.x, r.y + r.height - 1.0, r.width, 1.0),
-                Rect::new(r.x, r.y + 1.0, r.width.min(1.0), (r.height - 2.0).max(0.0)),
-                Rect::new(
-                    r.x + r.width - 1.0,
-                    r.y + 1.0,
-                    1.0,
-                    (r.height - 2.0).max(0.0),
-                ),
-            ] {
-                if let Some(inst) = QuadInstance::from_primitive(
-                    &QuadPrimitive::solid(edge, img.clip_rect, col),
-                    0.0,
-                    0.0,
-                ) {
-                    self.sr
-                        .quad_scratch
-                        .push(transform_quad(inst, xf, opacity));
-                }
-            }
-            let end = self.sr.quad_scratch.len() as u32;
-            pass.push_quad_range(scissor, start..end);
+        self.has_textured_media = true;
+        let mapped = xf.apply_rect(img.dst_rect);
+        let mapped_clip = img.clip_rect.map(|r| xf.apply_rect(r));
+        let Some(clipped) = clipped_media_rect(
+            mapped.x,
+            mapped.y,
+            mapped.width,
+            mapped.height,
+            mapped_clip.as_ref(),
+        ) else {
             return;
-        }
-
+        };
         let Some(cached) = self.caches.image.get(img.image_id) else {
+            if img.fallback_bg.a > 0.001 {
+                let start = self.sr.quad_scratch.len() as u32;
+                self.sr.quad_scratch.push(
+                    QuadInstance::solid(
+                        clipped.draw_x,
+                        clipped.draw_y,
+                        clipped.draw_width,
+                        clipped.draw_height,
+                        img.fallback_bg,
+                    )
+                    .with_transform_opacity(TransformId(0), opacity),
+                );
+                let end = self.sr.quad_scratch.len() as u32;
+                pass.push_quad_range(scissor, start..end);
+            }
             return;
         };
         let draw = inline_image_rect(
-            xf.apply_rect(img.dst_rect),
+            mapped,
             img.source_rect,
             cached.metadata.as_ref().map(|m| m.layout),
             cached.raster,
             self.device_scale,
         );
-        let mapped_clip = img.clip_rect.map(|r| xf.apply_rect(r));
         let Some(clipped) = clipped_media_rect(
             draw.x,
             draw.y,
@@ -1109,6 +1237,9 @@ impl<'a> GraphCompileCtx<'a> {
         ) else {
             return;
         };
+        if clipped.draw_width <= 0.0 || clipped.draw_height <= 0.0 {
+            return;
+        }
         let (tex_u_min, tex_v_min) = img.source_rect.map_uv(clipped.u_min, clipped.v_min);
         let (tex_u_max, tex_v_max) = img.source_rect.map_uv(clipped.u_max, clipped.v_max);
         let Some((tex_v_max, draw_h)) =
@@ -1142,9 +1273,9 @@ impl<'a> GraphCompileCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_gpu_texture(
+    fn emit_external_texture(
         &mut self,
-        source: GpuTextureSource,
+        source: TextureSource,
         dst_rect: Rect,
         clip_rect: Option<Rect>,
         uv_rect: Rect,
@@ -1154,6 +1285,7 @@ impl<'a> GraphCompileCtx<'a> {
         scissor: [u32; 4],
         opacity: f32,
     ) {
+        self.has_textured_media = true;
         let mapped = xf.apply_rect(dst_rect);
         let mapped_clip = clip_rect.map(|r| xf.apply_rect(r));
         let Some(clipped) = clipped_media_rect(
@@ -1172,7 +1304,7 @@ impl<'a> GraphCompileCtx<'a> {
 
         let mut drew_texture = false;
         match source {
-            GpuTextureSource::ShaderSurface(surface_id) => {
+            TextureSource::ShaderSurface(surface_id) => {
                 let sid = surface_id.get();
                 if self.caches.surface.get(sid).is_some() {
                     self.caches.surface.mark_drawn(sid);
@@ -1199,7 +1331,7 @@ impl<'a> GraphCompileCtx<'a> {
                 }
             }
             #[cfg(all(feature = "webview", target_os = "linux"))]
-            GpuTextureSource::WebViewTexture(webview_id) => {
+            TextureSource::WebViewTexture(webview_id) => {
                 if self.caches.webview.get(webview_id).is_some() {
                     let start = self.all_textured_verts.len() as u32;
                     let verts = textured_quad_vertices_tinted(
@@ -1228,53 +1360,115 @@ impl<'a> GraphCompileCtx<'a> {
 
         if !drew_texture && fallback_bg.a > 0.001 {
             let start = self.sr.quad_scratch.len() as u32;
-            let inst = QuadInstance::solid(
-                clipped.draw_x,
-                clipped.draw_y,
-                clipped.draw_width,
-                clipped.draw_height,
-                fallback_bg,
+            self.sr.quad_scratch.push(
+                QuadInstance::solid(
+                    clipped.draw_x,
+                    clipped.draw_y,
+                    clipped.draw_width,
+                    clipped.draw_height,
+                    fallback_bg,
+                )
+                .with_transform_opacity(TransformId(0), opacity),
             );
-            self.sr
-                .quad_scratch
-                .push(transform_quad(inst, Transform2D::IDENTITY, opacity));
             let end = self.sr.quad_scratch.len() as u32;
             pass.push_quad_range(scissor, start..end);
         }
     }
+}
 
-    fn append_cursor_inverse_glyphs(&mut self, main_pass: &mut CompiledPass) {
-        if self.pending_filled_cursors.is_empty() {
-            return;
-        }
-        let cursors = std::mem::take(&mut self.pending_filled_cursors);
-        let batches = std::mem::take(&mut self.emitted_glyph_batches);
-        for (material, entry, range) in batches {
-            for (c, scissor, opacity) in &cursors {
-                let inv_start = self.sr.glyph_scratch.len() as u32;
-                for idx in range.start as usize..range.end as usize {
-                    let slot = self.sr.glyph_slot_scratch[idx];
-                    if slot == c.slot_id {
-                        let mut inv = self.sr.glyph_scratch[idx];
-                        if material != GlyphMaterialKind::ColorRgba {
-                            inv.fg_color = coverage_foreground_color(c.cursor_fg, *opacity);
-                            inv.bg_color = coverage_background_color(c.color);
-                        }
-                        self.sr.glyph_scratch.push(inv);
-                        self.sr.glyph_slot_scratch.push(slot);
-                    }
-                }
-                let inv_end = self.sr.glyph_scratch.len() as u32;
-                if inv_end > inv_start {
-                    main_pass.push_glyph_range(*scissor, material, entry, inv_start..inv_end);
-                }
+/// 将渲染线程 120Hz `animated_cursor` 插值位置直接覆写进对应活动光标的稳定 `TransformId` 槽位。
+fn apply_animated_cursor_to_transforms(
+    graph: &SceneGraph,
+    animated_cursor: Option<&AnimatedCursor>,
+    transforms: &mut [Transform2D],
+) {
+    let Some(anim) = animated_cursor else {
+        return;
+    };
+    for info in &graph.cursor_info {
+        if info.active && info.window_id == anim.window_id {
+            let idx = info.transform_id.0 as usize;
+            if idx < transforms.len() {
+                let sx = if info.bounds.width > 0.5 && anim.width > 0.5 {
+                    anim.width / info.bounds.width
+                } else {
+                    1.0
+                };
+                let sy = if info.bounds.height > 0.5 && anim.height > 0.5 {
+                    anim.height / info.bounds.height
+                } else {
+                    1.0
+                };
+                transforms[idx] = Transform2D {
+                    m: [sx, 0.0, 0.0, sy],
+                    offset: [anim.x, anim.y],
+                    _pad: [0.0, 0.0],
+                };
             }
         }
     }
 }
 
+/// 在同一 `CommandEncoder` 上录制单趟 `scene_backdrop_blur.wgsl` 模糊 Pass。
+#[allow(clippy::too_many_arguments)]
+fn encode_blur_pass(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    blur_pipeline: &wgpu::RenderPipeline,
+    blur_uniform_layout: &wgpu::BindGroupLayout,
+    src_bind_group: &wgpu::BindGroup,
+    dst_view: &wgpu::TextureView,
+    load_op: wgpu::LoadOp<wgpu::Color>,
+    scissor: Option<[u32; 4]>,
+    params: BlurParamsUniform,
+    label: &'static str,
+) {
+    let bytes = bytemuck::bytes_of(&params);
+    let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Scene BlurParams Uniform"),
+        size: bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    if let Ok(mut view) = ubuf.slice(..).get_mapped_range_mut() {
+        view.copy_from_slice(bytes);
+    }
+    ubuf.unmap();
+    let ubg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Scene BlurParams BindGroup"),
+        layout: blur_uniform_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ubuf.as_entire_binding(),
+        }],
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: dst_view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: load_op,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    if let Some([sx, sy, sw, sh]) = scissor {
+        pass.set_scissor_rect(sx, sy, sw, sh);
+    }
+    pass.set_pipeline(blur_pipeline);
+    pass.set_bind_group(0, &ubg, &[]);
+    pass.set_bind_group(1, src_bind_group, &[]);
+    pass.draw(0..6, 0..1);
+}
+
 impl WgpuRenderer {
-    /// 将整棵 15 节点 `SceneGraph` 录制进调用方提供的单个 `wgpu::CommandEncoder`（零内部 `queue.submit`）。
+    /// 将整棵 Scene Graph IR v3 录制进调用方提供的单个 `wgpu::CommandEncoder`（零内部 `queue.submit`）。
     #[allow(clippy::too_many_arguments)]
     pub fn encode_scene_graph(
         &mut self,
@@ -1283,7 +1477,7 @@ impl WgpuRenderer {
         graph: &SceneGraph,
         glyph_atlas: &mut WgpuGlyphAtlas,
         present_mapping: PresentMapping,
-        cursor_visible: bool,
+        _cursor_visible: bool,
         animated_cursor: Option<AnimatedCursor>,
         clear_target: bool,
     ) -> SceneRenderStats {
@@ -1297,11 +1491,13 @@ impl WgpuRenderer {
 
         if self.scene_renderer.is_none() {
             let uniform_layout = self.draw_parameters_bind_group_layout();
+            let image_layout = self.image_bind_group_layout();
             self.scene_renderer = Some(SceneRendererState::new(
                 &self.device,
                 self.surface_format,
                 uniform_layout,
                 &self.glyph_bind_group_layout,
+                image_layout,
             ));
         }
 
@@ -1324,9 +1520,180 @@ impl WgpuRenderer {
         let scale_bits = sf.to_bits();
         let device_scale = DeviceScale::new(sf).unwrap_or(DeviceScale::ONE);
 
+        // 准备本帧变换表（并覆写 120Hz 光标平滑动画矩阵）
+        let mut frame_transforms = if graph.transforms.is_empty() {
+            vec![Transform2D::IDENTITY]
+        } else {
+            graph.transforms.clone()
+        };
+        apply_animated_cursor_to_transforms(graph, animated_cursor.as_ref(), &mut frame_transforms);
+
+        // 检查是否命中“纯变换热更新快路径”（滚动/光标滑动等仅改变 transforms 表的帧）
+        let fast_replay_key = StaticFramePlanKey {
+            static_signature: graph.static_signature,
+            static_gen: graph.static_gen,
+            target_w,
+            target_h,
+            scale_bits,
+            eviction_gen,
+            subpixel: enable_subpixel,
+            has_backdrop: false,
+            has_offscreen: false,
+            has_textured_media: false,
+        };
+
+        let hit_transform_only = self
+            .scene_renderer
+            .as_ref()
+            .and_then(|sr| sr.cached_static_plan.as_ref())
+            .is_some_and(|plan| plan.key == fast_replay_key && graph.static_gen != 0);
+
+        if hit_transform_only {
+            let Ok(main_uniform) = self.scene_uniform_bind_group(logical_w, logical_h, 1.0) else {
+                return SceneRenderStats::default();
+            };
+            let sr = self.scene_renderer.as_mut().unwrap();
+            sr.frame_seq = sr.frame_seq.wrapping_add(1);
+            sr.last_compiled_rows.clear();
+            sr.last_native_placements = graph.resolve_native_views();
+            let native_views_synced = sr.last_native_placements.len() as u32;
+            let uploaded_transform_bytes = sr.transform_buf.upload(
+                &self.device,
+                &self.queue,
+                &sr.pipelines.transform_layout,
+                &frame_transforms,
+            );
+            sr.transform_only_frames_total = sr.transform_only_frames_total.saturating_add(1);
+
+            let plan = sr.cached_static_plan.as_ref().unwrap();
+            let quad_bytes = plan.quad_count * std::mem::size_of::<QuadInstance>();
+            let glyph_bytes = plan.glyph_count * std::mem::size_of::<GlyphInstance>();
+            let mut stats = SceneRenderStats {
+                total_rows: plan.total_rows,
+                cached_rows: plan.total_rows,
+                compiled_rows: 0,
+                quad_instances: plan.quad_count as u32,
+                glyph_instances: plan.glyph_count as u32,
+                native_views_synced,
+                transform_only_frame: true,
+                transform_only_frames_total: sr.transform_only_frames_total,
+                uploaded_transform_bytes,
+                ..SceneRenderStats::default()
+            };
+
+            let bg = graph.background;
+            let main_load = if clear_target {
+                wgpu::LoadOp::Clear(wgpu::Color {
+                    r: bg.r as f64,
+                    g: bg.g as f64,
+                    b: bg.b as f64,
+                    a: graph.background_alpha as f64,
+                })
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let transparent_bg = graph.background_alpha < 1.0;
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("SceneGraph Transform-Only Fast Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: main_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let mut last_scissor: Option<[u32; 4]> = None;
+                for op in &plan.ops {
+                    match op {
+                        StaticReplayOp::Quads { scissor, range } => {
+                            if let Some(slice) = sr.quad_buf.slice(quad_bytes) {
+                                if last_scissor != Some(*scissor) {
+                                    pass.set_scissor_rect(
+                                        scissor[0], scissor[1], scissor[2], scissor[3],
+                                    );
+                                    last_scissor = Some(*scissor);
+                                }
+                                pass.set_pipeline(&sr.pipelines.quad);
+                                pass.set_bind_group(0, main_uniform.binding(), &[]);
+                                pass.set_bind_group(1, sr.transform_buf.bind_group(), &[]);
+                                pass.set_vertex_buffer(0, slice);
+                                pass.draw(0..6, range.clone());
+                                stats.draw_calls += 1;
+                            }
+                        }
+                        StaticReplayOp::Glyphs {
+                            scissor,
+                            material,
+                            entry,
+                            range,
+                        } => {
+                            let Ok(bg_tex) = glyph_atlas.atlas_bind_group(*entry) else {
+                                continue;
+                            };
+                            if let Some(slice) = sr.glyph_buf.slice(glyph_bytes) {
+                                if last_scissor != Some(*scissor) {
+                                    pass.set_scissor_rect(
+                                        scissor[0], scissor[1], scissor[2], scissor[3],
+                                    );
+                                    last_scissor = Some(*scissor);
+                                }
+                                let pl = match material {
+                                    GlyphMaterialKind::SubpixelMask => {
+                                        if transparent_bg {
+                                            &sr.pipelines.glyph_transparent
+                                        } else {
+                                            &sr.pipelines.glyph_subpixel
+                                        }
+                                    }
+                                    GlyphMaterialKind::AlphaMask => {
+                                        if transparent_bg {
+                                            &sr.pipelines.glyph_transparent
+                                        } else {
+                                            &sr.pipelines.glyph_grayscale
+                                        }
+                                    }
+                                    GlyphMaterialKind::ColorRgba => &sr.pipelines.glyph_color,
+                                };
+                                pass.set_pipeline(pl);
+                                pass.set_bind_group(0, main_uniform.binding(), &[]);
+                                pass.set_bind_group(1, bg_tex, &[]);
+                                pass.set_bind_group(2, sr.transform_buf.bind_group(), &[]);
+                                pass.set_vertex_buffer(0, slice);
+                                pass.draw(0..6, range.clone());
+                                stats.draw_calls += 1;
+                                stats.bind_group_changes += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            sr.last_stats = stats;
+            return stats;
+        }
+
+        // 标准完整编译路径
         glyph_atlas.begin_upload_batch();
 
-        let (current_frame, pre_passes, main_pass, all_textured_verts, mut stats) = {
+        let (
+            current_frame,
+            pre_passes,
+            main_pass,
+            all_textured_verts,
+            frame_transforms,
+            has_backdrop,
+            has_offscreen,
+            has_textured_media,
+            backdrop_backing_slot,
+            mut stats,
+        ) = {
             let sr = self.scene_renderer.as_mut().unwrap();
             sr.frame_seq = sr.frame_seq.wrapping_add(1);
             let current_frame = sr.frame_seq;
@@ -1354,19 +1721,19 @@ impl WgpuRenderer {
                 glyph_atlas,
                 sr,
                 face_id_cache: FxHashMap::default(),
+                frame_transforms,
                 sf,
                 device_scale,
                 enable_subpixel,
                 current_frame,
                 eviction_gen,
                 scale_bits,
-                cursor_visible,
-                animated_cursor,
                 record_compiled,
                 all_textured_verts: Vec::new(),
                 pre_passes: Vec::new(),
-                pending_filled_cursors: Vec::new(),
-                emitted_glyph_batches: Vec::new(),
+                has_backdrop: false,
+                has_offscreen: false,
+                has_textured_media: false,
                 stats: SceneRenderStats {
                     native_views_synced,
                     ..SceneRenderStats::default()
@@ -1376,17 +1743,38 @@ impl WgpuRenderer {
             ctx.walk_node(
                 graph.root,
                 &mut main_pass,
+                TransformId(0),
                 Transform2D::IDENTITY,
                 [0, 0, target_w, target_h],
                 1.0,
+                false,
             );
-            ctx.append_cursor_inverse_glyphs(&mut main_pass);
+
+            // 若本帧含 BackdropNode，借出与目标等大的离屏背板纹理，确保跨平台 100% 合法 COPY_SRC
+            let backdrop_backing_slot = if ctx.has_backdrop {
+                Some(ctx.sr.offscreen_pool.acquire(
+                    ctx.device,
+                    ctx.surface_format,
+                    ctx.image_bind_group_layout,
+                    ctx.image_sampler,
+                    target_w,
+                    target_h,
+                    current_frame,
+                ))
+            } else {
+                None
+            };
 
             (
                 current_frame,
                 ctx.pre_passes,
                 main_pass,
                 ctx.all_textured_verts,
+                ctx.frame_transforms,
+                ctx.has_backdrop,
+                ctx.has_offscreen,
+                ctx.has_textured_media,
+                backdrop_backing_slot,
                 ctx.stats,
             )
         };
@@ -1401,6 +1789,13 @@ impl WgpuRenderer {
             let sr = self.scene_renderer.as_mut().unwrap();
             stats.quad_instances = sr.quad_scratch.len() as u32;
             stats.glyph_instances = sr.glyph_scratch.len() as u32;
+            stats.uploaded_transform_bytes = sr.transform_buf.upload(
+                &self.device,
+                &self.queue,
+                &sr.pipelines.transform_layout,
+                &frame_transforms,
+            );
+            stats.transform_only_frames_total = sr.transform_only_frames_total;
             let hq = sr.quad_buf.upload(&self.device, &self.queue, &sr.quad_scratch);
             let hg = sr
                 .glyph_buf
@@ -1412,6 +1807,30 @@ impl WgpuRenderer {
                 sr.glyph_scratch.len() * std::mem::size_of::<GlyphInstance>(),
             )
         };
+
+        // 若本帧存在 BackdropNode，额外在 `all_textured_verts` 尾部追加一张全屏 Blit 顶点
+        let mut all_textured_verts = all_textured_verts;
+        let backdrop_final_blit = backdrop_backing_slot.and_then(|slot_idx| {
+            let sr = self.scene_renderer.as_ref().unwrap();
+            let slot = sr.offscreen_pool.slot(slot_idx)?;
+            let u_max = (target_w as f32 / slot.width_px.max(1) as f32).clamp(0.0, 1.0);
+            let v_max = (target_h as f32 / slot.height_px.max(1) as f32).clamp(0.0, 1.0);
+            let start = all_textured_verts.len() as u32;
+            let verts = textured_quad_vertices_tinted(
+                0.0,
+                0.0,
+                logical_w,
+                logical_h,
+                0.0,
+                u_max,
+                0.0,
+                v_max,
+                [1.0, 1.0, 1.0, 1.0],
+            );
+            all_textured_verts.extend_from_slice(&verts);
+            let end = all_textured_verts.len() as u32;
+            Some((slot_idx, start..end))
+        });
 
         self.arenas.image.begin_frame();
         let textured_upload = if all_textured_verts.is_empty() {
@@ -1434,6 +1853,16 @@ impl WgpuRenderer {
         else {
             return stats;
         };
+        let backing_uniform = if let Some(slot_idx) = backdrop_backing_slot {
+            let sr = self.scene_renderer.as_ref().unwrap();
+            let slot = sr.offscreen_pool.slot(slot_idx).unwrap();
+            let bw = slot.width_px as f32 / sf;
+            let bh = slot.height_px as f32 / sf;
+            self.scene_uniform_bind_group(bw.max(1.0), bh.max(1.0), 1.0)
+                .ok()
+        } else {
+            None
+        };
         if let Some(t0) = pack_t0 {
             stats.pack_upload_us = t0.elapsed().as_micros() as u64;
         }
@@ -1441,18 +1870,19 @@ impl WgpuRenderer {
         let encode_t0 = timing_on.then(std::time::Instant::now);
         {
             let sr = self.scene_renderer.as_ref().unwrap();
+            let xf_bg = sr.transform_buf.bind_group();
 
-            let mut record_pass = |compiled: &CompiledPass,
-                                   view: &wgpu::TextureView,
-                                   uniform_binding: &wgpu::BindGroup,
-                                   load_op: wgpu::LoadOp<wgpu::Color>,
-                                   transparent_bg: bool| {
+            // 录制一段不含 BackdropBlur 的普通 DrawOp 切片到一个 RenderPass（显式传入 encoder/stats 避免闭包独占借用）
+            let record_draw_slice = |encoder: &mut wgpu::CommandEncoder,
+                                     stats: &mut SceneRenderStats,
+                                     ops: &[DrawOp],
+                                     view: &wgpu::TextureView,
+                                     uniform_binding: &wgpu::BindGroup,
+                                     load_op: wgpu::LoadOp<wgpu::Color>,
+                                     transparent_bg: bool,
+                                     label: &'static str| {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(if compiled.offscreen_slot.is_some() {
-                        "SceneGraph Local Offscreen Pass"
-                    } else {
-                        "SceneGraph Main Pass"
-                    }),
+                    label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view,
                         resolve_target: None,
@@ -1476,7 +1906,7 @@ impl WgpuRenderer {
                     }
                 };
 
-                for op in &compiled.ops {
+                for op in ops {
                     match op {
                         DrawOp::Quads { scissor, range } => {
                             if !has_quads {
@@ -1486,6 +1916,7 @@ impl WgpuRenderer {
                                 set_sc(&mut pass, *scissor);
                                 pass.set_pipeline(&sr.pipelines.quad);
                                 pass.set_bind_group(0, uniform_binding, &[]);
+                                pass.set_bind_group(1, xf_bg, &[]);
                                 pass.set_vertex_buffer(0, slice);
                                 pass.draw(0..6, range.clone());
                                 stats.draw_calls += 1;
@@ -1525,6 +1956,7 @@ impl WgpuRenderer {
                                 pass.set_pipeline(pl);
                                 pass.set_bind_group(0, uniform_binding, &[]);
                                 pass.set_bind_group(1, bg_tex, &[]);
+                                pass.set_bind_group(2, xf_bg, &[]);
                                 pass.set_vertex_buffer(0, slice);
                                 pass.draw(0..6, range.clone());
                                 stats.draw_calls += 1;
@@ -1622,24 +2054,87 @@ impl WgpuRenderer {
                                 stats.bind_group_changes += 1;
                             }
                         }
+                        DrawOp::BackdropBlur { .. } => {}
                     }
                 }
             };
 
+            // 1. 录制所有局部离屏子 Pass（以及可选的高斯模糊后处理）
             for (sub, uniform) in pre_passes.iter().zip(pass_uniforms.iter()) {
                 if let Some(slot_idx) = sub.offscreen_slot
                     && let Some(slot) = sr.offscreen_pool.slot(slot_idx)
                 {
-                    record_pass(
-                        sub,
+                    record_draw_slice(
+                        encoder,
+                        &mut stats,
+                        &sub.ops,
                         &slot.view,
                         uniform.binding(),
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         true,
+                        "SceneGraph Local Offscreen Pass",
                     );
+                    if let Some((tmp_idx, radius_px, [rw, rh])) = sub.post_blur
+                        && let Some(tmp_slot) = sr.offscreen_pool.slot(tmp_idx)
+                    {
+                        let u_max = (rw as f32 / slot.width_px.max(1) as f32).clamp(0.0, 1.0);
+                        let v_max = (rh as f32 / slot.height_px.max(1) as f32).clamp(0.0, 1.0);
+                        // 水平模糊：slot -> tmp_slot
+                        encode_blur_pass(
+                            &self.device,
+                            encoder,
+                            &sr.pipelines.backdrop_blur,
+                            &sr.pipelines.blur_uniform_layout,
+                            &slot.bind_group,
+                            &tmp_slot.view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            None,
+                            BlurParamsUniform {
+                                dst_rect: [0.0, 0.0, rw as f32, rh as f32],
+                                uv_rect: [0.0, 0.0, u_max, v_max],
+                                step_and_target: [1.0, 0.0, radius_px, tmp_slot.width_px as f32],
+                                size_and_radii0: [tmp_slot.height_px as f32, 1.0, 0.0, 0.0],
+                                radii1_and_tex: [
+                                    0.0,
+                                    0.0,
+                                    slot.width_px as f32,
+                                    slot.height_px as f32,
+                                ],
+                            },
+                            "SceneGraph Effect Blur H",
+                        );
+                        // 垂直模糊：tmp_slot -> slot
+                        let tu_max = (rw as f32 / tmp_slot.width_px.max(1) as f32).clamp(0.0, 1.0);
+                        let tv_max = (rh as f32 / tmp_slot.height_px.max(1) as f32).clamp(0.0, 1.0);
+                        encode_blur_pass(
+                            &self.device,
+                            encoder,
+                            &sr.pipelines.backdrop_blur,
+                            &sr.pipelines.blur_uniform_layout,
+                            &tmp_slot.bind_group,
+                            &slot.view,
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            None,
+                            BlurParamsUniform {
+                                dst_rect: [0.0, 0.0, rw as f32, rh as f32],
+                                uv_rect: [0.0, 0.0, tu_max, tv_max],
+                                step_and_target: [0.0, 1.0, radius_px, slot.width_px as f32],
+                                size_and_radii0: [slot.height_px as f32, 1.0, 0.0, 0.0],
+                                radii1_and_tex: [
+                                    0.0,
+                                    0.0,
+                                    tmp_slot.width_px as f32,
+                                    tmp_slot.height_px as f32,
+                                ],
+                            },
+                            "SceneGraph Effect Blur V",
+                        );
+                        stats.draw_calls += 2;
+                    }
                 }
             }
 
+            // 2. 录制主场景 Pass（无 Backdrop 时直画 target_view；有 Backdrop 时在背板纹理上切分 Pass 执行真实目标采样模糊）
             let bg = graph.background;
             let main_load = if clear_target {
                 wgpu::LoadOp::Clear(wgpu::Color {
@@ -1651,13 +2146,203 @@ impl WgpuRenderer {
             } else {
                 wgpu::LoadOp::Load
             };
-            record_pass(
-                &main_pass,
-                target_view,
-                main_uniform.binding(),
-                main_load,
-                graph.background_alpha < 1.0,
-            );
+
+            if let (Some(backing_idx), Some(ref backing_u)) =
+                (backdrop_backing_slot, backing_uniform.as_ref())
+            {
+                let backing = sr.offscreen_pool.slot(backing_idx).unwrap();
+                let mut seg_start = 0usize;
+                let mut is_first_seg = true;
+                for (idx, op) in main_pass.ops.iter().enumerate() {
+                    if let DrawOp::BackdropBlur {
+                        scissor,
+                        copy_origin_px,
+                        copy_size_px,
+                        dst_rect_px,
+                        radii_px,
+                        radius_px,
+                        slot_a,
+                        slot_b,
+                        opacity,
+                    } = *op
+                    {
+                        // 先提交 Backdrop 之前的所有主场景绘制
+                        let load = if is_first_seg {
+                            is_first_seg = false;
+                            main_load
+                        } else {
+                            wgpu::LoadOp::Load
+                        };
+                        record_draw_slice(
+                            encoder,
+                            &mut stats,
+                            &main_pass.ops[seg_start..idx],
+                            &backing.view,
+                            backing_u.binding(),
+                            load,
+                            graph.background_alpha < 1.0,
+                            "SceneGraph Main Pre-Backdrop Pass",
+                        );
+
+                        // 拷贝当前主背板已绘制目标像素 → slot_a → 水平模糊至 slot_b → 垂直模糊并按圆角裁切回写 backing
+                        if let (Some(sa), Some(sb)) = (
+                            sr.offscreen_pool.slot(slot_a),
+                            sr.offscreen_pool.slot(slot_b),
+                        ) {
+                            let cw = copy_size_px[0]
+                                .min(backing.width_px.saturating_sub(copy_origin_px[0]))
+                                .min(sa.width_px);
+                            let ch = copy_size_px[1]
+                                .min(backing.height_px.saturating_sub(copy_origin_px[1]))
+                                .min(sa.height_px);
+                            if cw > 0 && ch > 0 {
+                                encoder.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &backing.texture,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d {
+                                            x: copy_origin_px[0],
+                                            y: copy_origin_px[1],
+                                            z: 0,
+                                        },
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &sa.texture,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: cw,
+                                        height: ch,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                                let u_a = (cw as f32 / sa.width_px.max(1) as f32).clamp(0.0, 1.0);
+                                let v_a = (ch as f32 / sa.height_px.max(1) as f32).clamp(0.0, 1.0);
+                                encode_blur_pass(
+                                    &self.device,
+                                    encoder,
+                                    &sr.pipelines.backdrop_blur,
+                                    &sr.pipelines.blur_uniform_layout,
+                                    &sa.bind_group,
+                                    &sb.view,
+                                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    None,
+                                    BlurParamsUniform {
+                                        dst_rect: [0.0, 0.0, cw as f32, ch as f32],
+                                        uv_rect: [0.0, 0.0, u_a, v_a],
+                                        step_and_target: [1.0, 0.0, radius_px, sb.width_px as f32],
+                                        size_and_radii0: [sb.height_px as f32, 1.0, 0.0, 0.0],
+                                        radii1_and_tex: [
+                                            0.0,
+                                            0.0,
+                                            sa.width_px as f32,
+                                            sa.height_px as f32,
+                                        ],
+                                    },
+                                    "SceneGraph Backdrop Blur H",
+                                );
+                                let u_b = (cw as f32 / sb.width_px.max(1) as f32).clamp(0.0, 1.0);
+                                let v_b = (ch as f32 / sb.height_px.max(1) as f32).clamp(0.0, 1.0);
+                                encode_blur_pass(
+                                    &self.device,
+                                    encoder,
+                                    &sr.pipelines.backdrop_blur,
+                                    &sr.pipelines.blur_uniform_layout,
+                                    &sb.bind_group,
+                                    &backing.view,
+                                    wgpu::LoadOp::Load,
+                                    Some(scissor),
+                                    BlurParamsUniform {
+                                        dst_rect: dst_rect_px,
+                                        uv_rect: [0.0, 0.0, u_b, v_b],
+                                        step_and_target: [
+                                            0.0,
+                                            1.0,
+                                            radius_px,
+                                            backing.width_px as f32,
+                                        ],
+                                        size_and_radii0: [
+                                            backing.height_px as f32,
+                                            opacity,
+                                            radii_px[0],
+                                            radii_px[1],
+                                        ],
+                                        radii1_and_tex: [
+                                            radii_px[2],
+                                            radii_px[3],
+                                            sb.width_px as f32,
+                                            sb.height_px as f32,
+                                        ],
+                                    },
+                                    "SceneGraph Backdrop Blur V Writeback",
+                                );
+                                stats.draw_calls += 2;
+                            }
+                        }
+                        seg_start = idx + 1;
+                    }
+                }
+                let tail_load = if is_first_seg {
+                    main_load
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                if seg_start < main_pass.ops.len() || is_first_seg {
+                    record_draw_slice(
+                        encoder,
+                        &mut stats,
+                        &main_pass.ops[seg_start..],
+                        &backing.view,
+                        backing_u.binding(),
+                        tail_load,
+                        graph.background_alpha < 1.0,
+                        "SceneGraph Main Post-Backdrop Pass",
+                    );
+                }
+
+                // 帧末把背板纹理一次性 Blit 至最终 target_view
+                if let (Some((slot_idx, vert_range)), Some(ref up)) =
+                    (backdrop_final_blit, textured_upload.as_ref())
+                    && let Some(slot) = sr.offscreen_pool.slot(slot_idx)
+                {
+                    let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("SceneGraph Backdrop Backing Final Blit"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    blit_pass.set_pipeline(&self.pipelines.image);
+                    blit_pass.set_bind_group(0, main_uniform.binding(), &[]);
+                    blit_pass.set_bind_group(1, &slot.bind_group, &[]);
+                    blit_pass.set_vertex_buffer(0, self.arenas.image.slice(up));
+                    blit_pass.draw(vert_range, 0..1);
+                    stats.draw_calls += 1;
+                }
+            } else {
+                record_draw_slice(
+                    encoder,
+                    &mut stats,
+                    &main_pass.ops,
+                    target_view,
+                    main_uniform.binding(),
+                    main_load,
+                    graph.background_alpha < 1.0,
+                    "SceneGraph Main Pass",
+                );
+            }
         }
 
         if let Some(t0) = encode_t0 {
@@ -1668,7 +2353,64 @@ impl WgpuRenderer {
         self.glyph_stats.cache_hits = glyph_atlas.cache_hits_this_frame;
         self.glyph_stats.cache_misses = glyph_atlas.cache_misses_this_frame;
 
+        // 缓存可复用的纯静态拓扑回放计划（供下一帧纯滚动/光标滑动走零重传快路径）
         if let Some(sr) = self.scene_renderer.as_mut() {
+            if !has_backdrop && !has_offscreen && !has_textured_media && graph.static_gen != 0 {
+                let mut replay_ops = Vec::with_capacity(main_pass.ops.len());
+                let mut all_replayable = true;
+                for op in &main_pass.ops {
+                    match op {
+                        DrawOp::Quads { scissor, range } => {
+                            replay_ops.push(StaticReplayOp::Quads {
+                                scissor: *scissor,
+                                range: range.clone(),
+                            });
+                        }
+                        DrawOp::Glyphs {
+                            scissor,
+                            material,
+                            entry,
+                            range,
+                        } => {
+                            replay_ops.push(StaticReplayOp::Glyphs {
+                                scissor: *scissor,
+                                material: *material,
+                                entry: *entry,
+                                range: range.clone(),
+                            });
+                        }
+                        _ => {
+                            all_replayable = false;
+                            break;
+                        }
+                    }
+                }
+                if all_replayable {
+                    sr.cached_static_plan = Some(CachedStaticFramePlan {
+                        key: StaticFramePlanKey {
+                            static_signature: graph.static_signature,
+                            static_gen: graph.static_gen,
+                            target_w,
+                            target_h,
+                            scale_bits,
+                            eviction_gen: glyph_atlas.eviction_generation(),
+                            subpixel: enable_subpixel,
+                            has_backdrop: false,
+                            has_offscreen: false,
+                            has_textured_media: false,
+                        },
+                        quad_count: sr.quad_scratch.len(),
+                        glyph_count: sr.glyph_scratch.len(),
+                        total_rows: stats.total_rows,
+                        ops: replay_ops,
+                    });
+                } else {
+                    sr.cached_static_plan = None;
+                }
+            } else {
+                sr.cached_static_plan = None;
+            }
+
             sr.last_stats = stats;
             if current_frame % 60 == 0 {
                 sr.row_cache.sweep_stale(current_frame, 240);
@@ -1720,6 +2462,8 @@ impl WgpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neomacs_display_protocol::scene_graph::{BorderSpec, DecorationNode, QuadNode};
+    use neomacs_display_protocol::scene_ir::DecorationStyle;
 
     #[test]
     fn bucket_rounding_and_scissor_intersection() {
@@ -1747,11 +2491,294 @@ mod tests {
     }
 
     #[test]
-    fn transform_quad_applies_translation_scale_and_opacity() {
-        let q = QuadInstance::solid(10.0, 20.0, 30.0, 40.0, Color::new(1.0, 0.5, 0.2, 0.8));
-        let xf = Transform2D::translate(5.0, 6.0).compose(Transform2D::scale(2.0, 2.0));
-        let out = transform_quad(q, xf, 0.5);
-        assert_eq!(out.bounds, [25.0, 46.0, 60.0, 80.0]);
-        assert!((out.fill_color[3] - 0.4).abs() < 1e-5);
+    fn quad_node_bevel_3d_and_decorations_encode_transform_id() {
+        let mut out = Vec::new();
+        let bevel = QuadNode::rounded_box(
+            Rect::new(0.0, 0.0, 80.0, 24.0),
+            None,
+            Color::rgb(0.3, 0.3, 0.35),
+            BorderSpec::bevel_3d(2.0, Color::WHITE, Color::BLACK, false),
+            [0.0; 4],
+        );
+        QuadInstance::push_from_quad_node(&bevel, TransformId(7), 0.75, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].meta[0], 7);
+        assert!((f32::from_bits(out[0].meta[1]) - 0.75).abs() < 1e-5);
+        assert_eq!(out[0].border_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(out[0].border_color2, [0.0, 0.0, 0.0, 1.0]);
+
+        for (style, expected_kind) in [
+            (DecorationStyle::Line, 0.0),
+            (
+                DecorationStyle::Wave {
+                    amplitude: 2.0,
+                    wavelength: 8.0,
+                },
+                2.0,
+            ),
+            (DecorationStyle::Dots, 5.0),
+            (DecorationStyle::Dashes, 6.0),
+            (DecorationStyle::Double, 7.0),
+        ] {
+            let deco = DecorationNode {
+                x0: 0.0,
+                x1: 64.0,
+                y: 14.0,
+                thickness: 1.5,
+                color: Color::rgb(1.0, 0.2, 0.2),
+                style,
+                clip_rect: None,
+            };
+            let inst = QuadInstance::from_decoration_node(&deco, TransformId(3), 1.0).unwrap();
+            assert_eq!(inst.kind_params[0], expected_kind);
+            assert_eq!(inst.meta[0], 3);
+        }
+    }
+
+    #[test]
+    fn animated_cursor_overrides_stable_transform_slot_without_cursor_node() {
+        use neomacs_display_protocol::face::FrameFaceMap;
+        use neomacs_display_protocol::font::{
+            CharFontTable, FontCatalogGeneration, ResolvedFontTable, ShapedClusterTable,
+        };
+        use neomacs_display_protocol::frame_chrome::PresentationId;
+        use neomacs_display_protocol::frame_glyphs::{CursorStyle, DisplaySlotId, WindowCursor};
+        use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+        use neomacs_display_protocol::scene_graph::{TransformKey, TransformSlotAllocator};
+        use neomacs_display_protocol::scene_ir::{
+            ActiveDynamicSurfaces, FrameScene, FrameSceneResources, SceneBuildStats,
+        };
+        use neomacs_display_protocol::types::{DisplayFrameId, Size};
+
+        let mut scene = FrameScene {
+            presentation_id: PresentationId::new(1),
+            frame_id: DisplayFrameId::new(1),
+            size_px: Size::new(400.0, 200.0),
+            char_width: 8.0,
+            char_height: 16.0,
+            font_pixel_size: 14.0,
+            background: Color::BLACK,
+            background_alpha: 1.0,
+            font_catalog_generation: FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
+            resources: Arc::new(FrameSceneResources {
+                faces: FrameFaceMap::default(),
+                fonts: ResolvedFontTable::default(),
+                char_fonts: CharFontTable::default(),
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            }),
+            background_quads: Vec::new(),
+            frame_chrome: Vec::new(),
+            windows: Vec::new(),
+            frame_borders: Vec::new(),
+            scroll_bars: Vec::new(),
+            cursors: vec![WindowCursor {
+                window_id: DisplayWindowId::new(5),
+                slot_id: DisplaySlotId::ZERO,
+                x: 10.0,
+                y: 20.0,
+                width: 8.0,
+                height: 16.0,
+                style: CursorStyle::FilledBox,
+                color: Color::WHITE,
+                cursor_fg: Color::BLACK,
+                ascent: 12.0,
+                active: true,
+                clip_window_id: None,
+            }],
+            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            build_stats: SceneBuildStats::default(),
+            input_checkpoint: Vec::new(),
+        };
+
+        let mut alloc = TransformSlotAllocator::new();
+        let g = scene.to_scene_graph_with_allocator(&mut alloc, None, 0.0, true, 1, 1.0);
+        let mut xforms = g.transforms.clone();
+        let anim = AnimatedCursor {
+            window_id: DisplayWindowId::new(5),
+            x: 144.0,
+            y: 88.0,
+            width: 16.0,
+            height: 16.0,
+            corners: None,
+            frame_id: DisplayFrameId::new(1),
+        };
+        apply_animated_cursor_to_transforms(&g, Some(&anim), &mut xforms);
+        let tid = alloc
+            .lookup(TransformKey::ActiveCursor(DisplayWindowId::new(5)))
+            .unwrap();
+        assert!((xforms[tid.0 as usize].offset[0] - 144.0).abs() < 1e-4);
+        assert!((xforms[tid.0 as usize].offset[1] - 88.0).abs() < 1e-4);
+        assert!((xforms[tid.0 as usize].m[0] - 2.0).abs() < 1e-4);
+        let _ = &mut scene;
+    }
+
+    #[test]
+    fn gpu_headless_transform_only_fast_path_and_backdrop_blur() {
+        use neomacs_display_protocol::face::FrameFaceMap;
+        use neomacs_display_protocol::font::{
+            CharFontTable, FontCatalogGeneration, ResolvedFontTable, ShapedClusterTable,
+        };
+        use neomacs_display_protocol::frame_chrome::PresentationId;
+        use neomacs_display_protocol::geometry::{GeometrySize, LogicalPixels};
+        use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+        use neomacs_display_protocol::present_mapping::{DrawableSurface, PresentationExtent};
+        use neomacs_display_protocol::scene_graph::{
+            BackdropFilter, ClipShape, SceneGraphBuilder, TransformSlotAllocator, Volatility,
+        };
+        use neomacs_display_protocol::scene_ir::{
+            ActiveDynamicSurfaces, FrameScene, FrameSceneResources, QuadPrimitive, RowPrimitives,
+            RowSceneId, RowSceneNode, SceneBuildStats,
+        };
+        use neomacs_display_protocol::types::{DisplayFrameId, Size};
+        use std::num::NonZeroU32;
+
+        // 优先尝试软件/硬件无头 WGPU 适配器；CI 无适配器时跳过不报错
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+        });
+        let Ok(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let w = 64u32;
+        let h = 64u32;
+        let mut renderer =
+            WgpuRenderer::with_device(Arc::new(device), Arc::new(queue), w, h, format, 1.0);
+        let mut atlas = WgpuGlyphAtlas::new(renderer.device());
+        let target_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("Unit Test Target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let base = FrameScene {
+            presentation_id: PresentationId::new(1),
+            frame_id: DisplayFrameId::new(1),
+            size_px: Size::new(w as f32, h as f32),
+            char_width: 8.0,
+            char_height: 16.0,
+            font_pixel_size: 14.0,
+            background: Color::BLACK,
+            background_alpha: 1.0,
+            font_catalog_generation: FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
+            resources: Arc::new(FrameSceneResources {
+                faces: FrameFaceMap::default(),
+                fonts: ResolvedFontTable::default(),
+                char_fonts: CharFontTable::default(),
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            }),
+            background_quads: Vec::new(),
+            frame_chrome: Vec::new(),
+            windows: Vec::new(),
+            frame_borders: Vec::new(),
+            scroll_bars: Vec::new(),
+            cursors: Vec::new(),
+            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            build_stats: SceneBuildStats::default(),
+            input_checkpoint: Vec::new(),
+        };
+        let surface = DrawableSurface::new(
+            NonZeroU32::new(w).unwrap(),
+            NonZeroU32::new(h).unwrap(),
+            DeviceScale::ONE,
+        )
+        .unwrap();
+        let extent = PresentationExtent::new(
+            PresentationId::new(1),
+            GeometrySize::<LogicalPixels>::from_px(w as f32, h as f32).unwrap(),
+        );
+        let mapping = PresentMapping::top_left_clip(surface, extent);
+
+        // 1. 验证 A2：同静态行跨帧仅改 y_bias（滚动），第 2 帧命中 transform_only_frame 且 compiled_rows == 0
+        let mut prims = RowPrimitives::default();
+        prims.bg_quads.push(QuadPrimitive::solid(
+            Rect::new(0.0, 10.0, 64.0, 16.0),
+            None,
+            Color::rgb(0.2, 0.5, 0.8),
+        ));
+        let row = Arc::new(RowSceneNode::new(
+            RowSceneId {
+                window_id: DisplayWindowId::new(1),
+                role: GlyphRowRole::Text,
+                row_slot: 0,
+            },
+            0xCAFE_0001,
+            Rect::new(0.0, 10.0, 64.0, 16.0),
+            None,
+            prims,
+        ));
+        let mut alloc = TransformSlotAllocator::new();
+        let mut b1 = SceneGraphBuilder::with_allocator(&mut alloc);
+        let r1 = b1.emit_row_node(&row, 0.0);
+        let g1 = b1.finish(&base, r1, 42);
+        let s1 = renderer.render_scene_graph(&target_view, &g1, &mut atlas, mapping, true, None);
+        assert!(!s1.transform_only_frame);
+        assert_eq!(s1.compiled_rows, 1);
+
+        let mut b2 = SceneGraphBuilder::with_allocator(&mut alloc);
+        let r2 = b2.emit_row_node(&row, 8.0);
+        let g2 = b2.finish(&base, r2, 42);
+        let s2 = renderer.render_scene_graph(&target_view, &g2, &mut atlas, mapping, true, None);
+        assert!(
+            s2.transform_only_frame,
+            "second frame with same static_gen & static_signature must hit transform-only fast path"
+        );
+        assert_eq!(s2.compiled_rows, 0);
+        assert!(s2.uploaded_transform_bytes > 0);
+        assert_eq!(s2.transform_only_frames_total, 1);
+
+        // 2. 验证 A3：真实 BackdropNode 模糊 Pass 在单 CommandEncoder 下无验证错误完成提交
+        let mut b3 = SceneGraphBuilder::new();
+        let q_l = b3.quad(QuadNode::solid(
+            Rect::new(0.0, 0.0, 32.0, 64.0),
+            None,
+            Color::rgb(1.0, 0.0, 0.0),
+        ));
+        let q_r = b3.quad(QuadNode::solid(
+            Rect::new(32.0, 0.0, 32.0, 64.0),
+            None,
+            Color::rgb(0.0, 0.0, 1.0),
+        ));
+        let bd = b3.backdrop(
+            ClipShape::Rect(Rect::new(16.0, 16.0, 32.0, 32.0)),
+            BackdropFilter::Blur { radius_px: 6.0 },
+        );
+        let root3 = b3.group(Rect::new(0.0, 0.0, 64.0, 64.0), &[q_l, q_r, bd], Volatility::Static);
+        let g3 = b3.finish(&base, root3, 43);
+        let s3 = renderer.render_scene_graph(&target_view, &g3, &mut atlas, mapping, true, None);
+        assert!(!s3.transform_only_frame);
+        assert!(s3.draw_calls >= 4);
     }
 }

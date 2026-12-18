@@ -248,17 +248,17 @@ impl XdispRow {
             }
         }
 
-        Arc::new(RowSceneNode {
-            id: RowSceneId {
+        Arc::new(RowSceneNode::new(
+            RowSceneId {
                 window_id,
                 role: GlyphRowRole::Text,
                 row_slot: self.vpos as u32,
             },
-            content_hash: self.content_hash,
+            self.content_hash,
             bounds,
             clip_rect,
             primitives,
-        })
+        ))
     }
 }
 
