@@ -1133,6 +1133,9 @@ enum BuildProfile {
     Release,
     /// Fast incremental optimized build (no fat LTO, parallel codegen, no debug info).
     ReleaseFast,
+    /// Ultra-fast everyday development build: workspace crates at opt-level 2 with
+    /// no debuginfo/debug-assertions and 256 codegen units, third-party deps at opt-level 3 (target/dev-fast).
+    DevFast,
     Profiling,
     /// Profile-guided shipping build.
     ReleasePgo,
@@ -5467,6 +5470,9 @@ Options:
                         release-fast          Fast optimized development/test runtime:
                                               no fat LTO, codegen-units=16, incremental,
                                               no debug info (target/release-fast)
+                        dev-fast              Ultra-fast everyday development build:
+                                              workspace opt-level=2, deps opt-level=3,
+                                              no debug info/assertions, 256 CGUs (target/dev-fast)
                         profiling             Release-identical measurement codegen with
                                               function symbols (strip=none, debug=false;
                                               target/profiling). Source-line debug builds

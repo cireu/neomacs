@@ -1056,6 +1056,13 @@ fn parse_release_fast_uses_release_fast_bin_dir() {
 }
 
 #[test]
+fn parse_dev_fast_uses_dev_fast_bin_dir() {
+    let options = parse_options(&["--profile", "dev-fast"]);
+    assert_eq!(options.profile, BuildProfile::DevFast);
+    assert_eq!(options.bin_dir, PathBuf::from("/repo/target/dev-fast"));
+}
+
+#[test]
 fn parse_release_profiles_keep_exact_names_and_output_directories() {
     for (name, expected) in [
         ("release", BuildProfile::Release),
@@ -1085,6 +1092,7 @@ fn workspace_profiles_preserve_shipping_fast_and_oracle_contracts() {
         names,
         [
             "dev",
+            "dev-fast",
             "test",
             "release",
             "release-fast",
@@ -1129,6 +1137,15 @@ fn workspace_profiles_preserve_shipping_fast_and_oracle_contracts() {
         profiles["test"]["package"]["neovm-oracle-tests"]["opt-level"].as_integer(),
         Some(0)
     );
+    let dev_fast = &profiles["dev-fast"];
+    assert_eq!(dev_fast["inherits"].as_str(), Some("dev"));
+    assert_eq!(dev_fast["opt-level"].as_integer(), Some(2));
+    assert_eq!(dev_fast["debug"].as_bool(), Some(false));
+    assert_eq!(dev_fast["debug-assertions"].as_bool(), Some(false));
+    assert_eq!(dev_fast["strip"].as_str(), Some("none"));
+    assert_eq!(dev_fast["incremental"].as_bool(), Some(true));
+    assert_eq!(dev_fast["codegen-units"].as_integer(), Some(256));
+    assert_eq!(dev_fast["lto"].as_bool(), Some(false));
     let dev = &profiles["dev"];
     assert_eq!(dev["opt-level"].as_integer(), Some(2));
     assert_eq!(dev["debug"].as_str(), Some("line-tables-only"));
