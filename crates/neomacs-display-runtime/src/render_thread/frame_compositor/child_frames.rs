@@ -138,6 +138,14 @@ impl GuiFrameRenderState {
     }
 
     pub(in crate::render_thread) fn update_child_frame(&mut self, frame: FrameGlyphBuffer) -> bool {
+        self.update_child_frame_with_scene(frame, None)
+    }
+
+    pub(in crate::render_thread) fn update_child_frame_with_scene(
+        &mut self,
+        frame: FrameGlyphBuffer,
+        scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
+    ) -> bool {
         let before = self.active_pointer_damage();
         let frame_id = frame.frame_placement.frame().get();
         if self.compositor.hidden_child_frames.contains(&frame_id) {
@@ -161,7 +169,10 @@ impl GuiFrameRenderState {
             .get(&frame_id)
             .map(|entry| (entry.abs_x, entry.abs_y));
         let next_presentation = frame.presentation_id;
-        let changed = self.compositor.child_frames.update_frame(frame);
+        let changed = self
+            .compositor
+            .child_frames
+            .update_frame_with_scene(frame, scene);
         if changed {
             #[cfg(feature = "video")]
             self.refresh_visible_videos();

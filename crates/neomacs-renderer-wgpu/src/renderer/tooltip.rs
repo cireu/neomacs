@@ -20,6 +20,105 @@ fn glyph_key(
     }
 }
 
+struct TooltipDecorationRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Color,
+}
+
+fn tooltip_decoration_rects(
+    face: &neomacs_display_protocol::face::Face,
+    x: f32,
+    y: f32,
+    width: f32,
+) -> Vec<TooltipDecorationRect> {
+    use neomacs_display_protocol::face::{FaceAttributes, UnderlineStyle};
+
+    let mut rects = Vec::new();
+    let fg = face.foreground;
+    let baseline = y + face.font_ascent as f32;
+    let underline = face.underline_placement.resolve(
+        y,
+        (face.font_ascent + face.font_descent).max(1) as f32,
+        baseline,
+        face.underline_thickness as f32,
+    );
+    let thickness = underline.thickness;
+    let underline_color = face.underline_color.unwrap_or(fg);
+    let mut push = |x, y, width, height, color| {
+        rects.push(TooltipDecorationRect {
+            x,
+            y,
+            width,
+            height,
+            color,
+        });
+    };
+    if face.attributes.contains(FaceAttributes::UNDERLINE) {
+        let underline_y = underline.top_y;
+        match face.underline_style {
+            UnderlineStyle::Line => push(x, underline_y, width, thickness, underline_color),
+            UnderlineStyle::Double => {
+                push(x, underline_y, width, thickness, underline_color);
+                push(
+                    x,
+                    underline_y + thickness + 1.0,
+                    width,
+                    thickness,
+                    underline_color,
+                );
+            }
+            UnderlineStyle::Wave => {
+                let mut cx = x;
+                while cx < x + width {
+                    let segment = 1.0_f32.min(x + width - cx);
+                    let phase = (cx - x) * std::f32::consts::TAU / 8.0;
+                    push(
+                        cx,
+                        underline_y + phase.sin() * 2.0,
+                        segment,
+                        thickness,
+                        underline_color,
+                    );
+                    cx += 1.0;
+                }
+            }
+            UnderlineStyle::Dotted => {
+                let mut cx = x;
+                while cx < x + width {
+                    let segment = thickness.min(x + width - cx);
+                    push(cx, underline_y, segment, thickness, underline_color);
+                    cx += thickness + 2.0;
+                }
+            }
+            UnderlineStyle::Dashed => {
+                let mut cx = x;
+                while cx < x + width {
+                    let segment = 4.0_f32.min(x + width - cx);
+                    push(cx, underline_y, segment, thickness, underline_color);
+                    cx += 7.0;
+                }
+            }
+            UnderlineStyle::None => {}
+        }
+    }
+    if face.attributes.contains(FaceAttributes::OVERLINE) {
+        push(x, y, width, thickness, face.overline_color.unwrap_or(fg));
+    }
+    if face.attributes.contains(FaceAttributes::STRIKE_THROUGH) {
+        push(
+            x,
+            baseline - face.font_ascent as f32 / 3.0,
+            width,
+            thickness,
+            face.strike_through_color.unwrap_or(fg),
+        );
+    }
+    rects
+}
+
 impl WgpuRenderer {
     /// Native tooltip drawing uses only the supplied target's geometry.
     pub fn render_native_tooltip(
@@ -96,9 +195,7 @@ impl WgpuRenderer {
                         line_height,
                         &run.face.background.srgb_to_linear(),
                     );
-                    for rect in
-                        super::content::stretch_decoration_rects(&run.face, x, y, character.advance)
-                    {
+                    for rect in tooltip_decoration_rects(&run.face, x, y, character.advance) {
                         self.add_rect(
                             &mut rect_vertices,
                             rect.x,

@@ -113,33 +113,3 @@ fn the_shared_stencil_target_stays_charged_when_the_window_that_last_sized_it_cl
     assert_eq!(budget.unpooled_bytes(), 30);
 }
 
-#[test]
-fn a_stencil_clip_target_is_charged_one_byte_per_texel_rather_than_a_colour_texels_four() {
-    // Charging it as if it were an RGBA attachment would put four times the
-    // real figure under the ceiling, which is the same kind of untrustworthy
-    // as leaving it out: a budget is only worth consulting when its numbers
-    // are the ones the GPU actually holds.
-    let (width, height) = (2560u32, 1440u32);
-
-    assert_eq!(
-        crate::renderer::snapshot_pool::texture_bytes(
-            crate::renderer::resources::stencil_clip_size(width, height),
-            crate::renderer::resources::STENCIL_FORMAT,
-        ),
-        u64::from(width) * u64::from(height),
-    );
-}
-
-#[test]
-fn a_stencil_clip_target_is_charged_for_the_one_texel_a_degenerate_size_still_allocates() {
-    // `StencilTargets` clamps each dimension to at least one because wgpu
-    // rejects a zero-sized texture, so a zero-sized window still costs a
-    // texel. Reporting zero here would be a figure no texture matches.
-    assert_eq!(
-        crate::renderer::snapshot_pool::texture_bytes(
-            crate::renderer::resources::stencil_clip_size(0, 0),
-            crate::renderer::resources::STENCIL_FORMAT,
-        ),
-        1
-    );
-}

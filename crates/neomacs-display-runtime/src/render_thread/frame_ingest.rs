@@ -171,71 +171,6 @@ impl RenderApp {
     /// uses the same curve the trigger consulted. Any failure -- the slot
     /// off, the size unchanged, the pool refusing the lease -- degrades to
     /// the instant swap GNU Emacs does.
-    fn lease_child_resize_crossfade(
-        render_policy: &crate::render_thread::render_quality::RenderQualityPolicy,
-        style: &crate::render_thread::state::ChildFrameStyle,
-        renderer: Option<&mut neomacs_renderer_wgpu::WgpuRenderer>,
-        window_state: &mut crate::render_thread::frame_windows::GuiFrameWindowState,
-        frame_id: u64,
-        next: &crate::core::frame_glyphs::FrameGlyphBuffer,
-    ) -> Option<(
-        neomacs_renderer_wgpu::SnapshotLease,
-        f32,
-        f32,
-        neomacs_display_protocol::motion_spec::MotionSpec,
-    )> {
-        let resize_spec = render_policy.child_frame_motion().resize;
-        if resize_spec.is_instant() {
-            return None;
-        }
-        let old_entry = window_state
-            .render
-            .compositor
-            .child_frames
-            .frames
-            .get(&frame_id)?;
-        let old_width = old_entry.frame.width;
-        let old_height = old_entry.frame.height;
-        if (old_width - next.width).abs() < f32::EPSILON
-            && (old_height - next.height).abs() < f32::EPSILON
-        {
-            return None;
-        }
-        let scale = window_state.scale_factor() as f32;
-        let shadow_extent = if style.shadow_enabled {
-            style.shadow_layers as f32 * style.shadow_offset.max(0.0)
-        } else {
-            0.0
-        };
-        let phys_w = ((old_width + shadow_extent) * scale).ceil() as u32;
-        let phys_h = ((old_height + shadow_extent) * scale).ceil() as u32;
-        let Some(size) = neomacs_renderer_wgpu::SnapshotSize::new(phys_w, phys_h) else {
-            return None;
-        };
-        let renderer = renderer?;
-        let lease = renderer.acquire_snapshot(size).ok()?;
-        let atlas = window_state.render.compositor.glyph_atlas.as_mut()?;
-        let previous_scale = renderer.scale_factor();
-        renderer.set_scale_factor(scale);
-        renderer.capture_child_frame_picture(
-            &lease,
-            &old_entry.frame,
-            atlas,
-            style.corner_radius,
-            style.shadow_enabled,
-            style.shadow_layers,
-            style.shadow_offset,
-            style.shadow_opacity,
-        );
-        renderer.set_scale_factor(previous_scale);
-        Some((
-            lease,
-            phys_w as f32 / scale,
-            phys_h as f32 / scale,
-            resize_spec,
-        ))
-    }
-
     #[cfg(feature = "webview")]
     fn resolved_webview_placements(
         window_state: &GuiFrameWindowState,
@@ -933,35 +868,9 @@ impl RenderApp {
                             .map(|entry| entry.frame.presentation_id);
                         let new_presentation = frame.presentation_id;
                         let cursor_config = self.cursor_defaults.config_snapshot();
-                        let resize_crossfade = Self::lease_child_resize_crossfade(
-                            &self.render_policy,
-                            &self.child_frame_style,
-                            self.renderer.as_mut(),
-                            window_state,
-                            frame_id.get(),
-                            &frame,
-                        );
                         let renderer = self.renderer.as_ref();
-                        if window_state.render.update_child_frame(frame) {
+                        if window_state.render.update_child_frame_with_scene(frame, scene) {
                             self.toolbar.note_frame_published(new_presentation);
-                            if let Some((old, old_width, old_height, resize_spec)) =
-                                resize_crossfade
-                            {
-                                window_state
-                                    .render
-                                    .compositor
-                                    .child_frames
-                                    .begin_resize_crossfade(
-                                        frame_id.get(),
-                                        old,
-                                        old_width,
-                                        old_height,
-                                        resize_spec,
-                                        neomacs_display_protocol::frame_time::observe_platform_now(
-                                        ),
-                                    );
-                                window_state.render.compositor.dirty = true;
-                            }
                             let transition = ActivePresentationTransition::between(
                                 old_presentation,
                                 new_presentation,
@@ -1023,29 +932,8 @@ impl RenderApp {
                             .get(&frame_id.get())
                             .map(|entry| entry.frame.presentation_id);
                         let new_presentation = frame.presentation_id;
-                        let resize_crossfade = Self::lease_child_resize_crossfade(
-                            &self.render_policy,
-                            &self.child_frame_style,
-                            self.renderer.as_mut(),
-                            ws,
-                            frame_id.get(),
-                            &frame,
-                        );
-                        if ws.render.update_child_frame(frame) {
+                        if ws.render.update_child_frame_with_scene(frame, scene) {
                             self.toolbar.note_frame_published(new_presentation);
-                            if let Some((old, old_width, old_height, resize_spec)) =
-                                resize_crossfade
-                            {
-                                ws.render.compositor.child_frames.begin_resize_crossfade(
-                                    frame_id.get(),
-                                    old,
-                                    old_width,
-                                    old_height,
-                                    resize_spec,
-                                    neomacs_display_protocol::frame_time::observe_platform_now(),
-                                );
-                                ws.render.compositor.dirty = true;
-                            }
                             if let Some(transition) = ActivePresentationTransition::between(
                                 old_presentation,
                                 new_presentation,

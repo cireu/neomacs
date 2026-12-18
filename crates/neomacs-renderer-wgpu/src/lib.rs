@@ -5,6 +5,7 @@
 // structs is a separate refactor, so this bulk category is allowed crate-wide.
 #![allow(clippy::too_many_arguments)]
 
+pub mod canvas_raster;
 pub mod device_request;
 pub mod dmabuf_validation;
 pub mod external_buffer;
@@ -22,6 +23,8 @@ pub mod media_budget;
 pub mod native_presentation;
 pub mod renderer;
 pub mod scene_debug;
+pub mod scene_graph_renderer;
+pub(crate) mod scene_helpers;
 pub mod scene_renderer;
 pub mod shader_surface;
 pub mod shader_surface_cache;

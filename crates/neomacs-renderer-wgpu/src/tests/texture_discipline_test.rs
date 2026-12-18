@@ -87,6 +87,17 @@ fn allowlist() -> BTreeMap<&'static str, &'static str> {
              bounded by media_budget's Surface accounting and its eviction driver.",
         ),
         (
+            "src/canvas_raster.rs",
+            "Sized to the CanvasNode's content bounds clamped to MAX_CANVAS_EXTENT (4096), \
+             deduplicated by (CanvasId, content_hash) and swept by CanvasTextureCache LRU.",
+        ),
+        (
+            "src/scene_graph_renderer.rs",
+            "Local bounding-box transient offscreen pool for overlapping OpacityNode \
+             and FilterNode subtrees, bucketed to 64px increments, clamped to the target \
+             extent, and automatically evicted after idle frames.",
+        ),
+        (
             "src/external_buffer.rs",
             "Sized to the imported platform buffer, whose extent comes from the \
              producer; it backs one media surface and is charged with it.",
