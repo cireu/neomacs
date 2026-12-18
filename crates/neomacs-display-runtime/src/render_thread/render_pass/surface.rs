@@ -21,6 +21,7 @@ use crate::render_thread::frame_sched::SubmissionResult;
 pub(super) enum FrameRenderFailure {
     AwaitingContent,
     WindowNotReady,
+    SurfaceOutdated,
     SurfaceLost,
     SurfaceTimeout,
     SurfaceOccluded,
@@ -31,9 +32,24 @@ impl FrameRenderFailure {
         match self {
             Self::AwaitingContent => SubmissionResult::AwaitingContent,
             Self::WindowNotReady | Self::SurfaceTimeout => SubmissionResult::Timeout,
-            Self::SurfaceLost => SubmissionResult::SurfaceLost,
+            Self::SurfaceOutdated | Self::SurfaceLost => SubmissionResult::SurfaceLost,
             Self::SurfaceOccluded => SubmissionResult::Occluded,
         }
+    }
+}
+
+/// 根据 `SurfaceOutdated` 重配结果与连续次数决定提交状态：
+/// - 第 1 次且成功重配 Swapchain：返回 `SurfaceLost` 立即重绘恢复画面；
+/// - 未能重配（例如窗口暂时为 0x0）或连续 `>= 2` 次仍 `Outdated`：返回 `Timeout` 进入退避，
+///   彻底杜绝 `RedrawRequested -> Outdated -> RequestRedraw` 无节流空转风暴。
+pub(super) const fn outdated_submission_result(
+    reconfigured: bool,
+    consecutive_outdated: u32,
+) -> SubmissionResult {
+    if reconfigured && consecutive_outdated <= 1 {
+        SubmissionResult::SurfaceLost
+    } else {
+        SubmissionResult::Timeout
     }
 }
 
@@ -115,10 +131,10 @@ pub(super) fn acquire_current_texture(
         }
         wgpu::CurrentSurfaceTexture::Outdated => {
             tracing::info!(
-                "Skipping redraw for frame 0x{:x}: surface outdated",
+                "Skipping redraw for frame 0x{:x}: surface outdated (will reconfigure)",
                 emacs_frame_id
             );
-            Err(FrameRenderFailure::SurfaceLost)
+            Err(FrameRenderFailure::SurfaceOutdated)
         }
         wgpu::CurrentSurfaceTexture::Timeout => Err(FrameRenderFailure::SurfaceTimeout),
         wgpu::CurrentSurfaceTexture::Occluded => Err(FrameRenderFailure::SurfaceOccluded),
@@ -126,5 +142,26 @@ pub(super) fn acquire_current_texture(
             tracing::warn!("Surface validation error for frame 0x{:x}", emacs_frame_id);
             Err(FrameRenderFailure::SurfaceTimeout)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_outdated_recovery_backs_off_after_first_reconfigure() {
+        assert_eq!(
+            outdated_submission_result(true, 1),
+            SubmissionResult::SurfaceLost
+        );
+        assert_eq!(
+            outdated_submission_result(true, 2),
+            SubmissionResult::Timeout
+        );
+        assert_eq!(
+            outdated_submission_result(false, 1),
+            SubmissionResult::Timeout
+        );
     }
 }

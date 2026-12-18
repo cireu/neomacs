@@ -337,11 +337,42 @@ impl RenderApp {
         monitors
     }
 
+    /// 非拓扑事件驱动场景下轮询 OS 显示器快照的最小间隔：
+    /// 避免每轮 `about_to_wait` 都在 Windows 上触发 `EnumDisplayMonitors` + `EnumDisplaySettingsExW` 内核锁。
+    const MONITOR_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(super) fn monitor_refresh_is_due(
+        monitors_populated: bool,
+        last_refresh: Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> bool {
+        if !monitors_populated {
+            return true;
+        }
+        match last_refresh {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= Self::MONITOR_REFRESH_MIN_INTERVAL,
+        }
+    }
+
+    fn refresh_monitor_snapshot_if_due(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        emit_change_event: bool,
+    ) {
+        let now = std::time::Instant::now();
+        if !Self::monitor_refresh_is_due(self.monitors_populated, self.last_monitor_refresh, now) {
+            return;
+        }
+        self.refresh_monitor_snapshot(event_loop, emit_change_event);
+    }
+
     fn refresh_monitor_snapshot(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         emit_change_event: bool,
     ) {
+        self.last_monitor_refresh = Some(std::time::Instant::now());
         let snapshot = Self::collect_monitor_snapshot_with_tracker(
             event_loop,
             #[cfg(target_os = "linux")]
@@ -353,6 +384,9 @@ impl RenderApp {
         if !changed {
             return;
         }
+
+        // 显示器拓扑或模式发生变化时，刷新全部已有窗口的刷新率缓存。
+        self.frame_windows.refresh_all_cached_refresh_rates();
 
         #[cfg(target_os = "linux")]
         let notify_monitors_changed = had_snapshot
@@ -671,7 +705,7 @@ impl RenderApp {
             self.menus.shutdown();
             self.recover_from_device_loss(event_loop);
         }
-        self.refresh_monitor_snapshot(event_loop, true);
+        self.refresh_monitor_snapshot_if_due(event_loop, true);
         self.complete_pending_scale_changes();
         self.presentation_observer.dispatch_pending(
             self.renderer
@@ -1283,17 +1317,14 @@ impl RenderApp {
         std::num::NonZeroU16::new(hz).expect("the display-rate limit is non-zero")
     }
 
-    /// Estimated maximum presentation cadence for a window, derived from the
-    /// current monitor and defaulting to 60 Hz when it is unavailable.
+    /// Estimated maximum presentation cadence for a window, read from the
+    /// per-window cached monitor refresh rate (refreshed on creation, move,
+    /// resize, scale change, and monitor topology change — zero OS syscalls on
+    /// `RedrawRequested` / `about_to_wait`).
     pub(super) fn window_max_rate(
         window_state: &super::frame_windows::GuiFrameWindowState,
     ) -> std::num::NonZeroU16 {
-        let reported_millihertz = window_state
-            .window()
-            .and_then(|window| window.current_monitor())
-            .and_then(|monitor| monitor.current_video_mode())
-            .and_then(|mode| mode.refresh_rate_millihertz().map(|rate| rate.get()));
-        Self::display_rate_limit(reported_millihertz)
+        window_state.cached_refresh_rate()
     }
 
     /// Convert the user-facing integer rate into the scheduler's valid rate
@@ -1731,5 +1762,30 @@ mod monitor_mm_tests {
         // Xvfb 1280x800 @ 100 DPI reports 325 x 203 mm (same as GNU xfns.c),
         // distinct from a hardcoded 96 DPI calculation (338 x 211 mm).
         assert_eq!((w_mm, h_mm), (325, 203));
+    }
+
+    #[test]
+    fn monitor_refresh_throttle_respects_interval() {
+        let t0 = std::time::Instant::now();
+        // 首次尚未填充快照时必须立即刷新。
+        assert!(RenderApp::monitor_refresh_is_due(false, None, t0));
+        assert!(RenderApp::monitor_refresh_is_due(false, Some(t0), t0));
+        // 刚刷新过则在节流窗口内跳过（避免每帧 about_to_wait 轮询 OS）。
+        assert!(!RenderApp::monitor_refresh_is_due(
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_millis(500)
+        ));
+        assert!(!RenderApp::monitor_refresh_is_due(
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_millis(1999)
+        ));
+        // 达到节流间隔后重新允许刷新。
+        assert!(RenderApp::monitor_refresh_is_due(
+            true,
+            Some(t0),
+            t0 + std::time::Duration::from_secs(2)
+        ));
     }
 }

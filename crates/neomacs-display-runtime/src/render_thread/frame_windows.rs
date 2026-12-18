@@ -524,6 +524,10 @@ pub(crate) struct GuiFrameNativeWindowState {
     pub width: u32,
     pub height: u32,
     pub scale_factor: f64,
+    /// 缓存当前所在显示器的刷新率上限（Hz），避免每帧 `RedrawRequested` / `about_to_wait` 反复调用 Win32 显示设置查询接口。
+    pub(super) cached_refresh_rate: std::num::NonZeroU16,
+    /// 连续 `CurrentSurfaceTexture::Outdated` 计数（成功获取并提交后清零，用于触发退避防止 Swapchain 空转风暴）。
+    pub(super) consecutive_surface_outdated: u32,
     /// Borderless native-window chrome state for this frame window.
     pub(super) chrome: WindowChrome,
     /// Last outer top-left position reported to the evaluator (Emacs pixels).
@@ -572,6 +576,38 @@ pub(super) fn surface_size_matches_published(
 }
 
 impl GuiFrameNativeWindowState {
+    /// 查询窗口当前所在显示器的刷新率上限（仅在窗口创建、移动、缩放、尺寸变化或显示器拓扑变化时调用）。
+    pub(super) fn query_window_refresh_rate(window: &dyn Window) -> std::num::NonZeroU16 {
+        let reported_millihertz = window
+            .current_monitor()
+            .and_then(|monitor| monitor.current_video_mode())
+            .and_then(|mode| mode.refresh_rate_millihertz().map(|rate| rate.get()));
+        super::RenderApp::display_rate_limit(reported_millihertz)
+    }
+
+    pub(super) fn refresh_cached_refresh_rate(&mut self) {
+        self.cached_refresh_rate = Self::query_window_refresh_rate(self.window.as_ref());
+    }
+
+    /// 在 `Outdated` / 瞬时 `Lost` 后同步最新物理尺寸并立即重新配置 Swapchain。
+    /// 若窗口当前处于 0x0（例如最小化或尚未完成尺寸恢复）则跳过重配并返回 `false`。
+    pub(super) fn reconfigure_surface_after_loss(
+        &mut self,
+        device: &wgpu::Device,
+        instance: &wgpu::Instance,
+    ) -> bool {
+        let live_size = self.window.surface_size();
+        if live_size.width > 0 && live_size.height > 0 {
+            self.surface_config.width = live_size.width;
+            self.surface_config.height = live_size.height;
+        }
+        if self.surface_config.width == 0 || self.surface_config.height == 0 {
+            return false;
+        }
+        self.surface_configure_or_rebuild(device, instance);
+        true
+    }
+
     pub(super) fn note_published_content_size(
         &mut self,
         emacs_frame_id: u64,
@@ -2424,6 +2460,19 @@ pub(super) fn apply_window_visibility(window: &dyn Window, visibility: WindowVis
 }
 
 impl GuiFrameWindowState {
+    pub(super) fn cached_refresh_rate(&self) -> std::num::NonZeroU16 {
+        self.lifecycle
+            .native()
+            .map(|native| native.cached_refresh_rate)
+            .unwrap_or_else(|| super::RenderApp::display_rate_limit(None))
+    }
+
+    pub(super) fn refresh_cached_refresh_rate(&mut self) {
+        if let FrameLifecycle::Active { native, .. } = &mut self.lifecycle {
+            native.refresh_cached_refresh_rate();
+        }
+    }
+
     pub(super) fn set_visibility(&mut self, visibility: WindowVisibility) {
         self.visibility = visibility;
         if let Some(window) = self.window() {
@@ -3190,6 +3239,12 @@ pub(crate) struct PendingWindow {
 }
 
 impl GuiFrameWindowManager {
+    pub(super) fn refresh_all_cached_refresh_rates(&mut self) {
+        for window_state in self.windows.values_mut() {
+            window_state.refresh_cached_refresh_rate();
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             font_raster_options: Default::default(),
@@ -3767,6 +3822,8 @@ impl GuiFrameWindowManager {
                         )
                         .expect("native surface dimensions have finite logical extents"),
                     );
+                    let cached_refresh_rate =
+                        GuiFrameNativeWindowState::query_window_refresh_rate(window.as_ref());
                     self.windows.insert(
                         FrameKey::Adopted(req.emacs_frame_id),
                         GuiFrameWindowState {
@@ -3784,6 +3841,8 @@ impl GuiFrameWindowManager {
                                     width: phys.width,
                                     height: phys.height,
                                     scale_factor,
+                                    cached_refresh_rate,
+                                    consecutive_surface_outdated: 0,
                                     chrome: chrome.clone(),
                                     last_reported_outer_position: None,
                                     last_reported_fullscreen: None,
