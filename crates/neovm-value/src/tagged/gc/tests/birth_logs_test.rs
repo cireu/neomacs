@@ -186,7 +186,7 @@ fn every_page_header_and_box_link_records_a_fully_constructed_birth() {
     for header in &phase.current_mutator_gc().black_born {
         let header = unsafe { &**header };
         assert!(header.is_marked_at(phase.mark_parity));
-        assert!(!header.tenured);
+        assert!(!header.is_tenured());
     }
     assert!(phase.current_mutator_gc().black_born_regions.is_empty());
 }

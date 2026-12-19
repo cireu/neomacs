@@ -10,7 +10,8 @@
 //! 011   Cons         pointer | 3                     (v & 7) == 3
 //! 100   String       pointer | 4                     (v & 7) == 4
 //! 101   Vectorlike   pointer | 5                     (v & 7) == 5
-//! 111   Float        pointer | 7                     (v & 7) == 7
+//! 111   Float        0111: 16B-aligned FloatObj ptr | 7  (v & 7) == 7
+//!                    1111: inline rotl(6) self-tagged f64 (v & 15) == 15
 //! ```
 //!
 //! Fixnum uses tags 010 and 110 (both have `(v & 3) == 2`), giving
@@ -137,6 +138,37 @@ pub const TAG_STRING: usize = 0b100;
 pub const TAG_VECLIKE: usize = 0b101;
 #[doc(hidden)]
 pub const TAG_FLOAT: usize = 0b111;
+
+// Float 的 4 位子标签布局：
+// - `0b0111` (`TAG_BOXED_FLOAT`)：16 字节对齐的堆 `FloatObj` 指针（`ptr & 0xF == 0`）
+// - `0b1111` (`TAG_INLINE_FLOAT`)：立即数自标记 `f64`（`rotl(6)` 编码）
+#[doc(hidden)]
+pub const FLOAT_SUBTAG_MASK: usize = 0b1111;
+#[doc(hidden)]
+pub const TAG_BOXED_FLOAT: usize = 0b0111;
+#[doc(hidden)]
+pub const TAG_INLINE_FLOAT: usize = 0b1111;
+/// 自标记内联浮点可表示的最小 IEEE 754 有偏指数（`0x3C1 = 961`，对应 `2^-62`）。
+#[doc(hidden)]
+pub const INLINE_FLOAT_EXP_MIN: u64 = 0x3C1;
+/// 自标记内联浮点覆盖的连续有偏指数个数（`127` 个，`0x3C1..=0x43F`，对应 `[2^-62, 2^65)`）。
+#[doc(hidden)]
+pub const INLINE_FLOAT_EXP_COUNT: u64 = 127;
+/// `+0.0` 的自标记内联位模式（复用被排除的 `0x3C0` 指数空位）。
+#[doc(hidden)]
+pub const INLINE_FLOAT_POS_ZERO_BITS: usize = TAG_INLINE_FLOAT;
+/// `-0.0` 的自标记内联位模式（保留 bit 5 符号位）。
+#[doc(hidden)]
+pub const INLINE_FLOAT_NEG_ZERO_BITS: usize = 0x20 | TAG_INLINE_FLOAT;
+
+const _: () = {
+    assert!((TAG_BOXED_FLOAT & TAG_MASK) == TAG_FLOAT);
+    assert!((TAG_INLINE_FLOAT & TAG_MASK) == TAG_FLOAT);
+    assert!(TAG_BOXED_FLOAT != TAG_INLINE_FLOAT);
+    assert!((INLINE_FLOAT_POS_ZERO_BITS & FLOAT_SUBTAG_MASK) == TAG_INLINE_FLOAT);
+    assert!((INLINE_FLOAT_NEG_ZERO_BITS & FLOAT_SUBTAG_MASK) == TAG_INLINE_FLOAT);
+    assert!(INLINE_FLOAT_POS_ZERO_BITS != INLINE_FLOAT_NEG_ZERO_BITS);
+};
 
 // Fixnum uses two tags: 010 and 110. Both have (v & 3) == 2.
 // pub(crate) so the JIT backend (emacs_core::jit) lowers fixnum ops against the
@@ -514,15 +546,53 @@ impl TaggedValue {
 
     // -- Float --
 
-    /// Create a float value from a pointer to a FloatObj.
+    /// 尝试将 IEEE 754 `f64` 编码为 64 位立即数自标记浮点（`0b1111` + `rotl(6)`）。
+    ///
+    /// 覆盖 `±0.0` 及全部正规指数 `exp ∈ [0x3C1..=0x43F]`（约 `[2.17e-19, 3.69e+19)`，
+    /// 保留完整 52 位尾数精度）；超出范围、`NaN`、`±Inf` 或亚正规数返回 `None` 交由堆 `FloatObj` 承载。
+    #[inline(always)]
+    pub const fn from_f64_inline(value: f64) -> Option<Self> {
+        let u = value.to_bits();
+        let exp = (u >> 52) & 0x7FF;
+        if exp.wrapping_sub(INLINE_FLOAT_EXP_MIN) < INLINE_FLOAT_EXP_COUNT {
+            let w = (u.rotate_left(6) as usize) | TAG_INLINE_FLOAT;
+            return Some(Self(w, PhantomData));
+        }
+        if (u & 0x7FFF_FFFF_FFFF_FFFF) == 0 {
+            // +0.0 -> 0x0F，-0.0 -> 0x2F（保留 bit 5 符号位）
+            let w = ((u >> 58) as usize) | TAG_INLINE_FLOAT;
+            return Some(Self(w, PhantomData));
+        }
+        None
+    }
+
+    /// 无分支将已确认的内联浮点（`is_inline_float()`）解码为 `f64`。
+    #[inline(always)]
+    pub(crate) const fn decode_inline_float_unchecked(self) -> f64 {
+        let w = self.0;
+        if (w & !0x20) == INLINE_FLOAT_POS_ZERO_BITS {
+            return f64::from_bits(((w & 0x20) as u64) << 58);
+        }
+        // bit 4 为原指数最高位 e10：
+        // - e10 == 0 (`0x3C1..=0x3FF`) 时低 4 位本为 `1111`（t = 0，mask = 0）；
+        // - e10 == 1 (`0x400..=0x43F`) 时低 4 位本为 `0000`（t = 0x10，mask = 0x0F）。
+        let t = w & 0x10;
+        let r = (w ^ (t - (t >> 4))) as u64;
+        f64::from_bits(r.rotate_right(6))
+    }
+
+    /// Create a boxed float value from a pointer to a 16-byte-aligned `FloatObj`.
     ///
     /// # Safety
-    /// `obj` must be a valid, 8-byte-aligned pointer to a live `FloatObj`.
+    /// `obj` must be a valid, 16-byte-aligned pointer to a live `FloatObj`.
     #[inline]
     pub unsafe fn from_float_ptr(obj: *const FloatObj) -> Self {
         debug_assert!(!obj.is_null());
-        debug_assert!(obj as usize & TAG_MASK == 0, "FloatObj not aligned");
-        Self(obj as usize | TAG_FLOAT, PhantomData)
+        debug_assert!(
+            obj as usize & FLOAT_SUBTAG_MASK == 0,
+            "FloatObj must be 16-byte aligned"
+        );
+        Self(obj as usize | TAG_BOXED_FLOAT, PhantomData)
     }
 
     // -- Vectorlike --
@@ -665,15 +735,21 @@ impl TaggedValue {
         bits & FIXNUM_CHECK_MASK == FIXNUM_CHECK_VALUE
     }
 
-    /// Decode an immediate tagged word (`nil`, `t`, or a fixnum) without
-    /// ever constructing a heap pointer from arbitrary bits.
+    /// Whether a raw tagged word carries the inline self-tagged float subtag (`0b1111`).
+    #[inline(always)]
+    pub const fn bits_are_inline_float(bits: usize) -> bool {
+        bits & FLOAT_SUBTAG_MASK == TAG_INLINE_FLOAT
+    }
+
+    /// Decode an immediate tagged word (`nil`, `t`, a fixnum, or an inline float)
+    /// without ever constructing a heap pointer from arbitrary bits.
     #[inline]
     pub const fn try_immediate_from_bits(bits: usize) -> Option<Self> {
         if bits == Self::NIL.0 {
             Some(Self::NIL)
         } else if bits == Self::T.0 {
             Some(Self::T)
-        } else if Self::bits_are_fixnum(bits) {
+        } else if Self::bits_are_fixnum(bits) || Self::bits_are_inline_float(bits) {
             Some(Self(bits, PhantomData))
         } else {
             None
@@ -702,6 +778,18 @@ impl TaggedValue {
     #[inline(always)]
     pub fn is_float(self) -> bool {
         self.0 & TAG_MASK == TAG_FLOAT
+    }
+
+    /// 是否为立即数自标记浮点（低 4 位 `0b1111`，无堆分配、无需 GC 追踪）。
+    #[inline(always)]
+    pub const fn is_inline_float(self) -> bool {
+        self.0 & FLOAT_SUBTAG_MASK == TAG_INLINE_FLOAT
+    }
+
+    /// 是否为 16 字节对齐的堆装箱浮点 `FloatObj`（低 4 位 `0b0111`）。
+    #[inline(always)]
+    pub const fn is_boxed_float(self) -> bool {
+        self.0 & FLOAT_SUBTAG_MASK == TAG_BOXED_FLOAT
     }
 
     #[inline(always)]
@@ -840,9 +928,11 @@ impl TaggedValue {
     }
 
     /// True if this value holds a heap pointer (needs GC tracing).
-    #[inline]
+    ///
+    /// 自标记内联浮点（`0b1111`）为立即数，不指向堆内存；仅装箱浮点（`0b0111`）是堆对象。
+    #[inline(always)]
     pub fn is_heap_object(self) -> bool {
-        matches!(self.tag(), TAG_CONS | TAG_STRING | TAG_FLOAT | TAG_VECLIKE)
+        matches!(self.tag(), TAG_CONS | TAG_STRING | TAG_VECLIKE) || self.is_boxed_float()
     }
 
     /// Check if this value is a list (nil or cons).
@@ -1005,11 +1095,12 @@ impl TaggedValue {
         Some(ptr)
     }
 
-    /// Extract raw float object pointer. Returns None if not a float.
+    /// Extract raw float object pointer. Returns `None` if not a boxed heap float
+    /// (including immediate inline floats).
     #[inline(always)]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn as_float_ptr(self) -> Option<*const FloatObj> {
-        if self.is_float() {
+        if self.is_boxed_float() {
             Some((self.0 & !TAG_MASK) as *const FloatObj)
         } else {
             None
@@ -1239,7 +1330,12 @@ impl TaggedValue {
     #[inline(always)]
     pub fn xfloat(self) -> f64 {
         debug_assert!(self.is_float());
-        unsafe { (*(self.as_float_ptr().unwrap())).value }
+        if self.is_inline_float() {
+            self.decode_inline_float_unchecked()
+        } else {
+            // SAFETY: `is_float() && !is_inline_float()` 保证为 16B 对齐的装箱 `FloatObj`。
+            unsafe { (*((self.0 & !TAG_MASK) as *const FloatObj)).value }
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -1517,11 +1613,13 @@ impl TaggedValue {
         // Lifetime is extended to 'static — same pattern as old Value::as_str.
         unsafe {
             let header = &(*ptr).header;
-            if !matches!(header.kind, super::header::HeapObjectKind::String) {
+            if !matches!(header.kind(), super::header::HeapObjectKind::String) {
                 panic!(
                     "BUG: StringObj header.kind = {:?} (expected String) — \
                          possible use-after-free. Tagged value = {:#x}, ptr = {:?}",
-                    header.kind, self.0, ptr,
+                    header.kind(),
+                    self.0,
+                    ptr,
                 );
             }
             // The kind check above cannot see a slot reclaimed and handed
@@ -1722,6 +1820,10 @@ mod cons_accessor_contract;
 #[cfg(test)]
 #[path = "value/tests/dead_string_tag.rs"]
 mod dead_string_tag;
+
+#[cfg(test)]
+#[path = "value/tests/inline_float.rs"]
+mod inline_float_tests;
 
 /// Carrier park: drop subr-object caches (they hold heap Values).
 #[doc(hidden)]

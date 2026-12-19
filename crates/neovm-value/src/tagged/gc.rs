@@ -771,12 +771,12 @@ pub struct TaggedHeap {
     /// per-GC clear/sweep cost. FLOATS ARE ABSENT: they live in the float
     /// arena pages (also young, swept by the page sweep) and must never be
     /// linked here — the list sweeps free with `Box::from_raw`.
-    all_objects: *mut GcHeader,
+    all_objects: *mut BoxedVecLikeHeader,
     /// Intrusive linked list of TENURED non-cons heap objects (the old
     /// generation). Filled at first-cycle promotion (`promote_and_blacken_world_stopped`);
     /// these are permanently black and are NEVER cleared or swept, so the
     /// minor-GC walk skips them entirely. Freed only at heap teardown.
-    tenured_objects: *mut GcHeader,
+    tenured_objects: *mut BoxedVecLikeHeader,
 
     /// GC threshold in approximate Lisp heap bytes.
     gc_threshold: usize,
@@ -889,7 +889,7 @@ pub struct TaggedHeap {
     /// Non-cons objects detached from `all_objects` at sweep start, reclaimed
     /// incrementally. New non-cons allocations link onto a fresh `all_objects`
     /// and are not swept this cycle.
-    sweep_noncons_pending: *mut GcHeader,
+    sweep_noncons_pending: *mut BoxedVecLikeHeader,
     /// Live bytes accumulated from the non-cons objects swept so far this cycle.
     sweep_noncons_live_bytes: usize,
     /// Carried from mark termination for the completion trace/accounting.
@@ -1780,10 +1780,10 @@ impl TaggedHeap {
             self.riptide_note_bulk_write(owner);
         } else if let Some(addr) = Self::value_heap_addr(owner) {
             let header = unsafe { &*(addr as *const GcHeader) };
-            if !header.tenured {
+            if !header.is_tenured() {
                 return;
             }
-            let permanent = header.generation.permanent();
+            let permanent = header.is_permanent();
             if permanent {
                 self.current_mutator_gc_mut()
                     .r_mapped_seen
@@ -1944,7 +1944,7 @@ impl TaggedHeap {
     /// `header` must point to a live, initialized GC object header.
     unsafe fn object_bytes_from_header(header: *const GcHeader) -> usize {
         unsafe {
-            match (*header).kind {
+            match (*header).kind() {
                 HeapObjectKind::String => Self::string_object_bytes(&*(header as *const StringObj)),
                 HeapObjectKind::Float => size_of::<FloatObj>(),
                 HeapObjectKind::VecLike => {
@@ -2160,7 +2160,7 @@ impl TaggedHeap {
     /// `header` must point to a live, initialized GC object header.
     unsafe fn boxed_class(header: *const GcHeader) -> &'static str {
         unsafe {
-            match (*header).kind {
+            match (*header).kind() {
                 HeapObjectKind::String => "string",
                 HeapObjectKind::Float => "float",
                 HeapObjectKind::VecLike => match (*(header as *const VecLikeHeader)).type_tag {
@@ -2210,12 +2210,13 @@ impl TaggedHeap {
     /// `header` must be null or the head of a valid linked list of initialized GC objects.
     unsafe fn note_boxed_list_layout(
         &self,
-        mut header: *const GcHeader,
+        mut header: *const BoxedVecLikeHeader,
         stats: &mut Vec<BoxedKindLayoutStats>,
     ) {
         while !header.is_null() {
+            let gc_ptr = header.cast::<GcHeader>();
             // SAFETY: `header` is a live node on `self`'s boxed object list visited with exclusive heap access.
-            let class = unsafe { Self::boxed_class(header) };
+            let class = unsafe { Self::boxed_class(gc_ptr) };
             let index = stats
                 .iter()
                 .position(|item| item.class == class)
@@ -2231,9 +2232,9 @@ impl TaggedHeap {
             item.known_bytes = item
                 .known_bytes
                 // SAFETY: `header` is a live node on `self`'s boxed object list visited with exclusive heap access.
-                .saturating_add(unsafe { self.collector_object_bytes(header) });
+                .saturating_add(unsafe { self.collector_object_bytes(gc_ptr) });
             unsafe {
-                item.tenured_objects += usize::from((*header).tenured);
+                item.tenured_objects += usize::from((*header).veclike.gc.is_tenured());
                 header = (*header).gc_link();
             }
         }
@@ -2289,10 +2290,10 @@ impl TaggedHeap {
     /// # Safety
     /// `header` must point at a still-allocated non-cons object header.
     #[inline]
-    unsafe fn unregister_vector_object(&mut self, header: *mut GcHeader) {
+    unsafe fn unregister_vector_object(&mut self, header: *mut BoxedVecLikeHeader) {
         unsafe {
-            if (*header).kind == HeapObjectKind::VecLike
-                && (*(header as *const VecLikeHeader)).type_tag == VecLikeType::Vector
+            if (*header).veclike.gc.kind() == HeapObjectKind::VecLike
+                && (*header).veclike.type_tag == VecLikeType::Vector
             {
                 let removed = self.vector_object_addrs.remove(&(header as usize));
                 debug_assert!(removed, "freed vector was not in the registry");
@@ -2300,36 +2301,25 @@ impl TaggedHeap {
         }
     }
 
-    /// Link a veclike object into the all_objects list.
+    /// Link a residual Box veclike object into the `all_objects` intrusive list.
     /// # Safety
-    /// `header` must point to a freshly allocated, initialized `VecLikeHeader`.
-    unsafe fn link_veclike(&mut self, header: *mut VecLikeHeader) {
+    /// `header` must point to a freshly allocated, initialized `BoxedVecLikeHeader`.
+    unsafe fn link_veclike(&mut self, header: *mut BoxedVecLikeHeader) {
         unsafe {
-            (*header).gc.next = self.all_objects;
-            (*header).gc.flags = (*header).gc.flags.with_boxed();
-            // BORN-AT-PARITY, unconditionally (see `link_object`): during a
-            // concurrent mark this is allocate-black; otherwise it pre-arms
-            // the bit so the next begin_collection flip reads it as white.
-            (*header).gc.set_marked(self.mark_parity);
-            // `addr_of_mut!`, not `&mut (*header).gc as *mut GcHeader`: a
-            // reference to the field is retagged with just the GcHeader's
-            // extent, while the pointer names the whole VecLikeHeader and is
-            // read beyond that extent (the test probe reads `type_tag` at
-            // offset 0x10). The raw place projection keeps the allocation's
-            // full provenance.
-            let gc_header = std::ptr::addr_of_mut!((*header).gc);
-            let inserted = self.non_cons_object_addrs.insert(gc_header as usize);
+            (*header).next = self.all_objects;
+            (*header).veclike.gc.set_boxed();
+            // BORN-AT-PARITY, unconditionally: during a concurrent mark this is
+            // allocate-black; otherwise it pre-arms the bit so the next
+            // begin_collection flip reads it as white.
+            (*header).veclike.gc.set_marked(self.mark_parity);
+            let gc_header = header.cast::<GcHeader>();
+            let inserted = self.non_cons_object_addrs.insert(header as usize);
             debug_assert!(inserted, "veclike object linked twice");
-            // Task #7 stage 2a (Fix A): maintain the incremental vector
-            // registry at the veclike link chokepoint. UNREACHABLE for
-            // Vector since stage 3 (alloc_vector allocates from pages and
-            // registers there); kept as the residual-Box seam so any future
-            // Box-vector producer stays registry-correct by construction.
-            if (*header).type_tag == VecLikeType::Vector {
-                let registered = self.vector_object_addrs.insert(gc_header as usize);
+            if (*header).veclike.type_tag == VecLikeType::Vector {
+                let registered = self.vector_object_addrs.insert(header as usize);
                 debug_assert!(registered, "vector linked twice into the registry");
             }
-            self.all_objects = gc_header;
+            self.all_objects = header;
             self.note_black_born(gc_header);
             #[cfg(any(test, feature = "test-support"))]
             alloc_probe::record(gc_header, self.non_cons_object_addrs.len());

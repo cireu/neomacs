@@ -6,7 +6,7 @@
 //! `tests/finalizer_hook.rs`.
 
 use super::sqlite_finalizer::{SqliteObjFinalizer, finalize_with};
-use super::{SqliteObj, VecLikeHeader, VecLikeType};
+use super::{BoxedVecLikeHeader, SqliteObj, VecLikeType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static INSTALLED_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -17,7 +17,7 @@ fn count_installed(_obj: &SqliteObj) {
 
 fn object() -> SqliteObj {
     SqliteObj {
-        header: VecLikeHeader::new(VecLikeType::Sqlite),
+        header: BoxedVecLikeHeader::new(VecLikeType::Sqlite),
         is_statement: false,
         id: 1,
     }

@@ -100,7 +100,7 @@ impl TaggedHeap {
         // SAFETY: the allocating mutator has fully initialized this owned,
         // unpublished header and its payload before calling the log hook.
         debug_assert!(unsafe { (*header).is_marked_at(self.mark_parity) });
-        debug_assert!(!unsafe { (*header).tenured });
+        debug_assert!(!unsafe { (*header).is_tenured() });
         unsafe {
             // 并发标记（Major 与 Eden）期间黑分配的非 Cons 对象标记为 POSSIBLY_BLACK，
             // 确保并发窗口内对其槽位的后续修改能被 Riptide 写屏障捕获。
@@ -189,7 +189,7 @@ impl TaggedHeap {
             // SAFETY: every logged allocation is initialized and pre-marked;
             // stop-all/join prohibits access racing or free until promotion.
             let owner = unsafe {
-                match (*header).kind {
+                match (*header).kind() {
                     HeapObjectKind::String => TaggedValue::from_string_ptr(header.cast()),
                     HeapObjectKind::Float => TaggedValue::from_float_ptr(header.cast()),
                     HeapObjectKind::VecLike => TaggedValue::from_veclike_ptr(header.cast()),

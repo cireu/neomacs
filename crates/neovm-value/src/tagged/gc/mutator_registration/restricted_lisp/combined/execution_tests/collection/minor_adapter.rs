@@ -56,7 +56,7 @@ pub(super) fn age(heap: &TaggedHeap, word: WordIdentity) -> Age {
         };
         // SAFETY: the real stop retains the heap; the membership check
         // above proved this exact noncons allocation live before this read.
-        match unsafe { &*header.cast::<GcHeader>() }.tenured {
+        match unsafe { &*header.cast::<GcHeader>() }.is_tenured() {
             true => Age::Old,
             false => Age::Young,
         }

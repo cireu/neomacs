@@ -78,7 +78,7 @@ fn set_age(value: TaggedValue, age: Age) {
     unsafe {
         match age {
             Age::Young => {}
-            Age::Old => (*header(value)).tenured = true,
+            Age::Old => (*header(value)).set_tenured_for_test(true),
             Age::Permanent => (*header(value)).make_permanent(&ImageResident::for_test()),
         }
     }

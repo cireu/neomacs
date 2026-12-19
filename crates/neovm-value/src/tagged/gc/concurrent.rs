@@ -465,7 +465,7 @@ impl TaggedHeap {
                 .non_cons_object_addrs
                 .iter()
                 .filter(|&&addr| unsafe {
-                    (*(addr as *const GcHeader)).kind == HeapObjectKind::VecLike
+                    (*(addr as *const GcHeader)).kind() == HeapObjectKind::VecLike
                         && (*(addr as *const VecLikeHeader)).type_tag == VecLikeType::Vector
                 })
                 .count();
@@ -525,7 +525,7 @@ impl TaggedHeap {
                         continue;
                     }
                     let obj = unsafe { &*(addr as *const VectorObj) };
-                    if obj.header.gc.tenured {
+                    if obj.header.gc.is_tenured() {
                         continue;
                     }
                     unsafe { snap.push(obj.data.scan_entry()) };
@@ -573,7 +573,7 @@ impl TaggedHeap {
             // mutator's allocations, including ordinary-old major owners.
             // SAFETY: inventory addresses are live owned non-cons headers.
             let is_hash = |addr: usize| unsafe {
-                (*(addr as *const GcHeader)).kind == HeapObjectKind::VecLike
+                (*(addr as *const GcHeader)).kind() == HeapObjectKind::VecLike
                     && (*(addr as *const VecLikeHeader)).type_tag == VecLikeType::HashTable
             };
             let maybe_snapshot = if heap.is_minor_collection() {

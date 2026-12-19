@@ -92,7 +92,7 @@ fn layout_stats_report_bignum_slots_and_limb_payload() {
         .find(|arena| arena.class == "bignum")
         .unwrap();
     assert_eq!(bignum.pages, 1);
-    assert_eq!(bignum.slot_bytes, 64);
+    assert_eq!(bignum.slot_bytes, 40);
     assert_eq!(bignum.allocated_slots, 2);
     assert_eq!(bignum.young_slots, 2);
     assert_eq!(bignum.payload_logical_bytes, 4 * size_of::<u64>());

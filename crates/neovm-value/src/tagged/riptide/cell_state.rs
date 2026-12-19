@@ -29,10 +29,10 @@ pub const PERMANENT_BLACK: u8 = 3;
 /// 默认写屏障阈值：只有写入 `POSSIBLY_BLACK` 或 `PERMANENT_BLACK` 时触发慢路径。
 pub const DEFAULT_BLACK_THRESHOLD: u8 = POSSIBLY_BLACK;
 
-/// `GcHeader` 中 Riptide 状态字节的固定偏移（复用第 4 字节空闲位，不破坏 16B 头布局）。
+/// `GcHeader` 中 Riptide 状态字节的固定偏移（位于 4B 对象头第 0 字节）。
 pub const GC_HEADER_RIPTIDE_STATE_OFFSET: usize = std::mem::offset_of!(GcHeader, riptide_state);
 
-const _: () = assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == 4);
+const _: () = assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == 0);
 
 /// 热路径：读取非 Cons 对象的 Riptide 状态字节（Relaxed 即可，并发期依赖握手 membarrier 保序）。
 #[inline(always)]

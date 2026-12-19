@@ -332,7 +332,7 @@ fn concurrent_leaf_claims_obey_generation_parity_and_once_only_promotion() {
                     let value = kind.allocate(&mut heap);
                     unsafe {
                         if age == 1 {
-                            (*header(value)).tenured = true;
+                            (*header(value)).set_tenured_for_test(true);
                         } else if age == 2 {
                             (*header(value)).make_permanent(&ImageResident::for_test());
                         }
@@ -411,40 +411,36 @@ fn concurrent_leaf_claims_refuse_post_start_pages_without_touching_the_header() 
 }
 
 fn concurrent_leaf_claims_keep_mapped_and_residual_box_symbol_positions_deferred() {
-    for mapped in [false, true] {
-        let mut heap = heap(true, true, false);
-        let object = Box::into_raw(Box::new(SymbolWithPosObj {
-            header: VecLikeHeader::new(VecLikeType::SymbolWithPos),
-            sym: TaggedValue::T,
-            pos: TaggedValue::fixnum(7),
-        }));
-        if mapped {
-            // Image storage must outlive the heap; this test leaks one small
-            // object just like FakeImage's process-lifetime mapped fixtures.
-            unsafe {
-                heap.register_mapped_veclike_object(object.cast(), size_of::<SymbolWithPosObj>())
-            };
-        } else {
-            unsafe { heap.link_veclike(object.cast()) };
-        }
-        let value = unsafe { TaggedValue::from_veclike_ptr(object.cast()) };
-        let job = job(&mut heap, false);
-        let before = unsafe { (*header(value)).raw_mark() };
-        let mut logs = EnabledWorkerMarkLogs::default();
-        assert!(!claim(value, &job, &mut Vec::new(), &mut logs));
-        assert_eq!(unsafe { (*header(value)).raw_mark() }, before);
-        assert!(logs.symbols.is_empty());
-        assert_eq!(
-            job.enabled
-                .as_ref()
-                .unwrap()
-                .leaf_claimed
-                .as_ref()
-                .unwrap()
-                .load(Ordering::Relaxed),
-            0
-        );
-    }
+    // SymbolWithPosObj 现使用 8B `VecLikeHeader`（无侵入式 `next` 指针），仅存在页式分配与
+    // pdump mapped 两种形态，残余 Box 形态已由类型系统在编译期杜绝；此处验证 mapped 形态延迟到 STW。
+    let mut heap = heap(true, true, false);
+    let object = Box::into_raw(Box::new(SymbolWithPosObj {
+        header: VecLikeHeader::new(VecLikeType::SymbolWithPos),
+        sym: TaggedValue::T,
+        pos: TaggedValue::fixnum(7),
+    }));
+    // Image storage must outlive the heap; this test leaks one small
+    // object just like FakeImage's process-lifetime mapped fixtures.
+    unsafe {
+        heap.register_mapped_veclike_object(object.cast(), size_of::<SymbolWithPosObj>())
+    };
+    let value = unsafe { TaggedValue::from_veclike_ptr(object.cast()) };
+    let job = job(&mut heap, false);
+    let before = unsafe { (*header(value)).raw_mark() };
+    let mut logs = EnabledWorkerMarkLogs::default();
+    assert!(!claim(value, &job, &mut Vec::new(), &mut logs));
+    assert_eq!(unsafe { (*header(value)).raw_mark() }, before);
+    assert!(logs.symbols.is_empty());
+    assert_eq!(
+        job.enabled
+            .as_ref()
+            .unwrap()
+            .leaf_claimed
+            .as_ref()
+            .unwrap()
+            .load(Ordering::Relaxed),
+        0
+    );
 }
 
 fn concurrent_leaf_symbol_positions_route_both_fields_and_skip_born_black_payloads() {

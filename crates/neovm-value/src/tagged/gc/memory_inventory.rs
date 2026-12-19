@@ -338,9 +338,9 @@ fn cons_inventory(
 }
 
 fn header_age(header: &GcHeader) -> Age {
-    if header.generation.permanent() {
+    if header.is_permanent() {
         Age::Permanent
-    } else if header.tenured {
+    } else if header.is_tenured() {
         Age::Old
     } else {
         Age::Young
@@ -349,10 +349,10 @@ fn header_age(header: &GcHeader) -> Age {
 
 /// # Safety
 /// `header` must point to a live, initialized [`GcHeader`] whose concrete
-/// object matches `(*header).kind` and `type_tag`.
+/// object matches `(*header).kind()` and `type_tag`.
 unsafe fn shared_bytecode_bytes(header: *const GcHeader) -> usize {
     unsafe {
-        if (*header).kind == HeapObjectKind::VecLike
+        if (*header).kind() == HeapObjectKind::VecLike
             && (*(header as *const VecLikeHeader)).type_tag == VecLikeType::ByteCode
         {
             (*(header as *const ByteCodeObj))
@@ -500,7 +500,7 @@ fn arena_inventory<T: PagedObject>(
 /// object matches `(*header).kind` and `type_tag`.
 unsafe fn object_struct_bytes(header: *const GcHeader) -> usize {
     unsafe {
-        match (*header).kind {
+        match (*header).kind() {
             HeapObjectKind::String => size_of::<StringObj>(),
             HeapObjectKind::Float => size_of::<FloatObj>(),
             HeapObjectKind::VecLike => match (*(header as *const VecLikeHeader)).type_tag {
@@ -550,7 +550,7 @@ unsafe fn object_struct_bytes(header: *const GcHeader) -> usize {
 /// `header` must point to a live, initialized GC object owned by `heap`.
 unsafe fn header_payload(heap: &TaggedHeap, header: *const GcHeader) -> PayloadLayout {
     unsafe {
-        match (*header).kind {
+        match (*header).kind() {
             HeapObjectKind::String => {
                 string_payload_with_text_properties(&(*(header as *const StringObj)).data)
             }
@@ -594,14 +594,15 @@ unsafe fn header_payload(heap: &TaggedHeap, header: *const GcHeader) -> PayloadL
 /// `gc_link` chain of live GC objects owned by `heap`.
 unsafe fn boxed_inventory(
     heap: &TaggedHeap,
-    mut header: *const GcHeader,
+    mut header: *const BoxedVecLikeHeader,
     marks_final: bool,
     full_marks: bool,
     out: &mut MemoryInventory,
 ) {
     while !header.is_null() {
+        let gc_ptr = header.cast::<GcHeader>();
         // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-        let class = unsafe { TaggedHeap::boxed_class(header) };
+        let class = unsafe { TaggedHeap::boxed_class(gc_ptr) };
         let index = match out.boxed.iter().position(|item| item.class == class) {
             Some(index) => index,
             None => {
@@ -613,33 +614,33 @@ unsafe fn boxed_inventory(
             }
         };
         // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-        let payload = unsafe { header_payload(heap, header) };
+        let payload = unsafe { header_payload(heap, gc_ptr) };
         // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-        let struct_bytes = unsafe { object_struct_bytes(header) };
+        let struct_bytes = unsafe { object_struct_bytes(gc_ptr) };
         let item = &mut out.boxed[index];
         add(
             &mut item.known_text_property_capacity_bytes,
             // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-            unsafe { text_property_storage(header) }.known_owned_capacity_bytes,
+            unsafe { text_property_storage(gc_ptr) }.known_owned_capacity_bytes,
         );
         item.objects += 1;
         add(&mut item.object_struct_bytes, struct_bytes);
         // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
         add(&mut item.pacing_bytes, unsafe {
-            heap.collector_object_bytes(header)
+            heap.collector_object_bytes(gc_ptr)
         });
         add(
             &mut item.known_owned_payload_capacity_bytes,
             payload
                 .capacity_bytes
                 // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-                .saturating_sub(unsafe { shared_bytecode_bytes(header) }),
+                .saturating_sub(unsafe { shared_bytecode_bytes(gc_ptr) }),
         );
         // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
         unsafe {
             note_header(
                 heap,
-                header,
+                gc_ptr,
                 struct_bytes,
                 payload,
                 marks_final,
@@ -945,7 +946,7 @@ impl TextPropertyInventory {
 unsafe fn text_property_storage(header: *const GcHeader) -> TextPropertyInventory {
     let mut out = TextPropertyInventory::default();
     unsafe {
-        match (*header).kind {
+        match (*header).kind() {
             HeapObjectKind::String => out.note(&(*(header as *const StringObj)).data),
             HeapObjectKind::VecLike
                 if (*(header as *const VecLikeHeader)).type_tag == VecLikeType::ByteCode =>

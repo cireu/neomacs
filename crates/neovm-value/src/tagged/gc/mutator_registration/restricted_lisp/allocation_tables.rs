@@ -104,7 +104,7 @@ fn check_shells<K: crate::tagged::gc::mutator_registration::EraKeeper>(
                 // SAFETY: the stopped owner root and address set retain this
                 // shell; only immutable header facts are read outside a lease.
                 unsafe {
-                    assert!((*header).gc.flags.boxed());
+                    assert!((*header).gc.is_boxed());
                     if both_born || index == 1 {
                         births.insert(address);
                         assert!((*header).gc.is_marked_at(heap.mark_parity));

@@ -109,7 +109,7 @@ impl TaggedHeap {
             self.riptide
                 .barrier
                 .barrier_noncons_slot_in_mode(owner, header, child, concurrent)
-        } && unsafe { (*header).generation.permanent() }
+        } && unsafe { (*header).is_permanent() }
         {
             self.mapped_remembered.insert(owner.bits());
         }
@@ -165,7 +165,7 @@ impl TaggedHeap {
             self.riptide
                 .barrier
                 .barrier_noncons_slot_in_mode(owner, header, child, concurrent)
-        } && unsafe { (*header).generation.permanent() }
+        } && unsafe { (*header).is_permanent() }
         {
             self.mapped_remembered.insert(owner.bits());
         }
@@ -211,7 +211,7 @@ impl TaggedHeap {
             self.riptide
                 .barrier
                 .barrier_noncons_bulk_in_mode(owner, header, concurrent)
-        } && unsafe { (*header).generation.permanent() }
+        } && unsafe { (*header).is_permanent() }
         {
             self.mapped_remembered.insert(owner.bits());
         }
@@ -226,7 +226,7 @@ impl TaggedHeap {
         while !cur.is_null() {
             // SAFETY: `all_objects` 链表仅包含存活的堆对象头。
             unsafe {
-                crate::tagged::riptide::reset_for_full_gc(&(*cur).riptide_state);
+                crate::tagged::riptide::reset_for_full_gc(&(*cur).veclike.gc.riptide_state);
                 cur = (*cur).next;
             }
         }
@@ -234,7 +234,7 @@ impl TaggedHeap {
         while !old.is_null() {
             // SAFETY: `tenured_objects` 链表仅包含存活的常驻对象头。
             unsafe {
-                crate::tagged::riptide::reset_for_full_gc(&(*old).riptide_state);
+                crate::tagged::riptide::reset_for_full_gc(&(*old).veclike.gc.riptide_state);
                 old = (*old).next;
             }
         }
@@ -242,7 +242,7 @@ impl TaggedHeap {
         while !gen_old.is_null() {
             // SAFETY: `generational.old_objects` 链表仅包含存活的普通老年代 Box 对象头。
             unsafe {
-                crate::tagged::riptide::reset_for_full_gc(&(*gen_old).riptide_state);
+                crate::tagged::riptide::reset_for_full_gc(&(*gen_old).veclike.gc.riptide_state);
                 gen_old = (*gen_old).next;
             }
         }

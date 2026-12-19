@@ -452,23 +452,23 @@ impl TaggedHeap {
             // resource reclamation; no marker or callback retains its Box.
             unsafe {
                 self.sweep_noncons_pending = (*current).next;
-                if (*current).tenured && !(*current).generation.permanent() {
+                if (*current).veclike.gc.is_tenured() && !(*current).veclike.gc.is_permanent() {
                     self.link_old_object_world_stopped(stopped, current);
                     processed += 1;
                     continue;
                 }
                 debug_assert!(
-                    !(*current).tenured,
+                    !(*current).veclike.gc.is_tenured(),
                     "tenured object on the young sweep list"
                 );
-                if (*current).is_marked_at(parity) {
+                if (*current).veclike.gc.is_marked_at(parity) {
                     // Survivor: relink onto the (fresh) young list.
                     (*current).next = self.all_objects;
                     self.all_objects = current;
-                    if !(*current).flags.image_resident() {
+                    if !(*current).veclike.gc.is_image_resident() {
                         self.sweep_noncons_live_bytes = self
                             .sweep_noncons_live_bytes
-                            .saturating_add(self.collector_object_bytes(current));
+                            .saturating_add(self.collector_object_bytes(current.cast::<GcHeader>()));
                     }
                 } else {
                     self.non_cons_object_addrs.remove(&(current as usize));
@@ -685,7 +685,7 @@ impl TaggedHeap {
                 val.gc_string_ptr().unwrap() as *const u8,
                 HeapObjectKind::String,
             )
-        } else if val.is_float() {
+        } else if val.is_boxed_float() {
             (
                 val.as_float_ptr().unwrap() as *const u8,
                 HeapObjectKind::Float,
@@ -705,14 +705,14 @@ impl TaggedHeap {
 
         let header = unsafe { &*(ptr as *const GcHeader) };
         assert_eq!(
-            header.kind,
+            header.kind(),
             expected,
             "GC gray queue received malformed tagged heap value from {origin}: \
              value={:#x}, ptr={:?}, tag={}, header.kind={:?}, expected={:?}",
             val.0,
             ptr,
             val.tag(),
-            header.kind,
+            header.kind(),
             expected
         );
     }
@@ -743,7 +743,7 @@ impl TaggedHeap {
             }
         } else if val.is_string() {
             let _ = self.mark_string_value(val);
-        } else if val.is_float() {
+        } else if val.is_boxed_float() {
             let ptr = val.as_float_ptr().unwrap() as *mut FloatObj;
             let addr = ptr as usize;
             if addr >= self.dump_addr_lo && addr < self.dump_addr_hi {
@@ -1692,7 +1692,7 @@ impl TaggedHeap {
     fn sweep_objects_with_reclaim(
         &mut self,
         stopped: &StoppedWorldProof<'_>,
-        mut reclaim: impl FnMut(&mut Self, *mut GcHeader),
+        mut reclaim: impl FnMut(&mut Self, *mut BoxedVecLikeHeader),
     ) -> usize {
         assert!(
             !self.has_unfinished_concurrent_mark(),
@@ -1714,7 +1714,7 @@ impl TaggedHeap {
         // detaching `self.all_objects` to a local head, so an unwind inside
         // `reclaim` or `collector_object_bytes` leaves every survivor and
         // unvisited node linked on `self.all_objects` (value-gc C6).
-        let mut prev_node: Option<*mut GcHeader> = None;
+        let mut prev_node: Option<*mut BoxedVecLikeHeader> = None;
         let mut current = self.all_objects;
         let mut live_bytes = 0usize;
         while !current.is_null() {
@@ -1723,7 +1723,7 @@ impl TaggedHeap {
             // heap's young list, and unlinking precedes any `&mut self` call.
             unsafe {
                 let next = (*current).next;
-                if (*current).tenured && !(*current).generation.permanent() {
+                if (*current).veclike.gc.is_tenured() && !(*current).veclike.gc.is_permanent() {
                     match prev_node {
                         None => self.all_objects = next,
                         Some(prev) => (*prev).next = next,
@@ -1737,13 +1737,13 @@ impl TaggedHeap {
                     current = next;
                     continue;
                 }
-                debug_assert!(!(*current).tenured, "tenured object on the young list");
-                if (*current).is_marked_at(parity) {
+                debug_assert!(!(*current).veclike.gc.is_tenured(), "tenured object on the young list");
+                if (*current).veclike.gc.is_marked_at(parity) {
                     // Keep it — advance prev_node
-                    if !(*current).flags.image_resident() {
+                    if !(*current).veclike.gc.is_image_resident() {
                         let expected_head = self.all_objects;
-                        live_bytes =
-                            live_bytes.saturating_add(self.collector_object_bytes(current));
+                        live_bytes = live_bytes
+                            .saturating_add(self.collector_object_bytes(current.cast::<GcHeader>()));
                         debug_assert_eq!(
                             self.all_objects, expected_head,
                             "the eager sweep must not allocate into the young list"
@@ -1982,207 +1982,176 @@ impl TaggedHeap {
     /// # Safety
     /// `header` is a live, exclusively owned allocation of its recorded kind,
     /// detached from collector ownership and inaccessible to every marker.
-    pub(super) unsafe fn free_gc_object(&mut self, header: *mut GcHeader, mode: ReclamationMode) {
+    pub(super) unsafe fn free_gc_object(
+        &mut self,
+        header: *mut BoxedVecLikeHeader,
+        mode: ReclamationMode,
+    ) {
         if has_noncons_collection_observations() {
             // No mutator or joined collector can retain this dying owner.
             // Clear only collection history; GC category/liveness is intact.
-            unsafe { &*header }.clear_collection_observed();
+            unsafe { &(*header).veclike.gc }.clear_collection_observed();
         }
-        let kind = unsafe { (*header).kind };
-        match kind {
-            HeapObjectKind::String => {
-                unsafe { drop(Box::from_raw(header as *mut StringObj)) };
+        debug_assert_eq!(
+            unsafe { (*header).veclike.gc.kind() },
+            HeapObjectKind::VecLike,
+            "BoxedVecLikeHeader intrusive lists only ever hold residual Box VecLike objects",
+        );
+        let ptr = header;
+        let type_tag = unsafe { (*ptr).veclike.type_tag };
+        match type_tag {
+            VecLikeType::Vector
+            | VecLikeType::BoolVector
+            | VecLikeType::Lambda
+            | VecLikeType::Macro
+            | VecLikeType::ByteCode
+            | VecLikeType::Record
+            | VecLikeType::WindowConfiguration
+            | VecLikeType::TsNode
+            | VecLikeType::Marker
+            | VecLikeType::Bignum
+            | VecLikeType::SymbolWithPos => {
+                unreachable!(
+                    "page-only veclike {type_tag:?} uses 8B VecLikeHeader and never enters BoxedVecLikeHeader intrusive lists"
+                )
             }
-            HeapObjectKind::Float => {
-                unsafe { drop(Box::from_raw(header as *mut FloatObj)) };
+            VecLikeType::CharTable => unsafe { drop(Box::from_raw(ptr as *mut CharTableObj)) },
+            VecLikeType::SubCharTable => unsafe {
+                drop(Box::from_raw(ptr as *mut SubCharTableObj))
+            },
+            VecLikeType::HashTable => unsafe {
+                self.unregister_image_hash_table(ptr.cast::<VecLikeHeader>());
+                // A swept weak table must leave the always-swept
+                // registry, or the next cycle's weak worklist would
+                // inspect freed memory. Only registered tables are
+                // in the set (mapped and promoted weak tables).
+                let ht_ptr = ptr as *mut HashTableObj;
+                if self.always_swept_weak_tables_set.remove(&ht_ptr) {
+                    self.always_swept_weak_tables
+                        .retain(|&registered| registered != ht_ptr);
+                }
+                drop(Box::from_raw(ht_ptr))
+            },
+            VecLikeType::Obarray => unsafe { drop(Box::from_raw(ptr as *mut ObarrayObj)) },
+            VecLikeType::Font => unsafe { drop(Box::from_raw(ptr as *mut FontObj)) },
+            VecLikeType::Overlay => unsafe { drop(Box::from_raw(ptr as *mut OverlayObj)) },
+            VecLikeType::Buffer => unsafe { drop(Box::from_raw(ptr as *mut BufferObj)) },
+            VecLikeType::Window => unsafe { drop(Box::from_raw(ptr as *mut WindowObj)) },
+            VecLikeType::Frame => unsafe { drop(Box::from_raw(ptr as *mut FrameObj)) },
+            VecLikeType::Timer => unsafe { drop(Box::from_raw(ptr as *mut TimerObj)) },
+            VecLikeType::Process => unsafe { drop(Box::from_raw(ptr as *mut ProcessObj)) },
+            VecLikeType::Terminal => unsafe { drop(Box::from_raw(ptr as *mut TerminalObj)) },
+            VecLikeType::Xwidget => unsafe { drop(Box::from_raw(ptr as *mut XwidgetObj)) },
+            VecLikeType::XwidgetView => unsafe {
+                drop(Box::from_raw(ptr as *mut XwidgetViewObj))
+            },
+            VecLikeType::SurfaceHandle => {
+                // A dead handle means Lisp dropped its last reference
+                // to the GPU surface: queue the id so the evaluator's
+                // post-collection drain can destroy the host objects.
+                // The sweep has no display-host access, so record only.
+                let obj = ptr as *mut SurfaceObj;
+                let surface_id = unsafe { (*obj).surface_id };
+                self.pending_surface_destroys.push(surface_id);
+                unsafe { drop(Box::from_raw(obj)) };
             }
-            HeapObjectKind::VecLike => {
-                let ptr = header as *mut VecLikeHeader;
-                let type_tag = unsafe { (*ptr).type_tag };
-                match type_tag {
-                    VecLikeType::Vector => unsafe { drop(Box::from_raw(ptr as *mut VectorObj)) },
-                    VecLikeType::CharTable => unsafe {
-                        drop(Box::from_raw(ptr as *mut CharTableObj))
-                    },
-                    VecLikeType::SubCharTable => unsafe {
-                        drop(Box::from_raw(ptr as *mut SubCharTableObj))
-                    },
-                    VecLikeType::BoolVector => unsafe {
-                        // Residual-Box seam only: page bool-vectors live in
-                        // `bool_vector_arena` and are reclaimed by page sweep
-                        // (`drop_in_place`), never linked into the intrusive
-                        // list this fn sweeps.
-                        debug_assert!(
-                            !self.bool_vector_arena.owns(ptr as *const u8),
-                            "arena-owned BoolVectorObj must be reclaimed by page sweep, never Box::from_raw"
-                        );
-                        drop(Box::from_raw(ptr as *mut BoolVectorObj))
-                    },
-                    VecLikeType::HashTable => unsafe {
-                        self.unregister_image_hash_table(ptr);
-                        // A swept weak table must leave the always-swept
-                        // registry, or the next cycle's weak worklist would
-                        // inspect freed memory. Only registered tables are
-                        // in the set (mapped and promoted weak tables).
-                        let ht_ptr = ptr as *mut HashTableObj;
-                        if self.always_swept_weak_tables_set.remove(&ht_ptr) {
-                            self.always_swept_weak_tables
-                                .retain(|&registered| registered != ht_ptr);
-                        }
-                        drop(Box::from_raw(ht_ptr))
-                    },
-                    VecLikeType::Obarray => unsafe { drop(Box::from_raw(ptr as *mut ObarrayObj)) },
-                    VecLikeType::Lambda => unsafe { drop(Box::from_raw(ptr as *mut LambdaObj)) },
-                    VecLikeType::Macro => unsafe { drop(Box::from_raw(ptr as *mut MacroObj)) },
-                    VecLikeType::ByteCode => unsafe {
-                        // Residual-Box seam only: page bytecode never enters
-                        // the intrusive lists this fn sweeps (task 03/3a —
-                        // `alloc_bytecode` is page-only, so this arm is
-                        // unreachable today; kept so any future Box producer
-                        // stays leak-free by construction).
-                        drop(Box::from_raw(ptr as *mut ByteCodeObj))
-                    },
-                    VecLikeType::Record
-                    | VecLikeType::WindowConfiguration
-                    | VecLikeType::TsNode => unsafe { drop(Box::from_raw(ptr as *mut RecordObj)) },
-                    VecLikeType::Font => unsafe { drop(Box::from_raw(ptr as *mut FontObj)) },
-                    VecLikeType::Overlay => unsafe { drop(Box::from_raw(ptr as *mut OverlayObj)) },
-                    VecLikeType::Marker => unsafe { drop(Box::from_raw(ptr as *mut MarkerObj)) },
-                    VecLikeType::Buffer => unsafe { drop(Box::from_raw(ptr as *mut BufferObj)) },
-                    VecLikeType::Window => unsafe { drop(Box::from_raw(ptr as *mut WindowObj)) },
-                    VecLikeType::Frame => unsafe { drop(Box::from_raw(ptr as *mut FrameObj)) },
-                    VecLikeType::Timer => unsafe { drop(Box::from_raw(ptr as *mut TimerObj)) },
-                    VecLikeType::Process => unsafe { drop(Box::from_raw(ptr as *mut ProcessObj)) },
-                    VecLikeType::Terminal => unsafe {
-                        drop(Box::from_raw(ptr as *mut TerminalObj))
-                    },
-                    VecLikeType::Xwidget => unsafe { drop(Box::from_raw(ptr as *mut XwidgetObj)) },
-                    VecLikeType::XwidgetView => unsafe {
-                        drop(Box::from_raw(ptr as *mut XwidgetViewObj))
-                    },
-                    VecLikeType::SurfaceHandle => {
-                        // A dead handle means Lisp dropped its last reference
-                        // to the GPU surface: queue the id so the evaluator's
-                        // post-collection drain can destroy the host objects.
-                        // The sweep has no display-host access, so record only.
-                        let obj = ptr as *mut SurfaceObj;
-                        let surface_id = unsafe { (*obj).surface_id };
-                        self.pending_surface_destroys.push(surface_id);
-                        unsafe { drop(Box::from_raw(obj)) };
-                    }
-                    VecLikeType::VideoHandle => {
-                        let obj = ptr as *mut VideoObj;
-                        let video_id = unsafe { (*obj).video_id };
-                        self.pending_video_destroys.push(video_id);
-                        unsafe { drop(Box::from_raw(obj)) };
-                    }
-                    VecLikeType::PromptTag => unsafe {
-                        drop(Box::from_raw(ptr as *mut PromptTagObj))
-                    },
-                    VecLikeType::Continuation => unsafe {
-                        drop(Box::from_raw(ptr as *mut ContinuationObj))
-                    },
-                    VecLikeType::Subr => {
-                        // SAFETY: this sweep owns the detached managed allocation;
-                        // static/mapped subrs never enter this ownership list.
-                        unsafe { SubrStorageLayout::deallocate(ptr) }
-                    }
-                    VecLikeType::Bignum => unsafe {
-                        // Residual-Box seam only: page bignums never enter
-                        // the intrusive lists this fn sweeps (`alloc_bignum`
-                        // is page-only, so this arm is unreachable today;
-                        // kept so any future Box producer stays leak-free by
-                        // construction). Box::drop runs
-                        // malachite::Integer::drop, which frees the limbs.
-                        drop(Box::from_raw(ptr as *mut BignumObj))
-                    },
-                    VecLikeType::SymbolWithPos => unsafe {
-                        drop(Box::from_raw(ptr as *mut SymbolWithPosObj))
-                    },
-                    VecLikeType::Finalizer => unsafe {
-                        // The registry entry was already removed by the
-                        // mark-termination scan that doomed this object; the
-                        // function it queued survives independently.
-                        drop(Box::from_raw(ptr as *mut FinalizerObj))
-                    },
-                    VecLikeType::Sqlite => {
-                        if self.deferring_native_reclaims() {
-                            // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
-                            unsafe { self.push_deferred_sqlite(ptr as *mut SqliteObj) };
-                            return;
-                        }
-                        if mode == ReclamationMode::Explicit || !cfg!(feature = "sqlite") {
-                            // SAFETY: this detached allocation owns its SQLite
-                            // identity; explicit reclaim permits native close
-                            // and statement-finalization through its destructor.
-                            unsafe { drop(Box::from_raw(ptr as *mut SqliteObj)) };
-                        }
-                        // The enabled SqliteObj destructor borrows runtime
-                        // registries and runs native teardown. Retain its Box
-                        // during automatic Drop instead of invoking it.
-                    }
-                    VecLikeType::Thread => {
-                        // SAFETY: the detached allocation has this concrete tag;
-                        // its owned payload has no scheduler/TLS/callback Drop.
-                        unsafe { drop(Box::from_raw(ptr as *mut ThreadObj)) };
-                    }
-                    VecLikeType::Mutex => {
-                        // SAFETY: the detached MutexObj only owns ordinary Rust storage.
-                        unsafe { drop(Box::from_raw(ptr as *mut MutexObj)) };
-                    }
-                    VecLikeType::CondVar => {
-                        // SAFETY: the detached CondVarObj only owns ordinary Rust storage.
-                        unsafe { drop(Box::from_raw(ptr as *mut CondVarObj)) };
-                    }
-                    VecLikeType::UserPtr => {
-                        let up = ptr as *mut UserPtrObj;
-                        if self.deferring_native_reclaims() {
-                            // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
-                            unsafe { self.push_deferred_user_ptr(up) };
-                            return;
-                        }
-                        if mode == ReclamationMode::Explicit {
-                            // SAFETY: the detached initialized object exclusively
-                            // owns its finalizer field. Remove it before invoking
-                            // the callback so teardown cannot call it twice.
-                            if let Some(fin) = unsafe { (*up).finalizer.take() } {
-                                // SAFETY: module allocation supplied this pointer
-                                // and callback pair; explicit reclamation is its
-                                // ownership-ending invocation. EmacsFinalizer's
-                                // GNU contract excludes heap/TLS/env reentry;
-                                // the collector's protected loan remains live.
-                                unsafe { fin((*up).ptr) };
-                            }
-                        }
-                        // SAFETY: UserPtrObj has no custom destructor and owns
-                        // no Rust payload through its raw native pointer. The
-                        // fallback leaves that external payload unreclaimed.
-                        unsafe { drop(Box::from_raw(up)) };
-                    }
-                    VecLikeType::ModuleFunction => {
-                        let mf = ptr as *mut ModuleFunctionObj;
-                        if self.deferring_native_reclaims() {
-                            // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
-                            unsafe { self.push_deferred_module_function(mf) };
-                            return;
-                        }
-                        if mode == ReclamationMode::Explicit {
-                            // SAFETY: this detached object exclusively owns the
-                            // initialized field. Taking it prevents a second
-                            // invocation during any later destructor fallback.
-                            if let Some(fin) = unsafe { (*mf).finalizer.take() } {
-                                // SAFETY: the module registered the callback for
-                                // this closure data; explicit reclaim ends it.
-                                // Its EmacsFinalizer contract excludes heap/TLS/
-                                // env reentry while this sweep loan is live.
-                                unsafe { fin((*mf).data) };
-                            }
-                        }
-                        // SAFETY: this object only owns its inert Rust identity;
-                        // the raw closure data remains retained in Drop mode.
-                        unsafe { drop(Box::from_raw(mf)) };
+            VecLikeType::VideoHandle => {
+                let obj = ptr as *mut VideoObj;
+                let video_id = unsafe { (*obj).video_id };
+                self.pending_video_destroys.push(video_id);
+                unsafe { drop(Box::from_raw(obj)) };
+            }
+            VecLikeType::PromptTag => unsafe { drop(Box::from_raw(ptr as *mut PromptTagObj)) },
+            VecLikeType::Continuation => unsafe {
+                drop(Box::from_raw(ptr as *mut ContinuationObj))
+            },
+            VecLikeType::Subr => {
+                // SAFETY: this sweep owns the detached managed allocation;
+                // static/mapped subrs never enter this ownership list.
+                unsafe { SubrStorageLayout::deallocate(ptr) }
+            }
+            VecLikeType::Finalizer => unsafe {
+                // The registry entry was already removed by the
+                // mark-termination scan that doomed this object; the
+                // function it queued survives independently.
+                drop(Box::from_raw(ptr as *mut FinalizerObj))
+            },
+            VecLikeType::Sqlite => {
+                if self.deferring_native_reclaims() {
+                    // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
+                    unsafe { self.push_deferred_sqlite(ptr as *mut SqliteObj) };
+                    return;
+                }
+                if mode == ReclamationMode::Explicit || !cfg!(feature = "sqlite") {
+                    // SAFETY: this detached allocation owns its SQLite
+                    // identity; explicit reclaim permits native close
+                    // and statement-finalization through its destructor.
+                    unsafe { drop(Box::from_raw(ptr as *mut SqliteObj)) };
+                }
+                // The enabled SqliteObj destructor borrows runtime
+                // registries and runs native teardown. Retain its Box
+                // during automatic Drop instead of invoking it.
+            }
+            VecLikeType::Thread => {
+                // SAFETY: the detached allocation has this concrete tag;
+                // its owned payload has no scheduler/TLS/callback Drop.
+                unsafe { drop(Box::from_raw(ptr as *mut ThreadObj)) };
+            }
+            VecLikeType::Mutex => {
+                // SAFETY: the detached MutexObj only owns ordinary Rust storage.
+                unsafe { drop(Box::from_raw(ptr as *mut MutexObj)) };
+            }
+            VecLikeType::CondVar => {
+                // SAFETY: the detached CondVarObj only owns ordinary Rust storage.
+                unsafe { drop(Box::from_raw(ptr as *mut CondVarObj)) };
+            }
+            VecLikeType::UserPtr => {
+                let up = ptr as *mut UserPtrObj;
+                if self.deferring_native_reclaims() {
+                    // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
+                    unsafe { self.push_deferred_user_ptr(up) };
+                    return;
+                }
+                if mode == ReclamationMode::Explicit {
+                    // SAFETY: the detached initialized object exclusively
+                    // owns its finalizer field. Remove it before invoking
+                    // the callback so teardown cannot call it twice.
+                    if let Some(fin) = unsafe { (*up).finalizer.take() } {
+                        // SAFETY: module allocation supplied this pointer
+                        // and callback pair; explicit reclamation is its
+                        // ownership-ending invocation. EmacsFinalizer's
+                        // GNU contract excludes heap/TLS/env reentry;
+                        // the collector's protected loan remains live.
+                        unsafe { fin((*up).ptr) };
                     }
                 }
+                // SAFETY: UserPtrObj has no custom destructor and owns
+                // no Rust payload through its raw native pointer. The
+                // fallback leaves that external payload unreclaimed.
+                unsafe { drop(Box::from_raw(up)) };
+            }
+            VecLikeType::ModuleFunction => {
+                let mf = ptr as *mut ModuleFunctionObj;
+                if self.deferring_native_reclaims() {
+                    // SAFETY: unmarked boxed object was just unlinked from `self`'s live list for deferred finalization.
+                    unsafe { self.push_deferred_module_function(mf) };
+                    return;
+                }
+                if mode == ReclamationMode::Explicit {
+                    // SAFETY: this detached object exclusively owns the
+                    // initialized field. Taking it prevents a second
+                    // invocation during any later destructor fallback.
+                    if let Some(fin) = unsafe { (*mf).finalizer.take() } {
+                        // SAFETY: the module registered the callback for
+                        // this closure data; explicit reclaim ends it.
+                        // Its EmacsFinalizer contract excludes heap/TLS/
+                        // env reentry while this sweep loan is live.
+                        unsafe { fin((*mf).data) };
+                    }
+                }
+                // SAFETY: this object only owns its inert Rust identity;
+                // the raw closure data remains retained in Drop mode.
+                unsafe { drop(Box::from_raw(mf)) };
             }
         }
     }
@@ -2317,7 +2286,7 @@ impl TaggedHeap {
         }
         debug_assert!(!ptr.is_null(), "mark_value of a null veclike");
         // SAFETY: a live veclike begins with its `GcHeader`.
-        let boxed = unsafe { (*(ptr as *const GcHeader)).flags.boxed() };
+        let boxed = unsafe { (*(ptr as *const GcHeader)).is_boxed() };
         debug_assert_eq!(
             boxed,
             self.non_cons_object_addrs.contains(&addr),
@@ -2344,7 +2313,7 @@ impl TaggedHeap {
         let ptr = addr as *const u8;
         if value.is_string() {
             self.owns_string_object(ptr)
-        } else if value.is_float() {
+        } else if value.is_boxed_float() {
             self.owns_float_object(ptr)
         } else if value.is_veclike() {
             self.owns_veclike_object(ptr)
@@ -2439,24 +2408,10 @@ impl TaggedHeap {
             let mut current = head;
             while !current.is_null() {
                 unsafe {
-                    if (*current).black_by_generation(scope) || (*current).is_marked_at(parity) {
+                    if (*current).veclike.gc.black_by_generation(scope)
+                        || (*current).veclike.gc.is_marked_at(parity)
+                    {
                         total_marked += 1;
-                        // Verify the object's internal data is sane
-                        if (*current).kind == HeapObjectKind::String {
-                            let ptr = current as *const StringObj;
-                            let s = &(*ptr).data;
-                            // Check string data pointer is reasonable
-                            let str_ptr = s.as_bytes().as_ptr() as usize;
-                            if str_ptr != 0 && str_ptr < 0x1000 {
-                                problems += 1;
-                                tracing::error!(
-                                    "GC VERIFY: marked StringObj at {:p} has \
-                                     corrupt data pointer {:#x}",
-                                    current,
-                                    str_ptr
-                                );
-                            }
-                        }
                     }
                     current = (*current).gc_link();
                 }
@@ -2482,7 +2437,7 @@ impl TaggedHeap {
             for slot in arena.collect_allocated_slots() {
                 let header = slot as *const GcHeader;
                 unsafe {
-                    if (*header).kind != T::KIND {
+                    if (*header).kind() != T::KIND {
                         *problems += 1;
                         tracing::error!(
                             "GC VERIFY: {} arena slot at {:p} has a wrong-kind header",
@@ -2845,10 +2800,9 @@ impl TaggedHeap {
                 !page.is_retired(),
                 "retired page {cursor} on the partial chain"
             );
-            assert_ne!(
-                page.free_head(),
-                PAGE_NONE,
-                "chained page {cursor} has an empty free list",
+            assert!(
+                page.has_free_slots(),
+                "chained page {cursor} has an empty free bitmap",
             );
             cursor = page.next_partial();
         }
@@ -2873,7 +2827,7 @@ impl TaggedHeap {
                     "retired {} page {page_index} is not full",
                     T::CLASS,
                 );
-                assert_eq!(page.free_head(), PAGE_NONE, "retired page with free slots");
+                assert!(!page.has_free_slots(), "retired page with free slots");
                 assert!(!page.on_partial(), "retired page on the partial chain");
             }
             // Occupancy == bitmap popcount; every allocated slot is
@@ -2909,36 +2863,47 @@ impl TaggedHeap {
                 popcount,
                 "page {page_index} occupancy != bitmap popcount",
             );
-            // Free list: entries bump-reached, bit-clear, duplicate-free,
-            // NOT owned per the oracle, and together with the allocated
-            // slots exactly cover the bumped span.
-            let mut free_seen: HashSet<usize> = HashSet::new();
-            let mut fcursor = page.free_head();
-            while fcursor != PAGE_NONE {
-                assert!(
-                    fcursor < page.next_index(),
-                    "free slot beyond the bump cursor"
+            // 二级空闲摘要掩码：与 `[0..next_index)` 内清零槽位逐字精确一致，
+            // 每个空槽均满足 `!arena.owns(...)`，且 `allocated + free_count == next_index`。
+            let word_count = ObjectPage::<T>::ALLOC_WORDS;
+            if word_count < u64::BITS as usize {
+                assert_eq!(
+                    page.free_word_mask() >> word_count,
+                    0,
+                    "page {page_index}: free_word_mask has out-of-range high bits",
                 );
-                assert!(
-                    !page.is_allocated(fcursor),
-                    "free-listed slot {fcursor} has its alloc bit set",
+            }
+            let mut free_count = 0usize;
+            for word_index in 0..word_count {
+                let bumped = page.bumped_mask_for_word(word_index);
+                let mut free_bits = (!page.alloc_bits()[word_index]) & bumped;
+                let summary_set = ((page.free_word_mask() >> word_index) & 1) != 0;
+                assert_eq!(
+                    summary_set,
+                    free_bits != 0,
+                    "page {page_index} word {word_index}: free_word_mask disagrees with alloc_bits",
                 );
-                assert!(
-                    !arena.owns(page.slot_ptr(fcursor) as *const u8),
-                    "freed slot must answer NOT-owned (alloc-bit oracle)",
-                );
-                assert!(
-                    free_seen.insert(fcursor),
-                    "free-list cycle/duplicate at slot {fcursor}",
-                );
-                fcursor = unsafe { page.free_link_ptr(fcursor).read() };
+                while free_bits != 0 {
+                    let bit = free_bits.trailing_zeros() as usize;
+                    free_bits &= free_bits - 1;
+                    let slot = word_index * usize::BITS as usize + bit;
+                    assert!(
+                        slot < page.next_index(),
+                        "free slot beyond the bump cursor",
+                    );
+                    assert!(
+                        !arena.owns(page.slot_ptr(slot) as *const u8),
+                        "freed slot must answer NOT-owned (alloc-bit oracle)",
+                    );
+                    free_count += 1;
+                }
             }
             assert_eq!(
-                page.allocated() + free_seen.len(),
+                page.allocated() + free_count,
                 page.next_index(),
-                "page {page_index}: occupancy + free-list length != bump cursor",
+                "page {page_index}: occupancy + free slot count != bump cursor",
             );
-            if page.free_head() != PAGE_NONE {
+            if page.has_free_slots() {
                 assert!(
                     page.on_partial(),
                     "page {page_index} has free slots but is off the partial chain",
@@ -3017,7 +2982,7 @@ mod gc_trace_seed_format_tests {
     /// preserve exact `allocated_count` accounting.
     #[test]
     fn c6_sweep_objects_panic_preserves_survivors_on_all_objects() {
-        use super::{GcHeader, ReclamationMode, TaggedHeap};
+        use super::{BoxedVecLikeHeader, ReclamationMode, TaggedHeap};
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let mut heap = TaggedHeap::new();
@@ -3027,17 +2992,17 @@ mod gc_trace_seed_format_tests {
         let b = unsafe { heap.alloc_user_ptr(std::ptr::null_mut(), None) };
         let c = unsafe { heap.alloc_user_ptr(std::ptr::null_mut(), None) };
 
-        let a_hdr = a.gc_veclike_ptr().unwrap() as *mut GcHeader;
-        let b_hdr = b.gc_veclike_ptr().unwrap() as *mut GcHeader;
-        let c_hdr = c.gc_veclike_ptr().unwrap() as *mut GcHeader;
+        let a_hdr = a.gc_veclike_ptr().unwrap() as *mut BoxedVecLikeHeader;
+        let b_hdr = b.gc_veclike_ptr().unwrap() as *mut BoxedVecLikeHeader;
+        let c_hdr = c.gc_veclike_ptr().unwrap() as *mut BoxedVecLikeHeader;
 
         // Flip parity so `b` is unmarked while survivors `a` and `c` are marked.
         heap.mark_parity = heap.mark_parity.flip();
         let parity = heap.mark_parity;
         // SAFETY: `a_hdr` and `c_hdr` are live headers allocated above.
         unsafe {
-            (*a_hdr).set_marked(parity);
-            (*c_hdr).set_marked(parity);
+            (*a_hdr).veclike.gc.set_marked(parity);
+            (*c_hdr).veclike.gc.set_marked(parity);
         }
 
         let res = catch_unwind(AssertUnwindSafe(|| {

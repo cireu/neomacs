@@ -73,11 +73,11 @@ fn finish_concurrent_cycle(heap: &mut TaggedHeap, roots: &[TaggedValue]) {
 fn bool_vector_obj_fits_64b_slot_and_splits_inline_and_spill() {
     crate::test_utils::init_test_tracing();
     assert!(
-        size_of::<BoolVectorObj>() <= 56,
+        size_of::<BoolVectorObj>() <= 40,
         "BoolVectorObj outgrew its 64B slot"
     );
-    assert_eq!(<BoolVectorObj as PagedObject>::SLOT_BYTES, 64);
-    assert_eq!(BOOL_VECTOR_PAGE_SLOTS, 1024);
+    assert_eq!(<BoolVectorObj as PagedObject>::SLOT_BYTES, 40);
+    assert_eq!(BOOL_VECTOR_PAGE_SLOTS, 1638);
     assert!(
         std::mem::needs_drop::<BoolVectorObj>(),
         "spilled BoolVectorObj owns Box<[u64]>: the sweep must drop_in_place it",
@@ -197,7 +197,10 @@ fn bool_vector_alloc_leaves_registry_untouched() {
         heap.all_objects, list_before,
         "no bool-vector joined all_objects"
     );
-    assert_eq!(heap.bool_vector_arena.pages.len(), 10);
+    assert_eq!(
+        heap.bool_vector_arena.pages.len(),
+        10_000usize.div_ceil(BOOL_VECTOR_PAGE_SLOTS)
+    );
 
     heap.collect_rooted(keep.iter().map(|(_, v)| *v));
     for &(i, v) in &keep {

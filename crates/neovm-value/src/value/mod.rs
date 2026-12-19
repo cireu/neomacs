@@ -3133,8 +3133,13 @@ impl TaggedValue {
         value
     }
 
-    /// Allocate a float on the heap.
+    /// 构造浮点 `Value`：优先零堆分配编码为自标记内联浮点（`0b1111 + rotl(6)`），
+    /// 超出指数域、`NaN`、`±Inf` 或亚正规数才回落到 16B 对齐的 `float_arena`。
+    #[inline(always)]
     pub fn make_float(f: f64) -> Self {
+        if let Some(inline) = Self::from_f64_inline(f) {
+            return inline;
+        }
         // SAFETY: pure arena allocation (`alloc_float`); never collects,
         // sweeps, re-enters `with_tagged_heap`, mints capability tokens, or
         // mutates existing payloads.
@@ -3250,7 +3255,7 @@ impl TaggedValue {
         #[cfg(debug_assertions)]
         if let Some(ptr) = car.as_string_ptr() {
             let hdr = unsafe { &(*ptr).header };
-            if !matches!(hdr.kind, crate::tagged::header::HeapObjectKind::String) {
+            if !matches!(hdr.kind(), crate::tagged::header::HeapObjectKind::String) {
                 // Check if the address is actually a VecLike — dump its type_tag
                 let vlh = unsafe { &*(ptr as *const crate::tagged::header::VecLikeHeader) };
                 let expected_tagged = ptr as usize | 0b101; // what the VecLike tag would be
@@ -3261,7 +3266,7 @@ impl TaggedValue {
                      car XOR veclike_tagged = {:#x}",
                     car.0,
                     ptr,
-                    hdr.kind,
+                    hdr.kind(),
                     vlh.type_tag,
                     expected_tagged,
                     car.0 ^ expected_tagged,

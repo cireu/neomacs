@@ -538,8 +538,8 @@ impl TaggedHeap {
         // image is published, so no mark or mutator reads the byte.
         unsafe {
             let header = &mut *(addr as *mut GcHeader);
-            let veclike = header.kind == HeapObjectKind::VecLike;
-            header.flags = header.flags.with_image_resident();
+            let veclike = header.kind() == HeapObjectKind::VecLike;
+            header.set_image_resident();
             if veclike {
                 self.register_image_hash_table(addr as *const VecLikeHeader);
             }

@@ -41,11 +41,11 @@ pub(super) const OBJECT_PAGE_BYTES: usize = 64 * 1024;
 /// with `addr & !(OBJECT_PAGE_BYTES - 1)` (the cons-block trick). The explicit
 /// `Layout` alignment in `ObjectPage::layout` is what makes that mask valid.
 pub(super) const OBJECT_PAGE_ALIGN: usize = OBJECT_PAGE_BYTES;
-/// Bitmap capacity for the smallest stride (32B floats → 2048 slots → 32
-/// words). Classes with larger strides use a prefix of the array; the unused
-/// tail words stay zero forever.
+/// Bitmap capacity for the smallest stride (16B floats → 4096 slots → 64
+/// words, indexed by the 64-bit `free_word_mask` summary). Classes with larger
+/// strides use a prefix of the array; the unused tail words stay zero forever.
 pub(super) const OBJECT_PAGE_MAX_ALLOC_WORDS: usize =
-    (OBJECT_PAGE_BYTES / 32).div_ceil(usize::BITS as usize);
+    (OBJECT_PAGE_BYTES / 16).div_ceil(usize::BITS as usize);
 /// Sentinel: "no slot" (free-list terminator) / "no page" (partial-chain
 /// terminator and empty-chain head).
 pub(super) const PAGE_NONE: usize = usize::MAX;
@@ -53,16 +53,15 @@ pub(super) const PAGE_NONE: usize = usize::MAX;
 /// Per-class parameters for the size-class arena pages. Implemented by the
 /// paged object types (`FloatObj`, `StringObj`, `VectorObj`).
 ///
-/// CONTRACT for implementors: `Self` is `#[repr(C)]` with a `GcHeader` at
-/// offset 0, and fits its slot with room for the trailing free-list link
-/// word (`size_of::<Self>() + 8 <= SLOT_BYTES`) — const-checked in
-/// `ObjectPage::<Self>::LAYOUT_OK`, evaluated at every page creation.
+/// CONTRACT for implementors: `Self` is `#[repr(C)]` with a GC header at
+/// offset 0, and fits its slot stride (`size_of::<Self>() <= SLOT_BYTES`) —
+/// const-checked in `ObjectPage::<Self>::LAYOUT_OK`, evaluated at every page
+/// creation. Free slots are tracked solely in the out-of-band `alloc_bits` +
+/// `free_word_mask` two-level bitmap, so freed slot bytes are never written.
 pub(super) trait PagedObject: Sized {
     /// Slot stride in bytes; a page holds `OBJECT_PAGE_BYTES / SLOT_BYTES`
-    /// slots. The trailing 8 bytes of a slot hold the page-local free-list
-    /// link while the slot is FREE, so the link never aliases object bytes —
-    /// an adversarially scribbled dead header cannot corrupt the free list,
-    /// and pushing a slot to the free list does not touch its (stale) header.
+    /// slots. Free-slot reuse is driven by the page descriptor's two-level
+    /// bitmap (`alloc_bits` + `free_word_mask`), never by an in-slot free link.
     const SLOT_BYTES: usize;
     /// The `GcHeader.kind` every allocated slot of this class must carry
     /// (debug-asserted by the sweep and verifiers).
@@ -77,84 +76,42 @@ pub(super) trait PagedObject: Sized {
     fn live_page_counter() -> &'static AtomicUsize;
 }
 
-// Slot strides. Float: `FloatObj` is exactly 24 bytes (GcHeader 16 + f64 8) →
-// 32B slots (24..32 = free link). String: `StringObj` is 56 bytes (GcHeader
-// 16 + LispString 40) → 64B slots with the link in bytes 56..64 — ZERO slack,
-// const-proven below. Vector: `VectorObj` is 48 bytes (VecLikeHeader 24 +
-// LispValueVec 24 — the 24 relies on the Owned(Vec)/Mapped niche packing; the
-// const assert below is the compile-time proof) → shares the 64B class, link
-// in bytes 56..64.
-const _: () = assert!(size_of::<FloatObj>() == 24, "FloatObj must stay 24 bytes");
+// 紧缩后的对象尺寸与页槽步长（已移除槽尾 8B free-link，改由页描述符二级位图驱动复用）：
+// - FloatObj: 4B GcHeader + 4B _pad + 8B f64 = 16B (align 16) -> 16B 槽（4,096 slots/page，2x 密度）
+// - StringObj: 4B GcHeader + 4B cached_hash + 40B LispString = 48B -> 48B 槽（1,365 slots/page）
+// - VectorObj / RecordObj: 8B VecLikeHeader + 24B LispValueVec = 32B -> 32B 槽（2,048 slots/page，2x 密度）
+// - SymbolWithPosObj: 8B VecLikeHeader + 16B (sym, pos) = 24B -> 24B 槽（2,730 slots/page，2.67x 密度）
+// - MarkerObj / BignumObj / BoolVectorObj: 8B VecLikeHeader + 32B payload = 40B -> 40B 槽（1,638 slots/page）
+// - LambdaObj / MacroObj: 8B VecLikeHeader + 24B LispValueVec + OnceLock<LambdaParams> <= 96B -> 96B 槽（682 slots/page）
+// - ByteCodeObj: 8B VecLikeHeader + ByteCodeFunction + ByteCodeSlotObjects <= 424B -> 424B 槽（154 slots/page）
+const _: () = assert!(size_of::<FloatObj>() == 16, "FloatObj must stay 16 bytes");
 const _: () = assert!(
-    size_of::<StringObj>() <= 56,
-    "StringObj must fit a 64-byte slot with its trailing free-list link \
-     (bytes 56..64 — zero slack)",
+    size_of::<StringObj>() <= 48,
+    "StringObj must fit a 48-byte slot (4B GcHeader + 4B cached_hash + 40B LispString)",
 );
 const _: () = assert!(
-    size_of::<VectorObj>() <= 48,
-    "VectorObj must stay <= 48 bytes (VecLikeHeader 24 + niche-packed \
-     LispValueVec 24); if this fails the niche packing broke — give Vector \
-     its own larger stride instead of silently overlapping the link word",
-);
-// ByteCode (task 03/3a): `ByteCodeObj` is VecLikeHeader 24 + ByteCodeFunction
-// (~320B of vecs/options/params + the jit Runtime) + the `aref` slot-object
-// words (24B: code, constants, and the GNU slot vector the reader's
-// substitution walk can materialize) → 448B slots. The free-list link lives
-// in the slot bytes after the live object; the assert below bounds the live
-// size at 440, so bytes 440..448 are always free for it. 448 is NOT a power of
-// two: a page holds floor(64KB / 448) = 146 slots and the trailing 192 bytes
-// are a permanently unused tail (never bump-reached, no alloc bit —
-// `ObjectArena::owns` bounds the slot index explicitly so a stride-aligned
-// tail address answers NOT-owned). If this assert fails the ByteCodeFunction
-// grew — BUMP THE STRIDE (and say so in the commit); never squeeze the link
-// into live bytes.
-const _: () = assert!(
-    size_of::<ByteCodeObj>() <= 440,
-    "ByteCodeObj must fit a 448-byte slot, leaving bytes 440..448 for its \
-     trailing free-list link; bump the bytecode stride if the struct grew",
-);
-// Lambda/Macro (task 03/3b): each is VecLikeHeader 24 + LispValueVec 24 +
-// OnceLock<LambdaParams> (~64) = 112B → a 128B power-of-two class (512
-// slots/page, link in bytes 120..128). LambdaObj and MacroObj are
-// byte-identical in layout (same fields) but DISTINCT Rust types, so each
-// gets its OWN class arena at the shared 128B stride — exactly as
-// string/vector share the 64B stride in separate arenas (per-class
-// registries never merge; a page hit is never a cross-class collision). If
-// either assert fails the struct grew — BUMP THE STRIDE; never squeeze the
-// link into live bytes.
-const _: () = assert!(
-    size_of::<LambdaObj>() <= 120,
-    "LambdaObj must fit a 128-byte slot with its trailing free-list link \
-     (bytes 120..128); bump the lambda/macro stride if the struct grew",
+    size_of::<VectorObj>() <= 32,
+    "VectorObj must stay <= 32 bytes (8B VecLikeHeader + 24B LispValueVec)",
 );
 const _: () = assert!(
-    size_of::<MacroObj>() <= 120,
-    "MacroObj must fit a 128-byte slot with its trailing free-list link \
-     (bytes 120..128); bump the lambda/macro stride if the struct grew",
+    size_of::<ByteCodeObj>() <= 424,
+    "ByteCodeObj must fit a 424-byte slot; bump the bytecode stride if the struct grew",
 );
-// Record (task 03/3b): `RecordObj` is VecLikeHeader 24 + LispValueVec 24 =
-// 48B → the 64B class (1024 slots/page, link in bytes 56..64), shared with
-// string/vector in its OWN arena. `RecordObj` backs Record, WindowConfiguration,
-// and TsNode (same Rust type, distinct tags), so all three constructors funnel
-// to `record_arena`. If this
-// assert fails the struct grew — bump the stride; never squeeze the link.
 const _: () = assert!(
-    size_of::<RecordObj>() <= 56,
-    "RecordObj must fit a 64-byte slot with its trailing free-list link \
-     (bytes 56..64); bump the record stride if the struct grew",
+    size_of::<LambdaObj>() <= 96,
+    "LambdaObj must fit a 96-byte slot; bump the lambda/macro stride if the struct grew",
 );
-// SymbolWithPos (task 03/3b): `SymbolWithPosObj` is VecLikeHeader 24 + two
-// fixed TaggedValue fields (sym, pos) = 40B → the 64B class (1024 slots/page,
-// link in bytes 56..64), OWN arena. Both fields are `Copy` immediates
-// (TaggedValue), so the struct is POD-like (`needs_drop` == false, like
-// FloatObj): the generic sweep/teardown `drop_in_place` walk compiles out —
-// no payload to free. 64B (vs a tighter 48B) keeps the class power-of-two /
-// page-dividing (no page tail) and leaves comfortable headroom for a
-// low-volume type; if this assert fails the struct grew — bump the stride.
 const _: () = assert!(
-    size_of::<SymbolWithPosObj>() <= 56,
-    "SymbolWithPosObj must fit a 64-byte slot with its trailing free-list \
-     link (bytes 56..64); bump the symbol-with-pos stride if the struct grew",
+    size_of::<MacroObj>() <= 96,
+    "MacroObj must fit a 96-byte slot; bump the lambda/macro stride if the struct grew",
+);
+const _: () = assert!(
+    size_of::<RecordObj>() <= 32,
+    "RecordObj must fit a 32-byte slot (8B VecLikeHeader + 24B LispValueVec)",
+);
+const _: () = assert!(
+    size_of::<SymbolWithPosObj>() <= 24,
+    "SymbolWithPosObj must fit a 24-byte slot (8B VecLikeHeader + 16B fields)",
 );
 
 #[cfg(any(test, feature = "test-support"))]
@@ -175,50 +132,25 @@ pub(crate) static LIVE_RECORD_PAGES: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static LIVE_SYMBOL_WITH_POS_PAGES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) static LIVE_MARKER_PAGES: AtomicUsize = AtomicUsize::new(0);
-// Marker: `MarkerObj` is VecLikeHeader 24 + LispMarker 32 (a niche
-// `MarkerBuffer` word, the tagged `MarkerLink` word, charpos, bytepos) = 56B
-// → the 64B class (1024 slots/page, link in bytes 56..64, ZERO slack — the
-// same shape as BignumObj). Markers are the highest-churn editor object
-// (`save-excursion` makes and frees one per call — thousands per org-mode
-// operation); GNU allocates them as pseudovectors from packed vector blocks
-// (alloc.c `allocate_vectorlike`), and one 64-byte slot per marker is the
-// analogue of that packing. POD: `LispMarker` holds no Values, so the
-// sweep's drop_in_place compiles out. If this assert fails the struct grew —
-// the 64B class no longer fits.
 const _: () = assert!(
-    size_of::<MarkerObj>() <= 56,
-    "MarkerObj must fit a 64-byte slot with its trailing free-list link \
-     (bytes 56..64 — zero slack); bump the marker stride if the struct grew",
+    size_of::<MarkerObj>() <= 40,
+    "MarkerObj must fit a 40-byte slot (8B VecLikeHeader + 32B LispMarker)",
 );
-// The slot class itself is part of the type contract: the size assertion
-// above only means something when the stride is the 64-byte class the
-// zero-slack comment names.
 const _: () = assert!(
-    <MarkerObj as PagedObject>::SLOT_BYTES == 64,
-    "the marker arena class is 64 bytes",
+    <MarkerObj as PagedObject>::SLOT_BYTES == 40,
+    "the marker arena class is 40 bytes",
 );
 
-// Bignum: `BignumObj` is VecLikeHeader 24 + malachite `Integer` 32 (sign +
-// niche-packed `Natural { Small(u64) | Large(Vec<u64>) }`) = 56B → the 64B
-// class (1024 slots/page, link in bytes 56..64) — ZERO slack, like
-// StringObj. NOT POD: the Integer owns its limb `Vec`, which the page
-// sweep's `drop_in_place` frees (GNU `cleanup_vector` → `mpz_clear`). GNU
-// allocates the object itself from a vector block (`make_bignum_bits` →
-// `allocate_vectorlike`), never with a malloc of its own; this class is that
-// block. If this assert fails malachite grew: bump the stride, never squeeze
-// the link into live bytes.
 const _: () = assert!(
-    size_of::<BignumObj>() <= 56,
-    "BignumObj must fit a 64-byte slot with its trailing free-list link \
-     (bytes 56..64 — zero slack); bump the bignum stride if malachite grew",
+    size_of::<BignumObj>() <= 40,
+    "BignumObj must fit a 40-byte slot (8B VecLikeHeader + 32B malachite::Integer)",
 );
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) static LIVE_BIGNUM_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 impl PagedObject for BignumObj {
-    // 64B class, own arena. Childless (no Values), but payload-bearing: the
-    // limb `Vec` is dropped in place when the slot is freed.
-    const SLOT_BYTES: usize = 64;
+    // 40B class, own arena: 1,638 slots/page.
+    const SLOT_BYTES: usize = 40;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "bignum";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Bignum;
@@ -229,18 +161,15 @@ impl PagedObject for BignumObj {
 }
 
 const _: () = assert!(
-    size_of::<BoolVectorObj>() <= 56,
-    "BoolVectorObj must fit a 64-byte slot with its trailing free-list link \
-     (bytes 56..64 — zero slack); keep inline storage at 2 words (128 bits)",
+    size_of::<BoolVectorObj>() <= 40,
+    "BoolVectorObj must fit a 40-byte slot (8B VecLikeHeader + 8B nbits + 24B inline storage)",
 );
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) static LIVE_BOOL_VECTOR_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 impl PagedObject for BoolVectorObj {
-    // 64B class, own arena. Childless (no Values): <=128-bit bool-vectors
-    // live completely inline; larger ones spill a Box<[u64]> dropped in place
-    // when the slot is swept.
-    const SLOT_BYTES: usize = 64;
+    // 40B class, own arena: 1,638 slots/page, <=128-bit bool-vectors live completely inline.
+    const SLOT_BYTES: usize = 40;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "bool-vector";
     const CHUNK_CLASS: ChunkClass = ChunkClass::BoolVector;
@@ -251,10 +180,8 @@ impl PagedObject for BoolVectorObj {
 }
 
 impl PagedObject for MarkerObj {
-    // 64B class, own arena: POD-like (no Values; the intrusive buffer-chain
-    // link is a raw pointer that `unchain_dead_markers` detaches before any
-    // sweep frees the slot).
-    const SLOT_BYTES: usize = 64;
+    // 40B class, own arena: 1,638 slots/page, POD-like.
+    const SLOT_BYTES: usize = 40;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "marker";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Marker;
@@ -264,7 +191,8 @@ impl PagedObject for MarkerObj {
     }
 }
 impl PagedObject for FloatObj {
-    const SLOT_BYTES: usize = 32;
+    // 16B class (align 16), own arena: 4,096 slots/page.
+    const SLOT_BYTES: usize = 16;
     const KIND: HeapObjectKind = HeapObjectKind::Float;
     const CLASS: &'static str = "float";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Float;
@@ -275,7 +203,8 @@ impl PagedObject for FloatObj {
 }
 
 impl PagedObject for StringObj {
-    const SLOT_BYTES: usize = 64;
+    // 48B class (4B GcHeader + 4B cached_hash + 40B LispString): 1,365 slots/page.
+    const SLOT_BYTES: usize = 48;
     const KIND: HeapObjectKind = HeapObjectKind::String;
     const CLASS: &'static str = "string";
     const CHUNK_CLASS: ChunkClass = ChunkClass::String;
@@ -286,7 +215,8 @@ impl PagedObject for StringObj {
 }
 
 impl PagedObject for VectorObj {
-    const SLOT_BYTES: usize = 64;
+    // 32B class (8B VecLikeHeader + 24B LispValueVec): 2,048 slots/page.
+    const SLOT_BYTES: usize = 32;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "vector";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Vector;
@@ -297,9 +227,8 @@ impl PagedObject for VectorObj {
 }
 
 impl PagedObject for ByteCodeObj {
-    // First non-power-of-two stride: 146 slots/page + a 192B unused tail
-    // (see the ByteCodeObj const assert above).
-    const SLOT_BYTES: usize = 448;
+    // 424B class: 154 slots/page.
+    const SLOT_BYTES: usize = 424;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "bytecode";
     const CHUNK_CLASS: ChunkClass = ChunkClass::ByteCode;
@@ -310,8 +239,8 @@ impl PagedObject for ByteCodeObj {
 }
 
 impl PagedObject for LambdaObj {
-    // Shared 128B lambda/macro class: 512 slots/page, link in bytes 120..128.
-    const SLOT_BYTES: usize = 128;
+    // 96B class: 682 slots/page.
+    const SLOT_BYTES: usize = 96;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "lambda";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Lambda;
@@ -322,8 +251,8 @@ impl PagedObject for LambdaObj {
 }
 
 impl PagedObject for MacroObj {
-    // Shares the 128B lambda class stride in its OWN arena (see LambdaObj).
-    const SLOT_BYTES: usize = 128;
+    // 96B class: 682 slots/page (own arena).
+    const SLOT_BYTES: usize = 96;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "macro";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Macro;
@@ -334,9 +263,8 @@ impl PagedObject for MacroObj {
 }
 
 impl PagedObject for RecordObj {
-    // 64B class (shared stride, own arena): 1024 slots/page, link 56..64.
-    // Backs the Record, WindowConfiguration, and TsNode type tags.
-    const SLOT_BYTES: usize = 64;
+    // 32B class: 2,048 slots/page (Record / WindowConfiguration / TsNode).
+    const SLOT_BYTES: usize = 32;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "record";
     const CHUNK_CLASS: ChunkClass = ChunkClass::Record;
@@ -347,8 +275,8 @@ impl PagedObject for RecordObj {
 }
 
 impl PagedObject for SymbolWithPosObj {
-    // 64B class, own arena: POD-like (no payload, `needs_drop` == false).
-    const SLOT_BYTES: usize = 64;
+    // 24B class: 2,730 slots/page, POD-like.
+    const SLOT_BYTES: usize = 24;
     const KIND: HeapObjectKind = HeapObjectKind::VecLike;
     const CLASS: &'static str = "symbol-with-pos";
     const CHUNK_CLASS: ChunkClass = ChunkClass::SymbolWithPos;
@@ -412,13 +340,14 @@ pub(super) struct ObjectPage<T: PagedObject> {
     /// Bump cursor: index of the first never-allocated slot.
     next_index: usize,
     /// Per-slot allocation bitmap (bit set ⇔ slot holds a live `T`). Sized
-    /// for the smallest stride; this class uses the first `ALLOC_WORDS`.
+    /// for the smallest stride (16B → 4096 slots → 64 words); this class uses
+    /// the first `ALLOC_WORDS`.
     alloc_bits: [usize; OBJECT_PAGE_MAX_ALLOC_WORDS],
     /// Occupancy: number of set bits in `alloc_bits`.
     allocated: usize,
-    /// Page-local free list: head slot index, linked through each free slot's
-    /// trailing link word (`FREE_LINK_OFFSET`). `PAGE_NONE` = empty.
-    free_head: usize,
+    /// 二级空闲摘要掩码：第 `w` 位置 1 表示 `alloc_bits[w]` 在 `[0..next_index)`
+    /// 范围内至少存在 1 个已回收空槽（`0` 表示无已回收空槽，彻底取代每槽 8B 尾链表）。
+    free_word_mask: u64,
     /// Class free list ("pages with free slots") chain: index of the next
     /// such page in the arena, `PAGE_NONE` at the tail.
     next_partial: usize,
@@ -438,26 +367,20 @@ impl<T: PagedObject> ObjectPage<T> {
     pub(super) const SLOTS: usize = OBJECT_PAGE_BYTES / T::SLOT_BYTES;
     /// Bitmap words this class actually uses (prefix of `alloc_bits`).
     pub(super) const ALLOC_WORDS: usize = Self::SLOTS.div_ceil(usize::BITS as usize);
-    /// Offset of the free-list link word inside a FREE slot (past the object).
-    pub(super) const FREE_LINK_OFFSET: usize = T::SLOT_BYTES - size_of::<usize>();
     /// Layout proofs the slot scheme rests on, per class. Referenced in
     /// `new()` so the asserts are evaluated at compile time for every
     /// instantiated class.
     pub(super) const LAYOUT_OK: () = {
         // The stride need NOT be a power of two or divide the page exactly
-        // (bytecode's 384B stride is the first such class): `SLOTS` floors
-        // the division and the sub-stride page tail is simply never
-        // bump-reached. Everything stride-derived (`slot_ptr` multiply,
-        // `owns`'s modulo + explicit `< SLOTS` bound, the bitmap prefix) is
-        // exact for any stride that satisfies the asserts below.
+        // (bytecode's stride is non-PoT): `SLOTS` floors the division and the
+        // sub-stride page tail is simply never bump-reached.
         assert!(Self::SLOTS >= 1);
         assert!(Self::SLOTS * T::SLOT_BYTES <= OBJECT_PAGE_BYTES);
         assert!(Self::ALLOC_WORDS <= OBJECT_PAGE_MAX_ALLOC_WORDS);
-        // The trailing link word never aliases object bytes.
-        assert!(Self::FREE_LINK_OFFSET >= size_of::<T>());
-        assert!(Self::FREE_LINK_OFFSET + size_of::<usize>() <= T::SLOT_BYTES);
+        assert!(Self::ALLOC_WORDS <= u64::BITS as usize);
+        // 二级位图无槽内 free-link，槽位仅需容纳 `T` 本体并满足对齐要求。
+        assert!(size_of::<T>() <= T::SLOT_BYTES);
         assert!(T::SLOT_BYTES.is_multiple_of(std::mem::align_of::<T>()));
-        assert!(Self::FREE_LINK_OFFSET.is_multiple_of(std::mem::align_of::<usize>()));
     };
 
     pub(super) fn layout() -> Layout {
@@ -492,7 +415,7 @@ impl<T: PagedObject> ObjectPage<T> {
             next_index: 0,
             alloc_bits: [0; OBJECT_PAGE_MAX_ALLOC_WORDS],
             allocated: 0,
-            free_head: PAGE_NONE,
+            free_word_mask: 0,
             next_partial: PAGE_NONE,
             on_partial: false,
             retired: false,
@@ -561,8 +484,46 @@ impl<T: PagedObject> ObjectPage<T> {
     }
 
     #[inline]
-    pub(super) fn free_head(&self) -> usize {
-        self.free_head
+    pub(super) fn free_word_mask(&self) -> u64 {
+        self.free_word_mask
+    }
+
+    #[inline(always)]
+    pub(super) fn has_free_slots(&self) -> bool {
+        self.free_word_mask != 0
+    }
+
+    /// 返回字 `word_index` 中已被 bump 游标覆盖（`< self.next_index`）的槽位掩码。
+    #[inline(always)]
+    pub(super) fn bumped_mask_for_word(&self, word_index: usize) -> usize {
+        let word_bits = usize::BITS as usize;
+        let start = word_index * word_bits;
+        let count = self.next_index.saturating_sub(start).min(word_bits);
+        if count == word_bits {
+            usize::MAX
+        } else if count == 0 {
+            0
+        } else {
+            (1usize << count) - 1
+        }
+    }
+
+    /// 供测试读取当前页内所有已回收空槽索引（升序）。
+    #[cfg(test)]
+    pub(super) fn collect_free_slots_for_test(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut mask = self.free_word_mask;
+        while mask != 0 {
+            let w = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut free = (!self.alloc_bits[w]) & self.bumped_mask_for_word(w);
+            while free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                free &= free - 1;
+                out.push(w * (usize::BITS as usize) + bit);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -584,7 +545,7 @@ impl<T: PagedObject> ObjectPage<T> {
     pub(super) fn retire_full(&mut self) {
         assert_eq!(self.allocated, Self::SLOTS, "only a full page may retire");
         assert!(!self.on_partial, "full page on the partial chain");
-        assert_eq!(self.free_head, PAGE_NONE, "full page has free slots");
+        assert_eq!(self.free_word_mask, 0, "full page has free slots");
         self.retired = true;
     }
 
@@ -738,61 +699,92 @@ impl<T: PagedObject> ObjectPage<T> {
         self.allocated -= n;
     }
 
-    /// The free-list link word of slot `index` (meaningful only while free).
-    #[inline]
-    pub(super) fn free_link_ptr(&self, index: usize) -> *mut usize {
-        assert!(
-            index < Self::SLOTS,
-            "ObjectPage::free_link_ptr index {index} >= SLOTS {}",
-            Self::SLOTS
-        );
-        // SAFETY: `index < Self::SLOTS` verified above.
-        unsafe { self.free_link_ptr_unchecked(index) }
-    }
-
-    /// Module-private zero-overhead free-list link pointer for arena hot paths
-    /// whose invariants already guarantee `index < Self::SLOTS`.
-    ///
-    /// # Safety
-    /// `index` must be strictly less than `Self::SLOTS`.
+    /// O(1) 通过二级摘要位图弹出并标记占用一个已回收空槽（2 条 `tzcnt`，零触碰冷槽位内存）。
+    /// 调用方必须在发布前完整写入对象头与载荷。
     #[inline(always)]
-    unsafe fn free_link_ptr_unchecked(&self, index: usize) -> *mut usize {
-        debug_assert!(index < Self::SLOTS);
-        // SAFETY: caller guarantees `index < Self::SLOTS` and `LAYOUT_OK` proved
-        // `FREE_LINK_OFFSET + size_of::<usize>() <= SLOT_BYTES`.
-        unsafe {
-            self.storage
-                .add(index * T::SLOT_BYTES + Self::FREE_LINK_OFFSET)
-                .cast()
-        }
-    }
-
-    /// Pop one slot off the page-local free list. The caller must set the
-    /// alloc bit and FULL-HEADER-WRITE the slot before publishing it.
-    #[inline]
-    pub(super) fn pop_free(&mut self) -> Option<usize> {
-        if self.free_head == PAGE_NONE {
+    pub(super) fn pop_and_alloc_free(&mut self) -> Option<usize> {
+        if self.free_word_mask == 0 {
             return None;
         }
-        let index = self.free_head;
-        debug_assert!(
-            !self.is_allocated(index),
-            "free-listed arena slot has its alloc bit set",
-        );
-        // SAFETY: `free_head` is private to `ObjectPage`/`ObjectArena` and only
-        // ever holds `PAGE_NONE` or a previously freed slot index `< Self::SLOTS`.
-        self.free_head = unsafe { self.free_link_ptr_unchecked(index).read() };
-        Some(index)
+        let w = self.free_word_mask.trailing_zeros() as usize;
+        let bumped = self.bumped_mask_for_word(w);
+        // SAFETY: `free_word_mask` 仅对 `< Self::ALLOC_WORDS <= alloc_bits.len()` 置位。
+        let alloc_word = unsafe { self.alloc_bits.get_unchecked_mut(w) };
+        let free = (!*alloc_word) & bumped;
+        debug_assert_ne!(free, 0, "free_word_mask bit set for word with no free slots");
+        let bit = free.trailing_zeros() as usize;
+        *alloc_word |= 1usize << bit;
+        if (free & (free - 1)) == 0 {
+            self.free_word_mask &= !(1u64 << w);
+        }
+        self.allocated += 1;
+        Some(w * (usize::BITS as usize) + bit)
     }
 
-    /// FREE one slot: clear its alloc bit and thread it onto the page-local
-    /// free list. For payload-bearing classes (strings own byte storage +
-    /// interval tables; vectors own their element `Vec`) the caller MUST
-    /// `drop_in_place` the slot BEFORE calling this — a bit-clear-only free
-    /// leaks every payload, and once the bit is clear the slot bytes are
-    /// garbage that no reader (this fn included) may interpret. Only the
-    /// trailing link word is written here — the stale object bytes are left
-    /// in place and must never be read again (allocated-bit-first).
+    /// 从二级摘要位图中弹出一段升序连续空槽 `[first, first + count)`（最多 `want` 个）
+    /// 并同步置位 `alloc_bits` 与更新 `free_word_mask`。
+    #[inline]
+    pub(super) fn pop_and_alloc_free_run(&mut self, want: usize) -> Option<(usize, usize)> {
+        debug_assert!(want >= 1);
+        if self.free_word_mask == 0 {
+            return None;
+        }
+        let word_bits = usize::BITS as usize;
+        let start_w = self.free_word_mask.trailing_zeros() as usize;
+        let start_bumped = self.bumped_mask_for_word(start_w);
+        let start_free = (!self.alloc_bits[start_w]) & start_bumped;
+        debug_assert_ne!(start_free, 0, "free_word_mask bit set for full word");
+        let start_bit = start_free.trailing_zeros() as usize;
+        let first = start_w * word_bits + start_bit;
+
+        let shifted = start_free >> start_bit;
+        let run_in_start = (!shifted).trailing_zeros() as usize;
+        let take0 = run_in_start.min(want);
+        let mask0 = if take0 == word_bits {
+            usize::MAX
+        } else {
+            ((1usize << take0) - 1) << start_bit
+        };
+        self.alloc_bits[start_w] |= mask0;
+        if ((!self.alloc_bits[start_w]) & start_bumped) == 0 {
+            self.free_word_mask &= !(1u64 << start_w);
+        }
+
+        let mut count = take0;
+        if count < want && start_bit + take0 == word_bits {
+            let mut w = start_w + 1;
+            while count < want && w < Self::ALLOC_WORDS {
+                let bumped = self.bumped_mask_for_word(w);
+                let free = (!self.alloc_bits[w]) & bumped;
+                if (free & 1) == 0 {
+                    break;
+                }
+                let run = (!free).trailing_zeros() as usize;
+                let take = run.min(want - count);
+                let mask = if take == word_bits {
+                    usize::MAX
+                } else {
+                    (1usize << take) - 1
+                };
+                self.alloc_bits[w] |= mask;
+                if ((!self.alloc_bits[w]) & bumped) == 0 {
+                    self.free_word_mask &= !(1u64 << w);
+                }
+                count += take;
+                if take < word_bits {
+                    break;
+                }
+                w += 1;
+            }
+        }
+        self.allocated += count;
+        Some((first, count))
+    }
+
+    /// FREE one slot: clear its alloc bit and mark its word in `free_word_mask`.
+    /// For payload-bearing classes the caller MUST `drop_in_place` the slot
+    /// BEFORE calling this — once the bit is clear the slot bytes are garbage
+    /// and are never written or read again (zero in-slot free-list link).
     #[inline]
     pub(super) fn free_slot(&mut self, index: usize) {
         assert!(
@@ -823,10 +815,8 @@ impl<T: PagedObject> ObjectPage<T> {
         unsafe {
             *self.alloc_bits.get_unchecked_mut(word) &= !(1usize << (index % usize::BITS as usize));
         }
+        self.free_word_mask |= 1u64 << word;
         self.allocated -= 1;
-        // SAFETY: `index < Self::SLOTS` guaranteed by caller; slot is now free.
-        unsafe { self.free_link_ptr_unchecked(index).write(self.free_head) };
-        self.free_head = index;
     }
 
     /// Bump-allocate the next never-used slot index, if any. The caller must
@@ -1016,7 +1006,7 @@ impl<T: PagedObject> ObjectArena<T> {
         }
         let page = &mut self.pages[index];
         page.next_index = ObjectPage::<T>::SLOTS;
-        page.free_head = PAGE_NONE;
+        page.free_word_mask = 0;
         page.next_partial = PAGE_NONE;
         page.on_partial = false;
     }
@@ -1115,25 +1105,17 @@ impl<T: PagedObject> ObjectArena<T> {
         );
         debug_assert!((initialized..ObjectPage::<T>::SLOTS).all(|slot| !page.is_allocated(slot)));
         debug_assert!(!page.retired && !page.on_partial);
-        // Only the newest serial page may have an unused bump tail. Make
-        // every returned suffix a free list so older pages remain usable too.
-        // Descending pushes put the lowest clear slot at the head, so serial
-        // stopped work fills holes and the low suffix before a high slot.
-        // Clear slots include the never-initialized tail and already-swept
-        // prefix holes. Write only their trailing free links, without setting
-        // bits, charging allocations, or dropping payloads again.
+        // 归还页的所有清零槽位直接按字重建二级空闲摘要掩码，零触碰 64 KiB 槽位内存。
         page.next_index = ObjectPage::<T>::SLOTS;
-        page.free_head = PAGE_NONE;
+        page.free_word_mask = 0;
         page.next_partial = PAGE_NONE;
-        for slot in (0..ObjectPage::<T>::SLOTS).rev() {
-            if !page.is_allocated(slot) {
-                // SAFETY: zero-view thaw owns every clear-bit slot, including
-                // swept prefix holes. Only the trailing free link is written.
-                unsafe { page.free_link_ptr(slot).write(page.free_head) };
-                page.free_head = slot;
+        for w in 0..ObjectPage::<T>::ALLOC_WORDS {
+            let bumped = page.bumped_mask_for_word(w);
+            if ((!page.alloc_bits[w]) & bumped) != 0 {
+                page.free_word_mask |= 1u64 << w;
             }
         }
-        if page.free_head != PAGE_NONE {
+        if page.has_free_slots() {
             page.on_partial = true;
             page.next_partial = self.partial_head;
             self.partial_head = index;
@@ -1284,17 +1266,16 @@ impl<T: PagedObject> ObjectArena<T> {
         if self.partial_head != PAGE_NONE {
             let page_index = self.partial_head;
             let page = &mut self.pages[page_index];
-            let index = page.pop_free().expect("partial page must have free slots");
-            // SAFETY: `pop_free` only yields a free slot index `< Self::SLOTS`
-            // from the private page-local free list.
-            unsafe { page.set_allocated_unchecked(index) };
-            if page.free_head == PAGE_NONE {
+            let index = page
+                .pop_and_alloc_free()
+                .expect("partial page must have free slots");
+            if !page.has_free_slots() {
                 // Drained: unlink from the partial chain (head pop — O(1)).
                 self.partial_head = page.next_partial;
                 page.next_partial = PAGE_NONE;
                 page.on_partial = false;
             }
-            // SAFETY: `index < Self::SLOTS` as established by `pop_free`.
+            // SAFETY: `index < Self::SLOTS` as established by `pop_and_alloc_free`.
             return unsafe { page.slot_ptr_unchecked(index) };
         }
         // 2. Current-page bump: only the NEWEST page can have never-used
@@ -1366,17 +1347,10 @@ impl<T: PagedObject> ObjectArena<T> {
         if self.partial_head != PAGE_NONE {
             let page_index = self.partial_head;
             let page = &mut self.pages[page_index];
-            let mut first = page.pop_free().expect("partial page must have free slots");
-            // SAFETY: `pop_free` only yields a free slot index `< Self::SLOTS`.
-            unsafe { page.set_allocated_unchecked(first) };
-            let mut count = 1;
-            while count < want && page.free_head != PAGE_NONE && page.free_head + 1 == first {
-                first = page.pop_free().expect("the free head was just read");
-                // SAFETY: `pop_free` only yields a free slot index `< Self::SLOTS`.
-                unsafe { page.set_allocated_unchecked(first) };
-                count += 1;
-            }
-            if page.free_head == PAGE_NONE {
+            let (first, count) = page
+                .pop_and_alloc_free_run(want)
+                .expect("partial page must have free slots");
+            if !page.has_free_slots() {
                 // Drained: unlink from the partial chain (head pop — O(1)).
                 self.partial_head = page.next_partial;
                 page.next_partial = PAGE_NONE;
@@ -1580,7 +1554,7 @@ impl<T: PagedObject> ObjectArena<T> {
                     // object — reading its header is sound.
                     let header = unsafe { &*(slot as *const GcHeader) };
                     debug_assert!(
-                        header.kind == T::KIND,
+                        header.kind() == T::KIND,
                         "wrong-kind header in a {} arena slot",
                         T::CLASS,
                     );
@@ -1591,18 +1565,18 @@ impl<T: PagedObject> ObjectArena<T> {
                         // this sweep, without touching permanent marks.
                         // The concurrent marker has exited and no mutator
                         // changes this slot during the sweep slice.
-                        if GENERATIONAL && !header.generation.permanent() && header.is_marked() {
+                        if GENERATIONAL && !header.is_permanent() && header.is_marked() {
                             header.marked.store(UNMARKED_AT_REST, Ordering::Relaxed);
                         }
                         continue;
                     }
                     if header.is_marked_at(parity) {
                         // (2) Survivor: variable-size byte accounting.
-                        if GENERATIONAL && header.tenured && !header.generation.permanent() {
+                        if GENERATIONAL && header.is_tenured() && !header.is_permanent() {
                             // Joined marker, stopped mutators: restore GEN-3
                             // only after every mark reader has finished.
                             header.marked.store(UNMARKED_AT_REST, Ordering::Relaxed);
-                        } else if !header.flags.image_resident() {
+                        } else if !header.is_image_resident() {
                             // The first sweep precedes image promotion. Loader
                             // provenance already proves these survivors immortal;
                             // they must not enlarge gc-cons-percentage's census.
@@ -1691,7 +1665,7 @@ impl<T: PagedObject> ObjectArena<T> {
 
             page.next_partial = PAGE_NONE;
             page.on_partial = false;
-            if page.free_head != PAGE_NONE {
+            if page.has_free_slots() {
                 page.on_partial = true;
                 page.next_partial = self.partial_head;
                 self.partial_head = page_index;
@@ -1778,7 +1752,7 @@ impl<T: PagedObject> ObjectArena<T> {
                     let index = word_index * usize::BITS as usize + bit;
                     let object = unsafe { &*page.slot_ptr(index) };
                     let header = unsafe { &*(object as *const T as *const GcHeader) };
-                    if header.tenured {
+                    if header.is_tenured() {
                         stats.tenured_slots += 1;
                     } else {
                         stats.young_slots += 1;
@@ -1921,7 +1895,7 @@ impl DrainKinds {
             self.cons += 1;
         } else if val.is_string() {
             self.string += 1;
-        } else if val.is_float() {
+        } else if val.is_boxed_float() {
             self.float += 1;
         } else if val.is_veclike() {
             let ptr = val.gc_veclike_ptr().unwrap();
@@ -2463,14 +2437,6 @@ mod arena_pages_soundness_tests {
             "slot_ptr must reject index >= Self::SLOTS"
         );
 
-        let link_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = page.free_link_ptr(ObjectPage::<ByteCodeObj>::SLOTS);
-        }));
-        assert!(
-            link_res.is_err(),
-            "free_link_ptr must reject index >= Self::SLOTS"
-        );
-
         let free_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             page.free_slot(oob);
         }));
@@ -2511,13 +2477,7 @@ mod arena_pages_soundness_tests {
         let ptr = unsafe { arena.alloc_slot() };
         // SAFETY: `ptr` is uniquely owned and aligned for `FloatObj`.
         unsafe {
-            std::ptr::write(
-                ptr,
-                FloatObj {
-                    header: GcHeader::new(HeapObjectKind::Float),
-                    value: 1.0,
-                },
-            );
+            std::ptr::write(ptr, FloatObj::new(1.0));
         }
 
         // SAFETY: we initialize the reserved run's sole slot immediately before drop.
@@ -2525,13 +2485,7 @@ mod arena_pages_soundness_tests {
         let run_ptr = arena.pages[run.page].slot_ptr(run.first);
         // SAFETY: `run_ptr` is uniquely owned and aligned for `FloatObj`.
         unsafe {
-            std::ptr::write(
-                run_ptr,
-                FloatObj {
-                    header: GcHeader::new(HeapObjectKind::Float),
-                    value: 2.0,
-                },
-            );
+            std::ptr::write(run_ptr, FloatObj::new(2.0));
         }
     }
 
@@ -2597,6 +2551,57 @@ mod arena_pages_soundness_tests {
                 "failed chunk_map_set must not register an unmapped page base"
             );
             drop(arena);
+        }
+    }
+
+    /// 二级空闲摘要位图专项测试：跨 64-bit 字边界连续空槽弹出、归还与零写槽体不变量。
+    #[test]
+    fn two_level_free_bitmap_handles_cross_word_runs_without_touching_slot_bytes() {
+        let mut arena = ObjectArena::<FloatObj>::new(None);
+        let mut ptrs = Vec::with_capacity(70);
+        for i in 0..70usize {
+            // SAFETY: 立即完整初始化每个槽位。
+            let p = unsafe { arena.alloc_slot() };
+            unsafe {
+                std::ptr::write(p, FloatObj::new(i as f64));
+            }
+            ptrs.push(p);
+        }
+        // 在已分配槽位 62..66（跨越 word 0 与 word 1 边界）写入哨兵字节后回收，
+        // 验证 free_slot 不改写槽位任何字节，且二级位图能一次弹出跨字连续段 [62, 66)。
+        let page = &mut arena.pages[0];
+        let sentinel: u64 = 0x5A5A_A5A5_1234_5678;
+        for idx in 62..66usize {
+            unsafe {
+                let tail = page.slot_ptr(idx).cast::<u8>().add(FloatObj::SLOT_BYTES - 8).cast::<u64>();
+                tail.write(sentinel);
+            }
+            page.free_slot(idx);
+            // 释放后槽尾字节必须原封不动（零槽内 free-link 写入）
+            let after = unsafe {
+                page.slot_ptr(idx).cast::<u8>().add(FloatObj::SLOT_BYTES - 8).cast::<u64>().read()
+            };
+            assert_eq!(after, sentinel, "free_slot 不得改写已释放槽位的任何字节");
+        }
+        assert_eq!(page.free_word_mask(), 0b11, "word 0 与 word 1 摘要位均应置 1");
+        assert_eq!(page.collect_free_slots_for_test(), vec![62, 63, 64, 65]);
+        page.on_partial = true;
+        arena.partial_head = 0;
+
+        // 申请 4 个连续槽位，应一次性跨字拿到 [62, 66) 并清空 partial 链
+        let run = unsafe { arena.reserve_run(4) };
+        assert_eq!(run.page, 0);
+        assert_eq!(run.first, 62);
+        assert_eq!(run.count, 4);
+        assert_eq!(run.source, ArenaRunSource::PageFreeRun);
+        assert_eq!(arena.partial_head, PAGE_NONE);
+        assert_eq!(arena.pages[0].free_word_mask(), 0);
+        // 重新写入合法 FloatObj 供 Drop 安全清理
+        for idx in 62..66usize {
+            let p = arena.pages[0].slot_ptr(idx);
+            unsafe {
+                std::ptr::write(p, FloatObj::new((100 + idx) as f64));
+            }
         }
     }
 }

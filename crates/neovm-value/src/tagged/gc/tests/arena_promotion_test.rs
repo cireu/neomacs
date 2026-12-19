@@ -67,15 +67,15 @@ fn paged_survivors_tenure_and_full_pages_retire_body(verify: bool) {
     // Every paged survivor is tenured (the promotion page walk).
     for f in &floats {
         let ptr = f.as_float_ptr().unwrap();
-        assert!(unsafe { (*ptr).header.tenured }, "page float not tenured");
+        assert!(unsafe { (*ptr).header.is_tenured() }, "page float not tenured");
     }
     let s_ptr = s.as_string_ptr().unwrap();
     assert!(
-        unsafe { (*s_ptr).header.tenured },
+        unsafe { (*s_ptr).header.is_tenured() },
         "page string not tenured",
     );
     let v_ptr = v.as_veclike_ptr().unwrap();
-    assert!(unsafe { (*v_ptr).gc.tenured }, "page vector not tenured",);
+    assert!(unsafe { (*v_ptr).gc.is_tenured() }, "page vector not tenured",);
 
     // The full float page RETIRED; the partial string/vector pages did
     // not. Retired ⇒ still registered + owned (C1), full, no free list.
@@ -460,9 +460,9 @@ fn tenured_page_owner_keeps_young_cons_child_alive_body(verify: bool) {
     // in GEN0); y_* stay young either way.
     heap.collect_rooted(std::iter::once(root));
     assert!(heap.dump_blackened);
-    assert_eq!(unsafe { (*(v.as_veclike_ptr().unwrap())).gc.tenured }, true,);
+    assert_eq!(unsafe { (*(v.as_veclike_ptr().unwrap())).gc.is_tenured() }, true,);
     assert_eq!(
-        unsafe { (*(s.as_string_ptr().unwrap())).header.tenured },
+        unsafe { (*(s.as_string_ptr().unwrap())).header.is_tenured() },
         true,
     );
 

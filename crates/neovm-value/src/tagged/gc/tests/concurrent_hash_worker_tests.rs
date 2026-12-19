@@ -862,7 +862,7 @@ fn tier_h_exact_inventory_tracks_current_boxes_and_ordinary_old_owners() {
             2000,
         ))));
         let mut heap = heap(generational);
-        let mapped_address = &mut mapped.header as *mut VecLikeHeader as usize;
+        let mapped_address = &mut mapped.header.veclike as *mut VecLikeHeader as usize;
         // SAFETY: this complete image-shaped Box outlives the heap registry.
         unsafe {
             heap.register_mapped_veclike_object(

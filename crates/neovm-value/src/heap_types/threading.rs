@@ -627,7 +627,7 @@ impl MutexReference {
     pub fn from_mutex(value: TaggedValue, object: &MutexObj) -> Option<Self> {
         let header = value.as_veclike_ptr()?;
         if object.header.type_tag != crate::tagged::header::VecLikeType::Mutex
-            || !std::ptr::eq(header, std::ptr::addr_of!(object.header))
+            || !std::ptr::eq(header, std::ptr::addr_of!(object.header.veclike))
         {
             return None;
         }

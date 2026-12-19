@@ -373,15 +373,19 @@ fn lambda_freed_slot_garbage_never_read_body(verify: bool) {
             "reallocation must reuse the freed (scribbled) slots",
         );
         unsafe {
-            assert_eq!((*ptr).header.gc.kind, HeapObjectKind::VecLike);
+            assert_eq!((*ptr).header.gc.kind(), HeapObjectKind::VecLike);
             assert_eq!((*ptr).header.type_tag, VecLikeType::Lambda);
             assert!(
-                !(*ptr).header.gc.tenured,
-                "stale tenured byte must be rewritten"
+                !(*ptr).header.gc.is_tenured(),
+                "stale tenured bits must be rewritten"
             );
             assert!(
-                (*ptr).header.gc.next.is_null(),
-                "stale next ptr must be rewritten"
+                !(*ptr).header.gc.is_remembered(),
+                "stale remembered bit must be rewritten"
+            );
+            assert_eq!(
+                (*ptr).header.class_flags, [0; 3],
+                "stale class_flags bytes must be rewritten"
             );
         }
         assert_eq!(lam_slot(*r, 0).as_fixnum(), Some(500 + i as i64));
@@ -569,7 +573,7 @@ fn lambda_survivors_tenure_and_full_pages_retire_body(verify: bool) {
 
     for b in &lambdas {
         let ptr = b.as_veclike_ptr().unwrap();
-        assert!(unsafe { (*ptr).gc.tenured }, "page lambda not tenured");
+        assert!(unsafe { (*ptr).gc.is_tenured() }, "page lambda not tenured");
     }
     assert!(
         heap.lambda_arena.pages[0].is_retired(),
@@ -742,7 +746,7 @@ fn tenured_page_lambda_keeps_young_cons_child_alive_body(verify: bool) {
     assert!(heap.dump_blackened);
     // Runtime owner: ordinary old in GEN1; in GEN0 it stays young and every
     // full collection traces the child directly.
-    assert_eq!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.tenured }, true,);
+    assert_eq!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.is_tenured() }, true,);
 
     for cycle in 0..2 {
         heap.collect_rooted(std::iter::once(root));

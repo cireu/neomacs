@@ -168,7 +168,7 @@ pub(in crate::tagged::gc) fn supported_at(
         // SAFETY: admission or AllStopped retains initialized catalog storage;
         // no mutator/worker, callback, or collection overlaps this preflight.
         unsafe {
-            if (*header).kind != HeapObjectKind::VecLike {
+            if (*header).kind() != HeapObjectKind::VecLike {
                 return Ok(());
             }
             let ptr = header.cast::<VecLikeHeader>();
@@ -227,8 +227,8 @@ pub(in crate::tagged::gc) fn supported_at(
                         ptr.cast_mut().cast(),
                         |ht| (ht.weakness, ht.data.pending_entries().is_none()),
                     );
-                    let permanently_black = (*header).generation.permanent()
-                        || (!(*header).flags.boxed() && heap.partition_dump && heap.dump_blackened);
+                    let permanently_black = (*header).is_permanent()
+                        || (!(*header).is_boxed() && heap.partition_dump && heap.dump_blackened);
                     let registered_if_permanent = !permanently_black
                         || heap
                             .always_swept_weak_tables_set
@@ -1732,7 +1732,7 @@ impl TaggedHeap {
             // SAFETY: the typed birth log retains initialized owned storage until
             // this complete stopped mark/sweep. Never decode an address as a word.
             let owner = unsafe {
-                match (*header).kind {
+                match (*header).kind() {
                     HeapObjectKind::String => TaggedValue::from_string_ptr(header.cast()),
                     HeapObjectKind::Float => TaggedValue::from_float_ptr(header.cast()),
                     HeapObjectKind::VecLike => TaggedValue::from_veclike_ptr(header.cast()),

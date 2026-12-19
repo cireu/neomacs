@@ -100,7 +100,7 @@ fn tier_h_start_eligibility_excludes_weak_pending_and_generation_black() {
         Some(TaggedValue::fixnum(1)),
     )]);
     let mut old = boxed_table(table_with_entries(1));
-    old.header.gc.tenured = true;
+    old.header.gc.set_tenured_for_test(true);
     let mut permanent = boxed_table(table_with_entries(1));
     permanent
         .header
@@ -144,7 +144,7 @@ fn tier_h_first_write_retires_once_through_resize_clear_and_whole_replacement() 
         if guard.claim_dirty() {
             mutator
                 .written_hash_owners
-                .push(unsafe { TaggedValue::from_veclike_ptr(&object.header) });
+                .push(unsafe { TaggedValue::from_veclike_ptr(&object.header.veclike) });
         }
         assert!(!guard.claim_dirty());
         object.table.data.reserve(1000);
@@ -273,7 +273,7 @@ fn tier_h_n_writers_retire_once_while_atomic_reader_keeps_original_words() {
                     if guard.claim_dirty() {
                         mutator
                             .written_hash_owners
-                            .push(unsafe { TaggedValue::from_veclike_ptr(&object.header) });
+                            .push(unsafe { TaggedValue::from_veclike_ptr(&object.header.veclike) });
                     }
                     let key = (writer * 200 + iteration) as i64;
                     object.table.insert(
@@ -503,7 +503,7 @@ fn tier_h_n_deferred_writers_admit_one_dirty_owner_and_no_retirement() {
                     if guard.claim_dirty() {
                         mutator
                             .written_hash_owners
-                            .push(unsafe { TaggedValue::from_veclike_ptr(&object.header) });
+                            .push(unsafe { TaggedValue::from_veclike_ptr(&object.header.veclike) });
                     }
                     let key = (index * 32 + iteration) as i64;
                     object.table.data.reserve(32);

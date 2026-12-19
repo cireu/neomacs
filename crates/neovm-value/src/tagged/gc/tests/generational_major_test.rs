@@ -129,8 +129,8 @@ fn assert_ordinary_old(heap: &TaggedHeap, value: TaggedValue) {
     if !value.is_cons() {
         // Fresh borrow, after ownership is established; no borrow spans GC.
         let header = unsafe { &*header_ptr(value) };
-        assert!(header.tenured);
-        assert!(!header.generation.permanent());
+        assert!(header.is_tenured());
+        assert!(!header.is_permanent());
     }
 }
 
@@ -223,15 +223,15 @@ fn major_keeps_permanent_payload_and_its_ordinary_old_child() {
     major(&mut heap, &[]);
     // The bytecode is a runtime survivor of the first partition cycle: it is
     // ordinary old (traced by every major), not an image resident.
-    assert!(unsafe { (*header_ptr(code)).tenured });
-    assert!(!unsafe { (*header_ptr(code)).generation.permanent() });
+    assert!(unsafe { (*header_ptr(code)).is_tenured() });
+    assert!(!unsafe { (*header_ptr(code)).is_permanent() });
     roots.clear(child_root);
     roots.clear(code_root);
 
     for _ in 0..3 {
         major(&mut heap, &[]);
         assert!(heap.owns_heap_value_for_test(code));
-        assert!(!unsafe { (*header_ptr(code)).generation.permanent() });
+        assert!(!unsafe { (*header_ptr(code)).is_permanent() });
         assert_eq!(bytes.owned_storage_ref_count_for_test(), Some(2));
         assert!(heap.owns_heap_value_for_test(child));
         assert_eq!(child.cons_car(), TaggedValue::fixnum(103));
@@ -445,10 +445,10 @@ fn late_dump_partition_visits_old_objects_and_consumes_stale_r_safely() {
     // Both are runtime survivors of the first partition cycle: tenured
     // ordinary old, kept alive through the mapped vector's remembered edge,
     // never permanent.
-    assert!(unsafe { (*header_ptr(live)).tenured });
-    assert!(unsafe { (*header_ptr(vector)).tenured });
-    assert!(!unsafe { (*header_ptr(live)).generation.permanent() });
-    assert!(!unsafe { (*header_ptr(vector)).generation.permanent() });
+    assert!(unsafe { (*header_ptr(live)).is_tenured() });
+    assert!(unsafe { (*header_ptr(vector)).is_tenured() });
+    assert!(!unsafe { (*header_ptr(live)).is_permanent() });
+    assert!(!unsafe { (*header_ptr(vector)).is_permanent() });
     assert!(!heap.generational.old_objects.is_null());
     assert!(
         !heap
@@ -1261,9 +1261,7 @@ fn major_remembered_membership_requires_owner_identity() {
         heap.assert_remembered_membership_for_test(second);
     }));
     unsafe {
-        (*header_ptr(second))
-            .remembered
-            .store(RememberedState::Unlogged as u8, Ordering::Relaxed);
+        (*header_ptr(second)).clear_remembered();
     }
     assert!(
         !second_was_reported_remembered,

@@ -48,22 +48,26 @@ fn miriub3_eager_sweep_preserves_young_and_old_survivors() {
                 .as_veclike_ptr()
                 .unwrap()
                 .cast_mut()
-                .cast::<GcHeader>()
+                .cast::<BoxedVecLikeHeader>()
         })
         .collect();
     // Allocation prepends: dead -> old -> dead -> young -> old. These are
     // real residual Box objects, so the normal reclamation path runs too.
     unsafe {
-        (*headers[0]).tenured = true;
-        (*headers[3]).tenured = true;
+        (*headers[0]).veclike.gc.set_tenured_for_test(true);
+        (*headers[3]).veclike.gc.set_tenured_for_test(true);
         (*headers[2])
+            .veclike
+            .gc
             .marked
             .store(UNMARKED_AT_REST, Ordering::Relaxed);
         (*headers[4])
+            .veclike
+            .gc
             .marked
             .store(UNMARKED_AT_REST, Ordering::Relaxed);
     }
-    let young_bytes = unsafe { heap.collector_object_bytes(headers[1]) };
+    let young_bytes = unsafe { heap.collector_object_bytes(headers[1].cast::<GcHeader>()) };
     // SAFETY: serial fixture; sole owner, no marker, no callback.
     let swept = unsafe {
         StoppedWorldProof::with_stopped_world(&mut heap, |heap, stopped| {
@@ -914,10 +918,9 @@ fn concurrent_mark_defers_mapped_strings_and_marks_their_interval_children() {
 
     // Fake-mapped string: a leaked StringObj registered exactly like the
     // pdump loader registers image objects (extends the dump span over it).
-    let mapped = Box::into_raw(Box::new(StringObj {
-        header: GcHeader::new(HeapObjectKind::String),
-        data: crate::heap_types::LispString::from_utf8("mapped"),
-    }));
+    let mapped = Box::into_raw(Box::new(StringObj::new(
+        crate::heap_types::LispString::from_utf8("mapped"),
+    )));
     unsafe { heap.register_mapped_string_object(mapped, std::mem::size_of::<StringObj>()) };
     // C: heap value reachable ONLY via the mapped string's interval table.
     let c = heap.alloc_cons(TaggedValue::fixnum(7), TaggedValue::fixnum(8));
@@ -1026,7 +1029,7 @@ fn concurrent_leaked_subr_dropped_from_defer_path() {
     );
     // Dead-state header: the raw bit is still the constructor's `false`
     // (a drop is NOT a claim).
-    assert!(unsafe { !(*subr_ptr).header.gc.is_marked() });
+    assert!(unsafe { !(*subr_ptr).header.veclike.gc.is_marked() });
     assert!(
         heap.is_value_marked(subr_val),
         "not-owned/not-mapped values answer unconditionally live",
@@ -1044,7 +1047,7 @@ fn concurrent_leaked_subr_dropped_from_defer_path() {
     unsafe {
         assert_eq!((*subr_ptr).min_args, 1);
         assert_eq!((*subr_ptr).max_args, Some(2));
-        assert_eq!((*subr_ptr).header.type_tag, VecLikeType::Subr);
+        assert_eq!((*subr_ptr).header.veclike.type_tag, VecLikeType::Subr);
     }
     // Leaked on purpose, like production subrs (freeing it would U-A-F
     // the canonical registry pattern this mirrors).
@@ -1093,7 +1096,7 @@ fn concurrent_mapped_subr_still_deferred_and_side_table_marked() {
         "nothing here is a leaked static",
     );
     assert!(
-        unsafe { !(*mapped).header.gc.is_marked() },
+        unsafe { !(*mapped).header.veclike.gc.is_marked() },
         "a mapped subr's GcHeader bit must never be written by the GC \
          thread (mapped marks live in the side table)",
     );
@@ -2074,8 +2077,8 @@ fn parity_tenured_objects_stay_frozen_across_cycles_under_verifier() {
     heap.collect_rooted(std::iter::once(root));
     assert!(heap.dump_blackened);
     let t_header = t.as_veclike_ptr().unwrap();
-    assert!(unsafe { (*t_header).gc.tenured });
-    assert!(unsafe { (*t_header).gc.generation.permanent() });
+    assert!(unsafe { (*t_header).gc.is_tenured() });
+    assert!(unsafe { (*t_header).gc.is_permanent() });
     let frozen_bit = unsafe { (*t_header).gc.raw_mark() };
 
     // Two concurrent cycles — parities false then true — with the
@@ -2500,7 +2503,7 @@ fn vector_registry_matches_full_filter_across_cycles() {
             .non_cons_object_addrs
             .iter()
             .filter(|&&addr| unsafe {
-                (*(addr as *const GcHeader)).kind == HeapObjectKind::VecLike
+                (*(addr as *const GcHeader)).kind() == HeapObjectKind::VecLike
                     && (*(addr as *const VecLikeHeader)).type_tag == VecLikeType::Vector
             })
             .map(|&addr| entry_key(addr))
@@ -3307,7 +3310,7 @@ fn owned_subr_storage_is_deallocated_by_its_exact_layout() {
     let (value, ptr) = (ownership_host().leaked_subr)();
     // The cfg(test) adapter returns an unregistered allocation whose only
     // owner is this fixture; unlike the static tests, transfer it to the heap.
-    unsafe { heap.link_veclike(ptr.cast::<VecLikeHeader>()) };
+    unsafe { heap.link_veclike(ptr.cast::<BoxedVecLikeHeader>()) };
     assert!(heap.non_cons_object_addrs.contains(&(ptr as usize)));
     assert_eq!(value.as_subr_id(), Some(crate::intern::SymId(1)));
     // Drop's existing exclusive owned sweep must use the fixed exact Layout.
@@ -3369,8 +3372,8 @@ fn string_physical_bytes_counter_reports_slot_plus_owned_payload_capacity() {
     assert_eq!(strings, lengths.len());
     assert_eq!(
         slot_bytes,
-        lengths.len() * 64,
-        "a StringObj occupies one 64-byte arena slot"
+        lengths.len() * <StringObj as PagedObject>::SLOT_BYTES,
+        "a StringObj occupies one 48-byte arena slot"
     );
     assert_eq!(
         payload_capacity_bytes,

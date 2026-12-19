@@ -15,11 +15,11 @@ pub(super) struct GenState {
     pub(super) cycle: GenerationCycle,
     /// Full scope lasts until every deferred sweep cursor completes.
     pub(super) major_in_progress: bool,
-    pub(super) old_sweep_pending: *mut GcHeader,
+    pub(super) old_sweep_pending: *mut BoxedVecLikeHeader,
     /// Newly traced young headers, including weak/finalizer fixpoints.
     pub(super) promo: Vec<*mut GcHeader>,
-    /// Collector-owned residual Box old list; links use GcHeader accessors.
-    pub(super) old_objects: *mut GcHeader,
+    /// Collector-owned residual Box old list; links use BoxedVecLikeHeader accessors.
+    pub(super) old_objects: *mut BoxedVecLikeHeader,
     pub(super) old_bytes: usize,
     /// Constructor-read limits and exact ordinary-old bytes after a major.
     pub(super) pacing_knobs: knobs::GenerationalPacingKnobs,
@@ -139,7 +139,7 @@ impl TaggedHeap {
         let addr = Self::value_heap_addr(owner)?;
         let header = addr as *const GcHeader;
         // SAFETY: caller guarantees `owner` points to a live initialized `GcHeader`.
-        if !self.owner_is_mapped(owner) || unsafe { (*header).flags.boxed() } {
+        if !self.owner_is_mapped(owner) || unsafe { (*header).is_boxed() } {
             Some(header)
         } else {
             None
@@ -163,9 +163,7 @@ impl TaggedHeap {
         // SAFETY: caller upholds stop-all exclusion and live-owner contract.
         if let Some(header) = unsafe { self.remembered_owner_has_header_claim(owner) } {
             // SAFETY: all appenders are stopped and no header has been freed yet.
-            unsafe { &*header }
-                .remembered
-                .store(RememberedState::Unlogged as u8, Ordering::Relaxed);
+            unsafe { &*header }.clear_remembered();
         }
     }
 
@@ -406,7 +404,7 @@ impl TaggedHeap {
     /// `header` must point to a valid, live [`GcHeader`] owned by this heap.
     #[inline]
     pub(super) unsafe fn note_minor_survivor(&mut self, header: *mut GcHeader) {
-        if !unsafe { (*header).tenured } {
+        if !unsafe { (*header).is_tenured() } {
             self.generational.promo.push(header);
         }
     }
@@ -450,10 +448,10 @@ impl TaggedHeap {
         if !partition_first {
             for ptr in headers {
                 let header = unsafe { &mut *ptr };
-                if !header.tenured {
+                if !header.is_tenured() {
                     debug_assert!(header.is_marked_at(self.mark_parity));
                     header.promote_to_old_generation();
-                    let image_resident = header.flags.image_resident();
+                    let image_resident = header.is_image_resident();
                     // SAFETY: `ptr` is a live surviving object visited during world-stopped promotion.
                     let bytes = unsafe { self.collector_object_bytes(ptr) };
                     // Image provenance excludes this storage even before a
@@ -575,11 +573,11 @@ impl TaggedHeap {
     pub(super) unsafe fn link_old_object_world_stopped(
         &mut self,
         _stopped: &StoppedWorldProof<'_>,
-        ptr: *mut GcHeader,
+        ptr: *mut BoxedVecLikeHeader,
     ) {
         let header = unsafe { &mut *ptr };
-        debug_assert!(header.tenured && !header.generation.permanent());
-        header.marked.store(UNMARKED_AT_REST, Ordering::Relaxed);
+        debug_assert!(header.gc.is_tenured() && !header.gc.is_permanent());
+        header.gc.marked.store(UNMARKED_AT_REST, Ordering::Relaxed);
         header.set_gc_link_world_stopped(self.generational.old_objects);
         self.generational.old_objects = ptr;
     }
@@ -675,7 +673,7 @@ impl TaggedHeap {
             // SAFETY: a non-cons heap value points at a GcHeader-prefixed
             // object; ownership is checked before the header decides.
             self.owns_heap_value_object(value, addr)
-                && !unsafe { &*(addr as *const GcHeader) }.tenured
+                && !unsafe { &*(addr as *const GcHeader) }.is_tenured()
         })
     }
 }

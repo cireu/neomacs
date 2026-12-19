@@ -472,8 +472,11 @@ fn float_regions_bump_a_page_tail_with_headers_written_at_grant() {
     let mut heap = TaggedHeap::new();
     let first = heap.alloc_float(1.5);
     let (cur, lim) = heap.float_region_for_test();
-    assert_eq!(cur, float_addr(first) + 32);
-    assert_eq!(lim - float_addr(first), FLOAT_REGION_MAX_SLOTS * 32);
+    assert_eq!(cur, float_addr(first) + FLOAT_SLOT_BYTES);
+    assert_eq!(
+        lim - float_addr(first),
+        FLOAT_REGION_MAX_SLOTS * FLOAT_SLOT_BYTES
+    );
     assert_eq!(first.xfloat(), 1.5);
     let page = &heap.float_arena.pages[0];
     assert_eq!(page.next_index(), FLOAT_REGION_MAX_SLOTS);
@@ -481,14 +484,14 @@ fn float_regions_bump_a_page_tail_with_headers_written_at_grant() {
     for index in 0..FLOAT_REGION_MAX_SLOTS {
         assert!(page.is_allocated(index));
         let header = unsafe { &*(page.slot_ptr(index) as *const GcHeader) };
-        assert_eq!(header.kind, HeapObjectKind::Float);
-        assert!(!header.tenured);
+        assert_eq!(header.kind(), HeapObjectKind::Float);
+        assert!(!header.is_tenured());
         assert!(header.is_marked_at(heap.mark_parity), "born at parity");
     }
     let mut prev = float_addr(first);
     for i in 1..(2 * FLOAT_REGION_MAX_SLOTS) {
         let f = heap.alloc_float(i as f64);
-        assert_eq!(float_addr(f), prev + 32, "float {i} follows");
+        assert_eq!(float_addr(f), prev + FLOAT_SLOT_BYTES, "float {i} follows");
         assert_eq!(f.xfloat(), i as f64);
         prev = float_addr(f);
     }
@@ -511,7 +514,7 @@ fn closing_a_float_region_gives_its_tail_back() {
     assert_eq!(page.allocated(), 2);
     assert!(!page.is_allocated(2));
     let c = heap.alloc_float(3.0);
-    assert_eq!(float_addr(c), float_addr(a) + 64);
+    assert_eq!(float_addr(c), float_addr(a) + 2 * FLOAT_SLOT_BYTES);
 
     // A free-list run: keep 0..4 and 10..16, reclaim 4..10.
     let mut heap = TaggedHeap::new();
@@ -524,7 +527,11 @@ fn closing_a_float_region_gives_its_tail_back() {
         .collect();
     heap.collect_rooted(kept.iter().copied());
     let page = &heap.float_arena.pages[0];
-    assert_eq!(page.free_head(), 9, "the page list descends from its top");
+    assert_eq!(
+        page.collect_free_slots_for_test(),
+        vec![4, 5, 6, 7, 8, 9],
+        "free bitmap tracks reclaimed slots 4..10"
+    );
     let got = heap.alloc_float(99.0);
     assert_eq!(
         float_addr(got),
@@ -538,13 +545,7 @@ fn closing_a_float_region_gives_its_tail_back() {
     heap.close_alloc_regions();
     let page = &heap.float_arena.pages[0];
     assert!(page.on_partial(), "the page is back on the partial chain");
-    let mut list = Vec::new();
-    let mut slot = page.free_head();
-    while slot != PAGE_NONE {
-        list.push(slot);
-        slot = unsafe { page.free_link_ptr(slot).read() };
-    }
-    assert_eq!(list, vec![9, 8, 7, 6, 5]);
+    assert_eq!(page.collect_free_slots_for_test(), vec![5, 6, 7, 8, 9]);
     heap.assert_object_arenas_coherent();
     for (i, f) in floats.iter().enumerate() {
         if !(4..10).contains(&i) {

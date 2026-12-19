@@ -461,7 +461,7 @@ fn concurrent_tenured_float_dropped_not_claimed() {
     heap.collect_rooted(std::iter::once(root));
     let f_ptr = f.as_float_ptr().unwrap();
     assert!(
-        unsafe { (*f_ptr).header.tenured },
+        unsafe { (*f_ptr).header.is_tenured() },
         "the first partitioned cycle must promote the surviving float",
     );
     let frozen_bit = unsafe { (*f_ptr).header.raw_mark() };
@@ -484,7 +484,7 @@ fn concurrent_tenured_float_dropped_not_claimed() {
         frozen_bit,
         "the frozen tenured mark bit must not be scribbled",
     );
-    assert!(unsafe { (*f_ptr).header.tenured });
+    assert!(unsafe { (*f_ptr).header.is_tenured() });
     assert!((f.xfloat() - 3.25).abs() < f64::EPSILON);
     heap.assert_object_arenas_coherent();
 }
@@ -613,10 +613,7 @@ fn mapped_and_page_floats_coexist_body(verify: bool) {
     // (must stay mapped for the heap's lifetime — leaking satisfies it).
     let mapped: &'static mut [FloatObj] = Box::leak(
         (0..4)
-            .map(|i| FloatObj {
-                header: GcHeader::new(HeapObjectKind::Float),
-                value: 10.0 + i as f64,
-            })
+            .map(|i| FloatObj::new(10.0 + i as f64))
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
@@ -743,14 +740,14 @@ fn freed_slot_garbage_headers_are_never_read_body(verify: bool) {
             "reallocation must reuse the freed (scribbled) slots",
         );
         unsafe {
-            assert_eq!((*ptr).header.kind, HeapObjectKind::Float);
+            assert_eq!((*ptr).header.kind(), HeapObjectKind::Float);
             assert!(
-                !(*ptr).header.tenured,
-                "stale tenured byte must be rewritten"
+                !(*ptr).header.is_tenured(),
+                "stale tenured bits must be rewritten"
             );
             assert!(
-                (*ptr).header.next.is_null(),
-                "stale next ptr must be rewritten"
+                !(*ptr).header.is_remembered(),
+                "stale remembered bit must be rewritten"
             );
         }
         assert!((r.xfloat() - (500.0 + i as f64)).abs() < f64::EPSILON);
@@ -812,7 +809,7 @@ fn tenured_owner_keeps_young_page_float_alive_body(verify: bool) {
     // Runtime owner: ordinary old in GEN1; young (traced every collection)
     // in GEN0.
     assert_eq!(
-        unsafe { (*t_header).gc.tenured },
+        unsafe { (*t_header).gc.is_tenured() },
         true,
         "record tenure must follow the generation mode",
     );
@@ -959,10 +956,7 @@ fn numeric_owner_reconcile_returns_older_page_suffix_to_serial_allocation() {
     // The selected older slot is uninitialized. Its complete header/payload
     // precedes the bit, matching the owner bank's Init-only bit invariant.
     unsafe {
-        committed.write(FloatObj {
-            header: GcHeader::new_marked(HeapObjectKind::Float, MarkParity::One),
-            value: 17.25,
-        });
+        committed.write(FloatObj::new_marked(17.25, MarkParity::One));
     }
     arena.pages[older].set_allocated(0);
     arena.reconcile_numeric_owner_page(older, 1);
@@ -979,10 +973,7 @@ fn numeric_owner_reconcile_returns_older_page_suffix_to_serial_allocation() {
         // its bit. A complete FloatObj is written immediately, before any
         // assertion or possible unwind can let ObjectPage::Drop see the bit.
         unsafe {
-            slot.write(FloatObj {
-                header: GcHeader::new_marked(HeapObjectKind::Float, MarkParity::One),
-                value: offset as f64,
-            });
+            slot.write(FloatObj::new_marked(offset as f64, MarkParity::One));
         }
         assert!(
             addresses.insert(slot as usize),
@@ -1039,7 +1030,7 @@ fn numeric_owner_remint_claims_two_distinct_empty_reconciled_pages() {
             !page.on_partial(),
             "a minted page is no longer serial-allocatable"
         );
-        assert_eq!(page.free_head(), PAGE_NONE);
+        assert!(!page.has_free_slots());
         assert_eq!(page.next_partial(), PAGE_NONE);
     }
     // Both pages remain entirely Uninit with clear bits, so Drop reads no

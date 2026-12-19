@@ -54,7 +54,7 @@ impl TaggedHeap {
             // SAFETY: arena allocation bits establish a live initialized
             // header; the test heap is quiescent and exclusively borrowed.
             unsafe {
-                if (*header).flags.image_resident() || (*header).kind != HeapObjectKind::String {
+                if (*header).is_image_resident() || (*header).kind() != HeapObjectKind::String {
                     return;
                 }
                 let string = &*header.cast::<StringObj>();
@@ -164,10 +164,10 @@ impl TaggedHeap {
         // publication or before activation publishes this heap; no mutator
         // or callback advances the heap during the cold capture.
         unsafe {
-            if (*header).flags.image_resident() {
+            if (*header).is_image_resident() {
                 return;
             }
-            match (*header).kind {
+            match (*header).kind() {
                 HeapObjectKind::String => {
                     counts.strings_used += 1;
                     // GNU sweep_strings adds STRING_BYTES, excluding the NUL

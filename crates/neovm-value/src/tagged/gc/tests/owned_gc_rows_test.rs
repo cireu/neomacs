@@ -16,18 +16,12 @@ impl MappedFixture {
                 TaggedValue::NIL,
                 TaggedValue::NIL,
             )]),
-            string: Box::new(StringObj {
-                header: GcHeader::new(HeapObjectKind::String),
-                data: LispString::from_utf8(&"m".repeat(777)),
-            }),
+            string: Box::new(StringObj::new(LispString::from_utf8(&"m".repeat(777)))),
             vector: Box::new(VectorObj {
                 header: VecLikeHeader::new(VecLikeType::Vector),
                 data: vec![TaggedValue::NIL; 10000].into(),
             }),
-            float: Box::new(FloatObj {
-                header: GcHeader::new(HeapObjectKind::Float),
-                value: 23.5,
-            }),
+            float: Box::new(FloatObj::new(23.5)),
         }
     }
 

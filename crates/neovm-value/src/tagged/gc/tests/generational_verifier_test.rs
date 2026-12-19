@@ -215,7 +215,7 @@ fn generational_verifier_accepts_mapped_and_permanent_owners() {
     assert_eq!(heap.note_image_object(permanent), ImageStamp::Stamped);
     heap.collect_rooted([mapped, permanent].into_iter());
     let header = TaggedHeap::value_heap_addr(permanent).unwrap() as *const GcHeader;
-    assert!(unsafe { (*header).generation.permanent() });
+    assert!(unsafe { (*header).is_permanent() });
     assert!(heap.dump_blackened);
 
     {

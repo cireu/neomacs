@@ -1410,15 +1410,13 @@ fn b14a_supported_at_classifies_transient_busy_vs_stopped_vs_structural_poisoned
         (*ptr).table.hydrate_pending();
 
         // Structural invariant violation (unregistered permanent weak table) -> Poisoned.
-        let saved_gen = (*ptr).header.gc.generation;
-        let saved_tenured = (*ptr).header.gc.tenured;
-        (*ptr).header.gc.make_permanent(&ImageResident::for_test());
+        let saved_meta = (*ptr).header.veclike.gc.raw_meta();
+        (*ptr).header.veclike.gc.make_permanent(&ImageResident::for_test());
         assert_eq!(
             supported_at(&heap, SupportedPhase::Admission),
             Err(RendezvousError::Poisoned)
         );
-        (*ptr).header.gc.generation = saved_gen;
-        (*ptr).header.gc.tenured = saved_tenured;
+        (*ptr).header.veclike.gc.restore_meta_for_test(saved_meta);
     }
     assert_eq!(supported_at(&heap, SupportedPhase::Admission), Ok(()));
 }

@@ -99,13 +99,7 @@ impl TaggedHeap {
         let ptr = unsafe { self.string_arena.alloc_slot() };
         unsafe {
             // FULL-HEADER WRITE: never partially reuse prior slot bytes.
-            std::ptr::write(
-                ptr,
-                StringObj {
-                    header: GcHeader::new(HeapObjectKind::String),
-                    data: s,
-                },
-            );
+            std::ptr::write(ptr, StringObj::new(s));
             // BORN-AT-PARITY, unconditionally — the link seam's store (see
             // `link_object`): allocate-black during a mark/sweep, pre-armed
             // white for the next `begin_collection` flip otherwise.
@@ -263,7 +257,7 @@ impl TaggedHeap {
             (4 + CHAR_TABLE_TOP_SLOTS + n_extras) as u64,
         );
         let obj = Box::new(CharTableObj {
-            header: VecLikeHeader::new(VecLikeType::CharTable),
+            header: BoxedVecLikeHeader::new(VecLikeType::CharTable),
             defalt: init.into(),
             parent: TaggedValue::NIL.into(),
             purpose: purpose.into(),
@@ -272,8 +266,8 @@ impl TaggedHeap {
             extras: extras.into(),
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(unsafe {
             size_of::<CharTableObj>()
@@ -291,14 +285,14 @@ impl TaggedHeap {
     ) -> TaggedValue {
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, contents.len() as u64);
         let obj = Box::new(SubCharTableObj {
-            header: VecLikeHeader::new(VecLikeType::SubCharTable),
+            header: BoxedVecLikeHeader::new(VecLikeType::SubCharTable),
             depth,
             min_char,
             contents: contents.into(),
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(unsafe {
             size_of::<SubCharTableObj>()
@@ -312,8 +306,8 @@ impl TaggedHeap {
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, 1);
         let obj = Box::new(HashTableObj::new(table));
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(unsafe { Self::hash_table_object_bytes(&*ptr) });
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -323,13 +317,13 @@ impl TaggedHeap {
     pub(crate) fn alloc_obarray(&mut self, buckets: Vec<TaggedValue>) -> TaggedValue {
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, buckets.len() as u64);
         let obj = Box::new(ObarrayObj {
-            header: VecLikeHeader::new(VecLikeType::Obarray),
+            header: BoxedVecLikeHeader::new(VecLikeType::Obarray),
             buckets: buckets.into(),
             count: 0,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(unsafe { Self::obarray_object_bytes(&*ptr) });
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -428,12 +422,12 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn alloc_buffer(&mut self, id: crate::value::buffer_vocab::BufferId) -> TaggedValue {
         let obj = Box::new(BufferObj {
-            header: VecLikeHeader::new(VecLikeType::Buffer),
+            header: BoxedVecLikeHeader::new(VecLikeType::Buffer),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<BufferObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -443,12 +437,12 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn alloc_window(&mut self, id: u64) -> TaggedValue {
         let obj = Box::new(WindowObj {
-            header: VecLikeHeader::new(VecLikeType::Window),
+            header: BoxedVecLikeHeader::new(VecLikeType::Window),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<WindowObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -458,12 +452,12 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn alloc_frame(&mut self, id: u64) -> TaggedValue {
         let obj = Box::new(FrameObj {
-            header: VecLikeHeader::new(VecLikeType::Frame),
+            header: BoxedVecLikeHeader::new(VecLikeType::Frame),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<FrameObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -472,12 +466,12 @@ impl TaggedHeap {
     /// Allocate a timer reference.
     pub(crate) fn alloc_timer(&mut self, id: u64) -> TaggedValue {
         let obj = Box::new(TimerObj {
-            header: VecLikeHeader::new(VecLikeType::Timer),
+            header: BoxedVecLikeHeader::new(VecLikeType::Timer),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<TimerObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -486,12 +480,12 @@ impl TaggedHeap {
     /// Allocate a process reference.
     pub(crate) fn alloc_process(&mut self, id: crate::heap_types::ProcessId) -> TaggedValue {
         let obj = Box::new(ProcessObj {
-            header: VecLikeHeader::new(VecLikeType::Process),
+            header: BoxedVecLikeHeader::new(VecLikeType::Process),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<ProcessObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -500,12 +494,12 @@ impl TaggedHeap {
     /// Allocate a display terminal object.
     pub(crate) fn alloc_terminal(&mut self, id: u64) -> TaggedValue {
         let obj = Box::new(TerminalObj {
-            header: VecLikeHeader::new(VecLikeType::Terminal),
+            header: BoxedVecLikeHeader::new(VecLikeType::Terminal),
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<TerminalObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -525,7 +519,7 @@ impl TaggedHeap {
         webview_id: neovm_display_identity::WebViewId,
     ) -> TaggedValue {
         let obj = Box::new(XwidgetObj {
-            header: VecLikeHeader::new(VecLikeType::Xwidget),
+            header: BoxedVecLikeHeader::new(VecLikeType::Xwidget),
             plist: TaggedValue::NIL,
             type_,
             buffer,
@@ -538,8 +532,8 @@ impl TaggedHeap {
             kill_without_query: false,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<XwidgetObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -563,10 +557,7 @@ impl TaggedHeap {
         let nwords = words.len();
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, 1 + nwords as u64);
         let obj = BoolVectorObj::new_with_header(
-            VecLikeHeader {
-                gc: GcHeader::new_marked(HeapObjectKind::VecLike, self.mark_parity),
-                type_tag: VecLikeType::BoolVector,
-            },
+            VecLikeHeader::new_marked(VecLikeType::BoolVector, self.mark_parity),
             nbits,
             words,
         );
@@ -584,10 +575,7 @@ impl TaggedHeap {
         let nwords = words.len();
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, 1 + nwords as u64);
         let obj = BoolVectorObj::from_slice_with_header(
-            VecLikeHeader {
-                gc: GcHeader::new_marked(HeapObjectKind::VecLike, self.mark_parity),
-                type_tag: VecLikeType::BoolVector,
-            },
+            VecLikeHeader::new_marked(VecLikeType::BoolVector, self.mark_parity),
             nbits,
             words,
         );
@@ -624,12 +612,12 @@ impl TaggedHeap {
     /// `pending_surface_destroys` for the evaluator's post-collection drain.
     pub(crate) fn alloc_surface_handle(&mut self, surface_id: u32) -> TaggedValue {
         let obj = Box::new(SurfaceObj {
-            header: VecLikeHeader::new(VecLikeType::SurfaceHandle),
+            header: BoxedVecLikeHeader::new(VecLikeType::SurfaceHandle),
             surface_id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<SurfaceObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -763,12 +751,12 @@ impl TaggedHeap {
         video_id: neovm_display_identity::VideoId,
     ) -> TaggedValue {
         let obj = Box::new(VideoObj {
-            header: VecLikeHeader::new(VecLikeType::VideoHandle),
+            header: BoxedVecLikeHeader::new(VecLikeType::VideoHandle),
             video_id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<VideoObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -789,7 +777,7 @@ impl TaggedHeap {
     /// Allocate an xwidget view object.
     pub fn alloc_xwidget_view(&mut self, model: TaggedValue, window: TaggedValue) -> TaggedValue {
         let obj = Box::new(XwidgetViewObj {
-            header: VecLikeHeader::new(VecLikeType::XwidgetView),
+            header: BoxedVecLikeHeader::new(VecLikeType::XwidgetView),
             model,
             window,
             x: 0,
@@ -802,8 +790,8 @@ impl TaggedHeap {
             hidden: false,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<XwidgetViewObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -950,12 +938,12 @@ impl TaggedHeap {
     pub(crate) fn alloc_font(&mut self, data: FontObjectData) -> TaggedValue {
         self.add_memory_use_count(MemoryUseCountSlot::VectorCells, data.fields.len() as u64);
         let obj = Box::new(FontObj {
-            header: VecLikeHeader::new(VecLikeType::Font),
+            header: BoxedVecLikeHeader::new(VecLikeType::Font),
             data,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(unsafe { Self::font_object_bytes(&*ptr) });
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -1033,13 +1021,13 @@ impl TaggedHeap {
         // already contains; this is the load-side "restore to max+1".
         self.overlay_serial.observe(serial);
         let obj = Box::new(OverlayObj {
-            header: VecLikeHeader::new(VecLikeType::Overlay),
+            header: BoxedVecLikeHeader::new(VecLikeType::Overlay),
             data: crate::heap_types::OverlayData::from_init(init, serial),
         });
         let ptr = Box::into_raw(obj);
         let value = unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) };
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<OverlayObj>());
         value
@@ -1118,10 +1106,7 @@ impl TaggedHeap {
             std::ptr::write(
                 ptr,
                 BignumObj {
-                    header: VecLikeHeader {
-                        gc: GcHeader::new_marked(HeapObjectKind::VecLike, self.mark_parity),
-                        type_tag: VecLikeType::Bignum,
-                    },
+                    header: VecLikeHeader::new_marked(VecLikeType::Bignum, self.mark_parity),
                     value,
                 },
             );
@@ -1184,12 +1169,12 @@ impl TaggedHeap {
     /// GNU accepts any object as the function; callers do not validate it.
     pub fn alloc_finalizer(&mut self, function: TaggedValue) -> TaggedValue {
         let obj = Box::new(FinalizerObj {
-            header: VecLikeHeader::new(VecLikeType::Finalizer),
+            header: BoxedVecLikeHeader::new(VecLikeType::Finalizer),
             function,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.finalizer_registry.push(ptr);
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<FinalizerObj>());
@@ -1200,13 +1185,13 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn alloc_sqlite(&mut self, is_statement: bool, id: i64) -> TaggedValue {
         let obj = Box::new(SqliteObj {
-            header: VecLikeHeader::new(VecLikeType::Sqlite),
+            header: BoxedVecLikeHeader::new(VecLikeType::Sqlite),
             is_statement,
             id,
         });
         let ptr = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(ptr as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(ptr as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<SqliteObj>());
         unsafe { TaggedValue::from_veclike_ptr(ptr as *const VecLikeHeader) }
@@ -1225,13 +1210,13 @@ impl TaggedHeap {
         finalizer: EmacsFinalizer,
     ) -> TaggedValue {
         let obj = Box::new(UserPtrObj {
-            header: VecLikeHeader::new(VecLikeType::UserPtr),
+            header: BoxedVecLikeHeader::new(VecLikeType::UserPtr),
             ptr,
             finalizer,
         });
         let raw = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(raw as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(raw as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<UserPtrObj>());
         unsafe { TaggedValue::from_veclike_ptr(raw as *const VecLikeHeader) }
@@ -1254,7 +1239,7 @@ impl TaggedHeap {
         interactive_form: TaggedValue,
     ) -> TaggedValue {
         let obj = Box::new(ModuleFunctionObj {
-            header: VecLikeHeader::new(VecLikeType::ModuleFunction),
+            header: BoxedVecLikeHeader::new(VecLikeType::ModuleFunction),
             min_arity,
             max_arity,
             subr,
@@ -1264,8 +1249,8 @@ impl TaggedHeap {
             interactive_form,
         });
         let raw = Box::into_raw(obj);
-        // SAFETY: newly boxed object has an initialized `VecLikeHeader` and has not been linked yet.
-        unsafe { self.link_veclike(raw as *mut VecLikeHeader) };
+        // SAFETY: newly boxed object has an initialized `BoxedVecLikeHeader` and has not been linked yet.
+        unsafe { self.link_veclike(raw as *mut BoxedVecLikeHeader) };
         self.current_mutator_gc_mut().allocated_count += 1;
         self.note_allocation_bytes(size_of::<ModuleFunctionObj>());
         unsafe { TaggedValue::from_veclike_ptr(raw as *const VecLikeHeader) }

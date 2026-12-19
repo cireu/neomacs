@@ -115,7 +115,7 @@ pub(super) fn shared_table_gc<H: HostParts>(host: &mut H, old_table: bool) {
                     .eval_form(name)
                     .unwrap_or_else(|error| panic!("gc table age: {error}"));
                 let ptr = table.as_veclike_ptr().unwrap();
-                assert!(unsafe { (*ptr).gc.tenured }, "old-table setup must promote");
+                assert!(unsafe { (*ptr).gc.is_tenured() }, "old-table setup must promote");
             }
         }
     }
@@ -222,7 +222,7 @@ pub(super) fn shared_table_gc<H: HostParts>(host: &mut H, old_table: bool) {
                                 .unwrap();
                             // SAFETY: owner homes retain both shells and all
                             // owners are stopped; this observes only age.
-                            unsafe { (*ptr).gc.tenured }
+                            unsafe { (*ptr).gc.is_tenured() }
                         })
                         .count()
                 });

@@ -39,7 +39,7 @@ impl WeakSweepPermit {
             // mint runs under the sole serial collector/keeper authority.
             unsafe {
                 let header = &*(address as *const GcHeader);
-                if header.kind != HeapObjectKind::VecLike
+                if header.kind() != HeapObjectKind::VecLike
                     || (*(address as *const VecLikeHeader)).type_tag != VecLikeType::HashTable
                     || table.gc_veclike_type() != Some(VecLikeType::HashTable)
                 {
@@ -58,7 +58,7 @@ impl WeakSweepPermit {
                         .inspect(address as *mut HashTableObj, |ht| {
                             ht.weakness.is_some() && ht.data.pending_entries().is_none()
                         });
-                if !eligible || header.generation.permanent() || !header.flags.boxed() {
+                if !eligible || header.is_permanent() || !header.is_boxed() {
                     return Err(RegistrationError::Publication);
                 }
             }
@@ -108,7 +108,7 @@ impl WeakSweepPermit {
             // no owner, worker, callback or collector mutation overlaps here.
             let table = unsafe {
                 let header = &*(address as *const GcHeader);
-                if header.kind != HeapObjectKind::VecLike
+                if header.kind() != HeapObjectKind::VecLike
                     || (*(address as *const VecLikeHeader)).type_tag != VecLikeType::HashTable
                 {
                     continue;

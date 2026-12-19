@@ -16,7 +16,9 @@
 
 use super::cons_block_trailer::{CONS_BLOCK_BYTES, ConsBlockTrailer};
 use crate::tagged::header::{ConsCell, GcHeader, StringObj};
-use crate::tagged::value::{TAG_CONS, TAG_FLOAT, TAG_MASK, TAG_STRING, TAG_VECLIKE};
+use crate::tagged::value::{
+    FLOAT_SUBTAG_MASK, TAG_BOXED_FLOAT, TAG_CONS, TAG_FLOAT, TAG_MASK, TAG_STRING, TAG_VECLIKE,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[path = "observation_radix.rs"]
@@ -192,7 +194,14 @@ pub(crate) unsafe fn mark_collection_observed(bits: usize) -> bool {
             let owner = unsafe { &*(address as *const StringObj) };
             mark_noncons_observed(address, &owner.header)
         }
-        TAG_FLOAT | TAG_VECLIKE => {
+        TAG_FLOAT => {
+            // 自标记内联浮点（`0b1111`）是立即数，不指向堆内存；仅 16B 装箱浮点（`0b0111`）有 GcHeader。
+            if (bits & FLOAT_SUBTAG_MASK) != TAG_BOXED_FLOAT {
+                return false;
+            }
+            mark_noncons_observed(address, unsafe { &*(address as *const GcHeader) })
+        }
+        TAG_VECLIKE => {
             // SAFETY: caller upholds that `address` names a live non-cons heap
             // owner beginning with `GcHeader`. Raw tag decoding avoids
             // recursively observing while STATE is held.
@@ -225,7 +234,13 @@ pub(crate) unsafe fn collection_observed(bits: usize) -> bool {
             }
             cons_observed(address)
         }
-        TAG_STRING | TAG_FLOAT | TAG_VECLIKE => {
+        TAG_FLOAT => {
+            if (bits & FLOAT_SUBTAG_MASK) != TAG_BOXED_FLOAT {
+                return false;
+            }
+            unsafe { &*(address as *const GcHeader) }.collection_observed()
+        }
+        TAG_STRING | TAG_VECLIKE => {
             // SAFETY: caller upholds that `address` names a live heap owner
             // with a valid leading `GcHeader`.
             unsafe { &*(address as *const GcHeader) }.collection_observed()
@@ -260,7 +275,15 @@ pub(crate) fn collection_observed_metadata(bits: usize) -> bool {
                 && observation_radix::lookup(address)
                     .is_some_and(|bitmap| bitmap.cons[word].load(Ordering::Acquire) & mask != 0)
         }
-        TAG_STRING | TAG_FLOAT | TAG_VECLIKE => {
+        TAG_FLOAT => {
+            if (bits & FLOAT_SUBTAG_MASK) != TAG_BOXED_FLOAT {
+                return false;
+            }
+            HAS_NONCONS_MARKS.load(Ordering::Acquire)
+                && observation_radix::lookup(address)
+                    .is_some_and(|bitmap| bitmap.noncons[word].load(Ordering::Acquire) & mask != 0)
+        }
+        TAG_STRING | TAG_VECLIKE => {
             HAS_NONCONS_MARKS.load(Ordering::Acquire)
                 && observation_radix::lookup(address)
                     .is_some_and(|bitmap| bitmap.noncons[word].load(Ordering::Acquire) & mask != 0)

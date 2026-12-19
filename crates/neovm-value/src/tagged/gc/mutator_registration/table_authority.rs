@@ -482,13 +482,13 @@ impl TableMut<'_> {
             // Admission excludes concurrent major marking (`CollectorQuiescence`),
             // so `major_mark` is always false here.
             if !owner_gc.is_null() {
-                let header = &(*self.table).header.gc;
-                if !header.flags.boxed() {
+                let header = &(*self.table).header.veclike.gc;
+                if !header.is_boxed() {
                     if (*owner_gc).r_mapped_seen.insert(self.value.bits()) {
                         (*owner_gc).remset.push(self.value);
                     }
-                } else if header.tenured {
-                    if header.generation.permanent() {
+                } else if header.is_tenured() {
+                    if header.is_permanent() {
                         (*owner_gc).r_mapped_seen.insert(self.value.bits());
                     }
                     // Register in the debug/test-support tracker BEFORE the

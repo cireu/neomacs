@@ -140,7 +140,7 @@ impl TaggedHeap {
     pub(super) unsafe fn collector_object_bytes(&self, header: *const GcHeader) -> usize {
         // SAFETY: callers already require a live initialized object header.
         unsafe {
-            if (*header).kind == HeapObjectKind::VecLike
+            if (*header).kind() == HeapObjectKind::VecLike
                 && (*(header.cast::<VecLikeHeader>())).type_tag == VecLikeType::HashTable
             {
                 self.collector_tables()

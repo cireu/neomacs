@@ -76,7 +76,7 @@ static PEAK_ADDR_SET: AtomicUsize = AtomicUsize::new(0);
 /// # Safety
 /// `header` must point to a live, initialized GC object header.
 unsafe fn kind_index(header: *const GcHeader) -> usize {
-    let kind = match unsafe { (*header).kind } {
+    let kind = match unsafe { (*header).kind() } {
         HeapObjectKind::String => AllocKind::String,
         HeapObjectKind::Float => AllocKind::Float,
         HeapObjectKind::VecLike => match unsafe { (*(header as *const VecLikeHeader)).type_tag } {

@@ -42,7 +42,7 @@ fn make_old_cons(heap: &mut TaggedHeap, owner: TaggedValue, other_roots: &[Tagge
 
 fn make_tenured_vector(owner: TaggedValue) {
     // SAFETY: every caller owns this live vector, with no collector running.
-    unsafe { (*(owner.as_veclike_ptr().unwrap() as *mut GcHeader)).tenured = true };
+    unsafe { (*(owner.as_veclike_ptr().unwrap() as *mut GcHeader)).set_tenured_for_test(true) };
 }
 
 #[test]

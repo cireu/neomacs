@@ -15,7 +15,7 @@ use super::cons_blocks::ConsBlock;
 use super::mutator_registration::{MutatorKey, RegistrationError};
 use super::young_registry::YoungBlockLog;
 use super::{ConsCell, HeapIdentity, TaggedHeap};
-use crate::tagged::header::{GcHeader, HashTableObj, MarkParity};
+use crate::tagged::header::{BoxedVecLikeHeader, HashTableObj, MarkParity};
 use crate::tagged::value::TaggedValue;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::marker::PhantomData;
@@ -254,7 +254,7 @@ struct CatalogState {
     active_regions: usize,
     /// Detached together with the cons spine, before the whole-heap loan is
     /// suspended. Only new, unpublished hash-table headers are prepended.
-    all_objects: *mut GcHeader,
+    all_objects: *mut BoxedVecLikeHeader,
     non_cons_object_addrs: FxHashSet<usize>,
     /// No collection or marker runs while installed. Every resume snapshots
     /// the collector's updated parity before owners acquire another run.
@@ -647,10 +647,10 @@ impl ConsCatalog {
         }
         let mut gate = self.lock()?;
         let state = gate.as_mut().ok_or(RegistrationError::Publication)?;
-        object.header.gc.next = state.all_objects;
-        object.header.gc.flags = object.header.gc.flags.with_boxed();
+        object.header.next = state.all_objects;
+        object.header.gc.set_boxed();
         object.header.gc.set_marked(state.mark_parity);
-        let address = std::ptr::addr_of_mut!(object.header.gc) as usize;
+        let address = std::ptr::addr_of_mut!(object.header) as usize;
         let inserted = state.non_cons_object_addrs.insert(address);
         assert!(inserted, "hash-table shell linked twice");
         // No fallible action remains. Transfer ownership before publishing the
@@ -658,7 +658,7 @@ impl ConsCatalog {
         let object = Box::into_raw(object);
         // SAFETY: derive the persistent header pointer from the final owned
         // raw allocation, rather than retaining a prior Box field reborrow.
-        let header = unsafe { std::ptr::addr_of_mut!((*object).header.gc) };
+        let header = unsafe { std::ptr::addr_of_mut!((*object).header) };
         state.all_objects = header;
         // SAFETY: constructor and all boxed/list/catalog metadata completed;
         // the live run prevents collector reunion until the root is installed.

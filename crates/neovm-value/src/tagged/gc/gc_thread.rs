@@ -307,7 +307,7 @@ impl<S: WorkerSymbolMarks> WorkerMarkLogs<S> {
     /// # Safety
     /// `header` must point to a live, initialized GC object header.
     unsafe fn note_promotion<const PROMOTE: bool>(&mut self, header: *const GcHeader) {
-        if PROMOTE && !unsafe { (*header).tenured } {
+        if PROMOTE && !unsafe { (*header).is_tenured() } {
             self.promo.push(header as usize);
         }
     }
@@ -953,13 +953,9 @@ fn concurrent_try_mark_owned_with_symbols<
         return concurrent_try_mark_string(val, &job.pages, job.parity, &job.str_claimed);
     }
     if val.is_float() {
-        // CONCURRENT FLOAT CLAIMS (task 01): a float has ZERO Lisp children
-        // (`mark_value`'s float arm is mark-only), so claiming the mark bit
-        // IS the complete trace. Ownership via the same start-handshake
-        // page-base snapshot discipline as strings — no dereference before
-        // the page-base hit proves this is a live float-arena slot.
+        // 自标记内联浮点（`0b1111`）是无堆分配的立即数，直接视为已处理，绝不解引用或延迟到收尾。
         let Some(ptr) = val.as_float_ptr() else {
-            return false; // malformed value — let the termination decide
+            return true;
         };
         if !job.pages.contains(ChunkClass::Float, ptr as usize) {
             // Snapshot MISS: mid-cycle page (born-at-parity anyway), mapped

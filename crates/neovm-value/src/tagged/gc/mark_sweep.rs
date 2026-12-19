@@ -502,7 +502,6 @@ impl TaggedHeap {
         //    full collection traces and sweeps it. Neither path ever sets the
         //    permanent bit, and no reader freezes their mark against a later
         //    parity: only the permanent generation is skipped.
-        let young_head: *mut GcHeader = std::ptr::null_mut();
         let mut obj = self.all_objects;
         while !obj.is_null() {
             // SAFETY: the sweep completed, so every node is a live
@@ -510,14 +509,14 @@ impl TaggedHeap {
             // before any relink below rewrites it.
             unsafe {
                 let next = (*obj).next;
-                match ImageResident::from_image_row(&*obj) {
+                match ImageResident::from_image_row(&(*obj).veclike.gc) {
                     Some(resident) => {
-                        (*obj).make_permanent(&resident);
+                        (*obj).veclike.gc.make_permanent(&resident);
                         // Only tables the main mark will never visit enter the
                         // always-swept registry. Collectible runtime tables stay
                         // out: their ephemeron registration happens when the
                         // mark actually reaches them.
-                        if (*obj).kind == HeapObjectKind::VecLike {
+                        if (*obj).veclike.gc.kind() == HeapObjectKind::VecLike {
                             // SAFETY: `obj` is a live vec-like header in this
                             // heap's promotion walk.
                             unsafe {
@@ -531,7 +530,7 @@ impl TaggedHeap {
                         self.tenured_objects = obj;
                     }
                     None => {
-                        (*obj).promote_to_old_generation();
+                        (*obj).veclike.gc.promote_to_old_generation();
                         self.link_old_object_world_stopped(stopped, obj);
                     }
                 }
@@ -698,13 +697,13 @@ impl TaggedHeap {
             let mut obj = self.tenured_objects;
             while !obj.is_null() {
                 unsafe {
-                    out.push(obj);
+                    out.push(obj.cast::<GcHeader>());
                     obj = (*obj).next;
                 }
             }
             let mut old = self.generational.old_objects;
             while !old.is_null() {
-                out.push(old);
+                out.push(old.cast::<GcHeader>());
                 old = unsafe { (*old).gc_link() };
             }
             out
@@ -751,7 +750,7 @@ impl TaggedHeap {
         &mut self,
         header: *mut GcHeader,
     ) {
-        let kind = unsafe { (*header).kind };
+        let kind = unsafe { (*header).kind() };
         let has_collectible = match kind {
             // SAFETY: caller guarantees `header` points to a live tenured `GcHeader` owned by `self`.
             HeapObjectKind::VecLike => unsafe {
@@ -816,7 +815,7 @@ impl TaggedHeap {
         }
         if let Some(addr) = Self::value_heap_addr(value) {
             return self.owns_heap_value_object(value, addr)
-                && !unsafe { (*(addr as *const GcHeader)).generation.permanent() };
+                && !unsafe { (*(addr as *const GcHeader)).is_permanent() };
         }
         false
     }
@@ -837,7 +836,7 @@ impl TaggedHeap {
         match Self::value_heap_addr(value) {
             Some(addr) => {
                 self.owns_heap_value_object(value, addr)
-                    && !unsafe { (*(addr as *const GcHeader)).tenured }
+                    && !unsafe { (*(addr as *const GcHeader)).is_tenured() }
             }
             None => false,
         }
@@ -866,7 +865,7 @@ impl TaggedHeap {
         // Mapped objects are excluded by the barrier's `owner_is_mapped`
         // check before this runs; anything else the oracle would have
         // rejected (a leaked static) carries `tenured == false` anyway.
-        let tenured = unsafe { (*(addr as *const GcHeader)).tenured };
+        let tenured = unsafe { (*(addr as *const GcHeader)).is_tenured() };
         debug_assert!(
             !tenured || self.owns_heap_value_object(value, addr),
             "a tenured header outside the owned heap: {value:?}"
@@ -1185,7 +1184,7 @@ impl TaggedHeap {
                 .map(|&i| image_live || self.mapped_string_objects[i].is_marked())
                 .unwrap_or(true);
         }
-        if value.is_float() {
+        if value.is_boxed_float() {
             let ptr = addr as *const FloatObj;
             return self
                 .mapped_float_ranges
@@ -1223,7 +1222,7 @@ impl TaggedHeap {
                 "cons".to_string()
             } else if child.is_string() {
                 "string".to_string()
-            } else if child.is_float() {
+            } else if child.is_boxed_float() {
                 "float".to_string()
             } else if child.is_veclike() {
                 format!("{:?}", child.gc_veclike_type())
@@ -1293,13 +1292,13 @@ impl TaggedHeap {
             let mut obj = self.tenured_objects;
             while !obj.is_null() {
                 unsafe {
-                    out.push(obj);
+                    out.push(obj.cast::<GcHeader>());
                     obj = (*obj).next;
                 }
             }
             let mut old = self.generational.old_objects;
             while !old.is_null() {
-                out.push(old);
+                out.push(old.cast::<GcHeader>());
                 old = unsafe { (*old).gc_link() };
             }
             out
@@ -1311,7 +1310,7 @@ impl TaggedHeap {
             } {
                 continue;
             }
-            let kind = unsafe { (*header).kind };
+            let kind = unsafe { (*header).kind() };
             let owner = if kind == HeapObjectKind::VecLike {
                 format!("tenured:{:?}@{header:p}", unsafe {
                     (*(header as *const VecLikeHeader)).type_tag
@@ -1339,7 +1338,7 @@ impl TaggedHeap {
             } {
                 continue;
             }
-            let kind = unsafe { (*header).kind };
+            let kind = unsafe { (*header).kind() };
             let owner = if kind == HeapObjectKind::VecLike {
                 format!("tenured-page:{:?}@{header:p}", unsafe {
                     (*(header as *const VecLikeHeader)).type_tag
@@ -1412,8 +1411,8 @@ impl TaggedHeap {
             let mut obj = self.all_objects;
             while !obj.is_null() {
                 unsafe {
-                    if (*obj).is_marked_at(parity) {
-                        out.push(obj);
+                    if (*obj).veclike.gc.is_marked_at(parity) {
+                        out.push(obj.cast::<GcHeader>());
                     }
                     obj = (*obj).next;
                 }
@@ -1421,7 +1420,7 @@ impl TaggedHeap {
             out
         };
         for header in young {
-            let kind = unsafe { (*header).kind };
+            let kind = unsafe { (*header).kind() };
             // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
             let children: Vec<TaggedValue> = unsafe { self.heap_object_children(header) };
             let owner = format!("young:{kind:?}");
@@ -1440,7 +1439,7 @@ impl TaggedHeap {
         //    scan). Allocated-bit-first; tenured slots are covered by
         //    `verify_dump_partition`'s tenured-page walk. --
         for header in self.collect_young_marked_page_slot_headers() {
-            let kind = unsafe { (*header).kind };
+            let kind = unsafe { (*header).kind() };
             let owner = format!("young-page:{kind:?}");
             // SAFETY: object header was walked from `self`'s live arena/boxed partition during world-stopped GC.
             for child in unsafe { self.heap_object_children(header) } {
@@ -1495,7 +1494,7 @@ impl TaggedHeap {
     /// `header` must point to a live, initialized GC object owned by this heap
     /// whose payload is readable without concurrent mutation.
     pub(super) unsafe fn heap_object_children(&self, header: *mut GcHeader) -> Vec<TaggedValue> {
-        match unsafe { (*header).kind } {
+        match unsafe { (*header).kind() } {
             // SAFETY: caller guarantees `ptr` points to a live `VecLikeHeader` owned by `self`.
             HeapObjectKind::VecLike => unsafe {
                 self.collect_veclike_children(header as *mut VecLikeHeader)
@@ -1517,7 +1516,7 @@ impl TaggedHeap {
     pub(super) fn collect_tenured_page_slot_headers(&self) -> Vec<*mut GcHeader> {
         let mut out: Vec<*mut GcHeader> = Vec::new();
         let mut push = |header: *mut GcHeader| {
-            if unsafe { (*header).tenured } {
+            if unsafe { (*header).is_tenured() } {
                 out.push(header);
             }
         };
@@ -2126,9 +2125,10 @@ impl TaggedHeap {
             if unsafe {
                 (*ptr)
                     .header
+                    .veclike
                     .gc
                     .black_by_generation(self.collection_scope())
-                    || (*ptr).header.gc.is_marked_at(self.mark_parity)
+                    || (*ptr).header.veclike.gc.is_marked_at(self.mark_parity)
             } {
                 self.finalizer_registry.push(ptr);
             } else {

@@ -328,7 +328,7 @@ impl TaggedHeap {
                 // SAFETY: an allocated arena slot or a node of the young
                 // list, so a live, fully written header.
                 let h = unsafe { &*header };
-                if h.generation.permanent()
+                if h.is_permanent()
                     || !(h.black_by_generation(self.collection_scope()) || h.is_marked_at(parity))
                 {
                     return;
@@ -358,13 +358,13 @@ impl TaggedHeap {
             self.bool_vector_arena.for_each_allocated_slot(&mut visit);
             let mut obj = self.all_objects;
             while !obj.is_null() {
-                visit(obj);
+                visit(obj.cast::<GcHeader>());
                 // SAFETY: a young-list node.
                 obj = unsafe { (*obj).next };
             }
             let mut old = self.generational.old_objects;
             while !old.is_null() {
-                visit(old);
+                visit(old.cast::<GcHeader>());
                 old = unsafe { (*old).gc_link() };
             }
         }
@@ -372,7 +372,7 @@ impl TaggedHeap {
             // SAFETY: marked at the previous termination, so not swept since
             // (see the module doc): a live header.
             let header = addr as *const GcHeader;
-            if unsafe { (*header).generation.permanent() } || now.contains(&addr) {
+            if unsafe { (*header).is_permanent() } || now.contains(&addr) {
                 continue;
             }
             record
@@ -480,7 +480,7 @@ impl TaggedHeap {
             })
         } else {
             // SAFETY: a non-cons heap value points at a live `GcHeader`.
-            let tenured = unsafe { (*(addr as *const GcHeader)).tenured };
+            let tenured = unsafe { (*(addr as *const GcHeader)).is_tenured() };
             tenured || census.prev_objects.contains(&addr)
         };
         if old {

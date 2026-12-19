@@ -73,8 +73,8 @@ impl TaggedHeap {
             // SAFETY: the stopped exact owned registry contains initialized,
             // live headers after sweep; no mutator advances during this walk.
             unsafe {
-                if (*header).flags.image_resident()
-                    && (*header).kind == HeapObjectKind::VecLike
+                if (*header).is_image_resident()
+                    && (*header).kind() == HeapObjectKind::VecLike
                     && (*header.cast::<VecLikeHeader>()).type_tag == VecLikeType::HashTable
                 {
                     expected.insert(address);

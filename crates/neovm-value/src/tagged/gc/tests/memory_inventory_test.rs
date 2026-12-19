@@ -37,7 +37,7 @@ fn memory_inventory_splits_retained_ages_and_owned_payload_capacities() {
     let _young_cons = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
     let old_cons = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
     heap.close_alloc_regions();
-    header(old_vector).tenured = true;
+    header(old_vector).set_tenured_for_test(true);
     header(permanent_vector).make_permanent(&ImageResident::for_test());
     let (trailer, index) = heap.old_cons_trailer(old_cons).unwrap();
     trailer.set_old(index);

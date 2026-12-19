@@ -43,9 +43,9 @@ impl TaggedHeap {
             // executes or appends a barrier while the list is traversed.
             unsafe {
                 let header = &*ptr;
-                debug_assert!(header.tenured && !header.generation.permanent());
+                debug_assert!(header.gc.is_tenured() && !header.gc.is_permanent());
                 self.generational.old_sweep_pending = header.gc_link();
-                if header.is_marked_at(self.mark_parity) {
+                if header.gc.is_marked_at(self.mark_parity) {
                     self.link_old_object_world_stopped(stopped, ptr);
                 } else {
                     self.non_cons_object_addrs.remove(&(ptr as usize));
@@ -72,7 +72,7 @@ impl TaggedHeap {
         let mut bytes = conses * size_of::<ConsCell>();
         let mut visit = |ptr: *mut GcHeader| {
             let header = unsafe { &*ptr };
-            if header.tenured && !header.generation.permanent() && !header.flags.image_resident() {
+            if header.is_tenured() && !header.is_permanent() && !header.is_image_resident() {
                 // SAFETY: `ptr` is a live old-generation object walked while the world is stopped.
                 bytes = bytes.saturating_add(unsafe { self.collector_object_bytes(ptr) });
             }
@@ -91,7 +91,7 @@ impl TaggedHeap {
         self.bool_vector_arena.for_each_allocated_slot(&mut visit);
         let mut ptr = self.generational.old_objects;
         while !ptr.is_null() {
-            visit(ptr);
+            visit(ptr.cast::<GcHeader>());
             ptr = unsafe { (*ptr).gc_link() };
         }
         self.generational.old_cons_count = conses;

@@ -254,10 +254,7 @@ impl<'run> UninitFloatSlot<'run> {
         // SAFETY: the selected slot is uninitialized exclusive storage. Write
         // the header and payload before publishing its allocation bit.
         unsafe {
-            ptr.write(FloatObj {
-                header: GcHeader::new_marked(HeapObjectKind::Float, core.parity),
-                value,
-            });
+            ptr.write(FloatObj::new_marked(value, core.parity));
             core.commit_initialized_slot();
             InitializedNumeric::new(core.owner.heap_identity(), TaggedValue::from_float_ptr(ptr))
         }
@@ -278,10 +275,7 @@ impl<'run> UninitBignumSlot<'run> {
         // into a complete object before its bit or initialized frontier moves.
         unsafe {
             ptr.write(BignumObj {
-                header: VecLikeHeader {
-                    gc: GcHeader::new_marked(HeapObjectKind::VecLike, core.parity),
-                    type_tag: VecLikeType::Bignum,
-                },
+                header: VecLikeHeader::new_marked(VecLikeType::Bignum, core.parity),
                 value,
             });
             core.commit_initialized_slot();

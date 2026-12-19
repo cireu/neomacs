@@ -143,9 +143,8 @@ fn permanent_mapped_and_callback_payloads_body<K: EraKeeper>(
     // temporary generation marker and registry membership before any real
     // collection/destruction.
     unsafe {
-        let header = &mut (*ptr).header.gc;
-        let generation = header.generation;
-        let tenured = header.tenured;
+        let header = &mut (*ptr).header.veclike.gc;
+        let saved_meta = header.raw_meta();
         header.make_permanent(&ImageResident::for_test());
         assert!(WeakSweepPermit::mint(heap, keeper, &[table]).is_err());
         // A permanent weak table NOT registered in `always_swept_weak_tables_set`
@@ -163,8 +162,7 @@ fn permanent_mapped_and_callback_payloads_body<K: EraKeeper>(
         if inserted {
             heap.always_swept_weak_tables_set.remove(&ptr);
         }
-        header.generation = generation;
-        header.tenured = tenured;
+        header.restore_meta_for_test(saved_meta);
     }
     // A decoded image owns its shell, not this heap's owned-object catalog.
     let mapped = Box::new(HashTableObj::new(LispHashTable::new_with_options(

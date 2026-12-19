@@ -492,13 +492,7 @@ impl TaggedHeap {
             // SAFETY: a reserved slot of an owned page. FULL-HEADER WRITE:
             // never partially reuse prior slot bytes (see `alloc_float`).
             unsafe {
-                std::ptr::write(
-                    slot,
-                    FloatObj {
-                        header: GcHeader::new_marked(HeapObjectKind::Float, parity),
-                        value: 0.0,
-                    },
-                );
+                std::ptr::write(slot, FloatObj::new_marked(0.0, parity));
             }
         }
         self.note_black_float_region_start(first);

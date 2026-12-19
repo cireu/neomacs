@@ -140,7 +140,7 @@ fn generational_mapped_and_permanent_logs_are_per_cycle() {
     roots.keep(permanent);
     assert_eq!(heap.note_image_object(permanent), ImageStamp::Stamped);
     heap.collect_rooted(std::iter::once(permanent));
-    assert!(header(permanent).generation.permanent());
+    assert!(header(permanent).is_permanent());
     let child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
     for _ in 0..2 {
         assert!(crate::tagged::mutate::set_vector_slot(mapped, 0, child));
@@ -220,9 +220,9 @@ fn reset_generational_remembered_clears_boxed_owner_inside_non_contiguous_mapped
     // bracket so the initial collection marks `table` normally rather than
     // treating its address as pre-marked mapped storage.
     minor(&mut heap, &[table]);
-    assert!(header(table).flags.boxed());
-    assert!(header(table).tenured);
-    assert!(!header(table).generation.permanent());
+    assert!(header(table).is_boxed());
+    assert!(header(table).is_tenured());
+    assert!(!header(table).is_permanent());
     assert!(!header(table).is_remembered());
 
     // SAFETY: `lo_ptr` and `hi_ptr` belong to `bracket_heap` (declared before
@@ -307,8 +307,8 @@ fn minor_old_vector_and_cons_keep_new_children_and_drop_overwritten_young() {
     let cons = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
     roots.keep(cons);
     minor(&mut heap, &[vector, cons]);
-    assert!(header(vector).tenured);
-    assert!(!header(vector).generation.permanent());
+    assert!(header(vector).is_tenured());
+    assert!(!header(vector).is_permanent());
     assert_eq!(header(vector).raw_mark(), UNMARKED_AT_REST);
     let discarded = heap.alloc_string(LispString::from_utf8("discarded"));
     crate::tagged::mutate::set_vector_slot(vector, 0, discarded);
@@ -371,7 +371,7 @@ fn minor_eager_box_promotion_precedes_sweep_window_stores() {
     heap.seed_root(owner);
     heap.complete_minor_collection_for_test();
     assert!(heap.sweep_in_progress());
-    assert!(header(owner).tenured);
+    assert!(header(owner).is_tenured());
     assert!(
         heap.generational.old_objects.is_null(),
         "Box movement is deferred"
@@ -388,17 +388,18 @@ fn minor_eager_box_promotion_precedes_sweep_window_stores() {
     heap.finish_incremental_sweep_now_for_test();
     assert_eq!(
         heap.generational.old_objects,
-        header(owner) as *mut GcHeader
+        owner.as_veclike_ptr().unwrap() as *mut BoxedVecLikeHeader
     );
     assert_eq!(header(owner).raw_mark(), UNMARKED_AT_REST);
     assert!(
-        !header(child).tenured,
+        !header(child).is_tenured(),
         "sweep-born objects are not in promo"
     );
     minor(&mut heap, &[]);
-    assert!(header(child).tenured);
+    assert!(header(child).is_tenured());
     assert!(
-        header(owner).gc_link().is_null(),
+        unsafe { (*(owner.as_veclike_ptr().unwrap() as *const BoxedVecLikeHeader)).gc_link() }
+            .is_null(),
         "old Box list has no duplicate"
     );
     assert_eq!(
@@ -523,7 +524,7 @@ fn major_before_first_minor_preserves_permanent_edge() {
     roots.keep(owner);
     assert_eq!(heap.note_image_object(owner), ImageStamp::Stamped);
     heap.collect_rooted(std::iter::once(owner));
-    assert!(header(owner).generation.permanent());
+    assert!(header(owner).is_permanent());
     let child = heap.alloc_cons(TaggedValue::fixnum(97), TaggedValue::NIL);
     crate::tagged::mutate::set_vector_slot(owner, 0, child);
     heap.collect_rooted(std::iter::once(owner));
@@ -688,8 +689,8 @@ fn minor_lazy_hydration_keys_survive_from_old_and_permanent_owners() {
         } else {
             minor(&mut heap, &[owner]);
         }
-        assert!(header(owner).tenured);
-        assert_eq!(header(owner).generation.permanent(), permanent);
+        assert!(header(owner).is_tenured());
+        assert_eq!(header(owner).is_permanent(), permanent);
         let owner_ptr = owner.as_veclike_ptr().unwrap() as *const HashTableObj;
         assert!(unsafe { (*owner_ptr).table.needs_hydration() });
 

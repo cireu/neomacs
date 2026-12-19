@@ -17,7 +17,7 @@ use crate::intern::SymId;
 use malachite::integer::Integer;
 use neovm_display_identity::{VideoId, WebViewId};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 mod atomic_value;
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -55,68 +55,23 @@ pub enum HeapObjectKind {
 
 #[repr(C)]
 pub struct GcHeader {
-    /// The TRI-STATE mark byte (P3.1 C2.2): `0` is unmarked at rest; `1` and
-    /// `2` are "marked at [`MarkParity::One`] / [`MarkParity::Two`]". For
-    /// YOUNG (not black-by-generation, heap-owned) non-cons objects, "marked
-    /// this cycle" ≡ `byte == TaggedHeap::mark_parity`; the heap alternates
-    /// its parity at `begin_collection` instead of walking `all_objects` to
-    /// clear marks, so a raw nonzero byte alone means nothing — interpret it
-    /// via `is_marked_at`/`mark_claim_at` with the owning heap's parity. `0`
-    /// reads white under BOTH parities, which is what lets a future old
-    /// object rest unmarked across majors of either parity (P3.1 GEN-3) and
-    /// what new, mapped and static headers hold. Tenured objects freeze the
-    /// byte at promotion and every reader asks
-    /// `GcHeader::black_by_generation` first; mapped (pdump) objects mark
-    /// via the heap's side tables and never interpret it. Accessed via
-    /// relaxed atomics so the concurrent GC thread can claim it while the
-    /// mutator allocate-blacks / reads it without a data race.
-    pub marked: AtomicU8,
-    /// Exact object category for typed sweep/deallocation.
-    pub kind: HeapObjectKind,
-    /// Tenured: an OLD or PERMANENT heap object (sticky once set). The first
-    /// partition cycle tenures every surviving runtime object and makes only
-    /// loader-stamped image residents permanent; GEN1 minors add
-    /// survival-promoted old objects. A tenured object is black in a minor
-    /// but traced and swept by every full collection unless it is permanent.
-    /// Whether a collection may skip it is
-    /// [`GcHeader::black_by_generation`]'s question, never this byte's
-    /// alone; the write barrier asks it directly (a tenured owner needs
-    /// remembering). Byte 2, read by compiled code with byte 3 as one `u16`.
-    pub tenured: bool,
-    /// Remembered: this (tenured) object is already in the heap's dump
-    /// remembered set (`TaggedHeap::mapped_remembered`), so a write by it has
-    /// nothing left for the partition-only write barrier to record. Set ONLY
-    /// by `TaggedHeap::remember_owner`: logged implies membership in a
-    /// mutator's R log, the collector's R_seed, or mapped_remembered. In
-    /// generational mode it is claimed atomically and reset each cycle.
-    /// Never read for mapped objects (they sit in
-    /// the barrier window) and always `false` for young ones. Atomic, and a
-    /// byte of its own, so the mutator's store cannot race the GC thread's
-    /// claim-time `tenured` read. Occupies padding too (byte 3).
-    pub remembered: AtomicU8,
-    /// Byte 4：Riptide 单字节三态机（White/Grey/Black/PermanentBlack），由 JIT 与软件写屏障直接读取。
+    /// Byte 0：Riptide 单字节三态机（White=0 / Grey=1 / Black=2 / PermanentBlack=3），
+    /// 由 JIT 写屏障与软件写屏障以偏移 0 直读。
     pub riptide_state: AtomicU8,
-    /// Byte 5: object flags ([`HeaderFlags`], P3.0 §3.1's `flags` byte;
-    /// P3.2 L2 adds its layout flags here). Written only before the object
-    /// is published.
-    pub flags: HeaderFlags,
-    /// Byte 6: the generation byte ([`GenBits`], P3.0's `gen`). Written only at a
-    /// world-stopped promotion, like `tenured`, so the GC thread reads it
-    /// without a race.
-    pub generation: GenBits,
-    /// Byte 7: a sticky collection-read observation, independent of all GC
-    /// marks and remembered state. Mutators publish observations with Release
-    /// and compiled writers query with Acquire. It remains set while this
-    /// object lives; destruction/reinitialization clears it before reuse.
-    /// Shared marks do not make the existing mutator-local certificates
-    /// coherent with another mutator's concurrent collection mutations.
-    ///
-    /// The shared byte is a WRITE route: cross-crate test access goes through
-    /// `test_support::authority::collection_observed_byte_for_test` (AUTHORITY
-    /// row), never a widened field (LEAD 12:3xZ/14:0xZ).
+    /// Byte 1：粘性集合读取/分类监视标记位（Observed=bit0 / CategoryWatched=bit1），
+    /// 由编译期字符串/向量写路径以偏移 1 直读。
     pub(crate) collection_observed: AtomicU8,
-    /// Intrusive linked list of all GC-managed objects (for sweep).
-    pub next: *mut GcHeader,
+    /// Byte 2：三态并发标记奇偶字节（P3.1 C2.2：`0` 未标记，`1`/`2` 对应 `MarkParity::One/Two`）。
+    /// 年轻堆对象在每次 GC 开始时通过翻转堆奇偶实现 O(1) 清零，并发 Marker 通过原子 swap 认领。
+    pub marked: AtomicU8,
+    /// Byte 3：打包元数据原子字节（全原子 4B 头保证跨指针转换在 Miri 下零 UnsafeCell 别名 UB）：
+    /// - bits 0..2：`HeapObjectKind`（0=String, 1=Float, 2=VecLike）
+    /// - bits 2..4：代际状态（0=Young, 1=Old/Tenured, 2=Permanent）
+    /// - bit 4：`BOXED`（残余 Box 链表对象，挂于 `all_objects`/`old_objects`/`tenured_objects`）
+    /// - bit 5：`IMAGE_RESIDENT`（由 pdump 加载器从转储镜像行重建的常驻对象）
+    /// - bit 6：`REMEMBERED`（已在记忆集中，由写屏障原子置位、GC 停顿期原子清零）
+    /// - bit 7：`HAS_PROPS`（预留：字符串文本属性侧表快路径标记位）
+    pub(crate) meta: AtomicU8,
 }
 
 /// The flags byte of a [`GcHeader`] (byte 5; P3.0 §3.1).
@@ -262,7 +217,7 @@ impl ImageResident {
     /// Minted only for a header the pdump loader stamped as an image row.
     #[inline]
     pub(super) fn from_image_row(header: &GcHeader) -> Option<Self> {
-        header.flags.image_resident().then_some(Self(()))
+        header.is_image_resident().then_some(Self(()))
     }
 
     /// Test-only capability for fixtures that need an immortal object.
@@ -310,62 +265,171 @@ enum CollectionObservedState {
     CategoryWatched = 1 << 1,
 }
 
-// The header byte map (P3.0 §3.1; owner P3.1 C2.1/C2.2). P3.2 fills the
-// reserved bytes; compiled code bakes byte 2 (`GC_HEADER_TENURED_OFFSET`,
-// with byte 3 as one `u16`).
-const _: () = assert!(std::mem::offset_of!(GcHeader, marked) == 0);
-const _: () = assert!(std::mem::offset_of!(GcHeader, kind) == 1);
-const _: () = assert!(std::mem::offset_of!(GcHeader, tenured) == 2);
-const _: () = assert!(std::mem::offset_of!(GcHeader, remembered) == 3);
-const _: () = assert!(std::mem::offset_of!(GcHeader, riptide_state) == 4);
-const _: () = assert!(std::mem::offset_of!(GcHeader, flags) == 5);
-const _: () = assert!(std::mem::offset_of!(GcHeader, generation) == 6);
-const _: () = assert!(std::mem::offset_of!(GcHeader, collection_observed) == 7);
-const _: () = assert!(std::mem::offset_of!(GcHeader, next) == 8);
+// 4B 紧凑头布局静态契约：JIT 仅直读偏移 0 (`riptide_state`) 与偏移 1 (`collection_observed`)。
+const _: () = assert!(std::mem::offset_of!(GcHeader, riptide_state) == 0);
+const _: () = assert!(std::mem::offset_of!(GcHeader, collection_observed) == 1);
+const _: () = assert!(std::mem::offset_of!(GcHeader, marked) == 2);
+const _: () = assert!(std::mem::offset_of!(GcHeader, meta) == 3);
+const _: () = assert!(std::mem::size_of::<GcHeader>() == 4);
+const _: () = assert!(std::mem::align_of::<GcHeader>() == 1);
 
-/// `tenured` and `remembered` are adjacent bytes: compiled code tests both
-/// with one 16-bit load (see [`GcHeader::NEEDS_REMEMBERING_U16`]).
-#[cfg_attr(not(feature = "jit"), allow(dead_code))]
-#[doc(hidden)]
-pub const GC_HEADER_TENURED_OFFSET: usize = std::mem::offset_of!(GcHeader, tenured);
-/// The sticky collection observation byte used by compiled string stores.
+/// The sticky collection observation byte used by compiled string/vector stores.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 #[doc(hidden)]
 pub const GC_HEADER_COLLECTION_OBSERVED_OFFSET: usize =
     std::mem::offset_of!(GcHeader, collection_observed);
-const _: () = assert!(std::mem::offset_of!(GcHeader, remembered) == GC_HEADER_TENURED_OFFSET + 1);
-const _: () = assert!(std::mem::size_of::<GcHeader>() == 16);
+
+/// `GcHeader::meta` 位域定义：
+/// - bits 0..2: `HeapObjectKind` (0=String, 1=Float, 2=VecLike)
+/// - bits 2..4: 代际 (0=Young, 1=Old, 2=Permanent)
+/// - bit 4: `BOXED`
+/// - bit 5: `IMAGE_RESIDENT`
+/// - bit 6: `REMEMBERED`
+/// - bit 7: `HAS_PROPS`
+const META_KIND_MASK: u8 = 0b0000_0011;
+const META_GEN_SHIFT: u8 = 2;
+const META_GEN_MASK: u8 = 0b0000_1100;
+const META_GEN_YOUNG: u8 = 0 << META_GEN_SHIFT;
+const META_GEN_OLD: u8 = 1 << META_GEN_SHIFT;
+const META_GEN_PERMANENT: u8 = 2 << META_GEN_SHIFT;
+const META_BOXED: u8 = 1 << 4;
+const META_IMAGE_RESIDENT: u8 = 1 << 5;
+const META_REMEMBERED: u8 = 1 << 6;
+const META_HAS_PROPS: u8 = 1 << 7;
 
 impl GcHeader {
-    /// Collector list link. Read only under collector exclusion; the old
-    /// generation list uses this accessor so future list representation changes
-    /// do not leak through its users.
     #[inline]
-    pub(crate) fn gc_link(&self) -> *mut GcHeader {
-        self.next
-    }
-
-    /// Set a collector list link with every mutator stopped and the collector
-    /// joined. Mutators never change links on the ordinary old list.
-    #[inline]
-    pub(crate) fn set_gc_link_world_stopped(&mut self, next: *mut GcHeader) {
-        self.next = next;
-    }
-    pub fn new(kind: HeapObjectKind) -> Self {
+    pub const fn new(kind: HeapObjectKind) -> Self {
         Self {
+            riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
+            collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
             // Unmarked at rest: white under both parities. Heap allocation
             // paths overwrite this at the link seams (born-at-parity); this
             // default is what mapped/static headers keep.
             marked: AtomicU8::new(UNMARKED_AT_REST),
-            kind,
-            tenured: false,
-            remembered: AtomicU8::new(RememberedState::Unlogged as u8),
-            riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
-            flags: HeaderFlags::NONE,
-            generation: GenBits::NONE,
-            collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
-            next: std::ptr::null_mut(),
+            meta: AtomicU8::new(kind as u8),
         }
+    }
+
+    /// 读取对象大类（String / Float / VecLike）。
+    #[inline(always)]
+    pub fn kind(&self) -> HeapObjectKind {
+        match self.meta.load(Ordering::Relaxed) & META_KIND_MASK {
+            0 => HeapObjectKind::String,
+            1 => HeapObjectKind::Float,
+            2 => HeapObjectKind::VecLike,
+            raw => unreachable!("invalid GcHeader kind bits: {raw}"),
+        }
+    }
+
+    /// 是否已晋升老年代或常驻代（Old 或 Permanent）。
+    #[inline(always)]
+    pub fn is_tenured(&self) -> bool {
+        (self.meta.load(Ordering::Relaxed) & META_GEN_MASK) != META_GEN_YOUNG
+    }
+
+    /// 是否为常驻代对象（Permanent，仅限镜像行重建对象）。
+    #[inline(always)]
+    pub fn is_permanent(&self) -> bool {
+        (self.meta.load(Ordering::Relaxed) & META_GEN_MASK) == META_GEN_PERMANENT
+    }
+
+    /// 是否为挂入侵入式链表的残余 Box 对象。
+    #[inline(always)]
+    pub fn is_boxed(&self) -> bool {
+        (self.meta.load(Ordering::Relaxed) & META_BOXED) != 0
+    }
+
+    /// 标记为残余 Box 对象（在对象发布前写入一次）。
+    #[inline(always)]
+    pub(crate) fn set_boxed(&self) {
+        self.meta.fetch_or(META_BOXED, Ordering::Relaxed);
+    }
+
+    /// 是否为 pdump 镜像重建的常驻候选对象。
+    #[inline(always)]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn is_image_resident(&self) -> bool {
+        (self.meta.load(Ordering::Relaxed) & META_IMAGE_RESIDENT) != 0
+    }
+
+    /// 标记为 pdump 镜像重建的常驻候选对象（在对象发布前写入一次）。
+    #[inline(always)]
+    pub(crate) fn set_image_resident(&self) {
+        self.meta.fetch_or(META_IMAGE_RESIDENT, Ordering::Relaxed);
+    }
+
+    /// 字符串是否挂有文本属性（供后续 intervals 侧表快路径使用）。
+    #[inline(always)]
+    pub fn has_props(&self) -> bool {
+        (self.meta.load(Ordering::Relaxed) & META_HAS_PROPS) != 0
+    }
+
+    /// 设置字符串文本属性快路径标记位。
+    #[inline(always)]
+    pub(crate) fn set_has_props(&self, has_props: bool) {
+        if has_props {
+            self.meta.fetch_or(META_HAS_PROPS, Ordering::Relaxed);
+        } else {
+            self.meta.fetch_and(!META_HAS_PROPS, Ordering::Relaxed);
+        }
+    }
+
+    /// 兼容视图：解压 `HeaderFlags`。
+    #[inline(always)]
+    pub fn flags(&self) -> HeaderFlags {
+        let m = self.meta.load(Ordering::Relaxed);
+        let mut f = HeaderFlags::NONE;
+        if (m & META_BOXED) != 0 {
+            f = f.with_boxed();
+        }
+        if (m & META_IMAGE_RESIDENT) != 0 {
+            f = f.with_image_resident();
+        }
+        f
+    }
+
+    /// 兼容视图：解压 `GenBits`。
+    #[inline(always)]
+    pub fn generation(&self) -> GenBits {
+        if self.is_permanent() {
+            GenBits::NONE.with_permanent()
+        } else {
+            GenBits::NONE
+        }
+    }
+
+    /// 读取原始 `meta` 打包字节（仅供内部测试备份/断言）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    #[inline(always)]
+    pub(crate) fn raw_meta(&self) -> u8 {
+        self.meta.load(Ordering::Relaxed)
+    }
+
+    /// 恢复原始 `meta` 打包字节（仅供 STW 单元测试复原夹具）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    #[inline(always)]
+    pub(crate) fn restore_meta_for_test(&mut self, raw: u8) {
+        *self.meta.get_mut() = raw;
+    }
+
+    /// 仅在世界停顿/单元测试下直接切换年轻/老年代位（不修改 Permanent 之外的其它位）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    #[inline]
+    pub(crate) fn set_tenured_for_test(&mut self, tenured: bool) {
+        let m = *self.meta.get_mut();
+        *self.meta.get_mut() = if tenured {
+            if (m & META_GEN_MASK) == META_GEN_YOUNG {
+                (m & !META_GEN_MASK) | META_GEN_OLD
+            } else {
+                m
+            }
+        } else {
+            (m & !META_GEN_MASK) | META_GEN_YOUNG
+        };
     }
 
     /// Publish this object's sticky observation before recording its read.
@@ -443,10 +507,13 @@ impl GcHeader {
     /// A header of `kind` born marked at `parity`.
     #[inline]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn new_marked(kind: HeapObjectKind, parity: MarkParity) -> Self {
-        let header = Self::new(kind);
-        header.marked.store(parity.byte(), Ordering::Relaxed);
-        header
+    pub(crate) const fn new_marked(kind: HeapObjectKind, parity: MarkParity) -> Self {
+        Self {
+            riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
+            collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
+            marked: AtomicU8::new(parity as u8),
+            meta: AtomicU8::new(kind as u8),
+        }
     }
 
     /// THE generation predicate (P3.1 C2.1): is this object black by its
@@ -454,14 +521,12 @@ impl GcHeader {
     /// its mark never interpreted? Every mark, sweep, verifier, finalizer,
     /// marker and claim reader that short-circuits on a generation asks this,
     /// BEFORE interpreting the mark (a tenured object's mark is frozen).
-    /// Permanent implies tenured, so under [`CollectionScope::Young`] this is
-    /// exactly the `tenured` byte.
     #[inline(always)]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn black_by_generation(&self, scope: CollectionScope) -> bool {
         match scope {
-            CollectionScope::Young => self.tenured,
-            CollectionScope::Full => self.generation.permanent(),
+            CollectionScope::Young => self.is_tenured(),
+            CollectionScope::Full => self.is_permanent(),
         }
     }
 
@@ -470,8 +535,8 @@ impl GcHeader {
     /// uses [`GcHeader::promote_to_old_generation`].
     #[inline]
     pub(crate) fn make_permanent(&mut self, _resident: &ImageResident) {
-        self.tenured = true;
-        self.generation = self.generation.with_permanent();
+        let m = *self.meta.get_mut();
+        *self.meta.get_mut() = (m & !META_GEN_MASK) | META_GEN_PERMANENT;
         self.riptide_state
             .store(crate::tagged::riptide::PERMANENT_BLACK, Ordering::Release);
     }
@@ -481,16 +546,12 @@ impl GcHeader {
     /// dead. Never sets the permanent bit.
     #[inline]
     pub(crate) fn promote_to_old_generation(&mut self) {
-        self.tenured = true;
+        let m = *self.meta.get_mut();
+        if (m & META_GEN_MASK) == META_GEN_YOUNG {
+            *self.meta.get_mut() = (m & !META_GEN_MASK) | META_GEN_OLD;
+        }
         crate::tagged::riptide::marker_blacken_before_scan(&self.riptide_state);
     }
-
-    /// The `(tenured, remembered)` byte pair of a header whose owner still
-    /// needs the write barrier outside its window — tenured, not yet
-    /// remembered — read as one native-endian `u16`.
-    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-    #[doc(hidden)]
-    pub const NEEDS_REMEMBERING_U16: u16 = u16::from_ne_bytes([1, 0]);
 
     /// Whether a write by the (non-cons, outside-the-window) owner whose
     /// header is at `header` must reach the heap: it is tenured and the
@@ -501,28 +562,40 @@ impl GcHeader {
     /// `header` must point at a live `GcHeader`.
     #[inline(always)]
     pub(crate) unsafe fn needs_remembering(header: *const GcHeader) -> bool {
-        unsafe { (*header).tenured && !(*header).is_remembered() }
+        let m = unsafe { (*header).meta.load(Ordering::Relaxed) };
+        (m & META_GEN_MASK) != META_GEN_YOUNG && (m & META_REMEMBERED) == 0
     }
 
     #[inline]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn is_remembered(&self) -> bool {
-        self.remembered.load(Ordering::Relaxed) == RememberedState::Logged as u8
+        (self.meta.load(Ordering::Relaxed) & META_REMEMBERED) != 0
     }
 
-    /// Claim logging responsibility once across mutators. This flag does
-    /// not publish a log: the future stop-all handshake must wait for every
-    /// in-flight barrier to append before draining the mutators' logs.
+    /// Claim logging responsibility once across mutators via atomic bit-set.
+    /// Returns `true` iff this call transitioned `REMEMBERED` from 0 → 1.
     #[inline]
     pub(crate) fn claim_remembered(&self) -> bool {
-        self.remembered
-            .compare_exchange(
-                RememberedState::Unlogged as u8,
-                RememberedState::Logged as u8,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_ok()
+        (self.meta.fetch_or(META_REMEMBERED, Ordering::Relaxed) & META_REMEMBERED) == 0
+    }
+
+    /// 清除 `REMEMBERED` 标记位（在停顿期/记忆集重置时调用）。
+    #[inline]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn clear_remembered(&self) {
+        self.meta.fetch_and(!META_REMEMBERED, Ordering::Relaxed);
+    }
+
+    /// 直接设置/清除 `REMEMBERED` 标记位（仅供测试夹具）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    #[inline]
+    pub(crate) fn set_remembered_for_test(&self, logged: bool) {
+        if logged {
+            self.meta.fetch_or(META_REMEMBERED, Ordering::Relaxed);
+        } else {
+            self.meta.fetch_and(!META_REMEMBERED, Ordering::Relaxed);
+        }
     }
 
     /// Read the RAW mark byte (relaxed). Only meaningful compared against
@@ -591,18 +664,64 @@ impl GcHeader {
 // Typed heap objects
 // ---------------------------------------------------------------------------
 
-/// Heap-allocated string object.
+/// Heap-allocated string object (48B: 4B `GcHeader` + 4B `cached_hash` + 40B `LispString`).
 #[repr(C)]
 pub struct StringObj {
     pub header: GcHeader,
+    /// 缓存的字符串哈希值（0 表示尚未缓存，后续用于符号表/哈希表 O(1) 查表）。
+    pub cached_hash: AtomicU32,
     pub data: crate::heap_types::LispString,
 }
 
-/// Heap-allocated float object.
-#[repr(C)]
+impl StringObj {
+    #[inline]
+    pub fn new(data: crate::heap_types::LispString) -> Self {
+        Self {
+            header: GcHeader::new(HeapObjectKind::String),
+            cached_hash: AtomicU32::new(0),
+            data,
+        }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<StringObj>() == 48);
+    assert!(std::mem::offset_of!(StringObj, header) == 0);
+    assert!(std::mem::offset_of!(StringObj, cached_hash) == 4);
+    assert!(std::mem::offset_of!(StringObj, data) == 8);
+};
+
+/// Heap-allocated float object (16B, align 16: 4B `GcHeader` + 4B `_pad` + 8B `f64`).
+///
+/// 16B 强制对齐保证了所有堆分配和 pdump 映射的 `FloatObj` 地址低 4 位恒为 `0b0000`，
+/// 打上 `TAG_FLOAT (0b111)` 后低 4 位恒为 `0b0111`，为后续 `0b1111` Self-Tagged Float
+/// 提供编译期与运行时双重正交保障。
+#[repr(C, align(16))]
 pub struct FloatObj {
     pub header: GcHeader,
+    pub(crate) _pad: u32,
     pub value: f64,
+}
+
+impl FloatObj {
+    #[inline]
+    pub const fn new(value: f64) -> Self {
+        Self {
+            header: GcHeader::new(HeapObjectKind::Float),
+            _pad: 0,
+            value,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) const fn new_marked(value: f64, parity: MarkParity) -> Self {
+        Self {
+            header: GcHeader::new_marked(HeapObjectKind::Float, parity),
+            _pad: 0,
+            value,
+        }
+    }
 }
 
 /// Byte offset of [`FloatObj::value`] from the object pointer.
@@ -612,6 +731,12 @@ pub struct FloatObj {
 /// change to [`GcHeader`] would silently invalidate.
 #[doc(hidden)]
 pub const FLOAT_VALUE_OFFSET: i32 = std::mem::offset_of!(FloatObj, value) as i32;
+
+const _: () = {
+    assert!(std::mem::size_of::<FloatObj>() == 16);
+    assert!(std::mem::align_of::<FloatObj>() == 16);
+    assert!(FLOAT_VALUE_OFFSET == 8);
+};
 
 // ---------------------------------------------------------------------------
 // Vectorlike — catch-all for complex heap types
@@ -1463,24 +1588,96 @@ impl<'a> IntoIterator for &'a LispValueVec {
     }
 }
 
-/// Header for all vectorlike heap objects.
+/// 通用 VecLike 8 字节对象头（用于 9 类页式 ObjectArena 对象，不含侵入式链表指针）。
 ///
-/// Extends `GcHeader` with a type tag. The type-specific data follows
-/// this header in memory (accessed via pointer cast to the concrete type).
-#[repr(C)]
+/// 布局：`4B GcHeader + 1B VecLikeType + 3B class_flags = 8B, align(8)`。
+/// 残余 Box 对象使用扩展头 [`BoxedVecLikeHeader`]（前缀完全同构于本结构）。
+#[repr(C, align(8))]
 pub struct VecLikeHeader {
     pub gc: GcHeader,
     pub type_tag: VecLikeType,
+    pub class_flags: [u8; 3],
 }
 
 impl VecLikeHeader {
-    pub fn new(type_tag: VecLikeType) -> Self {
+    #[inline]
+    pub const fn new(type_tag: VecLikeType) -> Self {
         Self {
             gc: GcHeader::new(HeapObjectKind::VecLike),
             type_tag,
+            class_flags: [0; 3],
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn new_marked(type_tag: VecLikeType, parity: MarkParity) -> Self {
+        Self {
+            gc: GcHeader::new_marked(HeapObjectKind::VecLike, parity),
+            type_tag,
+            class_flags: [0; 3],
         }
     }
 }
+
+/// 残余 `Box` 分配 VecLike 对象的 16 字节对象头（8B `VecLikeHeader` + 8B 侵入式 `next` 链表指针）。
+///
+/// 仅挂入 `all_objects`/`tenured_objects`/`old_objects` 的堆对象携带 `next` 字段，
+/// 使页式对象无链表指针成为 Rust 编译期静态保证。通过 `Deref<Target = VecLikeHeader>`
+/// 保持 `.gc` 与 `.type_tag` 统一访问语义。
+#[repr(C, align(8))]
+pub struct BoxedVecLikeHeader {
+    pub veclike: VecLikeHeader,
+    pub next: *mut BoxedVecLikeHeader,
+}
+
+impl BoxedVecLikeHeader {
+    #[inline]
+    pub const fn new(type_tag: VecLikeType) -> Self {
+        Self {
+            veclike: VecLikeHeader::new(type_tag),
+            next: std::ptr::null_mut(),
+        }
+    }
+
+    /// 读取收集器侵入式链表下一节点指针（仅在收集器独占时调用）。
+    #[inline(always)]
+    pub(crate) fn gc_link(&self) -> *mut BoxedVecLikeHeader {
+        self.next
+    }
+
+    /// 在世界停顿且收集器汇合后更新侵入式链表指针。
+    #[inline(always)]
+    pub(crate) fn set_gc_link_world_stopped(&mut self, next: *mut BoxedVecLikeHeader) {
+        self.next = next;
+    }
+}
+
+impl std::ops::Deref for BoxedVecLikeHeader {
+    type Target = VecLikeHeader;
+
+    #[inline(always)]
+    fn deref(&self) -> &VecLikeHeader {
+        &self.veclike
+    }
+}
+
+impl std::ops::DerefMut for BoxedVecLikeHeader {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut VecLikeHeader {
+        &mut self.veclike
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<VecLikeHeader>() == 8);
+    assert!(std::mem::align_of::<VecLikeHeader>() == 8);
+    assert!(std::mem::offset_of!(VecLikeHeader, gc) == 0);
+    assert!(std::mem::offset_of!(VecLikeHeader, type_tag) == 4);
+    assert!(std::mem::size_of::<BoxedVecLikeHeader>() == 16);
+    assert!(std::mem::align_of::<BoxedVecLikeHeader>() == 8);
+    assert!(std::mem::offset_of!(BoxedVecLikeHeader, veclike) == 0);
+    assert!(std::mem::offset_of!(BoxedVecLikeHeader, next) == 8);
+};
 
 // -- Concrete vectorlike types --
 
@@ -1507,7 +1704,7 @@ pub(crate) const CHAR_TABLE_TOP_SLOTS: usize = 64;
 /// serialization uses the `CHAR_TABLE_*_OFFSET` byte-offset constants.
 #[repr(C)]
 pub struct CharTableObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub(crate) defalt: AtomicTaggedValue,
     pub(crate) parent: AtomicTaggedValue,
     pub(crate) purpose: AtomicTaggedValue,
@@ -1582,7 +1779,7 @@ impl CharTableObj {
         extras: LispValueVec,
     ) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::CharTable),
+            header: BoxedVecLikeHeader::new(VecLikeType::CharTable),
             defalt: AtomicTaggedValue::new(defalt),
             parent: AtomicTaggedValue::new(parent),
             purpose: AtomicTaggedValue::new(purpose),
@@ -1673,7 +1870,7 @@ pub(crate) struct AtomicTaggedValueVisibilityCompileContract;
 /// character, and a depth-dependent contents vector.
 #[repr(C)]
 pub struct SubCharTableObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub depth: i32,
     pub min_char: i32,
     pub contents: LispValueVec,
@@ -1686,7 +1883,7 @@ pub struct SubCharTableObj {
 /// stable terminal id and the GNU-compatible vec-like tag.
 #[repr(C)]
 pub(crate) struct TerminalObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: u64,
 }
 
@@ -1697,7 +1894,7 @@ pub(crate) struct TerminalObj {
 /// writer bit and the user-test nesting count belong to this object.
 #[repr(C)]
 pub struct HashTableObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub table: crate::value::LispHashTable,
     /// Proof 2 sealed authority. Bit 63 is the WRITER hold; the low 47 bits
     /// count sealed readers. Zero on every fresh object. Only the sealed
@@ -1714,7 +1911,7 @@ impl HashTableObj {
     /// in-flight writer, readers, or user-test count.
     pub fn new(table: crate::value::LispHashTable) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::HashTable),
+            header: BoxedVecLikeHeader::new(VecLikeType::HashTable),
             table,
             authority: AtomicU64::new(0),
             test_depth: AtomicU8::new(0),
@@ -1736,7 +1933,7 @@ impl HashTableObj {
 /// accepted by `check_obarray` compatibility code.
 #[repr(C)]
 pub struct ObarrayObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub buckets: LispValueVec,
     pub count: u32,
 }
@@ -1987,14 +2184,14 @@ pub struct FontObjectData {
 #[repr(C)]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) struct FontObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub data: FontObjectData,
 }
 
 /// Heap-allocated overlay.
 #[repr(C)]
 pub struct OverlayObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub data: crate::heap_types::OverlayData,
 }
 
@@ -2107,14 +2304,14 @@ impl MarkerObj {
 /// Heap-allocated buffer reference (wraps a BufferId).
 #[repr(C)]
 pub(crate) struct BufferObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: crate::value::buffer_vocab::BufferId,
 }
 
 /// Heap-allocated window reference (wraps a u64 id).
 #[repr(C)]
 pub(crate) struct WindowObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: u64,
 }
 
@@ -2124,21 +2321,21 @@ pub(crate) struct WindowObj {
 /// numeric manager key, no Lisp Values, so GC tracing is a no-op.
 #[repr(C)]
 pub(crate) struct ProcessObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: crate::heap_types::ProcessId,
 }
 
 /// Heap-allocated frame reference (wraps a u64 id).
 #[repr(C)]
 pub(crate) struct FrameObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: u64,
 }
 
 /// Heap-allocated timer reference (wraps a u64 id).
 #[repr(C)]
 pub(crate) struct TimerObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub id: u64,
 }
 
@@ -2152,7 +2349,7 @@ pub(crate) struct TimerObj {
 /// `DisplayHost::destroy_shader_surface` (best-effort). No Lisp children.
 #[repr(C)]
 pub(crate) struct SurfaceObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub(crate) surface_id: u32,
 }
 
@@ -2406,14 +2603,14 @@ impl BoolVectorObj {
 #[repr(C)]
 #[doc(hidden)]
 pub struct ThreadObj {
-    pub(crate) header: VecLikeHeader,
+    pub(crate) header: BoxedVecLikeHeader,
     pub(crate) payload: crate::heap_types::threading::ThreadPayload,
 }
 
 impl ThreadObj {
     pub(crate) fn new(payload: crate::heap_types::threading::ThreadPayload) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::Thread),
+            header: BoxedVecLikeHeader::new(VecLikeType::Thread),
             payload,
         }
     }
@@ -2427,14 +2624,14 @@ impl ThreadObj {
 #[repr(C)]
 #[doc(hidden)]
 pub struct MutexObj {
-    pub(crate) header: VecLikeHeader,
+    pub(crate) header: BoxedVecLikeHeader,
     pub(crate) payload: crate::heap_types::threading::MutexPayload,
 }
 
 impl MutexObj {
     pub(crate) fn new(payload: crate::heap_types::threading::MutexPayload) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::Mutex),
+            header: BoxedVecLikeHeader::new(VecLikeType::Mutex),
             payload,
         }
     }
@@ -2448,14 +2645,14 @@ impl MutexObj {
 #[repr(C)]
 #[doc(hidden)]
 pub struct CondVarObj {
-    pub(crate) header: VecLikeHeader,
+    pub(crate) header: BoxedVecLikeHeader,
     pub(crate) payload: crate::heap_types::threading::CondVarPayload,
 }
 
 impl CondVarObj {
     pub(crate) fn new(payload: crate::heap_types::threading::CondVarPayload) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::CondVar),
+            header: BoxedVecLikeHeader::new(VecLikeType::CondVar),
             payload,
         }
     }
@@ -2469,14 +2666,14 @@ impl CondVarObj {
 #[repr(C)]
 #[doc(hidden)]
 pub struct PromptTagObj {
-    pub(crate) header: VecLikeHeader,
+    pub(crate) header: BoxedVecLikeHeader,
     pub(crate) payload: crate::heap_types::continuation::PromptTagPayload,
 }
 
 impl PromptTagObj {
     pub(crate) fn new(payload: crate::heap_types::continuation::PromptTagPayload) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::PromptTag),
+            header: BoxedVecLikeHeader::new(VecLikeType::PromptTag),
             payload,
         }
     }
@@ -2486,14 +2683,14 @@ impl PromptTagObj {
 #[repr(C)]
 #[doc(hidden)]
 pub struct ContinuationObj {
-    pub(crate) header: VecLikeHeader,
+    pub(crate) header: BoxedVecLikeHeader,
     pub(crate) payload: crate::heap_types::continuation::ContinuationPayload,
 }
 
 impl ContinuationObj {
     pub(crate) fn new(payload: crate::heap_types::continuation::ContinuationPayload) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::Continuation),
+            header: BoxedVecLikeHeader::new(VecLikeType::Continuation),
             payload,
         }
     }
@@ -2507,7 +2704,7 @@ impl ContinuationObj {
 #[repr(C)]
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) struct VideoObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub video_id: VideoId,
 }
 
@@ -2518,7 +2715,7 @@ pub(crate) struct VideoObj {
 /// native geometry/lifetime fields.
 #[repr(C)]
 pub struct XwidgetObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub plist: TaggedValue,
     pub type_: TaggedValue,
     pub buffer: TaggedValue,
@@ -2541,7 +2738,7 @@ pub struct XwidgetObj {
 /// object.
 #[repr(C)]
 pub struct XwidgetViewObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub model: TaggedValue,
     pub window: TaggedValue,
     pub x: i32,
@@ -2594,7 +2791,7 @@ impl From<bool> for SubrInteractivity {
 
 #[repr(C)]
 pub struct SubrMetadata {
-    pub(super) header: VecLikeHeader,
+    pub(super) header: BoxedVecLikeHeader,
     /// The canonical symbol identity for this primitive function.
     pub(super) sym_id: SymId,
     /// The runtime-local name atom for the subr's public name.
@@ -2629,7 +2826,7 @@ impl SubrMetadata {
         interactivity: SubrInteractivity,
     ) -> Self {
         Self {
-            header: VecLikeHeader::new(VecLikeType::Subr),
+            header: BoxedVecLikeHeader::new(VecLikeType::Subr),
             sym_id,
             name,
             min_args,
@@ -2640,7 +2837,7 @@ impl SubrMetadata {
     }
     #[inline(always)]
     pub fn header(&self) -> &VecLikeHeader {
-        &self.header
+        &self.header.veclike
     }
     #[inline(always)]
     pub fn symbol_id(&self) -> SymId {
@@ -2721,7 +2918,7 @@ impl SubrStorageLayout {
     /// The pointer is the unique, detached, heap-owned allocation created with
     /// the asserted canonical subr Layout, not a leaked static or mapped object.
     /// Its fully initialized metadata and Copy entry require no destructor.
-    pub(crate) unsafe fn deallocate(ptr: *mut VecLikeHeader) {
+    pub(crate) unsafe fn deallocate(ptr: *mut BoxedVecLikeHeader) {
         // SAFETY: the owning sweep establishes exclusivity and the allocation
         // layout/no-drop construction invariant; no entry bytes are inspected.
         unsafe {
@@ -2766,7 +2963,7 @@ pub struct SymbolWithPosObj {
 /// sweep until they have run (errors ignored).
 #[repr(C)]
 pub(crate) struct FinalizerObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     /// Called with zero args after the GC cycle that finds this object
     /// unreachable. Immutable after allocation.
     pub function: TaggedValue,
@@ -2779,7 +2976,7 @@ pub(crate) struct FinalizerObj {
 /// database/statement discriminator, mirroring GNU's single PVEC_SQLITE tag.
 #[repr(C)]
 pub struct SqliteObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     pub is_statement: bool,
     pub id: i64,
 }
@@ -2805,7 +3002,7 @@ pub(crate) type EmacsFinalizer = Option<unsafe extern "C" fn(*mut std::ffi::c_vo
 
 #[repr(C)]
 pub struct UserPtrObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     /// The raw C pointer owned by the module.
     pub ptr: *mut std::ffi::c_void,
     /// Optional finalizer invoked when the user-ptr is garbage-collected.
@@ -2819,7 +3016,7 @@ pub struct UserPtrObj {
 /// arity metadata, and Lisp-visible doc/interactive slots.
 #[repr(C)]
 pub struct ModuleFunctionObj {
-    pub header: VecLikeHeader,
+    pub header: BoxedVecLikeHeader,
     /// Minimum number of required arguments.
     pub min_arity: isize,
     /// Maximum number of arguments (-2 = GNU `emacs_variadic_function`).

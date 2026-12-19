@@ -44,11 +44,12 @@ impl ImmediateValue {
             .then(|| Self(TaggedValue::fixnum(n).bits()))
     }
 
-    /// `value` when it is a fixnum, `nil` or `t`: the words that need no root
-    /// and no symbol-registry lookup.
+    /// `value` when it is a fixnum, inline float, `nil` or `t`: the words that
+    /// need no root and no symbol-registry lookup.
     #[inline]
     pub(crate) fn untraced(value: TaggedValue) -> Option<Self> {
-        (value.is_fixnum() || value.is_nil() || value.is_t()).then_some(Self(value.bits()))
+        (value.is_fixnum() || value.is_inline_float() || value.is_nil() || value.is_t())
+            .then_some(Self(value.bits()))
     }
 
     /// The local value. Free: both types are the same word.
@@ -88,11 +89,11 @@ impl fmt::Debug for ImmediateValue {
             ValueKind::Nil => f.write_str("ImmediateValue(nil)"),
             ValueKind::T => f.write_str("ImmediateValue(t)"),
             ValueKind::Fixnum(n) => write!(f, "ImmediateValue({n})"),
+            ValueKind::Float => write!(f, "ImmediateValue({})", self.value().xfloat()),
             // Unreachable through the validating constructors.
             ValueKind::Symbol(_)
             | ValueKind::Cons
             | ValueKind::String
-            | ValueKind::Float
             | ValueKind::Subr(_)
             | ValueKind::Veclike(_)
             | ValueKind::Unbound

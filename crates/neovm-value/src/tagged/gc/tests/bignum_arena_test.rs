@@ -83,11 +83,11 @@ fn bignum_layout(heap: &mut TaggedHeap) -> ArenaLayoutStats {
 #[test]
 fn bignum_obj_fits_64b_slot_and_owns_payload() {
     assert!(
-        size_of::<BignumObj>() <= 56,
+        size_of::<BignumObj>() <= 40,
         "BignumObj outgrew its 64B slot"
     );
-    assert_eq!(<BignumObj as PagedObject>::SLOT_BYTES, 64);
-    assert_eq!(BIGNUM_PAGE_SLOTS, 1024);
+    assert_eq!(<BignumObj as PagedObject>::SLOT_BYTES, 40);
+    assert_eq!(BIGNUM_PAGE_SLOTS, 1638);
     assert!(
         std::mem::needs_drop::<BignumObj>(),
         "BignumObj owns its limb Vec: the sweep must drop_in_place it",
@@ -158,7 +158,10 @@ fn bignum_alloc_leaves_registry_untouched() {
         heap.all_objects, list_before,
         "no bignum joined all_objects"
     );
-    assert_eq!(heap.bignum_arena.pages.len(), 10);
+    assert_eq!(
+        heap.bignum_arena.pages.len(),
+        10_000usize.div_ceil(BIGNUM_PAGE_SLOTS)
+    );
     heap.collect_rooted(keep.iter().copied());
     for (n, v) in keep.iter().enumerate() {
         assert_big(*v, n as i64 * 1000);
@@ -345,15 +348,19 @@ fn bignum_freed_slot_garbage_never_read_body(verify: bool) {
         let ptr = r.as_veclike_ptr().unwrap() as *const BignumObj;
         assert!(dead_addrs.contains(&(ptr as usize)));
         unsafe {
-            assert_eq!((*ptr).header.gc.kind, HeapObjectKind::VecLike);
+            assert_eq!((*ptr).header.gc.kind(), HeapObjectKind::VecLike);
             assert_eq!((*ptr).header.type_tag, VecLikeType::Bignum);
             assert!(
-                !(*ptr).header.gc.tenured,
-                "stale tenured byte must be rewritten"
+                !(*ptr).header.gc.is_tenured(),
+                "stale tenured bits must be rewritten"
             );
             assert!(
-                (*ptr).header.gc.next.is_null(),
-                "stale next ptr must be rewritten"
+                !(*ptr).header.gc.is_remembered(),
+                "stale remembered bit must be rewritten"
+            );
+            assert_eq!(
+                (*ptr).header.class_flags, [0; 3],
+                "stale class_flags bytes must be rewritten"
             );
         }
         assert_big(*r, 500 + i as i64);
@@ -461,7 +468,7 @@ fn bignum_survivors_tenure_and_full_pages_retire_body(verify: bool) {
     heap.collect_rooted(std::iter::once(root));
     assert!(heap.dump_blackened);
     for b in &bigs {
-        assert!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.tenured });
+        assert!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.is_tenured() });
     }
     assert!(
         heap.bignum_arena.pages[0].is_retired(),

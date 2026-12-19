@@ -341,15 +341,19 @@ fn symbol_with_pos_freed_slot_garbage_never_read_body(verify: bool) {
         let ptr = r.as_veclike_ptr().unwrap() as *const SymbolWithPosObj;
         assert!(dead_addrs.contains(&(ptr as usize)));
         unsafe {
-            assert_eq!((*ptr).header.gc.kind, HeapObjectKind::VecLike);
+            assert_eq!((*ptr).header.gc.kind(), HeapObjectKind::VecLike);
             assert_eq!((*ptr).header.type_tag, VecLikeType::SymbolWithPos);
             assert!(
-                !(*ptr).header.gc.tenured,
-                "stale tenured byte must be rewritten"
+                !(*ptr).header.gc.is_tenured(),
+                "stale tenured bits must be rewritten"
             );
             assert!(
-                (*ptr).header.gc.next.is_null(),
-                "stale next ptr must be rewritten"
+                !(*ptr).header.gc.is_remembered(),
+                "stale remembered bit must be rewritten"
+            );
+            assert_eq!(
+                (*ptr).header.class_flags, [0; 3],
+                "stale class_flags bytes must be rewritten"
             );
         }
         assert_eq!(swp_pos(*r).as_fixnum(), Some(500 + i as i64));
@@ -496,7 +500,7 @@ fn symbol_with_pos_survivors_tenure_and_full_pages_retire_body(verify: bool) {
     heap.collect_rooted(std::iter::once(root));
     assert!(heap.dump_blackened);
     for b in &objs {
-        assert!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.tenured });
+        assert!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.is_tenured() });
     }
     assert!(
         heap.symbol_with_pos_arena.pages[0].is_retired(),
@@ -651,7 +655,7 @@ fn tenured_page_symbol_with_pos_keeps_young_child_alive_body(verify: bool) {
     heap.collect_rooted(std::iter::once(root));
     assert!(heap.dump_blackened);
     // Runtime owner: ordinary old in GEN1; young in GEN0.
-    assert_eq!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.tenured }, true,);
+    assert_eq!(unsafe { (*b.as_veclike_ptr().unwrap()).gc.is_tenured() }, true,);
 
     for cycle in 0..2 {
         heap.collect_rooted(std::iter::once(root));

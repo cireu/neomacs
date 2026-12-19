@@ -13,22 +13,20 @@ fn header_of(value: TaggedValue) -> *mut GcHeader {
 #[test]
 fn a_new_header_zeroes_every_byte_but_kind() {
     let header = GcHeader::new(HeapObjectKind::VecLike);
-    // SAFETY: the header is 16 plain bytes (a pointer and eight bytes).
-    let bytes: [u8; 16] = unsafe { std::mem::transmute(header) };
-    assert_eq!(bytes[1], u8::from(HeapObjectKind::VecLike));
-    for (i, byte) in bytes.iter().enumerate() {
-        if i != 1 {
-            assert_eq!(*byte, 0, "byte {i}");
-        }
-    }
+    // SAFETY: 4B GcHeader 由四个 AtomicU8 字节组成（偏移 0..3），字节 3 低 2 位为 kind。
+    let bytes: [u8; 4] = unsafe { std::mem::transmute(header) };
+    assert_eq!(bytes[0], 0, "riptide_state byte must start at 0");
+    assert_eq!(bytes[1], 0, "collection_observed byte must start at 0");
+    assert_eq!(bytes[2], 0, "marked byte must start at 0");
+    assert_eq!(bytes[3], u8::from(HeapObjectKind::VecLike), "meta byte");
     let header = GcHeader::new(HeapObjectKind::Float);
-    assert_eq!(header.generation, GenBits::NONE);
-    assert!(!header.generation.permanent());
+    assert_eq!(header.generation(), GenBits::NONE);
+    assert!(!header.is_permanent());
 }
 
 /// The predicate: a young object is black in no scope; an old object only
 /// in a young collection; a permanent in every scope. Permanent implies
-/// tenured, so a young-scope answer is exactly the `tenured` byte.
+/// tenured, so a young-scope answer is exactly `is_tenured()`.
 #[test]
 fn black_by_generation_per_scope() {
     let mut young = GcHeader::new(HeapObjectKind::VecLike);
@@ -36,15 +34,15 @@ fn black_by_generation_per_scope() {
     assert!(!young.black_by_generation(CollectionScope::Full));
 
     // An old (promoted, not permanent) object: only P3.1's minors make one.
-    young.tenured = true;
+    young.set_tenured_for_test(true);
     let old = young;
     assert!(old.black_by_generation(CollectionScope::Young));
     assert!(!old.black_by_generation(CollectionScope::Full));
 
     let mut permanent = GcHeader::new(HeapObjectKind::String);
     permanent.make_permanent(&ImageResident::for_test());
-    assert!(permanent.tenured);
-    assert!(permanent.generation.permanent());
+    assert!(permanent.is_tenured());
+    assert!(permanent.is_permanent());
     assert!(permanent.black_by_generation(CollectionScope::Young));
     assert!(permanent.black_by_generation(CollectionScope::Full));
 
@@ -83,21 +81,21 @@ fn the_first_partition_cycle_reserves_permanence_for_image_residents() {
     heap.collect_rooted(std::iter::once(root));
     for &value in &residents {
         let header = unsafe { &*header_of(value) };
-        assert!(header.tenured, "{value:?}");
-        assert!(header.generation.permanent(), "{value:?}");
+        assert!(header.is_tenured(), "{value:?}");
+        assert!(header.is_permanent(), "{value:?}");
         assert!(header.black_by_generation(CollectionScope::Full));
     }
     for &value in &runtime {
         let header = unsafe { &*header_of(value) };
-        assert_eq!(header.tenured, generational, "{value:?}");
-        assert!(!header.generation.permanent(), "{value:?}");
+        assert_eq!(header.is_tenured(), generational, "{value:?}");
+        assert!(!header.is_permanent(), "{value:?}");
         assert!(!header.black_by_generation(CollectionScope::Full));
     }
     // A young object allocated after the promotion is neither.
     let young = heap.alloc_vector(vec![TaggedValue::NIL]);
     let young_header = unsafe { &*header_of(young) };
-    assert!(!young_header.tenured);
-    assert_eq!(young_header.generation, GenBits::NONE);
+    assert!(!young_header.is_tenured());
+    assert_eq!(young_header.generation(), GenBits::NONE);
     // With the graph rooted, later cycles keep both classes alive: the
     // runtime class is traced by every full collection, not skipped.
     let root2 = heap.alloc_cons(young, root);
@@ -107,16 +105,16 @@ fn the_first_partition_cycle_reserves_permanence_for_image_residents() {
             assert!(heap.is_value_marked(value), "{value:?}");
         }
         for &value in &residents {
-            assert!(unsafe { &*header_of(value) }.generation.permanent());
+            assert!(unsafe { &*header_of(value) }.is_permanent());
         }
     }
     // Drop every root: the next full collection reclaims the runtime
     // survivors and the young vector; image residents stay forever.
-    drop(root2);
+    let _ = root2;
     heap.collect_rooted(std::iter::empty());
     for &value in &residents {
         assert!(heap.owns_heap_value_for_test(value), "{value:?}");
-        assert!(unsafe { &*header_of(value) }.generation.permanent());
+        assert!(unsafe { &*header_of(value) }.is_permanent());
     }
     for &value in runtime.iter().chain([&young]) {
         assert!(
