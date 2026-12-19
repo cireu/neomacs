@@ -12,6 +12,7 @@
 //! - [`debug`]：硬件级查漏写屏障调试堆（`EpochRoBarrierTrap` + `DualMappedBarrierEnforcer`）及
 //!   `quarantine` / `jit-poison` 护栏。
 
+pub mod asset_heap;
 pub mod aux_heap;
 pub mod debug;
 pub mod gc_heap;
@@ -21,6 +22,11 @@ pub mod pool;
 pub mod segment;
 pub mod telemetry;
 
+pub use asset_heap::{
+    ASSET_BITFIT_MAX_BYTES, AssetAllocError, AssetBytes, AssetBytesMut, AssetHeap, AssetHeapConfig,
+    AssetMemoryClass, AssetScavengeReport, DEFAULT_ASSET_HOT_CACHE_IDLE_DELAY,
+    DEFAULT_ASSET_HOT_CACHE_MAX_OBJECT_BYTES, DEFAULT_ASSET_HOT_CACHE_MAX_TOTAL_BYTES,
+};
 pub use aux_heap::{AuxPressureStats, AuxiliaryAllocator, AuxiliaryHeap};
 pub use debug::{
     BarrierViolationKind, BarrierViolationRecord, HardwareBarrierTrapGuard, VallocDebugConfig,
@@ -41,14 +47,20 @@ pub use segment::{
     PAGES_PER_SEGMENT, PageMeta, PageOwnerKind, PageState, SEGMENT_HEADER_MAGIC, SegmentHeader,
     SegmentRegistry,
 };
-pub use telemetry::{DomainStats, VallocTelemetry};
+pub use telemetry::{AssetClassStats, DomainStats, VallocTelemetry};
 
 /// 采集当前进程默认全局域的遥测快照。
 pub fn global_telemetry() -> VallocTelemetry {
+    let (asset_domain, asset_classes) = match AssetHeap::try_global() {
+        Some(heap) => (heap.stats(), heap.class_stats()),
+        None => (DomainStats::default(), AssetClassStats::default()),
+    };
     VallocTelemetry {
         gc_domain: GcBlockHeap::global().stats(),
         aux_domain: AuxiliaryHeap::global().pressure_stats().domain,
         jit_domain: JitCodeHeap::global().stats(),
+        asset_domain,
+        asset_classes,
     }
 }
 

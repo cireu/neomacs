@@ -147,10 +147,44 @@ impl AtomicDomainStats {
     }
 }
 
-/// 全局三域汇总遥测快照。
+/// 域 4（`AssetHeap`）按资产语义分类的活跃字节细分快照。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssetClassStats {
+    /// 磁盘字体文件字节（TTF/OTF/TTC）。
+    pub font_file_bytes: usize,
+    /// 派生字体字节（WOFF/WOFF2 解包、原生拷贝内存字体）。
+    pub font_derived_bytes: usize,
+    /// 图片编码流（PNG/JPEG/SVG/XPM/XBM 等压缩或原始字节）。
+    pub image_encoded_bytes: usize,
+    /// 解码后图片像素缓冲（RGBA / Pixmap / 动画帧）。
+    pub image_decoded_bytes: usize,
+    /// 小型 UI 位图、Fringe 位图、COLR 光栅与 CPU 字形位图。
+    pub ui_and_glyph_bitmap_bytes: usize,
+    /// 当前滞留在大对象热复用桶中等待零 syscall 复用的已提交字节数。
+    pub hot_cache_bytes: usize,
+    /// 大对象热桶复用命中次数。
+    pub hot_cache_hits: u64,
+    /// 因触及硬内存配额而被拦截的分配次数。
+    pub quota_rejections: u64,
+}
+
+impl AssetClassStats {
+    /// 所有资产类别活跃字节之和。
+    pub const fn total_live_bytes(self) -> usize {
+        self.font_file_bytes
+            + self.font_derived_bytes
+            + self.image_encoded_bytes
+            + self.image_decoded_bytes
+            + self.ui_and_glyph_bitmap_bytes
+    }
+}
+
+/// 全局四域汇总遥测快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VallocTelemetry {
     pub gc_domain: DomainStats,
     pub aux_domain: DomainStats,
     pub jit_domain: DomainStats,
+    pub asset_domain: DomainStats,
+    pub asset_classes: AssetClassStats,
 }

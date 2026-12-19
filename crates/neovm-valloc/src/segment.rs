@@ -52,6 +52,8 @@ pub enum PageOwnerKind {
     AuxSegregated = 16,
     AuxBitfit = 17,
     AuxLarge = 18,
+    AssetBitfit = 19,
+    AssetLarge = 20,
 }
 
 impl PageOwnerKind {
@@ -77,6 +79,8 @@ impl PageOwnerKind {
             16 => Some(Self::AuxSegregated),
             17 => Some(Self::AuxBitfit),
             18 => Some(Self::AuxLarge),
+            19 => Some(Self::AssetBitfit),
+            20 => Some(Self::AssetLarge),
             _ => None,
         }
     }
