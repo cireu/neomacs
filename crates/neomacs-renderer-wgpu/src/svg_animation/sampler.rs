@@ -10,6 +10,7 @@
 //! retirement from there — computed animation gets the same memory policy
 //! as authored animation, which is the point.
 
+use crate::image_asset_manager::ImagePixelBuffer;
 use neomacs_display_protocol::ImageFontContext;
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ pub(crate) struct SampledAnimation {
 pub(crate) struct SampledFrame {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) rgba: Vec<u8>,
+    pub(crate) rgba: ImagePixelBuffer,
     pub(crate) delay: ImageFrameDelay,
 }
 
@@ -229,5 +230,8 @@ pub(crate) fn sample_shared(
         .into_iter()
         .map(|frame| (frame.width, frame.height, frame.rgba, frame.delay))
         .collect();
-    crate::image_sequence::DecodedImageSequence::from_timed_frames(frames, animation.loop_start)
+    crate::image_sequence::DecodedImageSequence::from_timed_pixel_frames(
+        frames,
+        animation.loop_start,
+    )
 }

@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
+use crate::image_asset_manager::{
+    ImageAssetManager, ImagePixelBuffer, ImageSourceBytes, decode_raster_into_asset_heap,
+};
 use crate::image_bands::{
     BandFilling, BandSource, BandStep, BandedDecoder, DecodedBand, RasterBand, RowRange,
     TextureRows, classify_alpha, png_source_mask,
@@ -321,11 +324,12 @@ pub struct CachedImage {
     last_access: Cell<u64>,
 }
 
-/// Decoded image data waiting for GPU upload
+/// Decoded image data waiting for GPU upload (托管于域 4 `AssetHeap::ImageDecoded`，
+/// 上传 GPU 纹理完毕即刻归还热池)。
 struct DecodedImage {
     load: ImageLoadToken,
     geometry: ResolvedImageGeometry,
-    data: Vec<u8>, // RGBA
+    data: ImagePixelBuffer, // RGBA
     metadata: ImageMetadata,
 }
 
@@ -350,7 +354,7 @@ enum BandedAttempt {
 /// Pixels directly emitted by a decoder before an image spec is realized.
 struct NativePixels {
     extent: ImageNativeExtent,
-    rgba: Vec<u8>,
+    rgba: ImagePixelBuffer,
     mask: ImageMaskKind,
     embedded: ImageEmbeddedMetadata,
 }
@@ -358,7 +362,7 @@ struct NativePixels {
 /// Pixels whose layout, GNU-reported, and GPU extents were resolved together.
 struct DecodedPixels {
     geometry: ResolvedImageGeometry,
-    rgba: Vec<u8>,
+    rgba: ImagePixelBuffer,
     mask: ImageMaskKind,
     embedded: ImageEmbeddedMetadata,
 }
@@ -373,10 +377,11 @@ enum ComputedSequenceDecode {
 
 impl NativePixels {
     fn raster(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let mask = classify_alpha(&rgba);
         Self {
             extent: ImageNativeExtent::new(width, height),
-            mask: classify_alpha(&rgba),
-            rgba,
+            mask,
+            rgba: ImagePixelBuffer::from_owned_vec_zero_copy(rgba),
             embedded: ImageEmbeddedMetadata::default(),
         }
     }
@@ -393,23 +398,30 @@ impl NativePixels {
     /// than as a bounding box handed to the decoder. With `AxisSize::Native` on
     /// both axes this reduces to `layout_dimension`, the previous behavior.
     fn realize_bitmap(
-        mut self,
+        self,
         size: ImageSizeSpec,
         rotation: ImageRotation,
         realization: ImageRealization,
         mask_policy: ImageMaskPolicy,
     ) -> Option<DecodedPixels> {
-        let mask = apply_mask_policy(
-            &mut self.rgba,
-            self.extent.dimensions(),
-            self.mask,
-            mask_policy,
-        );
+        let (rgba, mask) = if mask_policy_mutates_pixels(self.mask, mask_policy) {
+            let mut mutable = self.rgba.into_mut_vec();
+            let mask = apply_mask_policy(
+                &mut mutable,
+                self.extent.dimensions(),
+                self.mask,
+                mask_policy,
+            );
+            (ImagePixelBuffer::from_owned_vec_zero_copy(mutable), mask)
+        } else {
+            (self.rgba, self.mask)
+        };
         let geometry = realized_geometry(self.extent, size, realization);
         let (raster_width, raster_height) = geometry.raster().dimensions();
         let (native_width, native_height) = self.extent.dimensions();
+        // 原尺寸且不旋转时不触碰像素缓冲：直接零拷贝透传 `ImagePixelBuffer`（含动图帧 `Arc<AssetBytes>`）。
         let rgba = if geometry.raster() == ImageRasterExtent::new(native_width, native_height) {
-            self.rgba
+            rgba
         } else if let Some(mut target) = RasterTarget::new(self.extent, geometry.raster()) {
             // Reductions whose filter runs the fixed-point target can hold go
             // through the same streaming Lanczos3 target as banded decodes.
@@ -417,22 +429,25 @@ impl NativePixels {
             // from the `image` crate path, and makes a banded preview and the
             // finished upload agree byte for byte instead of within a level.
             let stride = native_width as usize * 4;
-            for row in self.rgba.chunks_exact(stride) {
+            for row in rgba.as_slice().chunks_exact(stride) {
                 target.push_row(row);
             }
-            target.into_pixels()?
+            ImagePixelBuffer::from_owned_vec_zero_copy(target.into_pixels()?)
         } else {
             // Magnification, and reductions whose filter runs are too deep for
             // the quantized weights to keep their shape (or too large for the
             // weight table), keep the float Lanczos3 path.
-            let source = image::RgbaImage::from_raw(native_width, native_height, self.rgba)?;
-            image::imageops::resize(
-                &source,
-                raster_width,
-                raster_height,
-                image::imageops::FilterType::Lanczos3,
+            let source =
+                image::RgbaImage::from_raw(native_width, native_height, rgba.into_mut_vec())?;
+            ImagePixelBuffer::from_owned_vec_zero_copy(
+                image::imageops::resize(
+                    &source,
+                    raster_width,
+                    raster_height,
+                    image::imageops::FilterType::Lanczos3,
+                )
+                .into_raw(),
             )
-            .into_raw()
         };
         // GNU rotates AFTER sizing, so `:width` sizes the upright image and the
         // turn then exchanges the axes (src/image.c:3169-3201). Quarter turns
@@ -440,14 +455,15 @@ impl NativePixels {
         let rgba = match rotation {
             ImageRotation::None => rgba,
             turn => {
-                let source = image::RgbaImage::from_raw(raster_width, raster_height, rgba)?;
+                let source =
+                    image::RgbaImage::from_raw(raster_width, raster_height, rgba.into_mut_vec())?;
                 let turned = match turn {
                     ImageRotation::Quarter => image::imageops::rotate90(&source),
                     ImageRotation::Half => image::imageops::rotate180(&source),
                     ImageRotation::ThreeQuarter => image::imageops::rotate270(&source),
                     ImageRotation::None => unreachable!("handled above"),
                 };
-                turned.into_raw()
+                ImagePixelBuffer::from_owned_vec_zero_copy(turned.into_raw())
             }
         };
         Some(DecodedPixels {
@@ -495,6 +511,14 @@ fn rgb16_to_rgb8(rgb: [u16; 3]) -> [u8; 3] {
 /// source, rather than alpha values introduced by interpolation. The renderer
 /// may store each variant in RGBA, but storage must not collapse clipping masks
 /// and continuous alpha into one semantic state.
+fn mask_policy_mutates_pixels(source_mask: ImageMaskKind, policy: ImageMaskPolicy) -> bool {
+    match policy {
+        ImageMaskPolicy::Preserve => false,
+        ImageMaskPolicy::Suppress => source_mask.has_clipping_mask(),
+        ImageMaskPolicy::Heuristic(_) => true,
+    }
+}
+
 fn apply_mask_policy(
     rgba: &mut [u8],
     dimensions: (u32, u32),
@@ -856,9 +880,9 @@ impl DecodeFailureSource {
             // file is not a PNG" are different sentences. Re-reading on the
             // failure path is what recovers that distinction: it happens once,
             // only when the decode has already failed.
-            Self::File { path } => match std::fs::read(path) {
+            Self::File { path } => match ImageAssetManager::global().read_encoded_file(Path::new(path)) {
                 Err(_) => identity.not_found(),
-                Ok(bytes) => Self::from_bytes(identity, &bytes),
+                Ok(bytes) => Self::from_bytes(identity, bytes.as_slice()),
             },
             Self::Bytes { data } => Self::from_bytes(identity, data.as_slice()),
             Self::Raw => ImageDiagnostic::NotDrawable,
@@ -867,9 +891,9 @@ impl DecodeFailureSource {
 
     fn failed_metadata(&self, frame: ImageFrameIndex) -> ImageEmbeddedMetadata {
         match self {
-            Self::File { path } => match std::fs::read(path) {
-                Ok(bytes) if crate::image_probe::has_tiff_signature(&bytes) => {
-                    crate::image_sequence::failed_tiff_metadata(&bytes, frame)
+            Self::File { path } => match ImageAssetManager::global().read_encoded_file(Path::new(path)) {
+                Ok(bytes) if crate::image_probe::has_tiff_signature(bytes.as_slice()) => {
+                    crate::image_sequence::failed_tiff_metadata(bytes.as_slice(), frame)
                 }
                 _ => ImageEmbeddedMetadata::EMPTY,
             },
@@ -1282,12 +1306,12 @@ impl ImageCache {
                 ImageSequenceResolution::NotAnimated => {}
             }
         }
-        // The bytes the decode will read, owned here and handed to the decode
-        // chain by handle: `std::fs::read` gives the buffer, `EncodedBytes`
-        // moves it, and the fallbacks below still have the handle they need.
-        // The one clone is the atomic a decode job pays for the attempt to
-        // hold the bytes while this copy keeps them for the fallbacks.
-        let encoded = std::fs::read(path).ok().map(EncodedBytes::new);
+        // 经由进程级 ImageAssetManager 读取磁盘编码字节并以 `ImageSourceBytes::Asset` 零拷贝透传，
+        // 彻底消除旧版 `EncodedBytes::copy_of` 的整文件二次拷贝。
+        let encoded = ImageAssetManager::global()
+            .read_encoded_file(Path::new(path))
+            .ok()
+            .map(ImageSourceBytes::from);
         if let Some(pixels) = encoded.as_ref().and_then(|data| {
             Self::decode_raster_data(
                 data.clone(),
@@ -1505,7 +1529,7 @@ impl ImageCache {
     /// only for frame zero.
     #[allow(clippy::too_many_arguments)]
     fn decode_raster_data(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         frame: ImageFrameIndex,
         sequence_cache: &ImageSequenceCache,
         sequence: ImageSequenceId,
@@ -1516,6 +1540,7 @@ impl ImageCache {
         mask_policy: ImageMaskPolicy,
         sink: Option<&mut dyn FnMut(DecodedBand)>,
     ) -> Option<DecodedPixels> {
+        let data = data.into();
         match sequence_cache.resolve(sequence, &data, frame, colors) {
             ImageSequenceResolution::Frame(frame) => {
                 let (width, height) = frame.dimensions();
@@ -1542,7 +1567,7 @@ impl ImageCache {
     /// this arm falling through is the ordinary static path, and the
     /// fallback ladder still ends at GNU's single-frame behavior.
     fn decode_computed_sequence_data(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         frame: ImageFrameIndex,
         sequence_cache: &ImageSequenceCache,
         sequence: ImageSequenceId,
@@ -1555,6 +1580,7 @@ impl ImageCache {
         resources: &crate::svg::SvgResourceContext,
         policy: ImageAnimationPolicy,
     ) -> ComputedSequenceDecode {
+        let data = data.into();
         match sequence_cache.resolve_svg(sequence, &data, frame, colors, font, resources, policy) {
             ImageSequenceResolution::Frame(frame) => {
                 let (width, height) = frame.dimensions();
@@ -1585,13 +1611,14 @@ impl ImageCache {
     /// that could not finish — is decoded whole and realized afterwards, which
     /// is what this code did for every source before banding existed.
     fn decode_still_image(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         size: ImageSizeSpec,
         rotation: ImageRotation,
         realization: ImageRealization,
         mask_policy: ImageMaskPolicy,
         sink: Option<&mut dyn FnMut(DecodedBand)>,
     ) -> Option<DecodedPixels> {
+        let data = data.into();
         match Self::attempt_banded(
             data.clone(),
             size,
@@ -1616,7 +1643,7 @@ impl ImageCache {
     /// pixels, the source's own row count would differ from the height the
     /// target was built for and the attempt is abandoned rather than published.
     fn attempt_banded(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         size: ImageSizeSpec,
         realization: ImageRealization,
         filling: BandFilling,
@@ -1670,7 +1697,7 @@ impl ImageCache {
                     let mask = pixels.mask();
                     return BandedAttempt::Complete(DecodedPixels {
                         geometry,
-                        rgba: pixels.into_rgba(),
+                        rgba: ImagePixelBuffer::from_owned_vec_zero_copy(pixels.into_rgba()),
                         mask,
                         embedded: ImageEmbeddedMetadata::default(),
                     });
@@ -1682,12 +1709,15 @@ impl ImageCache {
 
     /// The whole image in one decode: the path every source took before
     /// banding, and the one a banded attempt falls back to.
-    fn decode_whole(data: EncodedBytes) -> Option<NativePixels> {
-        let rgba = image::load_from_memory(&data).ok()?.to_rgba8();
+    ///
+    /// RGBA8 / RGB8 常见光栅图直接原地解码入域 4 `AssetHeap::ImageDecoded`（单次分配零拷贝）。
+    fn decode_whole(data: impl Into<ImageSourceBytes>) -> Option<NativePixels> {
+        let data = data.into();
+        let (width, height, rgba) = decode_raster_into_asset_heap(data.as_slice())?;
         Some(NativePixels {
-            extent: ImageNativeExtent::new(rgba.width(), rgba.height()),
-            mask: decoded_source_mask(&data, &rgba)?,
-            rgba: rgba.into_raw(),
+            extent: ImageNativeExtent::new(width, height),
+            mask: decoded_source_mask(data.as_slice(), rgba.as_slice())?,
+            rgba,
             embedded: ImageEmbeddedMetadata::EMPTY,
         })
     }
@@ -1810,6 +1840,7 @@ impl ImageCache {
         DecodedImage {
             load,
             geometry: pixels.geometry,
+            // 零拷贝直接透传 `ImagePixelBuffer`（消除上传前无意义的二次 `from_vec` 拷贝）。
             data: pixels.rgba,
             metadata,
         }
@@ -1879,18 +1910,24 @@ impl ImageCache {
         mask_policy: ImageMaskPolicy,
         resources: crate::svg::SvgResourceContext,
     ) -> Option<DecodedPixels> {
-        let mut decoded =
+        let decoded =
             crate::svg::decode(data, size, rotation, realization, colors, font, resources)?;
         let source_mask = classify_alpha(&decoded.rgba);
-        let mask = apply_mask_policy(
-            &mut decoded.rgba,
-            decoded.geometry.raster().dimensions(),
-            source_mask,
-            mask_policy,
-        );
+        let (rgba, mask) = if mask_policy_mutates_pixels(source_mask, mask_policy) {
+            let mut mutable = decoded.rgba.into_mut_vec();
+            let mask = apply_mask_policy(
+                &mut mutable,
+                decoded.geometry.raster().dimensions(),
+                source_mask,
+                mask_policy,
+            );
+            (ImagePixelBuffer::from_owned_vec_zero_copy(mutable), mask)
+        } else {
+            (decoded.rgba, source_mask)
+        };
         Some(DecodedPixels {
             geometry: decoded.geometry,
-            rgba: decoded.rgba,
+            rgba,
             mask,
             embedded: ImageEmbeddedMetadata::default(),
         })
@@ -2028,9 +2065,11 @@ impl ImageCache {
             return Some(extent);
         }
 
-        // Fallback: try SVG.
-        let data = std::fs::read(path).ok()?;
-        crate::svg::query_intrinsic_extent_with_font(&data, font)
+        // Fallback: try SVG (经由 ImageAssetManager 复用编码缓存，后续 decode_file 零重复读盘).
+        let data = ImageAssetManager::global()
+            .read_encoded_file(Path::new(path))
+            .ok()?;
+        crate::svg::query_intrinsic_extent_with_font(data.as_slice(), font)
     }
 
     /// Query image data dimensions.
@@ -2976,6 +3015,7 @@ impl ImageCache {
 
     /// Evict least-recently-used textures until under the memory limit.
     fn evict_if_needed(&mut self, events: &mut Vec<ImageCacheEvent>) {
+        let mut evicted_any = false;
         while self.total_memory > MAX_CACHE_MEMORY && !self.textures.is_empty() {
             let victim = lru_unpresented_victim(
                 self.textures
@@ -2992,6 +3032,7 @@ impl ImageCache {
             if let Some(id) = victim
                 && let Some(cached) = self.textures.remove(&id)
             {
+                evicted_any = true;
                 self.sub_memory(cached.memory_size, cached.emacs_memory_size);
                 self.states.remove(&id);
                 self.image_domains.remove(&id);
@@ -3011,6 +3052,9 @@ impl ImageCache {
                 // candidate is owned by a retained presentation.
                 break;
             }
+        }
+        if evicted_any {
+            let _ = neovm_valloc::AssetHeap::global().scavenge_idle();
         }
     }
 
@@ -3153,6 +3197,20 @@ impl ImageCache {
         self.image_domains.clear();
         self.total_memory = 0;
         self.emacs_cache_memory = 0;
+        // 联动清理 ImageAssetManager 编码热缓存并触发域 4 AssetHeap 激进回收物理页。
+        let _ = ImageAssetManager::global().release_critical();
+    }
+
+    /// 非临界内存压力回调（Tier 1）：清扫闲置动画流并收缩编码热缓存。
+    pub fn release_noncritical(&mut self) {
+        self.decoder.client.sequence_cache.release_noncritical();
+        let _ = ImageAssetManager::global().release_noncritical();
+    }
+
+    /// 临界内存压力回调（Tier 2）：清空未在途的动画序列缓存与编码热缓存并激进归还物理页。
+    pub fn release_critical(&mut self) {
+        self.decoder.client.sequence_cache.release_critical();
+        let _ = ImageAssetManager::global().release_critical();
     }
 }
 

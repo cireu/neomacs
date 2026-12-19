@@ -69,6 +69,7 @@ fn decode_toolbar_pixels(data: &[u8]) -> Vec<u8> {
         pixels,
     )
     .data
+    .to_vec()
 }
 
 #[test]
@@ -124,7 +125,9 @@ fn ready_and_failed_terminals_consume_their_active_generations() {
                 ImageNativeExtent::new(1, 1),
                 ImageRotation::None,
             ),
-            rgba: vec![0, 0, 0, 255],
+            rgba: crate::image_asset_manager::ImagePixelBuffer::from_owned_vec_zero_copy(vec![
+                0, 0, 0, 255,
+            ]),
             mask: ImageMaskKind::None,
             embedded: ImageEmbeddedMetadata::default(),
         },

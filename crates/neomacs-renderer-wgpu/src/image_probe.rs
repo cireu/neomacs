@@ -123,8 +123,11 @@ fn probe_frame_intrinsic_extent(
         ImageProbeSource::File(path) => {
             let mut reader = BufReader::new(File::open(path).ok()?);
             if has_tiff_signature(reader.fill_buf().ok()?) {
-                let data = std::fs::read(path).ok()?;
-                crate::image_sequence::probe_tiff_frame(&data, frame).map(Into::into)
+                // 经由 ImageAssetManager 读入域 4 AssetHeap，后续 decode_file 直接零 I/O 命中同一份编码字节。
+                let data = crate::image_asset_manager::ImageAssetManager::global()
+                    .read_encoded_file(std::path::Path::new(path))
+                    .ok()?;
+                crate::image_sequence::probe_tiff_frame(data.as_slice(), frame).map(Into::into)
             } else {
                 let mut decoder = image::ImageReader::new(reader);
                 // Preserve ImageReader::open's extension fallback for formats

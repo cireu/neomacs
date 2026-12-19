@@ -25,12 +25,13 @@ use neomacs_display_protocol::scene_graph::{
 };
 use neomacs_display_protocol::scene_ir::SceneTextGlyph;
 use neomacs_display_protocol::types::{AnimatedCursor, Color, ImageId, Rect};
+use neovm_valloc::{AssetBytes, AssetHeap, AssetMemoryClass};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tiny_skia::{
-    BlendMode as SkBlendMode, FilterQuality, Mask, Paint, Pixmap, PixmapPaint, Rect as SkRect,
-    Transform as SkTransform,
+    BlendMode as SkBlendMode, FilterQuality, Mask, Paint, Pixmap, PixmapMut, PixmapPaint,
+    PixmapRef, Rect as SkRect, Transform as SkTransform,
 };
 
 /// 单帧 CPU 渲染统计。
@@ -47,52 +48,350 @@ pub struct CpuRenderStats {
     pub frame_us: u64,
 }
 
-/// CPU 端内存图像表（已解码的预乘 sRGB `Pixmap`，按 `ImageId` 索引）。
-#[derive(Default)]
+const DEFAULT_CPU_IMAGE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CPU_SVG_RASTER_DIM: u32 = 4096;
+
+enum CpuImagePixels {
+    Asset(Arc<AssetBytes>),
+    Heap(Arc<[u8]>),
+}
+
+impl CpuImagePixels {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Asset(bytes) => bytes.as_slice(),
+            Self::Heap(bytes) => bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+struct CpuStoredImage {
+    width: u32,
+    height: u32,
+    premultiplied_rgba: CpuImagePixels,
+    last_used_stamp: u64,
+}
+
+impl CpuStoredImage {
+    fn pixmap_ref(&self) -> Option<PixmapRef<'_>> {
+        PixmapRef::from_bytes(self.premultiplied_rgba.as_slice(), self.width, self.height)
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.premultiplied_rgba.len()
+    }
+}
+
+/// CPU 端内存图像表（已解码的预乘 sRGB 像素直接托管于 `neovm-valloc` 域 4 `AssetHeap::ImageDecoded`，
+/// 绘制时以零拷贝 `tiny_skia::PixmapRef` 采样，并具备有界 LRU 预算与两级泄压能力）。
 pub struct CpuImageStore {
-    images: FxHashMap<ImageId, Arc<Pixmap>>,
+    heap: Arc<AssetHeap>,
+    images: FxHashMap<ImageId, CpuStoredImage>,
+    total_bytes: usize,
+    max_bytes: usize,
+    access_clock: u64,
+}
+
+impl Default for CpuImageStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CpuImageStore {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_heap_and_budget(
+            Arc::clone(AssetHeap::global_arc()),
+            DEFAULT_CPU_IMAGE_BUDGET_BYTES,
+        )
     }
 
-    /// 登记一张非预乘 RGBA8 图像（自动转为 `tiny-skia` 预乘 `Pixmap`）。
-    pub fn insert_rgba8(&mut self, id: ImageId, width: u32, height: u32, rgba: &[u8]) -> bool {
-        if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
-            return false;
+    #[must_use]
+    pub fn with_heap_and_budget(heap: Arc<AssetHeap>, max_bytes: usize) -> Self {
+        Self {
+            heap,
+            images: FxHashMap::default(),
+            total_bytes: 0,
+            max_bytes,
+            access_clock: 0,
         }
-        let Some(mut pm) = Pixmap::new(width, height) else {
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.images.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
+    fn next_stamp(&mut self) -> u64 {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.access_clock
+    }
+
+    fn insert_premultiplied(&mut self, id: ImageId, width: u32, height: u32, pixels: CpuImagePixels) -> bool {
+        let expected = match (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        {
+            Some(n) if n > 0 && pixels.len() == n => n,
+            _ => return false,
+        };
+        if let Some(old) = self.images.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
+        }
+        let stamp = self.next_stamp();
+        self.total_bytes = self.total_bytes.saturating_add(expected);
+        self.images.insert(
+            id,
+            CpuStoredImage {
+                width,
+                height,
+                premultiplied_rgba: pixels,
+                last_used_stamp: stamp,
+            },
+        );
+        self.evict_to_budget(self.max_bytes, Some(id));
+        true
+    }
+
+    /// 登记一张非预乘 RGBA8 图像（直接写入 `AssetHeap::ImageDecoded` 并转为预乘 sRGB，零额外 `Pixmap` 拷贝）。
+    pub fn insert_rgba8(&mut self, id: ImageId, width: u32, height: u32, rgba: &[u8]) -> bool {
+        let Some(byte_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
             return false;
         };
-        for (dst, src) in pm.data_mut().chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-            let a = src[3] as u16;
+        if width == 0 || height == 0 || rgba.len() < byte_len {
+            return false;
+        }
+        let pixels = match self
+            .heap
+            .alloc_bytes_mut(byte_len, AssetMemoryClass::ImageDecoded)
+        {
+            Ok(mut buf) => {
+                premultiply_rgba_into(buf.as_mut_slice(), &rgba[..byte_len]);
+                CpuImagePixels::Asset(Arc::new(buf.freeze()))
+            }
+            Err(_) => {
+                let mut fallback = vec![0u8; byte_len];
+                premultiply_rgba_into(&mut fallback, &rgba[..byte_len]);
+                CpuImagePixels::Heap(fallback.into())
+            }
+        };
+        self.insert_premultiplied(id, width, height, pixels)
+    }
+
+    /// 从磁盘或内存字节流解码 PNG/JPEG/WebP/GIF 或 SVG 矢量图并直接写入域 4 `AssetHeap`。
+    pub fn insert_encoded_bytes(&mut self, id: ImageId, bytes: &[u8]) -> bool {
+        if let Some((width, height, pixels)) =
+            decode_raster_premultiplied_into_asset_heap(&self.heap, bytes)
+        {
+            return self.insert_premultiplied(id, width, height, pixels);
+        }
+        // 回退解码 SVG / SVGZ：经 `PixmapMut::from_bytes` 直接原地光栅化进 `AssetBytesMut`，零二次拷贝。
+        if let Some((width, height, pixels)) = decode_svg_into_asset_heap(&self.heap, bytes) {
+            return self.insert_premultiplied(id, width, height, pixels);
+        }
+        false
+    }
+
+    pub fn remove(&mut self, id: ImageId) {
+        if let Some(old) = self.images.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.total_bytes = 0;
+        let _ = self.heap.scavenge_idle();
+    }
+
+    /// 非临界内存压力释放：按 LRU 收缩至预算一半并空闲回收 `AssetHeap`。
+    pub fn release_noncritical(&mut self) {
+        let half = self.max_bytes / 2;
+        self.evict_to_budget(half, None);
+        let _ = self.heap.scavenge_idle();
+    }
+
+    /// 临界内存压力释放：清空全部 CPU 解码图像并激进归还物理页。
+    pub fn release_critical(&mut self) {
+        self.images.clear();
+        self.total_bytes = 0;
+        let _ = self.heap.scavenge_aggressive();
+    }
+
+    fn evict_to_budget(&mut self, target_bytes: usize, protect: Option<ImageId>) {
+        let mut evicted = false;
+        while self.total_bytes > target_bytes {
+            let victim = self
+                .images
+                .iter()
+                .filter(|&(&id, _)| Some(id) != protect)
+                .min_by_key(|(_, entry)| entry.last_used_stamp)
+                .map(|(&id, _)| id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if let Some(old) = self.images.remove(&victim_id) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
+                evicted = true;
+            }
+        }
+        if evicted {
+            let _ = self.heap.scavenge_idle();
+        }
+    }
+
+    /// 零拷贝获取只读 `PixmapRef`，直接采样域 4 `AssetHeap` 像素。
+    pub fn get(&self, id: ImageId) -> Option<PixmapRef<'_>> {
+        self.images.get(&id).and_then(CpuStoredImage::pixmap_ref)
+    }
+}
+
+fn premultiply_rgba_into(dst_buf: &mut [u8], src_buf: &[u8]) {
+    for (dst, src) in dst_buf.chunks_exact_mut(4).zip(src_buf.chunks_exact(4)) {
+        let a = src[3] as u16;
+        if a == 255 {
+            dst.copy_from_slice(src);
+        } else if a == 0 {
+            dst.fill(0);
+        } else {
             dst[0] = ((src[0] as u16 * a + 127) / 255) as u8;
             dst[1] = ((src[1] as u16 * a + 127) / 255) as u8;
             dst[2] = ((src[2] as u16 * a + 127) / 255) as u8;
             dst[3] = src[3];
         }
-        self.images.insert(id, Arc::new(pm));
-        true
+    }
+}
+
+fn decode_raster_premultiplied_into_asset_heap(
+    heap: &Arc<AssetHeap>,
+    bytes: &[u8],
+) -> Option<(u32, u32, CpuImagePixels)> {
+    use image::{ColorType, DynamicImage, ImageDecoder};
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let pixel_count = (w as usize).checked_mul(h as usize)?;
+    let rgba_len = pixel_count.checked_mul(4)?;
+    if w == 0 || h == 0 {
+        return None;
     }
 
-    /// 从磁盘或内存字节流解码 PNG/JPEG/WebP/GIF 等格式并存入缓存。
-    pub fn insert_encoded_bytes(&mut self, id: ImageId, bytes: &[u8]) -> bool {
-        let Ok(img) = image::load_from_memory(bytes) else {
-            return false;
-        };
-        let rgba = img.to_rgba8();
-        self.insert_rgba8(id, rgba.width(), rgba.height(), rgba.as_raw())
+    match decoder.color_type() {
+        ColorType::Rgba8 if decoder.total_bytes() == rgba_len as u64 => {
+            if let Ok(mut buf) = heap.alloc_bytes_mut(rgba_len, AssetMemoryClass::ImageDecoded) {
+                decoder.read_image(buf.as_mut_slice()).ok()?;
+                premultiply_rgba_in_place(buf.as_mut_slice());
+                return Some((w, h, CpuImagePixels::Asset(Arc::new(buf.freeze()))));
+            }
+        }
+        ColorType::Rgb8
+            if pixel_count
+                .checked_mul(3)
+                .is_some_and(|rgb_len| decoder.total_bytes() == rgb_len as u64) =>
+        {
+            if let Ok(mut buf) = heap.alloc_bytes_mut(rgba_len, AssetMemoryClass::ImageDecoded) {
+                let slice = buf.as_mut_slice();
+                decoder.read_image(&mut slice[pixel_count..rgba_len]).ok()?;
+                // 全不透明 RGB8（a = 255）预乘恒等，正向无重叠扩充即可，单次分配零拷贝。
+                for i in 0..pixel_count {
+                    let src = pixel_count + i * 3;
+                    let r = slice[src];
+                    let g = slice[src + 1];
+                    let b = slice[src + 2];
+                    let dst = i * 4;
+                    slice[dst] = r;
+                    slice[dst + 1] = g;
+                    slice[dst + 2] = b;
+                    slice[dst + 3] = 255;
+                }
+                return Some((w, h, CpuImagePixels::Asset(Arc::new(buf.freeze()))));
+            }
+        }
+        _ => {}
     }
 
-    pub fn remove(&mut self, id: ImageId) {
-        self.images.remove(&id);
-    }
+    let rgba = DynamicImage::from_decoder(decoder).ok()?.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    let byte_len = raw.len();
+    let pixels = match heap.alloc_bytes_mut(byte_len, AssetMemoryClass::ImageDecoded) {
+        Ok(mut buf) => {
+            premultiply_rgba_into(buf.as_mut_slice(), &raw);
+            CpuImagePixels::Asset(Arc::new(buf.freeze()))
+        }
+        Err(_) => {
+            let mut fallback = raw;
+            premultiply_rgba_in_place(&mut fallback);
+            CpuImagePixels::Heap(fallback.into())
+        }
+    };
+    Some((rw, rh, pixels))
+}
 
-    pub fn get(&self, id: ImageId) -> Option<&Arc<Pixmap>> {
-        self.images.get(&id)
+fn premultiply_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((px[0] as u16 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a + 127) / 255) as u8;
+        }
     }
+}
+
+fn decode_svg_into_asset_heap(
+    heap: &Arc<AssetHeap>,
+    bytes: &[u8],
+) -> Option<(u32, u32, CpuImagePixels)> {
+    let opts = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opts).ok()?;
+    let size = tree.size();
+    let w = size.width().ceil().clamp(1.0, MAX_CPU_SVG_RASTER_DIM as f32) as u32;
+    let h = size.height().ceil().clamp(1.0, MAX_CPU_SVG_RASTER_DIM as f32) as u32;
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let sx = w as f32 / size.width().max(f32::EPSILON);
+    let sy = h as f32 / size.height().max(f32::EPSILON);
+    let xf = SkTransform::from_scale(sx, sy);
+
+    if let Ok(mut buf) = heap.alloc_bytes_mut(byte_len, AssetMemoryClass::ImageDecoded) {
+        buf.as_mut_slice().fill(0);
+        let mut pixmap = PixmapMut::from_bytes(buf.as_mut_slice(), w, h)?;
+        resvg::render(&tree, xf, &mut pixmap);
+        return Some((w, h, CpuImagePixels::Asset(Arc::new(buf.freeze()))));
+    }
+    let mut pixmap = Pixmap::new(w, h)?;
+    resvg::render(&tree, xf, &mut pixmap.as_mut());
+    Some((w, h, CpuImagePixels::Heap(pixmap.take().into())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1016,7 +1315,7 @@ impl SceneCpuRenderer {
                     target.draw_pixmap(
                         0,
                         0,
-                        (**pm).as_ref(),
+                        pm,
                         &paint,
                         to_skia_transform(img_xf, sf),
                         clip_mask,
@@ -1333,5 +1632,39 @@ mod tests {
         assert_eq!(stats.offscreen_passes, 1);
         let px = pixel_at(renderer.pixmap(), 35, 15);
         assert!(px[0] > 80, "canvas inside effect must produce visible pixels: {px:?}");
+    }
+
+    #[test]
+    fn cpu_image_store_uses_asset_heap_decodes_svg_and_enforces_lru() {
+        use neovm_valloc::AssetHeapConfig;
+
+        let heap = Arc::new(AssetHeap::new(AssetHeapConfig::default()));
+        // 64 KiB 预算，每个 64x64 图像占 16 KiB，最多留 4 张。
+        let mut store = CpuImageStore::with_heap_and_budget(Arc::clone(&heap), 64 * 1024);
+        let rgba = vec![0x80u8; 64 * 64 * 4];
+        for id in 1..=6u32 {
+            assert!(store.insert_rgba8(ImageId::new(id), 64, 64, &rgba));
+        }
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.total_bytes(), 64 * 1024);
+        assert!(store.get(ImageId::new(1)).is_none());
+        assert!(store.get(ImageId::new(6)).is_some());
+        assert!(heap.live_bytes_for(AssetMemoryClass::ImageDecoded) >= 64 * 1024);
+
+        // SVG 矢量图也可直接解码并托管于 AssetHeap。
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff0000"/></svg>"##;
+        assert!(store.insert_encoded_bytes(ImageId::new(99), svg));
+        let pm = store.get(ImageId::new(99)).expect("svg pixmap ref");
+        assert_eq!((pm.width(), pm.height()), (16, 16));
+        assert_eq!(pm.data()[0], 255);
+        assert_eq!(pm.data()[3], 255);
+
+        // 两级泄压：非临界减半，临界归零。
+        store.release_noncritical();
+        assert!(store.total_bytes() <= 32 * 1024);
+        store.release_critical();
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.total_bytes(), 0);
+        assert_eq!(heap.live_bytes_for(AssetMemoryClass::ImageDecoded), 0);
     }
 }

@@ -13,6 +13,7 @@ pub mod frame_post;
 pub mod glyph_atlas;
 #[cfg(feature = "video")]
 mod gpu_frame_timing;
+pub mod image_asset_manager;
 mod image_bands;
 pub mod image_cache;
 pub mod image_probe;
@@ -63,6 +64,7 @@ pub use glyph_atlas::{
     ComposedGlyphKey, GlyphAtlasHandle, GlyphKey, GlyphPixelKind, RasterizeResult, WgpuGlyphAtlas,
     allocator, pages, types,
 };
+pub use image_asset_manager::{ImageAssetManager, ImageAssetManagerStats, ImagePixelBuffer};
 pub use image_cache::{
     CachedImage, FilledRows, ImageCache, ImageCacheEvent, ImageDecodeClient, ImageDecoder,
     ImageMetadata, ImageState,

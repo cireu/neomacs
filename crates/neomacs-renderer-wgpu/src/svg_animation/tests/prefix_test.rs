@@ -27,7 +27,10 @@ fn resolve_frame(
     source: &[u8],
     index: u64,
     fps: u32,
-) -> (Vec<u8>, neomacs_display_protocol::ImageEmbeddedMetadata) {
+) -> (
+    crate::image_asset_manager::ImagePixelBuffer,
+    neomacs_display_protocol::ImageEmbeddedMetadata,
+) {
     match cache.resolve_svg(
         neomacs_display_protocol::ImageSequenceId::new(1).unwrap(),
         source,

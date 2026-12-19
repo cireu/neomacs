@@ -1,7 +1,10 @@
+use crate::image_asset_manager::{ImagePixelBuffer, ImageSourceBytes};
 use image::AnimationDecoder;
 use neomacs_display_protocol::ImageFontContext;
+#[cfg(test)]
+use neomacs_display_protocol::EncodedBytes;
 use neomacs_display_protocol::{
-    EncodedBytes, ImageAnimationPolicy, ImageColorContext, ImageEmbeddedMetadata, ImageFrameDelay,
+    ImageAnimationPolicy, ImageColorContext, ImageEmbeddedMetadata, ImageFrameDelay,
     ImageFrameIndex, ImageSequenceId, ImageSequenceRetirement,
 };
 use std::collections::{HashMap, HashSet};
@@ -31,9 +34,27 @@ pub(crate) struct DecodedImageSequence {
 struct DecodedSequenceFrame {
     width: u32,
     height: u32,
-    rgba: Arc<[u8]>,
+    rgba: ImagePixelBuffer,
     delay: ImageFrameDelay,
     embedded: Option<ImageEmbeddedMetadata>,
+}
+
+impl DecodedSequenceFrame {
+    pub(super) fn from_rgba_slice(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        delay: ImageFrameDelay,
+        embedded: Option<ImageEmbeddedMetadata>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba: ImagePixelBuffer::from_slice(rgba),
+            delay,
+            embedded,
+        }
+    }
 }
 
 impl DecodedImageSequence {
@@ -50,11 +71,10 @@ impl DecodedImageSequence {
             .into_iter()
             .map(|(width, height, rgba)| {
                 memory_size = memory_size.saturating_add(rgba.len());
-                let rgba: Arc<[u8]> = rgba.into();
                 DecodedSequenceFrame {
                     width,
                     height,
-                    rgba,
+                    rgba: ImagePixelBuffer::from_vec(rgba),
                     delay,
                     embedded: None,
                 }
@@ -67,7 +87,49 @@ impl DecodedImageSequence {
         })
     }
 
+    /// 零拷贝组装已托管于 `ImagePixelBuffer`（`AssetHeap::ImageDecoded`）的定时帧序列（如 SVG 动画采样）。
+    pub(crate) fn from_timed_pixel_frames(
+        frames: Vec<(u32, u32, ImagePixelBuffer, ImageFrameDelay)>,
+        loop_start: Option<ImageFrameIndex>,
+    ) -> Option<Arc<Self>> {
+        let count = u32::try_from(frames.len()).ok()?;
+        if count == 0 || loop_start.is_some_and(|start| start.get() >= u64::from(count)) {
+            return None;
+        }
+        let loop_start = loop_start.filter(|start| !start.is_first());
+        if let Some(start) = loop_start {
+            let start = usize::try_from(start.get()).ok()?;
+            let prefix_delay = frames.first()?.3;
+            let loop_delay = frames.get(start)?.3;
+            if frames[..start].iter().any(|frame| frame.3 != prefix_delay)
+                || frames[start..].iter().any(|frame| frame.3 != loop_delay)
+            {
+                return None;
+            }
+        }
+        let mut memory_size = 0_usize;
+        let frames = frames
+            .into_iter()
+            .map(|(width, height, rgba, delay)| {
+                memory_size = memory_size.checked_add(rgba.len())?;
+                Some(DecodedSequenceFrame {
+                    width,
+                    height,
+                    rgba,
+                    delay,
+                    embedded: None,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Arc::new(Self {
+            frames,
+            memory_size,
+            loop_start,
+        }))
+    }
+
     /// Preserve individual delays and a validated repeatable tail.
+    #[cfg(test)]
     pub(crate) fn from_timed_frames(
         frames: Vec<(u32, u32, Vec<u8>, ImageFrameDelay)>,
         loop_start: Option<ImageFrameIndex>,
@@ -97,7 +159,7 @@ impl DecodedImageSequence {
                 Some(DecodedSequenceFrame {
                     width,
                     height,
-                    rgba: rgba.into(),
+                    rgba: ImagePixelBuffer::from_vec(rgba),
                     delay,
                     embedded: None,
                 })
@@ -133,12 +195,12 @@ impl DecodedImageSequence {
 }
 
 impl DecodedSequenceFrame {
-    /// The frame as its caller receives it.
+    /// 零拷贝交付帧像素句柄（仅原子递增 `Arc<AssetBytes>` 引用计数，不再执行 `to_vec()`）。
     fn sequence_frame_with(&self, embedded: ImageEmbeddedMetadata) -> ImageSequenceFrame {
         ImageSequenceFrame {
             width: self.width,
             height: self.height,
-            rgba: self.rgba.to_vec(),
+            rgba: self.rgba.clone(),
             embedded,
         }
     }
@@ -169,7 +231,7 @@ impl DecodedSequenceFrame {
 pub(crate) struct ImageSequenceFrame {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: ImagePixelBuffer,
     embedded: ImageEmbeddedMetadata,
 }
 
@@ -178,13 +240,13 @@ impl ImageSequenceFrame {
         (self.width, self.height)
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<u8>, ImageEmbeddedMetadata) {
+    pub(crate) fn into_parts(self) -> (ImagePixelBuffer, ImageEmbeddedMetadata) {
         (self.rgba, self.embedded)
     }
 
     #[cfg(test)]
     fn rgba(&self) -> &[u8] {
-        &self.rgba
+        self.rgba.as_slice()
     }
 }
 
@@ -640,7 +702,7 @@ impl ImageSequenceCache {
     pub(crate) fn resolve(
         &self,
         sequence: ImageSequenceId,
-        data: &EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         frame: ImageFrameIndex,
         colors: ImageColorContext,
     ) -> ImageSequenceResolution {
@@ -650,21 +712,25 @@ impl ImageSequenceCache {
     fn resolve_at(
         &self,
         sequence: ImageSequenceId,
-        data: &EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         frame: ImageFrameIndex,
         colors: ImageColorContext,
         now: Instant,
     ) -> ImageSequenceResolution {
-        if crate::image_probe::has_tiff_signature(data) {
-            return match tiff_pages::decode(data, frame) {
+        let data = data.into();
+        if crate::image_probe::has_tiff_signature(data.as_slice()) {
+            return match tiff_pages::decode(data.as_slice(), frame) {
                 Some(frame) => ImageSequenceResolution::Frame(frame),
                 None => ImageSequenceResolution::MissingFrame,
             };
         }
-        if matches!(image::guess_format(data), Ok(image::ImageFormat::Gif)) {
+        if matches!(
+            image::guess_format(data.as_slice()),
+            Ok(image::ImageFormat::Gif)
+        ) {
             return self.resolve_stream_at(
                 sequence,
-                data,
+                &data,
                 frame,
                 GifBackgroundColors::from_context(colors),
                 now,
@@ -674,7 +740,7 @@ impl ImageSequenceCache {
             sequence,
             frame,
             SequenceMaterialization::AuthoredRaster,
-            || decode_sequence(data),
+            || decode_sequence(data.as_slice()),
         )
     }
 
@@ -703,7 +769,7 @@ impl ImageSequenceCache {
     fn resolve_stream_at(
         &self,
         sequence: ImageSequenceId,
-        source: &EncodedBytes,
+        source: &ImageSourceBytes,
         frame: ImageFrameIndex,
         colors: GifBackgroundColors,
         now: Instant,
@@ -952,33 +1018,78 @@ impl ImageSequenceCache {
     }
 
     pub(crate) fn retire(&self, retirement: ImageSequenceRetirement) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        match retirement {
-            ImageSequenceRetirement::One(sequence) => {
-                state.remove_sequence(sequence);
-                if state.in_flight.contains_key(&sequence) {
-                    state.individually_retired.insert(sequence);
+        let released = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let before = state.total_bytes;
+            match retirement {
+                ImageSequenceRetirement::One(sequence) => {
+                    state.remove_sequence(sequence);
+                    if state.in_flight.contains_key(&sequence) {
+                        state.individually_retired.insert(sequence);
+                    }
+                }
+                ImageSequenceRetirement::AllocatedThrough(sequence) => {
+                    let retired_through = state
+                        .retired_through
+                        .map_or(sequence, |current| current.max(sequence));
+                    state.retired_through = Some(retired_through);
+                    state
+                        .individually_retired
+                        .retain(|id| *id > retired_through);
+                    let stale = state
+                        .entries
+                        .keys()
+                        .copied()
+                        .filter(|key| key.sequence() <= retired_through)
+                        .collect::<Vec<_>>();
+                    for key in stale {
+                        state.remove_key(key);
+                    }
                 }
             }
-            ImageSequenceRetirement::AllocatedThrough(sequence) => {
-                let retired_through = state
-                    .retired_through
-                    .map_or(sequence, |current| current.max(sequence));
-                state.retired_through = Some(retired_through);
-                state
-                    .individually_retired
-                    .retain(|id| *id > retired_through);
-                let stale = state
-                    .entries
-                    .keys()
-                    .copied()
-                    .filter(|key| key.sequence() <= retired_through)
-                    .collect::<Vec<_>>();
-                for key in stale {
-                    state.remove_key(key);
-                }
-            }
+            before > state.total_bytes
+        };
+        if released {
+            let _ = neovm_valloc::AssetHeap::global().scavenge_idle();
         }
+    }
+
+    /// 非临界内存压力释放：清扫超时闲置 GIF 流，并在总占用超一半上限时按优先级驱逐冷序列。
+    pub(crate) fn release_noncritical(&self) {
+        let now = Instant::now();
+        let half_budget = self.max_bytes / 2;
+        let dropped = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let before = state.total_bytes;
+            state.prune_idle_streams(now, ACTIVE_STREAM_WINDOW);
+            while state.total_bytes > half_budget {
+                let victim = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(key, entry)| {
+                        (entry.eviction_priority(now), entry.last_access(), *key)
+                    })
+                    .map(|(key, _)| *key);
+                let Some(key) = victim else {
+                    break;
+                };
+                state.remove_key(key);
+            }
+            before > state.total_bytes
+        };
+        if dropped {
+            let _ = neovm_valloc::AssetHeap::global().scavenge_idle();
+        }
+    }
+
+    /// 临界内存压力释放：丢弃所有已物化动画帧与流缓存（下次显示按原源重建），并激进归还物理页。
+    pub(crate) fn release_critical(&self) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.entries.clear();
+            state.total_bytes = 0;
+        }
+        let _ = neovm_valloc::AssetHeap::global().scavenge_aggressive();
     }
 
     #[cfg(test)]
@@ -1079,7 +1190,7 @@ pub(crate) fn decode_sequence(data: &[u8]) -> Option<Arc<DecodedImageSequence>> 
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let rgba = frame.into_buffer();
         let (width, height) = rgba.dimensions();
-        let bytes: Arc<[u8]> = rgba.into_raw().into();
+        let bytes = ImagePixelBuffer::from_vec(rgba.into_raw());
         memory_size = memory_size.checked_add(bytes.len())?;
         decoded.push(DecodedSequenceFrame {
             width,

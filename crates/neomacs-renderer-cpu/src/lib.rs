@@ -8,5 +8,5 @@ pub mod quad_raster;
 pub mod renderer;
 pub mod simd_ops;
 
-pub use glyph_cache::{CpuGlyphBitmap, CpuGlyphCache};
+pub use glyph_cache::{CpuBitmapBytes, CpuGlyphBitmap, CpuGlyphCache};
 pub use renderer::{CpuImageStore, CpuRenderStats, SceneCpuRenderer};

@@ -22,6 +22,7 @@ pub mod display_scale;
 pub mod font_defaults;
 pub mod gui_resources;
 pub mod macos_bundle_runtime;
+pub mod memory_pressure;
 mod menus;
 mod presentation;
 mod presentation_feedback;
@@ -55,6 +56,9 @@ pub mod layout {
 }
 
 pub use crate::core::*;
+pub use memory_pressure::{
+    MemoryPressureCoordinator, MemoryPressureLevel, MemoryPressureReport,
+};
 pub use neomacs_renderer_wgpu::supports_graphical_face_attribute;
 
 /// Shader-surface composition/validation (re-exported so the frontend can

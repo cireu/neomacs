@@ -30,6 +30,8 @@ use std::io::Cursor;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use crate::image_asset_manager::ImageSourceBytes;
+#[cfg(test)]
 use neomacs_display_protocol::image::EncodedBytes;
 use neomacs_display_protocol::{
     ImageIntrinsicExtent, ImageMaskKind, ImageMaskPolicy, ImageNativeExtent, ImageRasterExtent,
@@ -469,11 +471,11 @@ impl BandSource {
     /// image after sizing (`src/image.c:3169-3201`), so the unrotated geometry
     /// is the one whose vertical scale maps source rows onto display rows.
     pub(crate) fn open(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         size: ImageSizeSpec,
         realization: ImageRealization,
     ) -> Self {
-        Self::open_at_least(data, size, realization, BANDING_MIN_PIXELS)
+        Self::open_at_least(data.into(), size, realization, BANDING_MIN_PIXELS)
     }
 
     /// The same, with the size threshold forced to zero.
@@ -483,15 +485,15 @@ impl BandSource {
     /// small source rather than encode a four-megapixel one.
     #[cfg(test)]
     pub(crate) fn open_forced(
-        data: EncodedBytes,
+        data: impl Into<ImageSourceBytes>,
         size: ImageSizeSpec,
         realization: ImageRealization,
     ) -> Self {
-        Self::open_at_least(data, size, realization, 0)
+        Self::open_at_least(data.into(), size, realization, 0)
     }
 
     fn open_at_least(
-        data: EncodedBytes,
+        data: ImageSourceBytes,
         size: ImageSizeSpec,
         realization: ImageRealization,
         min_pixels: u64,
@@ -619,7 +621,7 @@ mod tests;
 /// whole MCU rows: the budget decides how many of them one band is, the way it
 /// decides how many rows one band of a PNG is, and neither can be finer than
 /// its own decoder's unit of work.
-type JpegReader = zune_jpeg::McuRowReader<ZuneCursor<EncodedBytes>>;
+type JpegReader = zune_jpeg::McuRowReader<ZuneCursor<ImageSourceBytes>>;
 
 /// A baseline JPEG being read one MCU row at a time, straight into the raster
 /// it will be drawn from.
@@ -664,7 +666,7 @@ impl JpegRows {
     /// landed, the output is not one of the colour types below, the source is
     /// too small for banding to pay ([`BANDING_MIN_PIXELS`]), or the
     /// realization asks for it *larger* than it is.
-    fn open(data: EncodedBytes, plan: BandPlan, min_pixels: u64) -> Option<Self> {
+    fn open(data: ImageSourceBytes, plan: BandPlan, min_pixels: u64) -> Option<Self> {
         // The options `image`'s own JPEG decoder configures
         // (`image-0.25.10` `src/codecs/jpeg/decoder.rs:34-38`): non-strict, and
         // no dimension limits. Both paths decoding through them is what makes a
@@ -819,7 +821,7 @@ impl BandedDecoder for JpegRows {
 /// which is what the texture takes — so the native-size buffer this path used
 /// to build, and the resample of it that followed, are both gone.
 pub(crate) struct PngRows {
-    reader: png::Reader<Cursor<EncodedBytes>>,
+    reader: png::Reader<Cursor<ImageSourceBytes>>,
     format: RowFormat,
     native: ImageNativeExtent,
     /// Rows one band carries, before the target's own floor of one raster row
@@ -847,7 +849,7 @@ impl PngRows {
     /// to pay ([`BANDING_MIN_PIXELS`]), or the realization asks for it *larger*
     /// than it is, which is the one shape a filter that only ever reduces cannot
     /// take.
-    fn open(data: EncodedBytes, plan: BandPlan, min_pixels: u64) -> Option<Self> {
+    fn open(data: ImageSourceBytes, plan: BandPlan, min_pixels: u64) -> Option<Self> {
         let mut decoder = png::Decoder::new(Cursor::new(data));
         // The transform `image`'s own PNG decoder sets before reading
         // (`image-0.25.10` `src/codecs/png.rs:60`). Both paths decoding through

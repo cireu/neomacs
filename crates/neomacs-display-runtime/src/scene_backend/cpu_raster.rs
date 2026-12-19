@@ -101,8 +101,12 @@ impl SceneIrBackend for CpuRasterSceneBackend {
         match cmd {
             AssetCommand::ImageLoadFile { load, path, .. } => {
                 image_metadata.begin_image_load(load);
-                if let Ok(bytes) = std::fs::read(&path) {
-                    self.renderer.images.insert_encoded_bytes(load.image(), &bytes);
+                if let Ok(bytes) = neomacs_renderer_wgpu::ImageAssetManager::global()
+                    .read_encoded_file(Path::new(&path))
+                {
+                    self.renderer
+                        .images
+                        .insert_encoded_bytes(load.image(), bytes.as_slice());
                 }
             }
             AssetCommand::ImageLoadData { load, data, .. } => {
@@ -174,6 +178,14 @@ impl SceneIrBackend for CpuRasterSceneBackend {
             AssetCommand::ImageRetire { image } => {
                 image_metadata.clear_image_terminals(image);
                 self.renderer.images.remove(image);
+            }
+            AssetCommand::ImageFlush { image } => {
+                image_metadata.clear_image_terminals(image);
+                self.renderer.images.remove(image);
+            }
+            AssetCommand::ClearImageCache { .. } => {
+                self.renderer.images.clear();
+                let _ = neomacs_renderer_wgpu::ImageAssetManager::global().release_critical();
             }
             _ => {}
         }

@@ -375,6 +375,15 @@ impl RenderApp {
                         window_state.request_redraw();
                     }
                 }
+                if occluded {
+                    // 窗口最小化或被完全遮挡时执行 Tier 1 非临界泄压（不改目录代际、不触发重排）。
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.release_image_cache_noncritical();
+                    }
+                    let _ = crate::memory_pressure::MemoryPressureCoordinator::release(
+                        crate::memory_pressure::MemoryPressureLevel::NonCritical,
+                    );
+                }
             }
 
             WindowEvent::KeyboardInput { event, .. } => {

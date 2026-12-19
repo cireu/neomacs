@@ -10,6 +10,8 @@ description = "Zero-WGPU SIMD CPU Scene Graph IR v3 software renderer for Neomac
 [dependencies]
 neomacs-display-protocol.workspace = true
 neomacs-font-materializer.workspace = true
+neovm-valloc.workspace = true
+resvg.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
 swash.workspace = true

@@ -45,6 +45,8 @@ simplecss.workspace = true
 tiny-skia.workspace = true
 neomacs-display-protocol.workspace = true
 neomacs-font-materializer.workspace = true
+neovm-valloc.workspace = true
+parking_lot.workspace = true
 neomacs-video = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

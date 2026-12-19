@@ -20,7 +20,9 @@ pub(super) fn decode(data: &[u8], frame: ImageFrameIndex) -> Option<ImageSequenc
     Some(ImageSequenceFrame {
         width: pixels.width(),
         height: pixels.height(),
-        rgba: pixels.into_raw(),
+        rgba: crate::image_asset_manager::ImagePixelBuffer::from_owned_vec_zero_copy(
+            pixels.into_raw(),
+        ),
         embedded: ImageEmbeddedMetadata::pages(count),
     })
 }

@@ -77,6 +77,16 @@ impl ApplicationHandler for RenderApp {
         // pending native events. Running that pass here creates/destroys popup
         // surfaces in the middle of winit's dispatch iteration.
     }
+
+    fn memory_warning(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        // 系统低内存告警：执行 Tier 2 临界资产泄压，归还非活跃字体/图片/动画帧与 valloc 物理页。
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.release_image_cache_critical();
+        }
+        let _ = crate::memory_pressure::MemoryPressureCoordinator::release(
+            crate::memory_pressure::MemoryPressureLevel::Critical,
+        );
+    }
 }
 
 /// Commit native requests issued by this batch before the event loop sleeps.

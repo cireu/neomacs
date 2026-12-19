@@ -10,8 +10,71 @@ use cosmic_text::{
 };
 use neomacs_display_protocol::face::{Face, FaceAttributes};
 use neomacs_display_protocol::types::FaceId;
+use neovm_valloc::{AssetBytes, AssetHeap, AssetMemoryClass};
 use rustc_hash::FxHashMap;
+use std::ops::Deref;
 use std::sync::Arc;
+
+/// 托管于 `neovm-valloc` 域 4 `AssetHeap::UiAndGlyphBitmap` 或零拷贝接管第三方光栅化器 `Vec<u8>` 的字形位图。
+#[derive(Clone)]
+pub enum CpuBitmapBytes {
+    Asset(Arc<AssetBytes>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl CpuBitmapBytes {
+    /// 零拷贝接管 `swash` 等底层库已分配的 `Vec<u8>`（避免重复拷贝）。
+    #[must_use]
+    pub fn from_owned_vec(bytes: Vec<u8>) -> Self {
+        Self::Owned(Arc::new(bytes))
+    }
+
+    /// 封装已直接写入域 4 `AssetHeap` 的 `AssetBytes`。
+    #[must_use]
+    pub fn from_asset(bytes: AssetBytes) -> Self {
+        Self::Asset(Arc::new(bytes))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Asset(bytes) => bytes.as_slice(),
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_asset_heap_backed(&self) -> bool {
+        matches!(self, Self::Asset(_))
+    }
+}
+
+impl Deref for CpuBitmapBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for CpuBitmapBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for CpuBitmapBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuBitmapBytes")
+            .field("len", &self.as_slice().len())
+            .field("asset_heap", &self.is_asset_heap_backed())
+            .finish()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CpuGlyphBitmap {
@@ -23,7 +86,7 @@ pub struct CpuGlyphBitmap {
     pub top: i32,
     /// 是否为彩色 RGBA8（Emoji/COLR）；`false` 时为单通道 Alpha8 掩码。
     pub is_color: bool,
-    pub data: Vec<u8>,
+    pub data: CpuBitmapBytes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -82,8 +145,24 @@ impl CpuGlyphCache {
     }
 
     pub fn sweep_stale(&mut self, current_frame: u64, max_idle_frames: u64) {
+        let before = self.entries.len();
         self.entries
             .retain(|_, v| current_frame.saturating_sub(v.last_used_frame) <= max_idle_frames);
+        if self.entries.len() < before {
+            let _ = AssetHeap::global().scavenge_idle();
+        }
+    }
+
+    /// 非临界内存压力释放：清扫冷字形并触发 `AssetHeap` 空闲回收。
+    pub fn release_noncritical(&mut self, current_frame: u64) {
+        self.sweep_stale(current_frame, 30);
+        let _ = AssetHeap::global().scavenge_idle();
+    }
+
+    /// 临界内存压力释放：清空全部 CPU 字形位图缓存并激进回收物理页。
+    pub fn release_critical(&mut self) {
+        self.entries.clear();
+        let _ = AssetHeap::global().scavenge_aggressive();
     }
 
     /// 光栅化单字或组合字符簇，返回缓存的不可变位图。
@@ -197,16 +276,35 @@ impl CpuGlyphCache {
                     continue;
                 }
                 let (is_color, data) = match img.content {
-                    SwashContent::Mask => (false, img.data),
-                    SwashContent::Color => (true, img.data),
+                    // `swash_cache` 内部已分配 `img.data: Vec<u8>`，零拷贝接管而非再复制一份。
+                    SwashContent::Mask => (false, CpuBitmapBytes::from_owned_vec(img.data)),
+                    SwashContent::Color => (true, CpuBitmapBytes::from_owned_vec(img.data)),
                     SwashContent::SubpixelMask => {
-                        // 回落为清晰灰度覆盖率（与 CPU 灰度 AA 契约对齐）
-                        let mut gray = Vec::with_capacity((img.placement.width * img.placement.height) as usize);
-                        for rgb in img.data.chunks_exact(4) {
-                            let avg = ((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3) as u8;
-                            gray.push(avg);
-                        }
-                        (false, gray)
+                        // 回落为清晰灰度覆盖率：直接原地写入域 4 AssetHeap::UiAndGlyphBitmap，单次分配零拷贝。
+                        let pixel_count = (img.placement.width * img.placement.height) as usize;
+                        let bitmap = match AssetHeap::global_arc()
+                            .alloc_bytes_mut(pixel_count, AssetMemoryClass::UiAndGlyphBitmap)
+                        {
+                            Ok(mut buf) => {
+                                for (dst, rgb) in
+                                    buf.as_mut_slice().iter_mut().zip(img.data.chunks_exact(4))
+                                {
+                                    *dst = ((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3)
+                                        as u8;
+                                }
+                                CpuBitmapBytes::from_asset(buf.freeze())
+                            }
+                            Err(_) => {
+                                let mut gray = Vec::with_capacity(pixel_count);
+                                for rgb in img.data.chunks_exact(4) {
+                                    gray.push(
+                                        ((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3) as u8,
+                                    );
+                                }
+                                CpuBitmapBytes::from_owned_vec(gray)
+                            }
+                        };
+                        (false, bitmap)
                     }
                 };
                 return Some(CpuGlyphBitmap {

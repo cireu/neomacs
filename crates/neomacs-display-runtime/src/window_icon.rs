@@ -3,17 +3,32 @@
 //! Uses the project SVG icon (`assets/window-icon.svg`) and rasterizes it at
 //! runtime for platform window APIs that require RGBA pixel buffers.
 
+use neovm_valloc::{AssetBytes, AssetHeap, AssetMemoryClass};
 use winit::icon::Icon;
 use winit::window::Window;
 
 const WINDOW_ICON_SVG: &[u8] = include_bytes!("../assets/window-icon.svg");
 const WINDOW_ICON_SIZE: u32 = 256;
 
+enum WindowIconPixels {
+    Asset(AssetBytes),
+    Heap(Vec<u8>),
+}
+
+impl WindowIconPixels {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Asset(bytes) => bytes.as_slice(),
+            Self::Heap(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
 pub(crate) struct RasterizedWindowIcon {
     width: u32,
     height: u32,
-    /// Premultiplied RGBA, matching tiny-skia's native output.
-    premultiplied_rgba: Vec<u8>,
+    /// Premultiplied RGBA, matching tiny-skia's native output (托管于域 4 `UiAndGlyphBitmap`).
+    premultiplied_rgba: WindowIconPixels,
 }
 
 impl RasterizedWindowIcon {
@@ -27,7 +42,7 @@ impl RasterizedWindowIcon {
 
     fn to_winit_icon(&self) -> Option<Icon> {
         // Winit's cross-platform icon API expects straight-alpha RGBA.
-        let mut rgba = self.premultiplied_rgba.clone();
+        let mut rgba = self.premultiplied_rgba.as_slice().to_vec();
         for px in rgba.chunks_exact_mut(4) {
             let a = px[3] as f32 / 255.0;
             if a > 0.0 && a < 1.0 {
@@ -44,6 +59,7 @@ impl RasterizedWindowIcon {
     #[cfg(target_os = "linux")]
     pub(crate) fn to_wayland_argb8888(&self) -> Vec<u8> {
         self.premultiplied_rgba
+            .as_slice()
             .chunks_exact(4)
             .map(|pixel| {
                 let [red, green, blue, alpha] = pixel else {
@@ -69,16 +85,32 @@ fn decode_svg_icon(data: &[u8], size: u32) -> Option<RasterizedWindowIcon> {
         return None;
     }
 
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let byte_len = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
     let scale_x = size as f32 / svg_w;
     let scale_y = size as f32 / svg_h;
     let transform = resvg::tiny_skia::Transform::from_scale(scale_x, scale_y);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // 直接通过 `PixmapMut::from_bytes` 原地光栅化进域 4 `AssetHeap::UiAndGlyphBitmap`，消除临时 `Pixmap`。
+    let premultiplied_rgba = match AssetHeap::global_arc()
+        .alloc_bytes_mut(byte_len, AssetMemoryClass::UiAndGlyphBitmap)
+    {
+        Ok(mut buf) => {
+            buf.as_mut_slice().fill(0);
+            let mut pixmap = resvg::tiny_skia::PixmapMut::from_bytes(buf.as_mut_slice(), size, size)?;
+            resvg::render(&tree, transform, &mut pixmap);
+            WindowIconPixels::Asset(buf.freeze())
+        }
+        Err(_) => {
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+            resvg::render(&tree, transform, &mut pixmap.as_mut());
+            WindowIconPixels::Heap(pixmap.take())
+        }
+    };
 
     Some(RasterizedWindowIcon {
         width: size,
         height: size,
-        premultiplied_rgba: pixmap.take(),
+        premultiplied_rgba,
     })
 }
 

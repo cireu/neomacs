@@ -30,10 +30,11 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::image_asset_manager::ImageSourceBytes;
 use gif::{ColorOutput, DecodeOptions, DisposalMethod};
 use neomacs_display_protocol::image::ImageExtensionBlock;
 use neomacs_display_protocol::{
-    EncodedBytes, ImageColorContext, ImageEmbeddedMetadata, ImageFrameDelay, ImageFrameIndex,
+    ImageColorContext, ImageEmbeddedMetadata, ImageFrameDelay, ImageFrameIndex,
 };
 
 use super::{DecodedSequenceFrame, ImageSequenceFrame};
@@ -77,7 +78,7 @@ pub(super) struct GifStream {
     /// and each frame's `image-metadata` blocks are known before any pixel
     /// is decoded.
     extensions: Vec<Vec<(u8, Vec<u8>)>>,
-    source: EncodedBytes,
+    source: ImageSourceBytes,
     /// Background colors baked into this stream's composed frames.
     colors: GifBackgroundColors,
     /// Fixed retained memory: encoded GIF bytes (GNU's `anim_cache.byte_size`,
@@ -169,7 +170,11 @@ impl GifStream {
     /// (`src/image.c:10018-10035`) or carries an LZW minimum code size `> 8`
     /// (giflib 6.1.3 `DGifSetupDecompress`, `dgif_lib.c:827`,
     /// `D_GIF_ERR_READ_FAILED`). No frame is decoded.
-    pub(super) fn open(source: EncodedBytes, colors: GifBackgroundColors) -> Option<Self> {
+    pub(super) fn open(
+        source: impl Into<ImageSourceBytes>,
+        colors: GifBackgroundColors,
+    ) -> Option<Self> {
+        let source = source.into();
         let structure = super::gif_metadata::parse_structure(&source)?;
         if structure.extensions.is_empty()
             || !structure.all_subimages_fit_screen
@@ -455,7 +460,7 @@ impl GifStream {
 /// The palette-indexed decoder plus the retained RGBA canvas matching GNU
 /// `gif_load`'s `anim_handle->pixmap` (src/image.c:10081-10263).
 struct FrameReader {
-    decoder: gif::Decoder<Cursor<EncodedBytes>>,
+    decoder: gif::Decoder<Cursor<ImageSourceBytes>>,
     width: u32,
     height: u32,
     global_palette: Vec<u8>,
@@ -471,7 +476,7 @@ type FrameResult<T> = Result<T, ()>;
 
 impl FrameReader {
     /// Read the logical screen descriptor and global palette in indexed mode.
-    fn open(source: &EncodedBytes) -> Option<Self> {
+    fn open(source: &ImageSourceBytes) -> Option<Self> {
         let mut options = DecodeOptions::new();
         options.set_color_output(ColorOutput::Indexed);
         let decoder = options.read_info(Cursor::new(source.clone())).ok()?;
@@ -644,13 +649,13 @@ impl FrameReader {
         if let Some(counter) = decoded_frames {
             let _ = counter.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Some(DecodedSequenceFrame {
-            width: self.width,
-            height: self.height,
-            rgba: canvas.as_slice().into(),
+        Ok(Some(DecodedSequenceFrame::from_rgba_slice(
+            self.width,
+            self.height,
+            canvas.as_slice(),
             delay,
-            embedded: Some(ImageEmbeddedMetadata::gif(count, blocks)),
-        }))
+            Some(ImageEmbeddedMetadata::gif(count, blocks)),
+        )))
     }
 }
 

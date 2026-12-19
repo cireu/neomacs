@@ -913,8 +913,10 @@ fn decode_toolbar_source_premul_rgba(source: &ToolBarImageSource) -> Option<(u32
         .unwrap_or_default();
 
     if matches!(source, ToolBarImageSource::ThemedVector { .. }) || ext == "svg" || ext == "svgz" {
-        let data = std::fs::read(path).ok()?;
-        return decode_svg_premul_rgba(&data, TOOLBAR_ICON_RASTER_PX);
+        let data = neomacs_renderer_wgpu::ImageAssetManager::global()
+            .read_encoded_file(path)
+            .ok()?;
+        return decode_svg_premul_rgba(data.as_slice(), TOOLBAR_ICON_RASTER_PX);
     }
     if ext == "xpm" {
         let (w, h, rgba) = neomacs_renderer_wgpu::xpm::decode_xpm_file(path, [217, 217, 217])?;
@@ -925,8 +927,10 @@ fn decode_toolbar_source_premul_rgba(source: &ToolBarImageSource) -> Option<(u32
             neomacs_renderer_wgpu::xbm::decode_xbm_file(path, [32, 32, 32, 255], [0, 0, 0, 0])?;
         return Some((w, h, straight_to_premul_rgba(rgba)));
     }
-    let data = std::fs::read(path).ok()?;
-    let dyn_img = image::load_from_memory(&data).ok()?;
+    let data = neomacs_renderer_wgpu::ImageAssetManager::global()
+        .read_encoded_file(path)
+        .ok()?;
+    let dyn_img = image::load_from_memory(data.as_slice()).ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Some((w, h, straight_to_premul_rgba(rgba.into_raw())))

@@ -318,6 +318,16 @@ impl WgpuRenderer {
         self.caches.image.clear(through);
     }
 
+    /// 非临界内存压力回调：清理闲置动画流与冷编码缓存，不驱逐当前在屏 GPU 纹理。
+    pub fn release_image_cache_noncritical(&mut self) {
+        self.caches.image.release_noncritical();
+    }
+
+    /// 临界内存压力回调：释放已物化动画帧序列与冷编码缓存，并激进归还物理页。
+    pub fn release_image_cache_critical(&mut self) {
+        self.caches.image.release_critical();
+    }
+
     /// Replace the complete set of image identities retained by render
     /// presentations, releasing any retirement whose last reference vanished.
     pub fn synchronize_retained_images(

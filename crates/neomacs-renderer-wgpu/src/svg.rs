@@ -14,15 +14,17 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
+use crate::image_asset_manager::ImagePixelBuffer;
 use crate::image_cache::constrain_raster_extent;
 use neomacs_display_protocol::{
     ImageColorContext, ImageFontContext, ImageIntrinsicExtent, ImageRealization, ImageRotation,
     ImageSizeSpec, ResolvedImageGeometry,
 };
+use neovm_valloc::{AssetHeap, AssetMemoryClass};
 
 pub(crate) struct DecodedSvg {
     pub(crate) geometry: ResolvedImageGeometry,
-    pub(crate) rgba: Vec<u8>,
+    pub(crate) rgba: ImagePixelBuffer,
 }
 
 /// Filesystem authority available while parsing an in-memory SVG.
@@ -151,11 +153,10 @@ fn decode_inner(
         return None;
     }
 
-    let mut pixmap = tiny_skia::Pixmap::new(raster_width, raster_height)?;
     // Paint in output coordinates before applying the document's viewBox.
     // This matches GNU's outer SVG wrapper, including for negative origins.
     let [red, green, blue, alpha] = colors.background_rgba8();
-    pixmap.fill(tiny_skia::Color::from_rgba8(red, green, blue, alpha));
+    let bg_color = tiny_skia::Color::from_rgba8(red, green, blue, alpha);
     // Render in the document's measured coordinate space, then scale that
     // complete space into the constrained output. This keeps dimensionless
     // documents and GNU's generated outer-viewBox behavior coherent.
@@ -164,30 +165,62 @@ fn decode_inner(
         raster_width as f32 / natural_width as f32,
         raster_height as f32 / natural_height as f32,
     );
-    resvg::render(&loaded.tree, transform, &mut pixmap.as_mut());
-    let rgba = pixmap.take_demultiplied();
-    if rgba.len() != raster_bytes {
-        return None;
-    }
 
-    // Rotate after painting, matching GNU's order (size, then turn).
-    let rgba = match rotation {
-        ImageRotation::None => rgba,
-        turn => {
-            let source = image::RgbaImage::from_raw(raster_width, raster_height, rgba)?;
-            let turned = match turn {
-                ImageRotation::Quarter => image::imageops::rotate90(&source),
-                ImageRotation::Half => image::imageops::rotate180(&source),
-                ImageRotation::ThreeQuarter => image::imageops::rotate270(&source),
-                ImageRotation::None => unreachable!("handled above"),
-            };
-            turned.into_raw()
+    // 优先通过 `PixmapMut::from_bytes` 直接原地光栅化进域 4 `AssetHeap::ImageDecoded`，
+    // 并原地反预乘，消除 `Pixmap::new` 临时堆分配与后续 `Vec -> AssetHeap` 拷贝。
+    let rgba = if matches!(rotation, ImageRotation::None)
+        && let Ok(mut buf) =
+            AssetHeap::global_arc().alloc_bytes_mut(raster_bytes, AssetMemoryClass::ImageDecoded)
+    {
+        let mut pixmap =
+            tiny_skia::PixmapMut::from_bytes(buf.as_mut_slice(), raster_width, raster_height)?;
+        pixmap.fill(bg_color);
+        resvg::render(&loaded.tree, transform, &mut pixmap);
+        demultiply_rgba_in_place(buf.as_mut_slice());
+        ImagePixelBuffer::from_asset_bytes(Arc::new(buf.freeze()))
+    } else {
+        let mut pixmap = tiny_skia::Pixmap::new(raster_width, raster_height)?;
+        pixmap.fill(bg_color);
+        resvg::render(&loaded.tree, transform, &mut pixmap.as_mut());
+        let rgba = pixmap.take_demultiplied();
+        if rgba.len() != raster_bytes {
+            return None;
         }
+        // Rotate after painting, matching GNU's order (size, then turn).
+        let rgba = match rotation {
+            ImageRotation::None => rgba,
+            turn => {
+                let source = image::RgbaImage::from_raw(raster_width, raster_height, rgba)?;
+                let turned = match turn {
+                    ImageRotation::Quarter => image::imageops::rotate90(&source),
+                    ImageRotation::Half => image::imageops::rotate180(&source),
+                    ImageRotation::ThreeQuarter => image::imageops::rotate270(&source),
+                    ImageRotation::None => unreachable!("handled above"),
+                };
+                turned.into_raw()
+            }
+        };
+        ImagePixelBuffer::from_owned_vec_zero_copy(rgba)
     };
     Some(DecodedSvg {
         geometry: geometry.oriented(rotation),
         rgba,
     })
+}
+
+/// 原地反预乘，复用 `tiny_skia::PremultipliedColorU8::demultiply` 确保与 `take_demultiplied` 逐比特一致。
+fn demultiply_rgba_in_place(bytes: &mut [u8]) {
+    for px in bytes.chunks_exact_mut(4) {
+        let a = px[3];
+        if a != 0 && a != 255
+            && let Some(premul) = tiny_skia::PremultipliedColorU8::from_rgba(px[0], px[1], px[2], a)
+        {
+            let straight = premul.demultiply();
+            px[0] = straight.red();
+            px[1] = straight.green();
+            px[2] = straight.blue();
+        }
+    }
 }
 
 fn load(
@@ -807,17 +840,11 @@ fn resolve_relative_raster(href: &str, base_directory: Option<&Path>) -> Option<
     if !candidate.starts_with(base_directory) {
         return None;
     }
-    let mut data = Vec::new();
-    std::fs::File::open(candidate)
-        .ok()?
-        .take((MAX_SVG_INPUT_SIZE + 1) as u64)
-        .read_to_end(&mut data)
+    let data = crate::image_asset_manager::ImageAssetManager::global()
+        .read_encoded_file_with_limit(&candidate, MAX_SVG_INPUT_SIZE)
         .ok()?;
-    if data.len() > MAX_SVG_INPUT_SIZE {
-        return None;
-    }
-    validate_embedded_raster(&data)?;
-    raster_image_from_magic(Arc::new(data))
+    validate_embedded_raster(data.as_slice())?;
+    raster_image_from_magic(Arc::new(data.as_slice().to_vec()))
 }
 
 pub(crate) fn resolve_embedded_image(
