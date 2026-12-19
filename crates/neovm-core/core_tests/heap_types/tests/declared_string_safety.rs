@@ -47,7 +47,6 @@ fn declared_string_iteration_honors_character_limit_and_virtual_zero_tail() {
     assert_eq!(copy.schars(), 4);
     assert_eq!(copy.sbytes(), 2);
     assert_eq!(copy.as_bytes(), b"ab");
-    assert!(copy.has_trailing_nul());
     assert_eq!(decode_code(&[]), (0, 1));
     assert_eq!(decode_code("é".as_bytes()), (233, 2));
 }

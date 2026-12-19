@@ -25,16 +25,15 @@ fn assert_owned_string(owner: TaggedValue) {
     assert!(object.header.collection_observed());
     assert!(neovm_value::test_support::heap_types__LispString__has_owned_storage(&object.data));
     assert_eq!(object.data.storage_capacity(), object.data.owned_capacity());
-    assert!(object.data.owned_capacity() >= object.data.sbytes() + 1);
-    assert!(object.data.has_trailing_nul());
+    assert!(object.data.owned_capacity() >= object.data.sbytes());
 }
 
 #[test]
 fn string_owner_observation_preserves_plain_capacity_and_layout() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(LispString::JIT_STORAGE_CAPACITY_OFFSET, 32);
-        assert_eq!(std::mem::size_of::<LispString>(), 40);
+        assert_eq!(LispString::JIT_META_FLAGS_OFFSET, 20);
+        assert_eq!(std::mem::size_of::<LispString>(), 24);
     }
     let payload = LispString::from_unibyte(b"abc".to_vec());
     let capacity = payload.owned_capacity();
@@ -90,7 +89,7 @@ fn string_owner_observation_survives_storage_guard_unwind() {
 
 #[test]
 fn borrowed_string_owner_observation_survives_materialization() {
-    let (mut heap, owner) = string_owner(LispString::from_rodata_unibyte(b"abc\0"));
+    let (mut heap, owner) = string_owner(LispString::from_rodata_unibyte(b"abc"));
     let alias = {
         // SAFETY: the heap owns this live string; borrowing does not run a safepoint.
         let object = unsafe { &*owner.as_string_ptr().unwrap().cast::<StringObj>() };

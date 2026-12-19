@@ -19,7 +19,6 @@ fn clear_string_erases_owned_payload_before_release() {
         assert_eq!(payload.owned_capacity(), capacity);
         assert_eq!((payload.schars(), payload.size_byte()), shape);
         assert!(payload.as_bytes().iter().all(|byte| *byte == 0));
-        assert!(payload.has_trailing_nul());
     }
 }
 
@@ -54,6 +53,5 @@ fn clear_string_replaces_supplied_count_proof_with_byte_count() {
         assert!(!cleared.is_multibyte());
         assert!(cleared.has_one_byte_characters());
         assert_eq!(cleared.as_bytes(), vec![0; len]);
-        assert!(cleared.has_trailing_nul());
     }
 }

@@ -53,7 +53,6 @@ fn clear_string_preserves_owner_and_invalidates_observed_reads() {
         assert_eq!(object.data.sbytes(), len);
         assert!(!object.data.is_multibyte());
         assert!(object.data.as_bytes().iter().all(|byte| *byte == 0));
-        assert!(object.data.has_trailing_nul());
         assert!(object.header.collection_observed());
         assert!(!reads.unchanged());
     }
@@ -83,27 +82,26 @@ fn clear_string_retains_small_owned_payload_storage() {
             assert_eq!(cleared.sbytes(), len);
             assert!(!cleared.is_multibyte());
             assert_eq!(cleared.as_bytes(), vec![0; len]);
-            assert!(cleared.has_trailing_nul());
         }
     }
 }
 
 #[test]
 fn clear_string_materializes_borrowed_bytes_without_changing_the_source() {
-    static UNIBYTE: &[u8] = b"secret\0";
-    static MULTIBYTE: &[u8] = "aé界\0".as_bytes();
-    static EMPTY: &[u8] = b"\0";
+    static UNIBYTE: &[u8] = b"secret";
+    static MULTIBYTE: &[u8] = "aé界".as_bytes();
+    static EMPTY: &[u8] = b"";
     crate::test_utils::init_test_tracing();
     let mut heap = Box::new(TaggedHeap::new());
     set_tagged_heap(&mut heap);
-    // SAFETY: static storage remains mapped, has six payload bytes and a NUL,
+    // SAFETY: static storage remains mapped, has six payload bytes,
     // and contains three GNU multibyte characters.
     let multibyte =
         unsafe { heap_types__LispString__from_borrowed_bytes(MULTIBYTE.as_ptr(), 6, 3, 6, false) };
     for payload in [
         LispString::from_rodata_unibyte(UNIBYTE),
         multibyte,
-        // SAFETY: the static bytes are live and NUL-terminated. A dump can
+        // SAFETY: the static bytes are live. A dump can
         // hydrate the immovable marker over borrowed storage; it is not writable.
         unsafe {
             heap_types__LispString__from_borrowed_bytes(
@@ -132,14 +130,13 @@ fn clear_string_materializes_borrowed_bytes_without_changing_the_source() {
             assert!(cleared.is_rodata());
         }
         assert!(!cleared.is_multibyte());
-        assert!(cleared.has_trailing_nul());
         assert_eq!(alias.sbytes(), len);
         if len != 0 {
             assert!(alias.as_bytes().iter().any(|byte| *byte != 0));
         }
     }
-    assert_eq!(UNIBYTE, b"secret\0");
-    assert_eq!(MULTIBYTE, "aé界\0".as_bytes());
+    assert_eq!(UNIBYTE, b"secret");
+    assert_eq!(MULTIBYTE, "aé界".as_bytes());
 }
 
 #[test]
@@ -164,7 +161,6 @@ fn clear_string_keeps_immovable_owned_storage_and_demotes_shape() {
         assert_eq!(object.data.owned_capacity(), before_capacity);
         assert_eq!(object.data.is_immovable(), len == 0);
         assert_eq!(object.data.as_bytes(), vec![0; len]);
-        assert!(object.data.has_trailing_nul());
         assert!(builtin_clear_string(vec![owner]).unwrap().is_nil());
         assert_eq!(owner.as_lisp_string().unwrap().as_bytes(), vec![0; len]);
         assert_eq!(bytecode.as_slice(), original);

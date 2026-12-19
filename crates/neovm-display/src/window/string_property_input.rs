@@ -17,17 +17,18 @@ pub(crate) use neovm_eval::emacs_core::eval::data::layout_input::string_property
 };
 
 pub(crate) trait StringContentInputExt: Sized {
-    fn capture(identity: usize, string: &neovm_value::heap_types::LispString) -> Self;
+    fn capture(value: Value, string: &neovm_value::heap_types::LispString) -> Self;
 }
 
 impl StringContentInputExt for StringContentInput {
-    fn capture(identity: usize, string: &neovm_value::heap_types::LispString) -> Self {
+    fn capture(value: Value, string: &neovm_value::heap_types::LispString) -> Self {
+        let intervals = neovm_value::value::string_text_properties_ref_for_value(value);
         Self {
-            identity,
+            identity: value.bits(),
             bytes: string.as_bytes().into(),
             multibyte: string.is_multibyte(),
-            properties_tick: string.intervals().mutation_tick(),
-            faces: super::face_input::StringFaceInputs::capture(string.intervals()),
+            properties_tick: intervals.mutation_tick(),
+            faces: super::face_input::StringFaceInputs::capture(intervals),
         }
     }
 }
@@ -56,7 +57,7 @@ impl StringDisplayInputsExt for StringDisplayInputs {
                         Some(space) => SpecPayload::Space(space),
                         None => match spec.as_lisp_string() {
                             Some(string) => {
-                                SpecPayload::Text(StringContentInput::capture(spec.bits(), string))
+                                SpecPayload::Text(StringContentInput::capture(spec, string))
                             }
                             None => match ImageSpecIdentity::from_lisp_spec(&spec) {
                                 Some(image) => SpecPayload::Image(image),

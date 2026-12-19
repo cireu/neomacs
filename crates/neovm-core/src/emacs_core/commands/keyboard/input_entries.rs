@@ -448,10 +448,12 @@ pub(crate) use neovm_eval::emacs_core::builtins::builtin_waiting_for_user_input_
 /// visible while waiting for the key. A nil/omitted or empty prompt shows
 /// nothing (GNU only echoes a non-empty string prompt).
 pub(crate) fn display_read_prompt(eval: &mut Context, args: &[Value]) {
-    if let Some(prompt) = args.first().and_then(|v| eval.lisp_string(*v))
+    if let Some(prompt) = args
+        .first()
+        .and_then(|v| neovm_value::heap_types::PropertizedString::from_value(*v))
         && !prompt.is_empty()
     {
-        eval.set_current_message(Some(prompt.clone()));
+        eval.set_current_message_propertized(Some(prompt));
     }
 }
 

@@ -29,9 +29,7 @@ fn property_string(plist: Value) -> Value {
     // Install the live raw plist through the existing interval cons cells so
     // the encoder itself must apply first-binding and refusal rules.
     let installed = {
-        let string = value.as_lisp_string().expect("fixture string");
-        string
-            .intervals()
+        neovm_core::emacs_core::value::string_text_properties_ref_for_value(value)
             .as_table()
             .expect("fixture interval table")
             .interval_plist_at_char_pos(CharPos0::ZERO)
@@ -301,11 +299,12 @@ impl CoreEqualityEncoder {
 
     fn reference_string_props(
         &mut self,
+        value: Value,
         string: &LispString,
         scope: PropertyScope,
         depth: u32,
     ) -> Result<(), NotPlain> {
-        let intervals = string.intervals();
+        let intervals = neovm_core::emacs_core::value::string_text_properties_ref_for_value(value);
         if intervals.is_empty() {
             return Ok(());
         }
@@ -370,7 +369,12 @@ impl CoreEqualityEncoder {
 fn encode_string(value: Value, scope: PropertyScope) -> Option<Box<[u8]>> {
     let mut encoder = PlainEncoder::default();
     encoder
-        .string_props(value.as_lisp_string().expect("fixture string"), scope, 0)
+        .string_props(
+            value,
+            value.as_lisp_string().expect("fixture string"),
+            scope,
+            0,
+        )
         .ok()?;
     Some(encoder.finish())
 }
@@ -378,7 +382,12 @@ fn encode_string(value: Value, scope: PropertyScope) -> Option<Box<[u8]>> {
 fn encode_string_with_core_equality(value: Value, scope: PropertyScope) -> Option<Box<[u8]>> {
     let mut encoder = CoreEqualityEncoder::default();
     encoder
-        .reference_string_props(value.as_lisp_string().expect("fixture string"), scope, 0)
+        .reference_string_props(
+            value,
+            value.as_lisp_string().expect("fixture string"),
+            scope,
+            0,
+        )
         .ok()?;
     Some(encoder.inner.finish())
 }

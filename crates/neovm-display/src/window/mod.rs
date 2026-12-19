@@ -353,9 +353,9 @@ impl LayoutPrefixInputExt for LayoutPrefixInput {
         }
         match value.as_lisp_string() {
             Some(string) => Self::String {
-                content: string_property_input::StringContentInput::capture(value.bits(), string),
+                content: string_property_input::StringContentInput::capture(value, string),
                 display_properties: string_property_input::StringDisplayInputs::capture(
-                    string.intervals(),
+                    neovm_value::value::string_text_properties_ref_for_value(value),
                 ),
             },
             None => Self::Other(value.bits()),

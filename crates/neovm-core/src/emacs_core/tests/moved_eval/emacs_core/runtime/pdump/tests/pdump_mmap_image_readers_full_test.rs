@@ -47,12 +47,6 @@ fn file_pdump_loads_heap_string_bytes_from_mmap_image() {
             .any(|window| window == b"mapped-pdump-string"),
         "heap string bytes should live in the mmap heap section"
     );
-    assert!(
-        heap_section
-            .windows(b"mapped-pdump-string\0".len())
-            .any(|window| window == b"mapped-pdump-string\0"),
-        "mapped string bytes must include GNU's trailing NUL after SBYTES"
-    );
 
     let loaded = load_from_dump(&dump_path).expect("load should succeed");
     let value = loaded
@@ -62,7 +56,6 @@ fn file_pdump_loads_heap_string_bytes_from_mmap_image() {
     let string = value.as_lisp_string().expect("restored string");
 
     assert_eq!(string.as_bytes(), b"mapped-pdump-string");
-    assert!(string.has_trailing_nul());
     assert!(
         loaded.pdump_image_contains_ptr(value.as_string_ptr().unwrap().cast::<u8>()),
         "loaded string object must be a tagged pointer into the retained mmap image"
@@ -107,7 +100,6 @@ fn mapped_pdump_string_bytes_copy_only_on_mutation() {
         !loaded.pdump_image_contains_ptr(string.as_bytes().as_ptr()),
         "after mutation, string bytes should copy out of the mmap image"
     );
-    assert!(string.has_trailing_nul());
 }
 
 #[test]
@@ -139,7 +131,7 @@ fn file_pdump_preserves_immovable_string_size_byte() {
 fn file_pdump_preserves_rodata_string_with_static_relocation() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::test_utils::new_context();
-    let string = LispString::from_rodata_unibyte(b"rodata\0");
+    let string = LispString::from_rodata_unibyte(b"rodata");
     eval.obarray_mut()
         .set_symbol_value("test-pdump-rodata-string", Value::heap_string(string));
 
@@ -157,7 +149,6 @@ fn file_pdump_preserves_rodata_string_with_static_relocation() {
     assert_eq!(string.as_bytes(), b"rodata");
     assert_eq!(string.size_byte(), -2);
     assert!(string.is_rodata());
-    assert!(string.has_trailing_nul());
     assert!(
         !loaded.pdump_image_contains_ptr(string.as_bytes().as_ptr()),
         "rodata string bytes should point at registered static storage, not copied heap image bytes"

@@ -255,7 +255,9 @@ impl ChromeRowFingerprint {
         let root = formatted.value();
         let string = root.as_lisp_string()?;
         let mut encoder = PlainEncoder::default();
-        encoder.string_props(string, PropertyScope::Root, 0).ok()?;
+        encoder
+            .string_props(root, string, PropertyScope::Root, 0)
+            .ok()?;
         let (spans, root_index, bindings) = match projection_mode {
             ChromeSourceProjectionMode::On => {
                 let projection = ChromeSourceProjection::capture(formatted);
@@ -471,7 +473,7 @@ impl PlainEncoder {
                 self.out.push(tag::STRING);
                 self.out.push(u8::from(string.is_multibyte()));
                 self.bytes(string.as_bytes());
-                self.string_props(string, PropertyScope::Nested, depth + 1)
+                self.string_props(value, string, PropertyScope::Nested, depth + 1)
             }
             ValueKind::Cons => {
                 let mut cursor = value;
@@ -499,11 +501,12 @@ impl PlainEncoder {
 
     fn string_props(
         &mut self,
+        value: Value,
         string: &neovm_core::heap_types::LispString,
         scope: PropertyScope,
         depth: u32,
     ) -> Result<(), NotPlain> {
-        let intervals = string.intervals();
+        let intervals = neovm_core::emacs_core::value::string_text_properties_ref_for_value(value);
         if intervals.is_empty() {
             return Ok(());
         }

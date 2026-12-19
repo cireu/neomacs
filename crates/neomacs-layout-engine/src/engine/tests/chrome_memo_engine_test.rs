@@ -123,9 +123,13 @@ impl MemoFrame {
                 let help = value
                     .as_lisp_string()
                     .map(|lisp| {
+                        let intervals =
+                            neovm_core::emacs_core::value::string_text_properties_ref_for_value(
+                                value,
+                            );
                         (0..lisp.schars())
                             .filter_map(|pos| {
-                                lisp.intervals().get_property_at_char_pos(
+                                intervals.get_property_at_char_pos(
                                     neovm_core::buffer::CharPos0::new(pos),
                                     Value::symbol("help-echo"),
                                 )

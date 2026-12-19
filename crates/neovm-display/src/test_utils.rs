@@ -2292,10 +2292,11 @@ pub mod mode_line_gc_roots_test_upper_layer_helpers {
             "AB"
         };
         assert_eq!(rendered.as_utf8_str(), Some(expected));
-        let string = rendered.as_lisp_string().expect("rendered string");
-        let runs = string.intervals().object_interval_plist_runs_for_char_len(
-            neovm_edit::buffer::CharLen::new(expected.len()),
-        );
+        let _string = rendered.as_lisp_string().expect("rendered string");
+        let runs = neovm_value::value::string_text_properties_ref_for_value(rendered)
+            .object_interval_plist_runs_for_char_len(neovm_edit::buffer::CharLen::new(
+                expected.len(),
+            ));
         let first = runs.first().expect("retained first interval");
         assert_eq!(first.start(), neovm_edit::buffer::CharPos0::ZERO);
         let plist = first.plist();
