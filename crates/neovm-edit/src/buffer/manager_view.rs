@@ -24,7 +24,7 @@
 use std::ops::Deref;
 
 use neovm_value::error::Flow;
-use neovm_value::heap_types::LispString;
+use neovm_value::heap_types::{LispString, PropertizedString};
 use neovm_value::intern::SymId;
 use neovm_value::symbol::{HostMirrorMask, Obarray};
 use neovm_value::tagged::header::MarkerObj;
@@ -255,6 +255,16 @@ impl<'a> BufferManagerMut<'a> {
         text: &LispString,
     ) -> Option<()> {
         self.manager.replace_buffer_contents_lisp_string(id, text)
+    }
+
+    #[inline]
+    pub fn replace_buffer_contents_propertized_string(
+        &mut self,
+        id: BufferId,
+        text: &PropertizedString,
+    ) -> Option<()> {
+        self.manager
+            .replace_buffer_contents_propertized_string(id, text)
     }
 
     #[inline]
@@ -548,6 +558,15 @@ impl<'a> BufferManagerMut<'a> {
     }
 
     #[inline]
+    pub fn insert_propertized_string_into_buffer(
+        &mut self,
+        id: BufferId,
+        text: &PropertizedString,
+    ) -> Option<()> {
+        self.manager.insert_propertized_string_into_buffer(id, text)
+    }
+
+    #[inline]
     pub fn insert_into_buffer_before_markers(&mut self, id: BufferId, text: &str) -> Option<()> {
         self.manager.insert_into_buffer_before_markers(id, text)
     }
@@ -604,6 +623,17 @@ impl<'a> BufferManagerMut<'a> {
     }
 
     #[inline]
+    pub fn replace_buffer_emacs_byte_range_propertized_string(
+        &mut self,
+        id: BufferId,
+        byte_range: EmacsByteRange,
+        text: &PropertizedString,
+    ) -> Option<()> {
+        self.manager
+            .replace_buffer_emacs_byte_range_propertized_string(id, byte_range, text)
+    }
+
+    #[inline]
     pub fn replace_buffer_measured_region_lisp_string(
         &mut self,
         id: BufferId,
@@ -612,6 +642,17 @@ impl<'a> BufferManagerMut<'a> {
     ) -> Option<TextExtent> {
         self.manager
             .replace_buffer_measured_region_lisp_string(id, range, text)
+    }
+
+    #[inline]
+    pub fn replace_buffer_measured_region_propertized_string(
+        &mut self,
+        id: BufferId,
+        range: TextEditRange,
+        text: &PropertizedString,
+    ) -> Option<TextExtent> {
+        self.manager
+            .replace_buffer_measured_region_propertized_string(id, range, text)
     }
 
     #[doc(hidden)]

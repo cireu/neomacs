@@ -214,10 +214,6 @@ fn buffer_substring_of_a_narrowed_multibyte_buffer_does_not_recount_characters()
             assert_eq!(text.schars(), usize::try_from(hi - lo).expect("ordered"));
             assert_eq!(text.sbytes(), recounted.sbytes());
             assert_eq!(text.is_multibyte(), recounted.is_multibyte());
-            assert!(
-                !text.has_intervals(),
-                "properties are added after fontification"
-            );
         }
     }
 

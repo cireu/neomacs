@@ -333,6 +333,21 @@ fn replace_match_on_substring(
     .map_err(|msg| signal("error", vec![Value::string(msg)]))
 }
 
+fn concat_propertized_string_pieces(
+    pieces: Vec<neovm_value::heap_types::PropertizedString>,
+) -> neovm_value::heap_types::PropertizedString {
+    let mut iter = pieces.into_iter();
+    let Some(mut acc) = iter.next() else {
+        return neovm_value::heap_types::PropertizedString::plain(
+            neovm_value::heap_types::LispString::from_unibyte(Vec::new()),
+        );
+    };
+    for piece in iter {
+        acc = acc.concat(&piece);
+    }
+    acc
+}
+
 fn concat_lisp_string_pieces(
     pieces: Vec<neovm_value::heap_types::LispString>,
 ) -> neovm_value::heap_types::LispString {
@@ -346,12 +361,12 @@ fn concat_lisp_string_pieces(
     acc
 }
 
-fn empty_lisp_string(multibyte: bool) -> neovm_value::heap_types::LispString {
-    if multibyte {
+fn empty_propertized_string(multibyte: bool) -> neovm_value::heap_types::PropertizedString {
+    neovm_value::heap_types::PropertizedString::plain(if multibyte {
         neovm_value::heap_types::LispString::from_emacs_bytes(Vec::new())
     } else {
         neovm_value::heap_types::LispString::from_unibyte(Vec::new())
-    }
+    })
 }
 
 fn lisp_char_at_byte(
@@ -381,9 +396,9 @@ fn match_group_to_byte_range(
     ))
 }
 
-fn build_replacement_lisp_string(
-    source: &neovm_value::heap_types::LispString,
-    newtext: &neovm_value::heap_types::LispString,
+fn build_replacement_propertized_string(
+    source: &neovm_value::heap_types::PropertizedString,
+    newtext: &neovm_value::heap_types::PropertizedString,
     literal: bool,
     md: &super::regex::MatchData,
     // Which group `\&' stands for. GNU replaces the SUBEXP, so `\&' is the
@@ -393,7 +408,7 @@ fn build_replacement_lisp_string(
     subexp: usize,
     preserve_substitution_properties: bool,
     string_replacement: bool,
-) -> Result<neovm_value::heap_types::LispString, String> {
+) -> Result<neovm_value::heap_types::PropertizedString, String> {
     const INVALID_BACKSLASH_MSG: &str = "Invalid use of `\\' in replacement text";
 
     if literal || !newtext.as_bytes().contains(&b'\\') {
@@ -406,7 +421,7 @@ fn build_replacement_lisp_string(
     let len = newtext.byte_len();
 
     while pos < len {
-        let Some((ch, ch_len)) = lisp_char_at_byte(newtext, pos) else {
+        let Some((ch, ch_len)) = lisp_char_at_byte(&newtext.text, pos) else {
             break;
         };
         let ch_start = pos;
@@ -416,7 +431,7 @@ fn build_replacement_lisp_string(
             continue;
         }
 
-        let Some((next, next_len)) = lisp_char_at_byte(newtext, pos) else {
+        let Some((next, next_len)) = lisp_char_at_byte(&newtext.text, pos) else {
             continue;
         };
         let next_start = pos;
@@ -426,7 +441,7 @@ fn build_replacement_lisp_string(
             c if c == b'&' as u32 => {
                 if ch_start != last {
                     pieces.push(
-                        lisp_string_slice_for_replace_match(
+                        propertized_string_slice_for_replace_match(
                             newtext,
                             last,
                             ch_start,
@@ -435,9 +450,9 @@ fn build_replacement_lisp_string(
                         .expect("validated replacement literal slice"),
                     );
                 }
-                if let Some(range) = match_group_to_byte_range(source, md, subexp) {
+                if let Some(range) = match_group_to_byte_range(&source.text, md, subexp) {
                     pieces.push(
-                        lisp_string_slice_for_replace_match(
+                        propertized_string_slice_for_replace_match(
                             source,
                             range.start(),
                             range.end(),
@@ -451,7 +466,7 @@ fn build_replacement_lisp_string(
             c if (b'1' as u32..=b'9' as u32).contains(&c) => {
                 if ch_start != last {
                     pieces.push(
-                        lisp_string_slice_for_replace_match(
+                        propertized_string_slice_for_replace_match(
                             newtext,
                             last,
                             ch_start,
@@ -461,9 +476,9 @@ fn build_replacement_lisp_string(
                     );
                 }
                 let group = (c as u8 - b'0') as usize;
-                if let Some(range) = match_group_to_byte_range(source, md, group) {
+                if let Some(range) = match_group_to_byte_range(&source.text, md, group) {
                     pieces.push(
-                        lisp_string_slice_for_replace_match(
+                        propertized_string_slice_for_replace_match(
                             source,
                             range.start(),
                             range.end(),
@@ -476,7 +491,7 @@ fn build_replacement_lisp_string(
             }
             c if c == b'\\' as u32 => {
                 pieces.push(
-                    lisp_string_slice_for_replace_match(
+                    propertized_string_slice_for_replace_match(
                         newtext,
                         last,
                         next_start,
@@ -499,7 +514,7 @@ fn build_replacement_lisp_string(
 
     if last < len {
         pieces.push(
-            lisp_string_slice_for_replace_match(
+            propertized_string_slice_for_replace_match(
                 newtext,
                 last,
                 len,
@@ -510,20 +525,20 @@ fn build_replacement_lisp_string(
     }
 
     if pieces.is_empty() {
-        Ok(empty_lisp_string(
+        Ok(empty_propertized_string(
             source.is_multibyte() || newtext.is_multibyte(),
         ))
     } else {
-        Ok(concat_lisp_string_pieces(pieces))
+        Ok(concat_propertized_string_pieces(pieces))
     }
 }
 
-fn lisp_string_slice_for_replace_match(
-    string: &neovm_value::heap_types::LispString,
+fn propertized_string_slice_for_replace_match(
+    string: &neovm_value::heap_types::PropertizedString,
     start: usize,
     end: usize,
     preserve_properties: bool,
-) -> Option<neovm_value::heap_types::LispString> {
+) -> Option<neovm_value::heap_types::PropertizedString> {
     if preserve_properties {
         string.slice(start, end)
     } else {
@@ -540,16 +555,40 @@ pub fn replace_match_lisp_string_with_syntax(
     subexp: usize,
     match_data: &Option<super::regex::MatchData>,
 ) -> Result<neovm_value::heap_types::LispString, String> {
+    let source = neovm_value::heap_types::PropertizedString::plain(source.clone());
+    let newtext = neovm_value::heap_types::PropertizedString::plain(newtext.clone());
+    replace_match_propertized_string_with_syntax(
+        &source, newtext_ref(&newtext), fixedcase, literal, subexp, match_data,
+    )
+    .map(neovm_value::heap_types::PropertizedString::into_plain_text)
+}
+
+#[inline(always)]
+fn newtext_ref(
+    s: &neovm_value::heap_types::PropertizedString,
+) -> &neovm_value::heap_types::PropertizedString {
+    s
+}
+
+#[doc(hidden)]
+pub fn replace_match_propertized_string_with_syntax(
+    source: &neovm_value::heap_types::PropertizedString,
+    newtext: &neovm_value::heap_types::PropertizedString,
+    fixedcase: bool,
+    literal: bool,
+    subexp: usize,
+    match_data: &Option<super::regex::MatchData>,
+) -> Result<neovm_value::heap_types::PropertizedString, String> {
     // Replacing into a STRING: `\?' is tolerated as a literal (search.c:2567).
-    replace_match_lisp_string_with_syntax_and_properties(
+    replace_match_propertized_string_with_syntax_and_properties(
         source, newtext, fixedcase, literal, subexp, match_data, true, true, None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn replace_match_lisp_string_with_syntax_and_properties(
-    source: &neovm_value::heap_types::LispString,
-    newtext: &neovm_value::heap_types::LispString,
+fn replace_match_propertized_string_with_syntax_and_properties(
+    source: &neovm_value::heap_types::PropertizedString,
+    newtext: &neovm_value::heap_types::PropertizedString,
     fixedcase: bool,
     literal: bool,
     subexp: usize,
@@ -561,12 +600,12 @@ fn replace_match_lisp_string_with_syntax_and_properties(
         &crate::emacs_core::casetab::CaseTableOverride,
         neovm_value::tagged::SymbolMode,
     )>,
-) -> Result<neovm_value::heap_types::LispString, String> {
+) -> Result<neovm_value::heap_types::PropertizedString, String> {
     let md = match match_data {
         Some(md) => md,
         None => return Err(super::regex::REPLACE_MATCH_SUBEXP_MISSING.to_string()),
     };
-    let Some(byte_range) = match_group_to_byte_range(source, md, subexp) else {
+    let Some(byte_range) = match_group_to_byte_range(&source.text, md, subexp) else {
         return Err(super::regex::REPLACE_MATCH_SUBEXP_MISSING.to_string());
     };
     let byte_start = byte_range.start();
@@ -581,7 +620,7 @@ fn replace_match_lisp_string_with_syntax_and_properties(
     let after = source
         .slice(byte_end, source.byte_len())
         .expect("validated replace-match suffix slice");
-    let mut replacement = build_replacement_lisp_string(
+    let mut replacement = build_replacement_propertized_string(
         source,
         newtext,
         literal,
@@ -593,18 +632,19 @@ fn replace_match_lisp_string_with_syntax_and_properties(
 
     if !fixedcase {
         let matched = source
-            .slice(byte_start, byte_end)
+            .text
+            .slice_no_properties(byte_start, byte_end)
             .expect("validated replace-match matched slice");
         // Issue #131: case-preserve over the real Emacs char codes of the
         // matched/replacement LispStrings instead of round-tripping through the
         // PUA-sentinel storage form, so eight-bit bytes and PUA glyphs are not
         // confused.
-        let mut cased = if let Some((syntax_table, casetab, mode)) = buffer_case_context {
+        let cased = if let Some((syntax_table, casetab, mode)) = buffer_case_context {
             // GNU `Freplace_match` case analysis uses the buffer's case table
             // (UPPERCASEP/LOWERCASEP) and syntax table (word boundaries), so a
             // custom case table (set-case-syntax-pair) capitalizes accordingly.
             crate::emacs_core::casefiddle::apply_replace_match_case_lisp_cased(
-                &replacement,
+                &replacement.text,
                 &matched,
                 |ch| {
                     syntax_table.char_syntax_with_symbols(ch, mode)
@@ -615,15 +655,24 @@ fn replace_match_lisp_string_with_syntax_and_properties(
                 casetab,
             )
         } else {
-            crate::emacs_core::casefiddle::apply_replace_match_case_lisp(&replacement, &matched)
+            crate::emacs_core::casefiddle::apply_replace_match_case_lisp(
+                &replacement.text,
+                &matched,
+            )
         };
-        if cased.schars() == replacement.schars() {
-            *cased.intervals_mut() = replacement.intervals().to_owned_table();
-        }
-        replacement = cased;
+        let props = if cased.schars() == replacement.schars() {
+            replacement.props
+        } else {
+            None
+        };
+        replacement = neovm_value::heap_types::PropertizedString { text: cased, props };
     }
 
-    Ok(concat_lisp_string_pieces(vec![before, replacement, after]))
+    Ok(concat_propertized_string_pieces(vec![
+        before,
+        replacement,
+        after,
+    ]))
 }
 
 #[doc(hidden)]
@@ -636,6 +685,23 @@ pub fn compute_buffer_replacement_lisp_string(
     match_data: &Option<super::regex::MatchData>,
     mode: neovm_value::tagged::SymbolMode,
 ) -> Result<(usize, usize, neovm_value::heap_types::LispString), String> {
+    let newtext = neovm_value::heap_types::PropertizedString::plain(newtext.clone());
+    let (start, end, rep) = compute_buffer_replacement_propertized_string(
+        buf, &newtext, fixedcase, literal, subexp, match_data, mode,
+    )?;
+    Ok((start, end, rep.into_plain_text()))
+}
+
+#[doc(hidden)]
+pub fn compute_buffer_replacement_propertized_string(
+    buf: &neovm_edit::buffer::Buffer,
+    newtext: &neovm_value::heap_types::PropertizedString,
+    fixedcase: bool,
+    literal: bool,
+    subexp: usize,
+    match_data: &Option<super::regex::MatchData>,
+    mode: neovm_value::tagged::SymbolMode,
+) -> Result<(usize, usize, neovm_value::heap_types::PropertizedString), String> {
     let md = match match_data {
         Some(md) => md,
         None => return Err(super::regex::REPLACE_MATCH_SUBEXP_MISSING.to_string()),
@@ -666,10 +732,9 @@ pub fn compute_buffer_replacement_lisp_string(
     let group0_start = group0.start();
     let group0_byte_start = buffer_match_char_pos_to_byte_pos(buf, group0_start);
     let group0_byte_end = buffer_match_char_pos_to_byte_pos(buf, group0.end());
-    let source = buf.buffer_substring_lisp_string_range(neovm_edit::buffer::EmacsByteRange::new(
-        group0_byte_start,
-        group0_byte_end,
-    ));
+    let source = buf.buffer_substring_propertized_string_range(
+        neovm_edit::buffer::EmacsByteRange::new(group0_byte_start, group0_byte_end),
+    );
     // Group positions are 1-based buffer chars; re-base them to 0-based
     // offsets within `source` (whose char 0 is the first char of group 0).
     let replacement_match_data = super::regex::MatchData::string(
@@ -677,7 +742,7 @@ pub fn compute_buffer_replacement_lisp_string(
             .into_iter()
             .map(|group| group.map(|group| group.saturating_sub(group0_start)))
             .collect(),
-        Some(super::regex::SearchedString::Owned(source.clone())),
+        Some(super::regex::SearchedString::Owned(source.text.clone())),
     );
 
     let replacement_match_option = Some(replacement_match_data.clone());
@@ -687,7 +752,7 @@ pub fn compute_buffer_replacement_lisp_string(
     let buffer_case_override =
         crate::emacs_core::casetab::CaseTableOverride::for_buffer_readonly_with_symbols(buf, mode);
     // Replacing into a BUFFER: `\?' is an invalid escape (search.c:2694).
-    let replacement = replace_match_lisp_string_with_syntax_and_properties(
+    let replacement = replace_match_propertized_string_with_syntax_and_properties(
         &source,
         newtext,
         fixedcase,
@@ -700,7 +765,7 @@ pub fn compute_buffer_replacement_lisp_string(
     )?;
     let replace_start = if replacement_match_data.source().is_string() {
         super::regex::char_pos_to_byte_lisp_string(
-            &source,
+            &source.text,
             replacement_match_data
                 .group(subexp)
                 .map(|group| group.start())
@@ -711,7 +776,7 @@ pub fn compute_buffer_replacement_lisp_string(
     };
     let replace_end = if replacement_match_data.source().is_string() {
         super::regex::char_pos_to_byte_lisp_string(
-            &source,
+            &source.text,
             replacement_match_data
                 .group(subexp)
                 .map(|group| group.end())

@@ -159,7 +159,7 @@ pub fn delete_text_range<H: crate::emacs_core::edit_host::EditHost>(
     host: &mut H,
     range: TextEditRange,
     deleted: DeletedText,
-) -> Result<Option<neovm_value::heap_types::LispString>, Flow> {
+) -> Result<Option<neovm_value::heap_types::PropertizedString>, Flow> {
     let Some(prepared) = PendingTextEdit::new(range, RemeasureRule::DeleteRange).prepare(host)?
     else {
         return Ok(None);
@@ -184,9 +184,11 @@ pub fn delete_text_range<H: crate::emacs_core::edit_host::EditHost>(
     super::signal_after_text_change(host, crate::buffer::TextChange::deletion(deleted_range))?;
     Ok(match deleted {
         DeletedText::Discard => None,
-        DeletedText::Return => {
-            Some(text.unwrap_or_else(|| empty_buffer_string(&host.edit_and_vars().0.buffers)))
-        }
+        DeletedText::Return => Some(text.unwrap_or_else(|| {
+            neovm_value::heap_types::PropertizedString::plain(empty_buffer_string(
+                &host.edit_and_vars().0.buffers,
+            ))
+        })),
     })
 }
 

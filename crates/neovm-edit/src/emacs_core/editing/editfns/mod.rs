@@ -238,6 +238,35 @@ pub fn replace_buffer_emacs_byte_range_lisp_string<H: crate::emacs_core::edit_ho
     Ok(())
 }
 
+#[doc(hidden)]
+pub fn replace_buffer_emacs_byte_range_propertized_string<
+    H: crate::emacs_core::edit_host::EditHost,
+>(
+    host: &mut H,
+    buffer_id: crate::buffer::BufferId,
+    byte_range: EmacsByteRange,
+    replacement: &neovm_value::heap_types::PropertizedString,
+) -> Result<(), Flow> {
+    let range = buffer_edit_range_for_byte_range_in_manager(
+        &host.edit_and_vars().0.buffers,
+        buffer_id,
+        byte_range,
+    )?;
+    let pending = PendingTextEdit::new(range, RemeasureRule::ReplaceRange);
+    let Some(prepared) = pending.prepare(host)? else {
+        return Ok(());
+    };
+    let new_extent = prepared
+        .lease(&mut host.edit_and_vars().0.buffers)
+        .and_then(|lease| lease.replace_propertized(replacement))
+        .ok_or_else(|| signal("error", vec![Value::string("Selecting deleted buffer")]))?;
+    signal_after_text_change(
+        host,
+        crate::buffer::TextChange::new(prepared.range(), new_extent),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn text_change_for_replacement_in_manager(
     buffers: &BufferManager,
     buffer_id: crate::buffer::BufferId,
@@ -2184,7 +2213,7 @@ pub fn builtin_delete_and_extract_region<H: crate::emacs_core::edit_host::EditHo
     // hooks, and it is the same string `record_delete` gets -- one
     // `make_buffer_string_both`, not a substring plus a second copy for undo.
     Ok(delete_text_range(host, delete_range, DeletedText::Return)?
-        .map_or_else(|| Value::string(""), Value::heap_string))
+        .map_or_else(|| Value::string(""), Value::heap_propertized_string))
 }
 
 /// `(erase-buffer)` — delete all text and remove any narrowing restriction.

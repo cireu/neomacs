@@ -4181,6 +4181,18 @@ impl Buffer {
             .copy_emacs_byte_range_to(self.clamped_emacs_byte_range(range), out);
     }
 
+    pub fn export_lisp_string_for_range(
+        &self,
+        range: EmacsByteRange,
+        known_chars: Option<CharLen>,
+    ) -> neovm_value::heap_types::LispString {
+        self.text.export_lisp_string_for_range(
+            self.clamped_emacs_byte_range(range),
+            known_chars,
+            self.get_multibyte(),
+        )
+    }
+
     pub fn emacs_byte_at_pos(&self, pos: EmacsBytePos) -> Option<u8> {
         self.text
             .emacs_byte_at_pos(self.clamped_emacs_byte_pos(pos))
@@ -4966,20 +4978,28 @@ impl Buffer {
         out
     }
 
-    /// Return the range `[start, end)` as a Lisp string preserving the
-    /// buffer's multibyte/unibyte semantics.
+    /// Return the range `[start, end)` as a propertized Lisp string preserving
+    /// both multibyte/unibyte semantics and buffer text properties.
+    pub fn buffer_substring_propertized_string_range(
+        &self,
+        range: EmacsByteRange,
+    ) -> neovm_value::heap_types::PropertizedString {
+        let text = self.buffer_substring_lisp_string_no_properties_range(range);
+        let props = self
+            .text
+            .text_props_slice_emacs_byte_range(self.clamped_emacs_byte_range(range));
+        neovm_value::heap_types::PropertizedString::new(text, (!props.is_empty()).then_some(props))
+    }
+
+    /// Return the range `[start, end)` as a plain Lisp string preserving the
+    /// buffer's multibyte/unibyte semantics (without properties; callers needing
+    /// properties use [`Self::buffer_substring_propertized_string_range`] or
+    /// [`Self::buffer_substring_value_range`]).
     pub fn buffer_substring_lisp_string_range(
         &self,
         range: EmacsByteRange,
     ) -> neovm_value::heap_types::LispString {
-        let mut string = self.buffer_substring_lisp_string_no_properties_range(range);
-        let props = self
-            .text
-            .text_props_slice_emacs_byte_range(self.clamped_emacs_byte_range(range));
-        if !props.is_empty() {
-            *string.intervals_mut() = props;
-        }
-        string
+        self.buffer_substring_lisp_string_no_properties_range(range)
     }
 
     /// Return the range `[start, end)` as a Lisp string without copying the
@@ -4998,9 +5018,9 @@ impl Buffer {
         }
     }
 
-    /// Return the range `[start, end)` as a Lisp value string.
+    /// Return the range `[start, end)` as a Lisp value string (with properties).
     pub fn buffer_substring_value_range(&self, range: EmacsByteRange) -> Value {
-        Value::heap_string(self.buffer_substring_lisp_string_range(range))
+        Value::heap_propertized_string(self.buffer_substring_propertized_string_range(range))
     }
 
     /// Return a `String` copy of the Emacs-byte range `[start, end)`.
@@ -9004,6 +9024,35 @@ impl BufferManager {
         }
         if !text.is_empty() {
             self.insert_lisp_string_into_buffer(id, text)?;
+            self.goto_buffer_emacs_byte_pos(id, EmacsBytePos::new(0))?;
+        }
+        Some(())
+    }
+
+    pub fn replace_buffer_contents_propertized_string(
+        &mut self,
+        id: BufferId,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> Option<()> {
+        debug_assert_eq!(
+            self.buffers.get(&id)?.get_multibyte(),
+            text.is_multibyte(),
+            "replace_buffer_contents_propertized_string expects text already converted to target buffer representation",
+        );
+        let delete_range = {
+            let buf = self.buffers.get(&id)?;
+            buf.full_emacs_byte_range()
+        };
+        if !delete_range.is_empty() {
+            self.delete_buffer_emacs_byte_range(id, delete_range)?;
+        }
+        {
+            let buf = self.storage_mut().buffers.get_mut(&id)?;
+            buf.widen();
+            buf.goto_emacs_byte_pos(EmacsBytePos::new(0));
+        }
+        if !text.is_empty() {
+            self.insert_propertized_string_into_buffer(id, text)?;
             self.goto_buffer_emacs_byte_pos(id, EmacsBytePos::new(0))?;
         }
         Some(())

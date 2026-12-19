@@ -930,8 +930,8 @@ fn physical_edit_lease_consumes_typed_multibyte_mutations() {
         .expect("live extract lease")
         .delete_and_extract()
         .expect("extracted é");
-    assert_eq!(extracted.as_bytes(), "é".as_bytes());
-    assert!(extracted.is_multibyte());
+    assert_eq!(extracted.text.as_bytes(), "é".as_bytes());
+    assert!(extracted.text.is_multibyte());
     assert_eq!(buffers.get(id).expect("live buffer").buffer_string(), "a€");
     let extent = buffers
         .prepare_buffer_edit(

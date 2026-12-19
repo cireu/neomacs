@@ -230,8 +230,9 @@ fn rope_char_code_at(rope: &Rope, byte_pos: usize) -> Option<u32> {
 }
 
 fn insert_rope_str(rope: &mut Rope, byte_pos: usize, text: &str) {
-    let bytes = crate::buffer::storage_string::storage_string_to_buffer_bytes(text, rope.multibyte);
-    let extent = TextExtent::from_emacs_bytes(&bytes, rope.multibyte);
+    let multibyte = rope.is_multibyte();
+    let bytes = crate::buffer::storage_string::storage_string_to_buffer_bytes(text, multibyte);
+    let extent = TextExtent::from_emacs_bytes(&bytes, multibyte);
     rope.insert_measured_emacs_bytes(EmacsBytePos::new(byte_pos), &bytes, extent);
 }
 
@@ -268,7 +269,7 @@ fn replace_rope_same_len(rope: &mut Rope, start: usize, end: usize, replacement:
     rope.replace_same_len_measured_range(
         TextReplacement::new(
             edit_range,
-            TextExtent::from_emacs_bytes(replacement, rope.multibyte),
+            TextExtent::from_emacs_bytes(replacement, rope.is_multibyte()),
         ),
         replacement,
     );
@@ -1150,11 +1151,89 @@ fn rope_shared_slab_zero_copy_mount_and_lazy_leaf_promotion() {
     // 原 SharedByteSlab 与 LispString 和 Rope 叶子共享同一物理块（refcount > 2）
     assert!(slab.refcount() > 2);
 
-    // 仅在首叶原地插入 4 字节：仅该热叶升格为 MicroGap，其余冷叶仍保持 SharedSlice！
+    // 仅在首叶原地插入 4 字节：仅该热叶升格为 UniqueGap，其余冷叶仍保持 Contiguous！
     insert_rope_str(&mut rope, 5, "EDIT");
     rope.assert_invariants();
     assert_eq!(rope.shared_slab_leaf_count(), initial_shared_leaves - 1);
     assert_eq!(&rope.dump_text()[..12], b"01234EDIT567");
     // 原 CoW LispString 保持纹丝不动
     assert_eq!(s.as_bytes(), raw.as_bytes());
+}
+
+#[test]
+fn rope_bidirectional_cow_freeze_export_and_contiguous_tail_append() {
+    use neovm_value::heap_types::LispString;
+    use neovm_value::shared_slab::{SharedByteSlab, SharedSlabSlice};
+    use neovm_value::text_meta::TextEncoding;
+
+    // 1. 热编辑形成 UniqueGap 单叶（1200B >= 512B），调用 try_freeze_and_export_slab_slice
+    //    原地将 UniqueGap 冻结回 Contiguous 并零拷贝导出 SharedSlabSlice。
+    let mut rope = Rope::new();
+    let payload = "abcdefghij".repeat(120); // 1200B
+    insert_rope_str(&mut rope, 0, &payload);
+    // 在中间打字触发 UniqueGap 升格
+    insert_rope_str(&mut rope, 100, "HOT");
+    rope.assert_invariants();
+    assert_eq!(rope.shared_slab_leaf_count(), 0);
+
+    let full_range = byte_range(0, rope.len());
+    let (exported_slice, exported_meta) = rope
+        .try_freeze_and_export_slab_slice(full_range, None)
+        .expect("exclusive UniqueGap >= 512B should freeze in place and export zero-copy");
+    assert_eq!(exported_meta.encoding, TextEncoding::Multibyte);
+    assert_eq!(exported_meta.char_len, rope.len());
+    assert!(exported_meta.all_ascii);
+    assert_eq!(rope.shared_slab_leaf_count(), 1);
+    assert_eq!(exported_slice.slab().refcount(), 2);
+
+    let exported_str = LispString::from_shared_slab_with_meta(
+        exported_slice.clone(),
+        exported_meta,
+    );
+    assert_eq!(exported_str.as_bytes(), rope.dump_text().as_slice());
+    assert_eq!(exported_slice.slab().refcount(), 3);
+
+    // 2. 导出后再次在中间编辑：冷叶感知 rc > 1，CoW 分裂升格为 UniqueGap，原 LispString 不受影响
+    insert_rope_str(&mut rope, 50, "COW");
+    rope.assert_invariants();
+    assert_eq!(rope.shared_slab_leaf_count(), 0);
+    assert_eq!(exported_slice.slab().refcount(), 2); // 仅剩 exported_slice 与 exported_str
+    assert_eq!(&exported_str.as_bytes()[50..56], b"abcdef");
+
+    // 3. 大段 SharedSlabSlice 通过 insert_shared_slab_slice 零拷贝插进已有 Rope 中间
+    let big_raw = "0123456789ABCDEF".repeat(300); // 4800B
+    let big_slab = SharedByteSlab::from_bytes(big_raw.as_bytes());
+    let big_slice = SharedSlabSlice::from_slab(big_slab.clone(), 0, big_raw.len());
+    let extent = TextExtent::from_emacs_bytes(big_raw.as_bytes(), true);
+    let insert_pos = 100;
+    let before = rope.dump_text();
+    rope.insert_shared_slab_slice(EmacsBytePos::new(insert_pos), big_slice, extent);
+    rope.assert_invariants();
+    assert!(
+        rope.shared_slab_leaf_count() >= 2,
+        "inserted 4800B slice should mount cold Contiguous leaves"
+    );
+    assert!(big_slab.refcount() >= 3);
+    let mut expected = Vec::with_capacity(before.len() + big_raw.len());
+    expected.extend_from_slice(&before[..insert_pos]);
+    expected.extend_from_slice(big_raw.as_bytes());
+    expected.extend_from_slice(&before[insert_pos..]);
+    assert_eq!(rope.dump_text(), expected);
+
+    // 4. 独占 Contiguous 叶尾追：通过预留富余容量的 slab 验证 try_append_in_place 原地追加不升级 UniqueGap
+    let mut ubuf = neovm_value::shared_slab::UniqueSlabBuf::with_capacity(1024);
+    ubuf.extend_from_slice(b"line-0001\n");
+    let mut tail_rope = Rope::from_shared_slab_slice(ubuf.freeze_to_slice(), true);
+    assert_eq!(tail_rope.shared_slab_leaf_count(), 1);
+    for i in 0..20 {
+        let line = format!("line-{i:04}\n");
+        let end = tail_rope.len();
+        insert_rope_str(&mut tail_rope, end, &line);
+    }
+    tail_rope.assert_invariants();
+    assert_eq!(
+        tail_rope.shared_slab_leaf_count(),
+        1,
+        "unique Contiguous leaf tail append should stay Contiguous via try_append_in_place"
+    );
 }

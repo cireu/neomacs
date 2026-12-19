@@ -905,7 +905,7 @@ fn multibyte_lines(nchars: usize) -> String {
 }
 
 fn put_string_property(
-    string: &mut LispString,
+    string: &mut neovm_value::heap_types::PropertizedString,
     start: usize,
     end: usize,
     name: &'static str,
@@ -930,7 +930,7 @@ fn string_syntax_run_refills_do_not_rescan_the_string() {
     let obarray = neovm_value::symbol::Obarray::new();
     let buffers = BufferManager::new();
     let nchars = 200_000;
-    let mut string = LispString::from_utf8(&multibyte_lines(nchars));
+    let mut string = neovm_value::heap_types::PropertizedString::from_utf8(&multibyte_lines(nchars));
     assert_eq!(string.schars(), nchars);
     assert!(string.sbytes() > nchars, "the string is multibyte");
     let bold = Value::symbol("bold");
@@ -940,13 +940,13 @@ fn string_syntax_run_refills_do_not_rescan_the_string() {
     let props = SyntaxProperties::for_scan(true, UnboundVariables(&obarray), &buffers);
     let scans_before = neovm_value::emacs_char::position_conversion_scan_steps_for_test();
 
-    let forward = StringSyntaxPropByteRun::new(props, &string, string.intervals().as_table());
+    let forward = StringSyntaxPropByteRun::new(props, &string.text, string.intervals().as_table());
     for byte in 0..string.sbytes() {
         assert!(forward.syntax_table_prop_at_string_byte(byte).is_none());
     }
     // A scan that starts mid-string and runs backward, as `\b` and the
     // backward syntax skips do.
-    let backward = StringSyntaxPropByteRun::new(props, &string, string.intervals().as_table());
+    let backward = StringSyntaxPropByteRun::new(props, &string.text, string.intervals().as_table());
     for byte in (0..string.sbytes() / 2).rev() {
         assert!(backward.syntax_table_prop_at_string_byte(byte).is_none());
     }
@@ -978,14 +978,15 @@ fn string_syntax_run_refills_cost_no_more_than_the_nearer_string_end() {
     let buffers = BufferManager::new();
     let nchars = 200_000;
     let text = "é".repeat(nchars);
-    let mut whole = LispString::from_utf8(&text);
+    let mut whole = neovm_value::heap_types::PropertizedString::from_utf8(&text);
     put_string_property(&mut whole, 0, nchars, "fontified", Value::T);
-    let mut head = LispString::from_utf8(&text);
+    let mut head = neovm_value::heap_types::PropertizedString::from_utf8(&text);
     put_string_property(&mut head, 0, 5, "face", Value::symbol("bold"));
     let props = SyntaxProperties::for_scan(true, UnboundVariables(&obarray), &buffers);
     for string in [&whole, &head] {
         for start in (0..2000).map(|i| 2 * i) {
-            let run = StringSyntaxPropByteRun::new(props, string, string.intervals().as_table());
+            let run =
+                StringSyntaxPropByteRun::new(props, &string.text, string.intervals().as_table());
             let read = start..start + 20;
             for byte in read.clone().step_by(2) {
                 assert!(run.syntax_table_prop_at_string_byte(byte).is_none());
@@ -1019,9 +1020,10 @@ fn string_syntax_runs_walked_from_a_neighbour_match_a_fresh_lookup() {
     let string = varied_syntax_intervals(&text);
     let props = SyntaxProperties::for_scan(true, UnboundVariables(&obarray), &buffers);
     let intervals = string.intervals().as_table();
-    let lisp = Value::heap_string(varied_syntax_intervals(&text));
+    let lisp = Value::heap_propertized_string(varied_syntax_intervals(&text));
     let lisp_string = lisp.as_lisp_string().expect("a Lisp string");
-    let lisp_intervals = lisp_string.intervals().as_table();
+    let lisp_intervals_ref = neovm_value::value::string_text_properties_ref_for_value(lisp);
+    let lisp_intervals = lisp_intervals_ref.as_table();
     let table = intervals.expect("the string has intervals");
     // The matcher reads at character starts (and the end); a byte inside a
     // character is not a GNU syntax position.
@@ -1039,24 +1041,24 @@ fn string_syntax_runs_walked_from_a_neighbour_match_a_fresh_lookup() {
     neovm_value::string_pos_cache::install_notification_hook_for_test();
     neovm_value::string_pos_cache::reset_string_pos_cache();
     for order in [forward, backward, jumping] {
-        let walked = StringSyntaxPropByteRun::new(props, &string, intervals);
+        let walked = StringSyntaxPropByteRun::new(props, &string.text, intervals);
         let walked_lisp = StringSyntaxPropByteRun::for_source(
             props,
             StringSyntaxPositionSource::try_from(&lisp).expect("a Lisp string"),
             lisp_intervals,
         );
         for &byte in &order {
-            let fresh = StringSyntaxPropByteRun::new(props, &string, intervals);
+            let fresh = StringSyntaxPropByteRun::new(props, &string.text, intervals);
             let expected = fresh
                 .syntax_table_prop_at_string_byte(byte)
                 .map(Value::bits);
-            let char_pos = usize::try_from(string.byte_to_gnu_char_pos(byte).get())
+            let char_pos = usize::try_from(string.text.byte_to_gnu_char_pos(byte).get())
                 .expect("a character start");
             let (_, start, end) =
                 table.interval_plist_run_at_char_pos(CharPos0::new(char_pos), string.schars());
             let run = (
-                string.char_to_byte_pos(start.get()),
-                string.char_to_byte_pos(end.get()),
+                string.text.char_to_byte_pos(start.get()),
+                string.text.char_to_byte_pos(end.get()),
             );
             for (name, walked) in [("owned", &walked), ("lisp", &walked_lisp)] {
                 assert_eq!(
@@ -1080,7 +1082,7 @@ fn string_syntax_runs_walked_from_a_neighbour_match_a_fresh_lookup() {
             {
                 assert_eq!(
                     char_pos,
-                    string.byte_to_gnu_char_pos(byte_pos),
+                    string.text.byte_to_gnu_char_pos(byte_pos),
                     "cached pair after byte {byte}"
                 );
             }
@@ -1096,8 +1098,8 @@ fn string_syntax_runs_walked_from_a_neighbour_match_a_fresh_lookup() {
 /// `text` with `syntax-table` intervals of 1 to 11 characters and gaps of 0
 /// to 3 between them, behind a 200-character interval at the start and in
 /// front of one at the end.
-fn varied_syntax_intervals(text: &str) -> LispString {
-    let mut string = LispString::from_utf8(text);
+fn varied_syntax_intervals(text: &str) -> neovm_value::heap_types::PropertizedString {
+    let mut string = neovm_value::heap_types::PropertizedString::from_utf8(text);
     let nchars = string.schars();
     let mut start = 200;
     let mut k = 0_i64;

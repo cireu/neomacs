@@ -3645,7 +3645,10 @@ fn hash_value_content(value: Value, depth: u32, hasher: &mut rustc_hash::FxHashe
                     // counter catches that; two strings built the same way
                     // reach the same counter, so it does not over-invalidate
                     // an honest rebuild.
-                    hasher.write_u64(s.intervals().mutation_tick());
+                    hasher.write_u64(
+                        neovm_value::value::string_text_properties_ref_for_value(value)
+                            .mutation_tick(),
+                    );
                 }
                 None => hasher.write_u64(value.bits() as u64),
             }

@@ -71,7 +71,7 @@ impl Written {
         ctx: &mut H,
         buffer: BufferId,
         coding: RuntimeCodingSystem,
-        text: &LispString,
+        text: &neovm_value::heap_types::PropertizedString,
         produced: i64,
     ) -> Result<Self, Flow> {
         let produced = CharLen::new(usize::try_from(produced).map_err(|_| invalid_endpoint())?);
@@ -124,8 +124,21 @@ impl Written {
         )
     }
 
+    pub(super) fn text_propertized<H: TextHost>(
+        &self,
+        ctx: &H,
+    ) -> Result<neovm_value::heap_types::PropertizedString, Flow> {
+        let buffer = ctx.buffers().get(self.buffer).ok_or_else(deleted)?;
+        Ok(
+            buffer.buffer_substring_propertized_string_range(EmacsByteRange::new(
+                self.before.byte_start(),
+                self.end,
+            )),
+        )
+    }
+
     pub(super) fn runs<H: TextHost>(&self, ctx: &H) -> Result<Vec<StringTextPropertyRun>, Flow> {
-        let text = self.text(ctx)?;
+        let text = self.text_propertized(ctx)?;
         Ok(text
             .intervals()
             .object_interval_plist_runs_for_char_len(CharLen::new(text.schars()))
@@ -177,21 +190,22 @@ impl Written {
 
     /// Synchronize both bytes and intervals. LispString equality deliberately
     /// ignores properties, so identical bytes cannot skip interval updates.
-    fn synchronize<H: TextHost>(&mut self, ctx: &mut H, text: &LispString) -> Result<(), Flow> {
-        let stored = coding_result_for_buffer_multibyte(
+    fn synchronize<H: TextHost>(
+        &mut self,
+        ctx: &mut H,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> Result<(), Flow> {
+        let stored = super::coding_result_for_buffer_multibyte_propertized(
             text,
             ctx.buffers()
                 .get(self.buffer)
                 .ok_or_else(deleted)?
                 .get_multibyte(),
         );
-        let rooted = RetainedLispValue::from(Value::heap_string(stored));
-        let stored = rooted
-            .as_ref()
-            .as_lisp_string()
-            .expect("retained conversion string")
-            .clone();
-        let current = self.text(ctx)?;
+        let rooted = RetainedLispValue::from(Value::heap_propertized_string(stored));
+        let stored = neovm_value::heap_types::PropertizedString::from_value(*rooted.as_ref())
+            .expect("retained conversion string");
+        let current = self.text_propertized(ctx)?;
         let previous = ctx.buffers().current_buffer_id();
         let _ =
             ctx.select_current_buffer(self.buffer, neovm_edit::buffer::BufferRecording::Recorded);
@@ -207,11 +221,11 @@ impl Written {
                     .goto_buffer_emacs_byte_pos(self.buffer, self.before.byte_start())
                     .ok_or_else(deleted)?;
                 ctx.buffers_view_mut()
-                    .insert_lisp_string_into_buffer(self.buffer, &stored)
+                    .insert_propertized_string_into_buffer(self.buffer, &stored)
                     .ok_or_else(deleted)?;
             } else if current != stored {
                 ctx.buffers_view_mut()
-                    .replace_buffer_emacs_byte_range_lisp_string(
+                    .replace_buffer_emacs_byte_range_propertized_string(
                         self.buffer,
                         EmacsByteRange::new(self.before.byte_start(), self.end),
                         &stored,
@@ -269,7 +283,7 @@ impl Written {
     pub(super) fn complete_production<H: TextHost>(
         &mut self,
         ctx: &mut H,
-        text: &LispString,
+        text: &neovm_value::heap_types::PropertizedString,
         produced: CharLen,
     ) -> Result<(), Flow> {
         if matches!(self.production, ProductionUndo::Completed) {
@@ -585,11 +599,11 @@ impl<'a, H: TextHost> Sink<'a, H> {
                     .buffers()
                     .get(id)
                     .ok_or_else(deleted)?
-                    .buffer_substring_lisp_string_range(EmacsByteRange::new(
+                    .buffer_substring_propertized_string_range(EmacsByteRange::new(
                         before.byte_start(),
                         before.byte_end(),
                     ));
-                Some(RetainedLispValue::from(Value::heap_string(text)))
+                Some(RetainedLispValue::from(Value::heap_propertized_string(text)))
             } else {
                 None
             };

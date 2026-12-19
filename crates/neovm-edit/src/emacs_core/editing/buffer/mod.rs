@@ -2456,11 +2456,8 @@ impl InsertPiece {
     /// pipeline. Lisp string properties normally live beside a tagged Value;
     /// `ReplaceTextPlan` deliberately owns both in one `LispString`.
     #[doc(hidden)]
-    pub fn into_replacement_text(mut self) -> neovm_value::heap_types::LispString {
-        if let Some(properties) = self.text_props {
-            *self.text.intervals_mut() = properties;
-        }
-        self.text
+    pub fn into_replacement_text(self) -> neovm_value::heap_types::PropertizedString {
+        neovm_value::heap_types::PropertizedString::new(self.text, self.text_props)
     }
 }
 
@@ -2717,28 +2714,20 @@ pub fn lisp_string_from_buffer_bytes(
 
 #[doc(hidden)]
 pub fn buffer_slice_value_range(buf: &crate::buffer::Buffer, byte_range: EmacsByteRange) -> Value {
-    let mut bytes = Vec::new();
-    buf.copy_emacs_byte_range_to(byte_range, &mut bytes);
-    let string = lisp_string_from_buffer_bytes(bytes, buf.get_multibyte());
+    let string = buf.export_lisp_string_for_range(byte_range, None);
     buffer_slice_value_with_text_props(buf, byte_range, string)
 }
 
 /// The text of `byte_range`, which holds `chars` characters, as a Lisp
-/// string without properties.  The caller already knows the count, so the
-/// copied bytes are not walked again to recover it.
+/// string without properties.  Zero-copy via `SharedSlabSlice` on single
+/// contiguous/frozen leaves, inline SSO for `<= 15B`, and single-copy
+/// `UniqueSlabBuf` across multiple leaves.
 fn buffer_text_lisp_string_with_chars(
     buf: &crate::buffer::Buffer,
     byte_range: EmacsByteRange,
     chars: CharLen,
 ) -> neovm_value::heap_types::LispString {
-    // One spare slot keeps the constructor's trailing NUL from reallocating.
-    let mut bytes = Vec::with_capacity(byte_range.len().get() + 1);
-    buf.copy_emacs_byte_range_to(byte_range, &mut bytes);
-    if buf.get_multibyte() {
-        neovm_value::heap_types::LispString::from_emacs_bytes_with_chars(bytes, chars.get())
-    } else {
-        neovm_value::heap_types::LispString::from_unibyte(bytes)
-    }
+    buf.export_lisp_string_for_range(byte_range, Some(chars))
 }
 
 /// [`buffer_slice_value_range`] for a caller that holds the region's
@@ -3227,7 +3216,9 @@ fn insert_one_pending<H: EditHost>(
                     vec![Value::symbol("stringp"), value],
                 )
             })?;
-            if source.is_multibyte() == live_multibyte && !source.has_intervals() {
+            if source.is_multibyte() == live_multibyte
+                && !neovm_value::value::string_has_text_property_interval_tree(value)
+            {
                 // 零拷贝快路径：同编码且无文本属性的字符串直接借用字节载荷写入，
                 // 跳过 `LispString::clone()` 与 `Vec<InsertPiece>` 堆分配。
                 let bytes = source.as_bytes();
@@ -3247,28 +3238,47 @@ fn insert_one_pending<H: EditHost>(
                         )?
                     };
                     let mode = host.symbol_mode();
-                    // 小串拷到栈上避免跨 `undo_list_record_insert` 借用 GC 堆；
-                    // 大串由上方 `source_root` 钉住且非移动式 GC 不搬移载荷。
-                    let mut stack = [0u8; 1024];
-                    let payload: &[u8] = if bytes.len() <= stack.len() {
-                        stack[..bytes.len()].copy_from_slice(bytes);
-                        &stack[..bytes.len()]
-                    } else {
-                        bytes
-                    };
+                    // 大串（>= 2 KiB）直接导出 CoW SharedSlabSlice 零拷贝挂入 Rope 冷叶，
+                    // 既免除字节拷贝与每叶分配，也无需跨 undo 借用 GC 堆。
+                    if bytes.len() >= 2048
+                        && let Some(slice) = source.to_shared_slab_slice()
                     {
                         let (edit, vars) = host.edit_and_vars();
-                        insert_plain_bytes_in_state(
+                        insert_shared_slab_slice_in_state(
                             vars,
                             &[],
                             &mut edit.buffers,
                             current_id,
-                            payload,
+                            slice,
                             char_len,
                             marker_placement,
                             property_mode,
                             mode,
                         )?;
+                    } else {
+                        // 小串拷到栈上避免跨 `undo_list_record_insert` 借用 GC 堆；
+                        // 中串由上方 `source_root` 钉住且非移动式 GC 不搬移载荷。
+                        let mut stack = [0u8; 1024];
+                        let payload: &[u8] = if bytes.len() <= stack.len() {
+                            stack[..bytes.len()].copy_from_slice(bytes);
+                            &stack[..bytes.len()]
+                        } else {
+                            bytes
+                        };
+                        {
+                            let (edit, vars) = host.edit_and_vars();
+                            insert_plain_bytes_in_state(
+                                vars,
+                                &[],
+                                &mut edit.buffers,
+                                current_id,
+                                payload,
+                                char_len,
+                                marker_placement,
+                                property_mode,
+                                mode,
+                            )?;
+                        }
                     }
                     super::editfns::signal_after_text_change(host, change).map(|()| Value::NIL)
                 }
@@ -3416,6 +3426,68 @@ fn insert_plain_bytes_in_state<'a, Vars: EditVariableRead<'a>>(
     Ok(Value::NIL)
 }
 
+/// 大串零拷贝 CoW 插入核心：将 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice)
+/// 直接按字符边界挂载为 `Rope` 冷叶（`LeafStorage::Contiguous`），跳过字节拷贝与逐叶堆分配。
+#[allow(clippy::too_many_arguments)]
+fn insert_shared_slab_slice_in_state<'a, Vars: EditVariableRead<'a>>(
+    vars: Vars,
+    dynamic: &[OrderedRuntimeBindingMap],
+    buffers: &mut BufferManager,
+    current_id: BufferId,
+    slice: neovm_value::shared_slab::SharedSlabSlice,
+    char_len: CharLen,
+    marker_placement: InsertPieceMarkerPlacement,
+    property_mode: InsertPiecePropertyMode,
+    mode: SymbolMode,
+) -> EvalResult {
+    let byte_len = slice.len();
+    if byte_len == 0 {
+        return Ok(Value::NIL);
+    }
+    if buffers
+        .get(current_id)
+        .is_some_and(|buf| super::editfns::buffer_read_only_active_in_state(vars, dynamic, buf))
+    {
+        return Err(signal(
+            LispCondition::BufferReadOnly,
+            vec![Value::make_buffer(current_id)],
+        ));
+    }
+    let (insert_pos, insert_char_pos) = buffers
+        .get(current_id)
+        .map(|buf| (buf.point_emacs_byte_pos(), buf.point_char_pos()))
+        .unwrap_or((EmacsBytePos::ZERO, CharPos0::ZERO));
+    let before_markers = marker_placement == InsertPieceMarkerPlacement::BeforeMarkers;
+    let _ = buffers.insert_shared_slab_slice_into_buffer(
+        current_id,
+        slice,
+        char_len,
+        before_markers,
+    );
+    let inserted_end = insert_pos.add_len(EmacsByteLen::new(byte_len));
+    if property_mode == InsertPiecePropertyMode::SourceOnly {
+        let _ = buffers.clear_inserted_plain_text_properties_in_char_range(
+            current_id,
+            CharRange::from_start_len(insert_char_pos, char_len),
+        );
+    } else {
+        apply_inherited_text_properties(
+            vars,
+            dynamic,
+            buffers,
+            current_id,
+            insert_pos.get(),
+            byte_len,
+            mode,
+        );
+        let _ = buffers.merge_adjacent_equal_buffer_text_properties(
+            current_id,
+            EmacsByteRange::new(insert_pos, inserted_end),
+        );
+    }
+    Ok(Value::NIL)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_single_piece_in_state<'a, Vars: EditVariableRead<'a>>(
     vars: Vars,
@@ -3502,8 +3574,24 @@ pub(crate) fn insert_string_value_in_current_buffer<'a, Vars: EditVariableRead<'
     let target_multibyte = current_buffer_multibyte(buffers)?;
     if let Some(source) = value.as_lisp_string()
         && source.is_multibyte() == target_multibyte
-        && !source.has_intervals()
+        && !neovm_value::value::string_has_text_property_interval_tree(value)
     {
+        // 大串（>= 2 KiB）直接导出 CoW SharedSlabSlice 零拷贝挂入 Rope 冷叶。
+        if source.sbytes() >= 2048
+            && let Some(slice) = source.to_shared_slab_slice()
+        {
+            return insert_shared_slab_slice_in_state(
+                vars,
+                dynamic,
+                buffers,
+                current_id,
+                slice,
+                CharLen::new(source.schars()),
+                marker_placement,
+                property_mode,
+                mode,
+            );
+        }
         return insert_plain_bytes_in_state(
             vars,
             dynamic,

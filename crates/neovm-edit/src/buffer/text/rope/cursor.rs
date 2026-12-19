@@ -48,7 +48,7 @@ impl<'a> RopeCursor<'a> {
         let s = rope.summary();
         let mut cursor = Self {
             root: rope.root.as_deref(),
-            multibyte: rope.multibyte,
+            multibyte: rope.is_multibyte(),
             total_bytes: s.bytes,
             total_chars: s.chars,
             total_newlines: s.newlines,

@@ -3964,6 +3964,19 @@ impl<'a> StringSyntaxPositionSource<'a> {
         }
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn intervals(self) -> neovm_value::value::text_props::TextPropertiesRef<'a> {
+        match self.kind {
+            StringSyntaxPositionSourceKind::Heap { value, .. } => {
+                neovm_value::value::string_text_properties_ref_for_value(value)
+            }
+            StringSyntaxPositionSourceKind::Owned(_) => {
+                neovm_value::value::string_text_properties_ref_for_value(Value::NIL)
+            }
+        }
+    }
+
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn byte_to_gnu_char_pos(self, byte_pos: usize) -> GnuStringCharPos {
         match self.kind {

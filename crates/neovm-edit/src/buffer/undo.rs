@@ -150,7 +150,7 @@ pub fn undo_list_record_insert(undo_list: &mut Value, beg: CharPos0, len: CharLe
 pub fn undo_list_record_delete(
     undo_list: &mut Value,
     beg: CharPos0,
-    text: LispString,
+    text: impl Into<neovm_value::heap_types::PropertizedString>,
     pt: CharPos0,
 ) {
     // GNU `record_delete` (undo.c) returns early only for a disabled undo
@@ -161,8 +161,9 @@ pub fn undo_list_record_delete(
         return;
     }
 
+    let text = text.into();
     let pos1 = beg.to_lisp().as_i64();
-    let stored_pos = if pt == beg.add_len(CharLen::new(text.schars())) {
+    let stored_pos = if pt == beg.add_len(CharLen::new(text.text.schars())) {
         -pos1
     } else {
         pos1
@@ -170,7 +171,7 @@ pub fn undo_list_record_delete(
 
     let saved = save_scratch_gc_roots();
     push_scratch_gc_root(*undo_list);
-    let text = Value::heap_string(text);
+    let text = Value::heap_propertized_string(text);
     push_scratch_gc_root(text);
     let entry = Value::cons(text, Value::fixnum(stored_pos));
     push_scratch_gc_root(entry);

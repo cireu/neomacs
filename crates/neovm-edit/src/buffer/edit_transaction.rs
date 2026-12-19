@@ -13,7 +13,7 @@ use crate::buffer::{
     TextEditRange, TextExtent, TextInsertion, TextPositionAnchor, TextPropertyTable,
     TextReplacement, TextTransposition,
 };
-use neovm_value::heap_types::LispString;
+use neovm_value::heap_types::{LispString, PropertizedString};
 use neovm_value::value::Value;
 
 /// Native buffer-edit failure; this immutable data contains no Lisp handles or mutation
@@ -162,7 +162,7 @@ impl<'a> PreparedBufferEdit<'a> {
     }
 
     #[inline]
-    pub(crate) fn delete_and_extract(self) -> Option<LispString> {
+    pub(crate) fn delete_and_extract(self) -> Option<PropertizedString> {
         self.buffers
             .delete_and_extract_buffer_measured_region(self.buffer, self.range)
     }
@@ -172,6 +172,13 @@ impl<'a> PreparedBufferEdit<'a> {
     pub fn replace(self, text: &LispString) -> Option<TextExtent> {
         self.buffers
             .replace_buffer_measured_region_lisp_string(self.buffer, self.range, text)
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn replace_propertized(self, text: &PropertizedString) -> Option<TextExtent> {
+        self.buffers
+            .replace_buffer_measured_region_propertized_string(self.buffer, self.range, text)
     }
 }
 
@@ -241,14 +248,7 @@ pub(in crate::buffer) fn convert_lisp_string_for_buffer_mode(
     for code in codes {
         bytes.extend_from_slice(&encode_char_code_for_buffer_bytes(code, target_multibyte));
     }
-    let mut converted = lisp_string_from_buffer_bytes(bytes, target_multibyte);
-    if text.has_intervals() {
-        let intervals = text.intervals().to_owned_table();
-        if !intervals.is_empty() {
-            *converted.intervals_mut() = intervals;
-        }
-    }
-    converted
+    lisp_string_from_buffer_bytes(bytes, target_multibyte)
 }
 
 /// One source character whose case mapping grows in character count.
@@ -311,15 +311,15 @@ impl Buffer {
         self.set_point_anchor_unchecked(state.point());
     }
 
-    pub(in crate::buffer) fn buffer_region_lisp_string(&self, range: EmacsByteRange) -> LispString {
+    pub(in crate::buffer) fn buffer_region_propertized_string(
+        &self,
+        range: EmacsByteRange,
+    ) -> PropertizedString {
         let mut bytes = Vec::new();
         self.text.copy_emacs_byte_range_to(range, &mut bytes);
-        let mut string = lisp_string_from_buffer_bytes(bytes, self.get_multibyte());
+        let text = lisp_string_from_buffer_bytes(bytes, self.get_multibyte());
         let props = self.text.text_props_slice_emacs_byte_range(range);
-        if !props.is_empty() {
-            *string.intervals_mut() = props;
-        }
-        string
+        PropertizedString::from_parts(text, (!props.is_empty()).then_some(props))
     }
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -345,7 +345,7 @@ impl Buffer {
             || !undo::undo_list_is_disabled(&self.get_undo_list());
         DeleteTextPlan::new(
             range,
-            build.then(|| self.buffer_region_lisp_string(range.byte_range())),
+            build.then(|| self.buffer_region_propertized_string(range.byte_range())),
         )
     }
 
@@ -371,6 +371,41 @@ impl Buffer {
             self.set_undo_list(ul);
         }
         self.apply_insert_text_plan(payload, plan)
+    }
+
+    /// 零拷贝插入 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice) 计划（保留完整 undo、marker 与副作用语义）。
+    pub(in crate::buffer) fn execute_insert_shared_slab_slice_plan(
+        &mut self,
+        slice: neovm_value::shared_slab::SharedSlabSlice,
+        plan: InsertTextPlan,
+    ) -> TextInsertion {
+        let edit = plan.edit();
+        if edit.is_empty() {
+            return edit.insertion();
+        }
+        self.undo_prepare_change(edit.char_pos());
+        let mut ul = self.get_undo_list();
+        if !undo::undo_list_is_disabled(&ul) {
+            undo::undo_list_record_insert(&mut ul, edit.char_pos(), edit.char_len());
+            self.set_undo_list(ul);
+        }
+        if self.is_raw_unibyte_probe_active() && !self.get_multibyte() && self.text.is_multibyte() {
+            self.text
+                .insert_measured_raw_unibyte_bytes(edit.byte_pos(), slice.as_bytes(), edit.extent());
+        } else {
+            self.text
+                .insert_shared_slab_slice(edit.byte_pos(), slice, edit.extent());
+        }
+        self.apply_byte_insert_side_effects(edit, InsertSideEffectPolicy::current_buffer());
+        if edit.before_markers() {
+            self.text
+                .advance_markers_at_position(edit.byte_pos(), edit.extent());
+        }
+        if let Some(text_properties) = plan.text_properties() {
+            self.text
+                .text_props_append_shifted_at_emacs_byte_pos(text_properties, edit.byte_pos());
+        }
+        edit.insertion()
     }
 
     /// Mutate storage for a fully measured insertion plan *without* recording
@@ -426,7 +461,7 @@ impl Buffer {
     pub(in crate::buffer) fn execute_delete_text_plan_extracting(
         &mut self,
         mut plan: DeleteTextPlan,
-    ) -> (TextEditRange, Option<LispString>) {
+    ) -> (TextEditRange, Option<PropertizedString>) {
         let edit = plan.edit();
         if edit.is_empty() {
             return (edit.range(), plan.take_deleted_text());
@@ -450,7 +485,7 @@ impl Buffer {
             let deleted = plan
                 .deleted_text()
                 .cloned()
-                .unwrap_or_else(|| self.buffer_region_lisp_string(plan.range().byte_range()));
+                .unwrap_or_else(|| self.buffer_region_propertized_string(plan.range().byte_range()));
             undo::undo_list_record_delete(
                 &mut ul,
                 plan.range().char_start(),
@@ -566,7 +601,7 @@ impl Buffer {
         // GNU reads `deletion` and tests point before it touches the gap, so
         // both see the pre-edit buffer.
         let old_point = self.point_anchor();
-        let deleted_text = self.buffer_region_lisp_string(old_range.byte_range());
+        let deleted_text = self.buffer_region_propertized_string(old_range.byte_range());
 
         // GNU `replace_range` (insdel.c:1638-1639) records the insertion
         // first, so the `record_point` prologue runs for the *insertion's*
@@ -622,7 +657,7 @@ impl Buffer {
             self.text
                 .prepare_casify_properties(old_range.char_start(), expansions, properties)?;
         let old_point = self.point_anchor();
-        let deleted_text = self.buffer_region_lisp_string(old_range.byte_range());
+        let deleted_text = self.buffer_region_propertized_string(old_range.byte_range());
 
         self.undo_prepare_change(old_range.char_start());
         let mut ul = self.get_undo_list();
@@ -881,16 +916,15 @@ impl Buffer {
             let mut ul = self.get_undo_list();
             if !undo::undo_list_is_disabled(&ul) {
                 for changed_range in plan.changed_ranges().iter().copied() {
-                    let mut deleted = lisp_string_from_buffer_bytes(
+                    let text = lisp_string_from_buffer_bytes(
                         region_bytes[changed_range.byte_index_range_relative_to(range)].to_vec(),
                         self.get_multibyte(),
                     );
                     let props = self
                         .text
                         .text_props_slice_emacs_byte_range(changed_range.byte_range());
-                    if !props.is_empty() {
-                        *deleted.intervals_mut() = props;
-                    }
+                    let deleted =
+                        PropertizedString::from_parts(text, (!props.is_empty()).then_some(props));
                     undo::undo_list_record_delete(
                         &mut ul,
                         changed_range.char_start(),
@@ -925,7 +959,7 @@ impl Buffer {
     ) {
         let first = transposition.first();
         let second = transposition.second();
-        let old_span = self.buffer_region_lisp_string(transposition.byte_span());
+        let old_span = self.buffer_region_propertized_string(transposition.byte_span());
 
         self.undo_prepare_change(first.char_start());
         let mut undo_list = self.get_undo_list();
@@ -934,7 +968,7 @@ impl Buffer {
         }
 
         let record_change =
-            |undo_list: &mut Value, start_char: CharPos0, deleted: LispString, pt: CharPos0| {
+            |undo_list: &mut Value, start_char: CharPos0, deleted: PropertizedString, pt: CharPos0| {
                 let len_chars = CharLen::new(deleted.schars());
                 undo::undo_list_record_delete(undo_list, start_char, deleted, pt);
                 undo::undo_list_record_insert(undo_list, start_char, len_chars);
@@ -952,13 +986,13 @@ impl Buffer {
                 record_change(
                     &mut undo_list,
                     first.char_start(),
-                    self.buffer_region_lisp_string(first.byte_range()),
+                    self.buffer_region_propertized_string(first.byte_range()),
                     self.point_char_pos(),
                 );
                 record_change(
                     &mut undo_list,
                     second.char_start(),
-                    self.buffer_region_lisp_string(second.byte_range()),
+                    self.buffer_region_propertized_string(second.byte_range()),
                     self.point_char_pos(),
                 );
             }
@@ -1711,11 +1745,31 @@ impl InsertTextPlan {
         marker_placement: InsertMarkerPlacement,
         marker_adjustment: InsertMarkerAdjustment,
     ) -> Self {
-        let text_properties = if text.has_intervals() {
-            text.intervals().to_owned_table()
-        } else {
-            TextPropertyTable::new()
-        };
+        let extent = TextExtent::new(
+            CharLen::new(text.schars()),
+            EmacsByteLen::new(text.sbytes()),
+        );
+        debug_assert_eq!(
+            extent,
+            TextExtent::from_emacs_bytes(text.as_bytes(), text.is_multibyte()),
+            "a Lisp string's header lengths must describe its own payload"
+        );
+        Self::for_extent(
+            extent,
+            TextPropertyTable::new(),
+            anchor,
+            marker_placement,
+            marker_adjustment,
+        )
+    }
+
+    pub(in crate::buffer) fn for_propertized_string(
+        text: &PropertizedString,
+        anchor: TextPositionAnchor,
+        marker_placement: InsertMarkerPlacement,
+        marker_adjustment: InsertMarkerAdjustment,
+    ) -> Self {
+        let text_properties = text.props.as_deref().cloned().unwrap_or_default();
         let extent = TextExtent::new(
             CharLen::new(text.schars()),
             EmacsByteLen::new(text.sbytes()),
@@ -1804,14 +1858,28 @@ impl ReplaceTextPlan {
         let converted = (text.is_multibyte() != multibyte)
             .then(|| convert_lisp_string_for_buffer_mode(text, multibyte));
         let text = converted.as_ref().unwrap_or(text);
-        let text_properties = if text.has_intervals() {
-            text.intervals().to_owned_table()
-        } else {
-            TextPropertyTable::new()
-        };
         let bytes = text.as_bytes().to_vec();
         let new_extent =
             TextExtent::new(CharLen::new(text.schars()), EmacsByteLen::new(bytes.len()));
+        Self {
+            bytes,
+            text_properties: TextPropertyTable::new(),
+            replacement: TextReplacement::new(old_range, new_extent),
+        }
+    }
+
+    pub(in crate::buffer) fn from_propertized_string(
+        old_range: TextEditRange,
+        text: &PropertizedString,
+        multibyte: bool,
+    ) -> Self {
+        let converted = (text.text.is_multibyte() != multibyte)
+            .then(|| convert_lisp_string_for_buffer_mode(&text.text, multibyte));
+        let inner = converted.as_ref().unwrap_or(&text.text);
+        let text_properties = text.props.as_deref().cloned().unwrap_or_default();
+        let bytes = inner.as_bytes().to_vec();
+        let new_extent =
+            TextExtent::new(CharLen::new(inner.schars()), EmacsByteLen::new(bytes.len()));
         Self {
             bytes,
             text_properties,
@@ -1916,7 +1984,7 @@ pub(in crate::buffer) struct DeleteTextPlan {
     edit: MeasuredDeleteEdit,
     /// The deleted text with its properties, built only when a caller wants
     /// it or undo will record it (see [`DeletionString`]).
-    deleted_text: Option<LispString>,
+    deleted_text: Option<PropertizedString>,
 }
 
 /// Whether a delete must produce its deleted text as a string: GNU
@@ -1929,7 +1997,10 @@ pub(in crate::buffer) enum DeletionString {
 }
 
 impl DeleteTextPlan {
-    pub(in crate::buffer) fn new(range: TextEditRange, deleted_text: Option<LispString>) -> Self {
+    pub(in crate::buffer) fn new(
+        range: TextEditRange,
+        deleted_text: Option<PropertizedString>,
+    ) -> Self {
         Self {
             edit: MeasuredDeleteEdit::new(range),
             deleted_text,
@@ -1944,11 +2015,11 @@ impl DeleteTextPlan {
         self.edit.range()
     }
 
-    pub(in crate::buffer) fn deleted_text(&self) -> Option<&LispString> {
+    pub(in crate::buffer) fn deleted_text(&self) -> Option<&PropertizedString> {
         self.deleted_text.as_ref()
     }
 
-    pub(in crate::buffer) fn take_deleted_text(&mut self) -> Option<LispString> {
+    pub(in crate::buffer) fn take_deleted_text(&mut self) -> Option<PropertizedString> {
         self.deleted_text.take()
     }
 }

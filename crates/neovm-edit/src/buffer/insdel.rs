@@ -141,6 +141,32 @@ impl Buffer {
         self.execute_insert_text_plan(bytes, plan)
     }
 
+    /// 将已量测字符数的纯文本 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice)
+    /// 零拷贝挂入当前 buffer（大串直接以冷叶接入 Rope）。
+    pub(crate) fn insert_shared_slab_slice(
+        &mut self,
+        slice: neovm_value::shared_slab::SharedSlabSlice,
+        char_len: CharLen,
+        marker_placement: InsertMarkerPlacement,
+    ) -> TextInsertion {
+        if slice.is_empty() {
+            return TextInsertion::at_anchor(self.point_anchor(), TextExtent::ZERO);
+        }
+        let extent = TextExtent::new(char_len, EmacsByteLen::new(slice.len()));
+        debug_assert_eq!(
+            extent,
+            TextExtent::from_emacs_bytes(slice.as_bytes(), self.get_multibyte()),
+            "insert_shared_slab_slice: caller char_len must match payload bytes"
+        );
+        let plan = InsertTextPlan::for_measured_plain_bytes(
+            extent,
+            self.point_anchor(),
+            marker_placement,
+            InsertMarkerAdjustment::ByInsertionType,
+        );
+        self.execute_insert_shared_slab_slice_plan(slice, plan)
+    }
+
     /// GNU-equivalent replace path: insert `text` at point but do NOT
     /// advance markers exactly at the insertion site even if their
     /// `insertion_type` is true. This matches GNU
@@ -185,6 +211,33 @@ impl Buffer {
         self.execute_insert_text_plan(converted.as_bytes(), plan)
     }
 
+    pub fn insert_propertized_string(
+        &mut self,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> TextInsertion {
+        let multibyte = self.get_multibyte();
+        if text.is_multibyte() == multibyte {
+            let plan = InsertTextPlan::for_propertized_string(
+                text,
+                self.point_anchor(),
+                InsertMarkerPlacement::AfterMarkers,
+                InsertMarkerAdjustment::ByInsertionType,
+            );
+            return self.execute_insert_text_plan(text.as_bytes(), plan);
+        }
+        let converted = neovm_value::heap_types::PropertizedString {
+            text: convert_lisp_string_for_buffer_mode(&text.text, multibyte),
+            props: text.props.clone(),
+        };
+        let plan = InsertTextPlan::for_propertized_string(
+            &converted,
+            self.point_anchor(),
+            InsertMarkerPlacement::AfterMarkers,
+            InsertMarkerAdjustment::ByInsertionType,
+        );
+        self.execute_insert_text_plan(converted.as_bytes(), plan)
+    }
+
     pub fn replace_emacs_byte_range_lisp_string(
         &mut self,
         byte_range: EmacsByteRange,
@@ -206,12 +259,31 @@ impl Buffer {
         self.execute_replace_text_plan(plan)
     }
 
+    pub(crate) fn replace_measured_region_propertized_string(
+        &mut self,
+        old_range: TextEditRange,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> TextReplacement {
+        let plan = ReplaceTextPlan::from_propertized_string(old_range, text, self.get_multibyte());
+        self.execute_replace_text_plan(plan)
+    }
+
     fn replace_measured_region_lisp_string_edit(
         &mut self,
         old_range: TextEditRange,
         text: &LispString,
     ) -> MeasuredReplaceEdit {
         MeasuredReplaceEdit::new(self.replace_measured_region_lisp_string(old_range, text))
+    }
+
+    fn replace_measured_region_propertized_string_edit(
+        &mut self,
+        old_range: TextEditRange,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> MeasuredReplaceEdit {
+        MeasuredReplaceEdit::new(
+            self.replace_measured_region_propertized_string(old_range, text),
+        )
     }
 
     /// Delete an Emacs-byte range.
@@ -243,7 +315,7 @@ impl Buffer {
     pub(in crate::buffer) fn delete_and_extract_measured_region(
         &mut self,
         range: TextEditRange,
-    ) -> (MeasuredDeleteEdit, LispString) {
+    ) -> (MeasuredDeleteEdit, neovm_value::heap_types::PropertizedString) {
         let plan = self.delete_text_plan_for_range_extracting(range, DeletionString::Wanted);
         let (edit_range, text) = self.execute_delete_text_plan_extracting(plan);
         (
@@ -458,6 +530,28 @@ impl BufferManager {
         self.insert_lisp_string_into_buffer_full(id, text, InsertMarkerAdjustment::ByInsertionType)
     }
 
+    pub fn insert_propertized_string_into_buffer(
+        &mut self,
+        id: BufferId,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> Option<()> {
+        if text.is_empty() {
+            return Some(());
+        }
+        self.execute_shared_text_edit(id, |buffer| {
+            let insertion = buffer.insert_propertized_string(text);
+            let edit = MeasuredInsertEdit::new(
+                insertion,
+                InsertMarkerPlacement::AfterMarkers,
+                InsertMarkerAdjustment::ByInsertionType,
+            );
+            Some(SharedTextEditOutcome::edited(
+                (),
+                SharedTextEditMetadata::Insert(edit),
+            ))
+        })
+    }
+
     fn insert_lisp_string_into_buffer_full(
         &mut self,
         id: BufferId,
@@ -549,6 +643,37 @@ impl BufferManager {
         })
     }
 
+    /// 将已量测字符数的纯文本 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice)
+    /// 零拷贝插入指定 buffer（同步间接 buffer，避免大串二次拷贝）。
+    pub fn insert_shared_slab_slice_into_buffer(
+        &mut self,
+        id: BufferId,
+        slice: neovm_value::shared_slab::SharedSlabSlice,
+        char_len: CharLen,
+        before_markers: bool,
+    ) -> Option<()> {
+        if slice.is_empty() {
+            return Some(());
+        }
+        let marker_placement = if before_markers {
+            InsertMarkerPlacement::BeforeMarkers
+        } else {
+            InsertMarkerPlacement::AfterMarkers
+        };
+        let mut slice_opt = Some(slice);
+        self.execute_shared_text_edit(id, |buffer| {
+            let slice = slice_opt
+                .take()
+                .expect("execute_shared_text_edit invokes closure once");
+            let insertion = buffer.insert_shared_slab_slice(slice, char_len, marker_placement);
+            let edit = MeasuredInsertEdit::by_insertion_type(insertion, marker_placement);
+            Some(SharedTextEditOutcome::edited(
+                (),
+                SharedTextEditMetadata::Insert(edit),
+            ))
+        })
+    }
+
     pub fn delete_buffer_emacs_byte_range(
         &mut self,
         id: BufferId,
@@ -599,7 +724,7 @@ impl BufferManager {
         &mut self,
         id: BufferId,
         range: TextEditRange,
-    ) -> Option<LispString> {
+    ) -> Option<neovm_value::heap_types::PropertizedString> {
         if range.is_empty() {
             return None;
         }
@@ -649,6 +774,20 @@ impl BufferManager {
             .map(|_| ())
     }
 
+    pub fn replace_buffer_emacs_byte_range_propertized_string(
+        &mut self,
+        id: BufferId,
+        byte_range: EmacsByteRange,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> Option<()> {
+        if byte_range.start() > byte_range.end() {
+            return None;
+        }
+        let range = self.edit_range_for_buffer_emacs_byte_range(id, byte_range)?;
+        self.replace_buffer_measured_region_propertized_string(id, range, text)
+            .map(|_| ())
+    }
+
     pub fn replace_buffer_measured_region_lisp_string(
         &mut self,
         id: BufferId,
@@ -671,6 +810,24 @@ impl BufferManager {
         // DIVERGENCES.md 47.
         self.execute_shared_text_edit(id, |buffer| {
             let edit = buffer.replace_measured_region_lisp_string_edit(range, text);
+            Some(SharedTextEditOutcome::edited(
+                edit.new_extent(),
+                SharedTextEditMetadata::Replace(edit),
+            ))
+        })
+    }
+
+    pub fn replace_buffer_measured_region_propertized_string(
+        &mut self,
+        id: BufferId,
+        range: TextEditRange,
+        text: &neovm_value::heap_types::PropertizedString,
+    ) -> Option<TextExtent> {
+        if range.is_empty() && text.text.is_empty() {
+            return Some(TextExtent::ZERO);
+        }
+        self.execute_shared_text_edit(id, |buffer| {
+            let edit = buffer.replace_measured_region_propertized_string_edit(range, text);
             Some(SharedTextEditOutcome::edited(
                 edit.new_extent(),
                 SharedTextEditMetadata::Replace(edit),

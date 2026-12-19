@@ -2191,7 +2191,7 @@ fn transformed_region_string_in_context<H: TextHost>(
 fn insert_coding_result<H: TextHost>(
     ctx: &mut H,
     buffer_id: neovm_edit::buffer::BufferId,
-    text: &neovm_value::heap_types::LispString,
+    text: &neovm_value::heap_types::PropertizedString,
     restore_point: Option<TextPositionAnchor>,
 ) -> Result<(), neovm_value::error::Flow> {
     // GNU `decode_coding_object`/`encode_coding_object` set `coding->dst_multibyte`
@@ -2206,9 +2206,9 @@ fn insert_coding_result<H: TextHost>(
         .get(buffer_id)
         .ok_or_else(|| signal("error", vec![Value::string("Selecting deleted buffer")]))?
         .get_multibyte();
-    let stored = coding_result_for_buffer_multibyte(text, target_multibyte);
+    let stored = coding_result_for_buffer_multibyte_propertized(text, target_multibyte);
     ctx.buffers_view_mut()
-        .insert_lisp_string_into_buffer(buffer_id, &stored)
+        .insert_propertized_string_into_buffer(buffer_id, &stored)
         .ok_or_else(|| signal("error", vec![Value::string("Selecting deleted buffer")]))?;
     if let Some(point) = restore_point {
         let _ = ctx
@@ -4379,9 +4379,11 @@ fn run_post_read_conversion<H: TextHost>(
     let (hook_input, initial_units) = if target_multibyte {
         (text, decoded_chars)
     } else {
-        let unibyte_ls = coding_result_for_buffer_multibyte(decoded_ls, false);
+        let decoded_prop = neovm_value::heap_types::PropertizedString::from_value(text)
+            .expect("decoded string validated above");
+        let unibyte_ls = coding_result_for_buffer_multibyte_propertized(&decoded_prop, false);
         let initial_bytes = unibyte_ls.sbytes();
-        (Value::heap_string(unibyte_ls), initial_bytes)
+        (Value::heap_propertized_string(unibyte_ls), initial_bytes)
     };
     // `hook_input` is a heap Value that must survive form-construction allocations.
     let root_scope = ctx.save_specpdl_roots();
@@ -6840,10 +6842,8 @@ fn decode_non_hook_bytes_core<H: TextHost>(
             if let Some(MuleDestination::Written(written)) = run.mule_destination.as_mut() {
                 let value = core.into_value();
                 let retained = neovm_value::error::RetainedLispValue::from(value);
-                let text = value
-                    .as_lisp_string()
-                    .expect("decoded text is a string")
-                    .clone();
+                let text = neovm_value::heap_types::PropertizedString::from_value(value)
+                    .expect("decoded text is a string");
                 let produced = match production_chars {
                     Some(chars) => {
                         // This phase only counts emitted characters minus
@@ -7482,11 +7482,9 @@ fn builtin_coding_string_in_context_body<H: TextHost>(
                 {
                     let buffer = *buffer;
                     let retained = neovm_value::error::RetainedLispValue::from(decoded_value);
-                    let text = retained
-                        .as_ref()
-                        .as_lisp_string()
-                        .expect("decoded text is a string")
-                        .clone();
+                    let text =
+                        neovm_value::heap_types::PropertizedString::from_value(*retained.as_ref())
+                            .expect("decoded text is a string");
                     let produced = run.produced_chars().unwrap_or(text.schars() as i64);
                     _file_output_root = Some(retained);
                     let written = mule_destination::Written::from_completed_file_text(
@@ -7535,10 +7533,8 @@ fn builtin_coding_string_in_context_body<H: TextHost>(
     let Some(buffer_id) = destination else {
         return Ok(result);
     };
-    let result_text = result
-        .as_lisp_string()
-        .expect("string validated above")
-        .clone();
+    let result_text = neovm_value::heap_types::PropertizedString::from_value(result)
+        .expect("string validated above");
     if let Some(MuleDestination::Written(written)) = run.mule_destination.take() {
         written.finish(ctx, false)?;
         return Ok(Value::fixnum(
@@ -8259,7 +8255,7 @@ fn coding_result_for_buffer_multibyte(
     if text.is_multibyte() == target_multibyte {
         return text.clone();
     }
-    let mut converted = if target_multibyte {
+    if target_multibyte {
         // Encoded bytes stored into a multibyte buffer become eight-bit
         // characters (GNU `string-to-multibyte` / BYTE8_STRING), NOT re-parsed
         // as a UTF-8 sequence (`string-as-multibyte`), which would wrongly turn
@@ -8271,20 +8267,22 @@ fn coding_result_for_buffer_multibyte(
         neovm_value::heap_types::LispString::from_unibyte(neovm_value::emacs_char::str_as_unibyte(
             text.as_bytes(),
         ))
-    };
-    // Changing the multibyteness only re-encodes the bytes; the character count
-    // is unchanged, so the (char-indexed) text-property intervals — e.g. the
-    // `charset` property a charset-type coding (latin-1) attaches at decode time
-    // — remain valid and must ride along into the buffer.  This is the
-    // `decode-coding-region`/`decode-coding-string` path; GNU keeps the charset
-    // annotation across `code_convert_region`'s dst multibyteness adjustment.
-    if text.has_intervals() {
-        let intervals = text.intervals().to_owned_table();
-        if !intervals.is_empty() {
-            *converted.intervals_mut() = intervals;
-        }
     }
-    converted
+}
+
+/// Changing the multibyteness only re-encodes the bytes; the character count
+/// is unchanged, so the (char-indexed) text-property intervals — e.g. the
+/// `charset` property a charset-type coding (latin-1) attaches at decode time
+/// — remain valid and must ride along into the buffer.
+fn coding_result_for_buffer_multibyte_propertized(
+    text: &neovm_value::heap_types::PropertizedString,
+    target_multibyte: bool,
+) -> neovm_value::heap_types::PropertizedString {
+    let converted = coding_result_for_buffer_multibyte(&text.text, target_multibyte);
+    neovm_value::heap_types::PropertizedString {
+        text: converted,
+        props: text.props.clone(),
+    }
 }
 
 fn builtin_coding_region<H: TextHost>(
@@ -8389,15 +8387,13 @@ fn builtin_coding_region<H: TextHost>(
             return Err(flow);
         }
     };
-    let result_text = result
-        .as_lisp_string()
-        .ok_or_else(|| {
+    let result_text =
+        neovm_value::heap_types::PropertizedString::from_value(result).ok_or_else(|| {
             signal(
                 LispCondition::WrongTypeArgument,
                 vec![Value::symbol("stringp"), result],
             )
-        })?
-        .clone();
+        })?;
     // `last-coding-system-used' is NOT re-set here.  GNU's `code_convert_region`
     // records `CODING_ID_NAME (coding.id)` (src/coding.c:9497) -- the coding
     // system as the conversion left it, which for an undecided end-of-line type
@@ -8421,7 +8417,8 @@ fn builtin_coding_region<H: TextHost>(
                 .get(current_id)
                 .map(|buf| buf.get_multibyte())
                 .unwrap_or(true);
-            let stored = coding_result_for_buffer_multibyte(&result_text, target_multibyte);
+            let stored =
+                coding_result_for_buffer_multibyte_propertized(&result_text, target_multibyte);
             // In-place point restoration uses buffer position units (bytes in a
             // unibyte buffer, chars in a multibyte buffer — GNU `src/coding.c:8228-8233`),
             // while `code_convert_region` returns `coding.produced_char` (decoded/encoded
@@ -8457,7 +8454,7 @@ fn builtin_coding_region<H: TextHost>(
             if let Some(written) = direct_written {
                 written.finish(ctx, false)?;
             } else {
-                neovm_edit::emacs_core::editfns::replace_buffer_emacs_byte_range_lisp_string(
+                neovm_edit::emacs_core::editfns::replace_buffer_emacs_byte_range_propertized_string(
                     ctx,
                     current_id,
                     EmacsByteRange::new(EmacsBytePos::new(start_byte), EmacsBytePos::new(end_byte)),

@@ -316,7 +316,7 @@ pub fn with_string_syntax_lookup<'a, R>(
         | crate::emacs_core::syntax::SyntaxProperties::PositionedHonor(_) => {}
     }
     let string = source.string();
-    let intervals = string.intervals();
+    let intervals = source.intervals();
     let supplied_nonidentity = string.character_count_kind()
         == neovm_value::heap_types::StringCharacterCountKind::Supplied
         && string.is_multibyte()
