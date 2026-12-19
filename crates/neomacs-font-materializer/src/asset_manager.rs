@@ -1331,22 +1331,21 @@ impl FontAssetManager {
         }
 
         let (sfnt_bytes, sfnt_face_index) = if blob.is_webfont {
-            let decoded_vec = FontFileCache::decode_web_font_to_sfnt(
+            // 直接原地序列化进域 4 AssetHeap（FontDerivedBytes），消除中间 Vec<u8> + copy_from_slice。
+            let asset_bytes = FontFileCache::decode_web_font_to_sfnt_asset(
+                &self.heap,
                 path_str,
                 face_index,
                 blob.raw_bytes.as_slice(),
             )?;
-            // 先校验解码结果，再迁移到域 4 AssetHeap（FontDerivedBytes）。
-            ttf_parser::Face::parse(&decoded_vec, 0).map_err(|error| FontDbSourceError::Decode {
-                path: path_str.to_owned(),
-                reason: format!(
-                    "decoded face {face_index} is not a valid standalone SFNT: {error}"
-                ),
+            ttf_parser::Face::parse(asset_bytes.as_slice(), 0).map_err(|error| {
+                FontDbSourceError::Decode {
+                    path: path_str.to_owned(),
+                    reason: format!(
+                        "decoded face {face_index} is not a valid standalone SFNT: {error}"
+                    ),
+                }
             })?;
-            let asset_bytes = self
-                .heap
-                .copy_from_slice(&decoded_vec, AssetMemoryClass::FontDerivedBytes)
-                .map_err(|err| map_asset_alloc_error(path_str, err))?;
             self.webfont_decodes.fetch_add(1, Ordering::Relaxed);
             (FontBytesBacking::Asset(Arc::new(asset_bytes)), 0u32)
         } else {

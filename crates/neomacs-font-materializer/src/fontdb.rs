@@ -756,6 +756,35 @@ impl FontFileCache {
         face_index: u32,
         bytes: &[u8],
     ) -> Result<Vec<u8>, FontDbSourceError> {
+        let (sfnt_version, tables) = Self::extract_web_font_tables(file_path, face_index, bytes)?;
+        Ok(Self::serialize_sfnt(sfnt_version, tables))
+    }
+
+    /// 将 WOFF/WOFF2 解码后的表直接原地序列化进 `neovm-valloc` 域 4 `AssetBytes`
+    /// （`AssetMemoryClass::FontDerivedBytes`），避免先拼 `Vec<u8>` 再二次拷贝。
+    pub(crate) fn decode_web_font_to_sfnt_asset(
+        heap: &std::sync::Arc<neovm_valloc::AssetHeap>,
+        file_path: &str,
+        face_index: u32,
+        bytes: &[u8],
+    ) -> Result<neovm_valloc::AssetBytes, FontDbSourceError> {
+        let (sfnt_version, tables) = Self::extract_web_font_tables(file_path, face_index, bytes)?;
+        let total_len = Self::sfnt_serialized_len(&tables);
+        let mut buf = heap
+            .alloc_bytes_mut(total_len, neovm_valloc::AssetMemoryClass::FontDerivedBytes)
+            .map_err(|err| FontDbSourceError::Read {
+                path: file_path.to_owned(),
+                reason: err.to_string(),
+            })?;
+        Self::serialize_sfnt_into(buf.as_mut_slice(), sfnt_version, tables);
+        Ok(buf.freeze())
+    }
+
+    fn extract_web_font_tables(
+        file_path: &str,
+        face_index: u32,
+        bytes: &[u8],
+    ) -> Result<(u32, Vec<(u32, Vec<u8>)>), FontDbSourceError> {
         let ctxt = ReadScope::new(bytes);
         let font_data = ctxt
             .read::<FontData<'_>>()
@@ -821,10 +850,25 @@ impl FontFileCache {
         } else {
             provider.sfnt_version()
         };
-        Ok(Self::serialize_sfnt(sfnt_version, tables))
+        Ok((sfnt_version, tables))
+    }
+
+    fn sfnt_serialized_len(tables: &[(u32, Vec<u8>)]) -> usize {
+        let table_dir_len = 12usize + tables.len() * 16;
+        let mut total = Self::align4(table_dir_len);
+        for (_, table) in tables {
+            total += Self::align4(table.len());
+        }
+        total
     }
 
     fn serialize_sfnt(sfnt_version: u32, tables: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+        let mut out = vec![0u8; Self::sfnt_serialized_len(&tables)];
+        Self::serialize_sfnt_into(&mut out, sfnt_version, tables);
+        out
+    }
+
+    fn serialize_sfnt_into(out: &mut [u8], sfnt_version: u32, tables: Vec<(u32, Vec<u8>)>) {
         #[derive(Clone, Copy)]
         struct Record {
             tag: u32,
@@ -835,20 +879,22 @@ impl FontFileCache {
 
         let num_tables = tables.len() as u16;
         let table_dir_len = 12usize + tables.len() * 16;
-        let table_data_start = Self::align4(table_dir_len);
-        let mut out = vec![0u8; table_data_start];
+        let mut cursor = Self::align4(table_dir_len);
+        out[..cursor].fill(0);
         let mut records = Vec::with_capacity(tables.len());
 
         for (tag, table) in tables {
             let length = table.len() as u32;
             let checksum = Self::checksum(&table);
-            let offset = out.len() as u32;
-            out.extend_from_slice(&table);
+            let offset = cursor as u32;
+            let end = cursor + table.len();
+            out[cursor..end].copy_from_slice(&table);
 
-            let pad = (4 - (table.len() % 4)) % 4;
-            if pad > 0 {
-                out.resize(out.len() + pad, 0);
+            let aligned_end = Self::align4(end);
+            if aligned_end > end {
+                out[end..aligned_end].fill(0);
             }
+            cursor = aligned_end;
 
             records.push(Record {
                 tag,
@@ -859,30 +905,28 @@ impl FontFileCache {
         }
 
         let (search_range, entry_selector, range_shift) = Self::sfnt_search_params(num_tables);
-        Self::write_u32_be(&mut out, 0, sfnt_version);
-        Self::write_u16_be(&mut out, 4, num_tables);
-        Self::write_u16_be(&mut out, 6, search_range);
-        Self::write_u16_be(&mut out, 8, entry_selector);
-        Self::write_u16_be(&mut out, 10, range_shift);
+        Self::write_u32_be(out, 0, sfnt_version);
+        Self::write_u16_be(out, 4, num_tables);
+        Self::write_u16_be(out, 6, search_range);
+        Self::write_u16_be(out, 8, entry_selector);
+        Self::write_u16_be(out, 10, range_shift);
 
         for (i, rec) in records.iter().enumerate() {
             let base = 12 + i * 16;
-            Self::write_u32_be(&mut out, base, rec.tag);
-            Self::write_u32_be(&mut out, base + 4, rec.checksum);
-            Self::write_u32_be(&mut out, base + 8, rec.offset);
-            Self::write_u32_be(&mut out, base + 12, rec.length);
+            Self::write_u32_be(out, base, rec.tag);
+            Self::write_u32_be(out, base + 4, rec.checksum);
+            Self::write_u32_be(out, base + 8, rec.offset);
+            Self::write_u32_be(out, base + 12, rec.length);
         }
 
         if let Some(head_rec) = records.iter().find(|rec| rec.tag == HEAD_TAG) {
             let head_off = head_rec.offset as usize;
             if head_off + 12 <= out.len() {
-                let whole_sum = Self::checksum(&out);
+                let whole_sum = Self::checksum(out);
                 let check_sum_adjustment = 0xB1B0_AFBAu32.wrapping_sub(whole_sum);
-                Self::write_u32_be(&mut out, head_off + 8, check_sum_adjustment);
+                Self::write_u32_be(out, head_off + 8, check_sum_adjustment);
             }
         }
-
-        out
     }
 
     fn sfnt_search_params(num_tables: u16) -> (u16, u16, u16) {
