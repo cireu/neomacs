@@ -427,11 +427,9 @@ impl TaggedHeap {
                 );
             }
         } else if let Some(ptr) = owner.gc_string_ptr() {
-            // SAFETY: a live string (see the caller).
-            let intervals = unsafe { (*ptr).data.intervals() };
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| count += usize::from(root.is_heap_object()));
-            }
+            self.for_each_string_prop_root(ptr, |root| {
+                count += usize::from(root.is_heap_object());
+            });
         }
         count
     }

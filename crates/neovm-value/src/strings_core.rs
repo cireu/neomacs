@@ -502,35 +502,111 @@ fn concat_multibyte_result(
 #[inline]
 pub fn concat_impl(args: &[Value]) -> EvalResult {
     if args.iter().all(|arg| arg.is_string()) {
-        let dest_multibyte = args.iter().any(|arg| {
-            arg.as_lisp_string()
-                .is_some_and(|string| string.is_multibyte())
-        });
-        let mut combined = Vec::new();
-        let mut string_sources: Vec<(Value, usize)> = Vec::new();
+        let mut dest_multibyte = false;
+        let mut any_has_props = false;
         let mut result_chars = 0usize;
+        let mut total_bytes = 0usize;
+        let mut bytes_overflow = false;
         let mut count_kind = crate::heap_types::StringCharacterCountKind::Computed;
         for arg in args {
-            if let Some(string) = arg.as_lisp_string() {
-                string_sources.push((*arg, result_chars));
+            if let Some(ptr) = arg.as_string_ptr() {
+                if unsafe { (*ptr).header.has_props() } {
+                    any_has_props = true;
+                }
+                let string = unsafe { &(*ptr).data };
+                if string.is_multibyte() {
+                    dest_multibyte = true;
+                }
                 result_chars = checked_concat_chars(result_chars, string.schars())?;
                 if string.character_count_kind()
                     == crate::heap_types::StringCharacterCountKind::Supplied
                 {
                     count_kind = crate::heap_types::StringCharacterCountKind::Supplied;
                 }
-                append_lisp_string_bytes(&mut combined, string, dest_multibyte);
+                match total_bytes.checked_add(string.sbytes()) {
+                    Some(sum) => total_bytes = sum,
+                    None => bytes_overflow = true,
+                }
             }
         }
+        let needs_promotion = dest_multibyte
+            && args.iter().any(|arg| {
+                arg.as_lisp_string()
+                    .is_some_and(|s| !s.is_multibyte() && !s.is_ascii())
+            });
 
-        let new_val = Value::heap_string(if dest_multibyte {
-            concat_multibyte_result(combined, result_chars, count_kind)?
+        let new_val = if !needs_promotion
+            && !bytes_overflow
+            && count_kind == crate::heap_types::StringCharacterCountKind::Computed
+            && total_bytes <= crate::heap_types::LispString::SSO_MAX_BYTES
+        {
+            // 23B/22B 栈上直拼 SSO 零堆分配快路径
+            let mut stack = [0u8; crate::heap_types::LispString::SSO_MAX_BYTES];
+            let mut pos = 0usize;
+            for arg in args {
+                if let Some(string) = arg.as_lisp_string() {
+                    let b = string.as_bytes();
+                    stack[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            }
+            Value::heap_string(if dest_multibyte {
+                crate::heap_types::LispString::from_emacs_bytes_slice_with_chars(
+                    &stack[..pos],
+                    result_chars,
+                )
+            } else {
+                crate::heap_types::LispString::from_unibyte_slice(&stack[..pos])
+            })
+        } else if !needs_promotion
+            && !bytes_overflow
+            && count_kind == crate::heap_types::StringCharacterCountKind::Computed
+            && total_bytes < u32::MAX as usize
+        {
+            // 常规大串直写独占 UniqueSlabBuf，零中间 Vec 二次拷贝
+            let mut buf = crate::shared_slab::UniqueSlabBuf::with_capacity(total_bytes);
+            for arg in args {
+                if let Some(string) = arg.as_lisp_string() {
+                    buf.extend_from_slice(string.as_bytes());
+                }
+            }
+            let slice = buf.freeze_to_slice();
+            let size_byte = if dest_multibyte {
+                total_bytes as i64
+            } else {
+                -1
+            };
+            Value::heap_string(crate::heap_types::LispString::from_cow_slab_slice(
+                slice,
+                result_chars,
+                size_byte,
+            ))
         } else {
-            crate::heap_types::LispString::from_unibyte(combined)
-        });
+            let mut combined = Vec::with_capacity(if bytes_overflow { 0 } else { total_bytes });
+            for arg in args {
+                if let Some(string) = arg.as_lisp_string() {
+                    append_lisp_string_bytes(&mut combined, string, dest_multibyte);
+                }
+            }
+            Value::heap_string(if dest_multibyte {
+                concat_multibyte_result(combined, result_chars, count_kind)?
+            } else {
+                crate::heap_types::LispString::from_unibyte(combined)
+            })
+        };
 
-        if let Some(combined_table) = concatenated_string_text_properties(&string_sources) {
-            set_string_text_properties_table_for_value(new_val, combined_table);
+        if any_has_props {
+            let mut string_sources: Vec<(Value, usize)> = Vec::with_capacity(args.len());
+            let mut char_off = 0usize;
+            for arg in args {
+                if let Some(string) = arg.as_lisp_string() {
+                    string_sources.push((*arg, char_off));
+                    char_off += string.schars();
+                }
+            }
+            if let Some(combined_table) = concatenated_string_text_properties(&string_sources) {
+                set_string_text_properties_table_for_value(new_val, combined_table);
+            }
         }
         return Ok(new_val);
     }

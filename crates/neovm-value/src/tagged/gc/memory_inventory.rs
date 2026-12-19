@@ -186,7 +186,7 @@ pub(super) fn snapshot(heap: &TaggedHeap, marks_final: bool) -> MemoryInventory 
     }
     arena!(float_arena, |_| PayloadLayout::default());
     arena!(string_arena, |object: &StringObj| {
-        string_payload_with_text_properties(&object.data)
+        string_payload_with_text_properties(heap, object)
     });
     arena!(vector_arena, |object: &VectorObj| {
         TaggedHeap::value_vec_payload_layout(&object.data)
@@ -388,7 +388,7 @@ unsafe fn note_header(
     let shared = unsafe { shared_bytecode_bytes(header) };
     let owned_payload = payload.capacity_bytes.saturating_sub(shared);
     // SAFETY: caller guarantees `header` points to a live initialized `GcHeader` owned by `heap`.
-    let text_properties = unsafe { text_property_storage(header) };
+    let text_properties = unsafe { text_property_storage(heap, header) };
     let item = ages.get_mut(age);
     add(
         &mut item.known_text_property_capacity_bytes,
@@ -460,7 +460,7 @@ fn arena_inventory<T: PagedObject>(
                 add(
                     &mut out.known_text_property_capacity_bytes,
                     // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-                    unsafe { text_property_storage(header) }.known_owned_capacity_bytes,
+                    unsafe { text_property_storage(heap, header) }.known_owned_capacity_bytes,
                 );
                 // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
                 let shared = unsafe { shared_bytecode_bytes(header) };
@@ -552,7 +552,7 @@ unsafe fn header_payload(heap: &TaggedHeap, header: *const GcHeader) -> PayloadL
     unsafe {
         match (*header).kind() {
             HeapObjectKind::String => {
-                string_payload_with_text_properties(&(*(header as *const StringObj)).data)
+                string_payload_with_text_properties(heap, &*(header as *const StringObj))
             }
             HeapObjectKind::Float => PayloadLayout::default(),
             HeapObjectKind::VecLike => {
@@ -621,7 +621,7 @@ unsafe fn boxed_inventory(
         add(
             &mut item.known_text_property_capacity_bytes,
             // SAFETY: `header` is a live object walked from `heap`'s owned arena/boxed storage during inventory.
-            unsafe { text_property_storage(gc_ptr) }.known_owned_capacity_bytes,
+            unsafe { text_property_storage(heap, gc_ptr) }.known_owned_capacity_bytes,
         );
         item.objects += 1;
         add(&mut item.object_struct_bytes, struct_bytes);
@@ -684,9 +684,9 @@ fn mapped_inventory(heap: &TaggedHeap, marks_final: bool) -> MappedInventory {
     for object in &heap.mapped_string_objects {
         add(&mut out.image_object_bytes, object.byte_len());
         // SAFETY: `object.ptr()` points to a live mapped `StringObj` owned by `heap`'s image.
-        let payload = unsafe { string_payload_with_text_properties(&(*object.ptr()).data) };
+        let payload = unsafe { string_payload_with_text_properties(heap, &*object.ptr()) };
         // SAFETY: `object.ptr()` begins with a live `GcHeader` for a mapped `StringObj`.
-        let text_properties = unsafe { text_property_storage(object.ptr().cast()) };
+        let text_properties = unsafe { text_property_storage(heap, object.ptr().cast()) };
         add(
             &mut out.known_text_property_capacity_bytes,
             text_properties.known_owned_capacity_bytes,
@@ -708,7 +708,7 @@ fn mapped_inventory(heap: &TaggedHeap, marks_final: bool) -> MappedInventory {
         // SAFETY: `header` points to a live mapped veclike `GcHeader` owned by `heap`.
         let payload = unsafe { header_payload(heap, header) };
         // SAFETY: `header` points to a live mapped veclike `GcHeader` owned by `heap`.
-        let text_properties = unsafe { text_property_storage(header) };
+        let text_properties = unsafe { text_property_storage(heap, header) };
         add(
             &mut out.known_text_property_capacity_bytes,
             text_properties.known_owned_capacity_bytes,
@@ -909,11 +909,10 @@ impl TextPropertyInventory {
             other.known_owned_capacity_bytes,
         );
     }
-    fn note(&mut self, string: &crate::heap_types::LispString) {
-        if !string.has_intervals() {
-            return;
-        }
-        let memory = string.intervals().memory_telemetry_storage();
+    fn note_telemetry(
+        &mut self,
+        memory: crate::value::text_props::TextPropertyTableMemoryTelemetry,
+    ) {
         self.tables += 1;
         add(&mut self.table_struct_bytes, memory.table_struct_bytes);
         add(&mut self.node_logical_bytes, memory.node_logical_bytes);
@@ -943,28 +942,24 @@ impl TextPropertyInventory {
 /// # Safety
 /// `header` must point to a live, initialized [`GcHeader`] whose concrete
 /// object matches `(*header).kind` and `type_tag`.
-unsafe fn text_property_storage(header: *const GcHeader) -> TextPropertyInventory {
+unsafe fn text_property_storage(
+    heap: &TaggedHeap,
+    header: *const GcHeader,
+) -> TextPropertyInventory {
     let mut out = TextPropertyInventory::default();
     unsafe {
-        match (*header).kind() {
-            HeapObjectKind::String => out.note(&(*(header as *const StringObj)).data),
-            HeapObjectKind::VecLike
-                if (*(header as *const VecLikeHeader)).type_tag == VecLikeType::ByteCode =>
-            {
-                if let Some(docstring) = &(*(header as *const ByteCodeObj)).data.docstring {
-                    out.note(docstring);
-                }
-            }
-            _ => {}
+        if (*header).kind() == HeapObjectKind::String
+            && let Some(memory) = heap.string_prop_memory_telemetry(header as *const StringObj)
+        {
+            out.note_telemetry(memory);
         }
     }
     out
 }
 
-fn string_payload_with_text_properties(string: &crate::heap_types::LispString) -> PayloadLayout {
-    let mut payload = TaggedHeap::string_payload_layout(string);
-    if string.has_intervals() {
-        let memory = string.intervals().memory_telemetry_storage();
+fn string_payload_with_text_properties(heap: &TaggedHeap, obj: &StringObj) -> PayloadLayout {
+    let mut payload = TaggedHeap::string_payload_layout(&obj.data);
+    if let Some(memory) = heap.string_prop_memory_telemetry(obj as *const StringObj) {
         payload.capacity_bytes = payload
             .capacity_bytes
             .saturating_add(memory.known_boxed_owned_capacity_bytes());
@@ -980,22 +975,7 @@ fn string_payload_with_text_properties(string: &crate::heap_types::LispString) -
 }
 
 fn bytecode_payload_with_text_properties(object: &ByteCodeObj) -> PayloadLayout {
-    let mut payload = TaggedHeap::bytecode_payload_layout(object);
-    if let Some(docstring) = &object.data.docstring {
-        if docstring.has_intervals() {
-            let memory = docstring.intervals().memory_telemetry_storage();
-            payload.capacity_bytes = payload
-                .capacity_bytes
-                .saturating_add(memory.known_boxed_owned_capacity_bytes());
-            payload.logical_bytes = payload
-                .logical_bytes
-                .saturating_add(memory.table_struct_bytes)
-                .saturating_add(memory.node_logical_bytes)
-                .saturating_add(memory.cached_range_logical_bytes.unwrap_or(0));
-            payload.owned = true;
-        }
-    }
-    payload
+    TaggedHeap::bytecode_payload_layout(object)
 }
 
 #[cfg(test)]

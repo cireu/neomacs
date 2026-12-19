@@ -823,14 +823,12 @@ impl TaggedHeap {
         if addr >= self.dump_addr_lo && addr < self.dump_addr_hi {
             match self.mark_mapped_string(ptr) {
                 MappedMark::NewlyMarked => {
-                    unsafe {
-                        let intervals = (*ptr).data.intervals();
-                        if !intervals.is_empty() {
-                            intervals.for_each_root(|root| {
-                                self.mark_or_push_child(root, "mapped-string-interval");
-                            });
-                            return true;
+                    let roots = self.collect_string_prop_roots(ptr);
+                    if !roots.is_empty() {
+                        for root in roots {
+                            self.mark_or_push_child(root, "mapped-string-interval");
                         }
+                        return true;
                     }
                     return false;
                 }
@@ -858,13 +856,13 @@ impl TaggedHeap {
             }
             (*ptr).header.mark_for_gc(self.mark_parity);
             self.note_minor_survivor(ptr.cast());
-            let intervals = (*ptr).data.intervals();
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| {
-                    self.mark_or_push_child(root, "string-interval");
-                });
-                return true;
+        }
+        let roots = self.collect_string_prop_roots(ptr);
+        if !roots.is_empty() {
+            for root in roots {
+                self.mark_or_push_child(root, "string-interval");
             }
+            return true;
         }
         false
     }
@@ -1834,12 +1832,20 @@ impl TaggedHeap {
             scope,
             |_| {},
         );
+        let string_props = &mut self.string_props;
         let (sl, sf) = self.string_arena.sweep_range::<GENERATIONAL>(
             string.start,
             string.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| {
+                // 在槽位释放回 ObjectPage 之前先按 HAS_PROPS 摘除侧表条目并清位，杜绝槽位复用 ABA 幽灵属性。
+                let obj = slot_addr as *const StringObj;
+                if unsafe { (*obj).header.has_props() } {
+                    string_props.remove_unlocked(slot_addr);
+                    unsafe { (*obj).header.set_has_props(false) };
+                }
+            },
         );
         let (bl, bf) = self.bytecode_arena.sweep_range::<GENERATIONAL>(
             bytecode.start,

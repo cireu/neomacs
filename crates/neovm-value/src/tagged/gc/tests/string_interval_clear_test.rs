@@ -13,7 +13,7 @@ use crate::tagged::mutate::{
 fn has_intervals(value: TaggedValue) -> bool {
     let ptr = value.as_string_ptr().expect("string");
     // SAFETY: the fixture string is live on this heap and uniquely owned.
-    unsafe { (*ptr).data.has_intervals() }
+    unsafe { (*ptr).header.has_props() }
 }
 
 #[test]

@@ -404,7 +404,6 @@ mod tests {
         assert_ne!(address, second.0 as *const LispString);
         assert_eq!(first.0.as_bytes(), name.as_bytes());
         assert_eq!(second.0.as_bytes(), name.as_bytes());
-        assert!(!first.0.has_intervals() && !second.0.has_intervals());
     }
 
     #[test]

@@ -436,11 +436,70 @@ fn reclaimed_string_borrowed(ptr: *const crate::tagged::header::StringObj) -> ! 
 
 fn string_text_props(value: Value) -> Option<&'static TextPropertyTable> {
     let ptr = value.as_string_ptr()?;
-    // SAFETY: callers keep their live string rooted on its mutator while the
-    // interval borrow is used, with no callback or collection that can free
-    // the table. The read view returns its actual table borrow, or None for
-    // an interval-free string; it never manufactures an empty table borrow.
-    unsafe { (*ptr).data.intervals().as_table() }
+    // 95%+ 无属性串单字节位测直接返回 None，零锁、零侧表访存！
+    if unsafe { !(*ptr).header.has_props() } {
+        return None;
+    }
+    let side_table = crate::tagged::gc::current_string_props()?;
+    let table_ptr = unsafe { (*side_table).get_ptr(ptr as usize)? };
+    // SAFETY: `Box<TextPropertyTable>` 堆地址在条目被主动移除前恒定（不随 FxHashMap 扩容移动），
+    // 且调用方在单 mutator 无回调/无 GC 窗口内读取。
+    Some(unsafe { &*table_ptr })
+}
+
+/// 统一只读视图入口：返回 `Value` 字符串的 [`TextPropertiesRef`]（95%+ 无属性串零侧表访存）。
+#[inline]
+pub fn string_text_properties_ref_for_value(
+    value: Value,
+) -> crate::value::text_props::TextPropertiesRef<'static> {
+    match string_text_props(value) {
+        Some(table) => crate::value::text_props::TextPropertiesRef::from_table(table),
+        None => crate::value::text_props::EmptyTextProperties::new().view(),
+    }
+}
+
+/// 按字节区间切片带属性堆字符串（无属性串直走纯文本零拷贝快路径）。
+pub fn slice_string_bytes_with_properties(
+    value: Value,
+    byte_start: usize,
+    byte_end: usize,
+) -> Option<Value> {
+    let src = value.as_lisp_string()?;
+    let (char_start, char_end) = if src.is_multibyte() {
+        (
+            CharPos0::try_from(src.byte_to_gnu_char_pos(byte_start))
+                .ok()?
+                .get(),
+            CharPos0::try_from(src.byte_to_gnu_char_pos(byte_end))
+                .ok()?
+                .get(),
+        )
+    } else {
+        (byte_start, byte_end)
+    };
+    slice_string_with_properties(value, byte_start, byte_end, char_start, char_end)
+}
+
+/// 按已知字节/字符边界切片带属性堆字符串（无属性串直走纯文本零拷贝快路径）。
+pub fn slice_string_with_properties(
+    value: Value,
+    byte_start: usize,
+    byte_end: usize,
+    char_start: usize,
+    char_end: usize,
+) -> Option<Value> {
+    let src = value.as_lisp_string()?;
+    let text = src.slice_no_properties_with_char_bounds(byte_start, byte_end, char_start, char_end)?;
+    let props = string_text_props(value).and_then(|table| {
+        let sliced = table.slice_char_range(CharRange::new(
+            CharPos0::new(char_start),
+            CharPos0::new(char_end),
+        ));
+        (!sliced.is_empty()).then_some(sliced)
+    });
+    Some(Value::heap_propertized_string(
+        crate::heap_types::PropertizedString::new(text, props),
+    ))
 }
 
 /// String text properties now live on the string object itself.
@@ -475,11 +534,7 @@ pub fn set_string_text_properties_table_for_value(value: Value, table: TextPrope
     {
         return;
     }
-    if mutate::with_string_text_props_mut(value, |props| {
-        *props = table;
-    })
-    .is_some()
-    {
+    if mutate::set_string_text_props_table(value, table) {
         mutate::LispCollectionRevision::changed(value);
     }
 }
@@ -527,7 +582,7 @@ pub fn string_has_text_property_interval_tree(value: Value) -> bool {
     let Some(ptr) = value.as_string_ptr() else {
         return false;
     };
-    unsafe { (*ptr).data.has_intervals() }
+    unsafe { (*ptr).header.has_props() }
 }
 
 pub fn set_string_text_properties_for_value(value: Value, runs: Vec<StringTextPropertyRun>) {
@@ -2181,16 +2236,15 @@ fn probe_leaf(
                 value.xfloat().to_bits().hash(&mut hasher);
             }
         },
-        // Any string: the `equal` key is its bytes plus SCHARS, so there is
-        // nothing to validate.
+        // Any string: the `equal` key is its bytes plus SCHARS (cached in `StringObj::cached_hash`).
         ValueKind::String => match test {
             HashTableTest::Equal => {
-                let Some(string) = value.as_lisp_string() else {
+                let Some(ptr) = value.as_string_ptr() else {
                     return identity(hasher);
                 };
                 23u8.hash(&mut hasher);
-                hash_char_array(string.as_bytes(), &mut hasher);
-                string.schars().hash(&mut hasher);
+                // SAFETY: `value.as_string_ptr()` 指向存活的 `StringObj`。
+                unsafe { (*ptr).cached_equal_hash() }.hash(&mut hasher);
             }
             HashTableTest::Eq | HashTableTest::Eql => return identity(hasher),
         },
@@ -2305,6 +2359,78 @@ fn hash_char_array<H: std::hash::Hasher>(bytes: &[u8], state: &mut H) {
     ));
 }
 
+/// 计算字符串用于 `StringObj::cached_hash`、`equal` 哈希表与长串比较快速否决的 32 位非零哈希。
+///
+/// 遵循 GNU `Fequal` 语义：仅依赖 `(bytes, schars)`（不依赖 `is_multibyte()`），
+/// 保证纯 ASCII 单字节串与多字节串哈希一致；底层复用 `hash_char_array` 的 O(1) 采样散列。
+#[inline]
+#[doc(hidden)]
+pub fn compute_string_equal_hash32(bytes: &[u8], schars: usize) -> u32 {
+    let mut hasher = FxHasher::default();
+    hash_char_array(bytes, &mut hasher);
+    schars.hash(&mut hasher);
+    let h = hasher.finish();
+    let folded = (h ^ (h >> 32)) as u32;
+    if folded == 0 { 1 } else { folded }
+}
+
+/// 快速比较两个 Lisp 字符串是否按 GNU `Fstring_equal` / `Fequal` 规则相等。
+///
+/// 阶梯式快路径：
+/// 1. 同对象位模式 -> `true`；
+/// 2. `sbytes` 或 `schars` 不等 -> `false`；
+/// 3. 同底层数据指针（CoW 零拷贝别名）-> `true`；
+/// 4. 双方已缓存非零 `cached_hash` 且不等 -> O(1) 快速否决；
+/// 5. 长串（`>= 128B`）：先比首 8 字节，前缀一致时计算并缓存 `cached_hash` 快速否决尾部失配；
+/// 6. 精确 `as_bytes() == as_bytes()` 字节比对。
+#[inline]
+#[doc(hidden)]
+pub fn strings_equal_fast(left: Value, right: Value) -> bool {
+    if left.bits() == right.bits() {
+        return true;
+    }
+    let (Some(lp), Some(rp)) = (left.as_string_ptr(), right.as_string_ptr()) else {
+        return false;
+    };
+    let (ls, rs) = unsafe { (&(*lp).data, &(*rp).data) };
+    let sbytes = ls.sbytes();
+    if sbytes != rs.sbytes() || ls.schars() != rs.schars() {
+        return false;
+    }
+    if sbytes == 0 {
+        return true;
+    }
+    let lb = ls.as_bytes();
+    let rb = rs.as_bytes();
+    if lb.as_ptr() == rb.as_ptr() {
+        return true;
+    }
+    let lh = unsafe { (*lp).cached_hash.load(std::sync::atomic::Ordering::Relaxed) };
+    let rh = unsafe { (*rp).cached_hash.load(std::sync::atomic::Ordering::Relaxed) };
+    if lh != 0 && rh != 0 && lh != rh {
+        return false;
+    }
+    if sbytes >= 128 {
+        if lb[..8] != rb[..8] {
+            return false;
+        }
+        let lh = if lh != 0 {
+            lh
+        } else {
+            unsafe { (*lp).cached_equal_hash() }
+        };
+        let rh = if rh != 0 {
+            rh
+        } else {
+            unsafe { (*rp).cached_equal_hash() }
+        };
+        if lh != rh {
+            return false;
+        }
+    }
+    lb == rb
+}
+
 impl std::hash::Hash for HashKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // A proper list is one `EqualCons` cdr chain. Hashing that chain by
@@ -2389,8 +2515,7 @@ impl std::hash::Hash for HashKey {
             HashKey::Cycle(index) => index.hash(state),
             HashKey::Text(text) => hash_char_array(text.as_bytes(), state),
             HashKey::StringContent(content) => {
-                hash_char_array(&content.0, state);
-                content.1.hash(state);
+                compute_string_equal_hash32(&content.0, content.1).hash(state);
             }
         }
     }
@@ -3093,6 +3218,11 @@ impl TaggedValue {
         // sweeps, re-enters `with_tagged_heap`, mints capability tokens, or
         // mutates existing payloads.
         unsafe { with_tagged_heap(|h| h.alloc_string(s)) }
+    }
+
+    /// 装箱可能携带文本属性的 [`PropertizedString`]，拿到稳定 `StringObj` 地址后再挂接侧表。
+    pub fn heap_propertized_string(s: crate::heap_types::PropertizedString) -> Self {
+        unsafe { with_tagged_heap(|h| h.alloc_propertized_string(s)) }
     }
 
     /// Allocate a multibyte string.
@@ -5861,24 +5991,14 @@ pub fn equal_value_inner(
         return right.is_float() && left.xfloat().to_bits() == right.xfloat().to_bits();
     }
     if left.is_string() {
-        return if right.is_string() {
-            match (left.as_lisp_string(), right.as_lisp_string()) {
-                (Some(left_string), Some(right_string)) => {
-                    left_string.schars() == right_string.schars()
-                        && left_string.sbytes() == right_string.sbytes()
-                        && left_string.as_bytes() == right_string.as_bytes()
-                        && (kind == EqualKind::Plain
-                            || string_intervals_equal_including_values(
-                                left,
-                                right,
-                                left_string.schars(),
-                            ))
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
+        return right.is_string()
+            && strings_equal_fast(left, right)
+            && (kind == EqualKind::Plain
+                || string_intervals_equal_including_values(
+                    left,
+                    right,
+                    left.as_lisp_string().map_or(0, |s| s.schars()),
+                ));
     }
     if left.is_cons() {
         if !right.is_cons() {
@@ -6216,24 +6336,14 @@ pub fn try_equal_value_inner(
         return Ok(right.is_float() && left.xfloat().to_bits() == right.xfloat().to_bits());
     }
     if left.is_string() {
-        return Ok(if right.is_string() {
-            match (left.as_lisp_string(), right.as_lisp_string()) {
-                (Some(left_string), Some(right_string)) => {
-                    left_string.schars() == right_string.schars()
-                        && left_string.sbytes() == right_string.sbytes()
-                        && left_string.as_bytes() == right_string.as_bytes()
-                        && (kind == EqualKind::Plain
-                            || string_intervals_equal_including_values(
-                                left,
-                                right,
-                                left_string.schars(),
-                            ))
-                }
-                _ => false,
-            }
-        } else {
-            false
-        });
+        return Ok(right.is_string()
+            && strings_equal_fast(left, right)
+            && (kind == EqualKind::Plain
+                || string_intervals_equal_including_values(
+                    left,
+                    right,
+                    left.as_lisp_string().map_or(0, |s| s.schars()),
+                )));
     }
     if left.is_cons() {
         if !right.is_cons() {
@@ -7204,5 +7314,76 @@ pub(crate) mod b13_test_hooks {
                 Self::from_gnu_code(code).map(Some)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cached_hash_and_strings_equal_tests {
+    use super::*;
+    use crate::heap_types::LispString;
+    use crate::tagged::gc::{TaggedHeap, set_tagged_heap};
+    use crate::tagged::mutate::{
+        clear_string_contents, set_string_byte_same_char_count, with_string_bytes_mut,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn string_cached_hash_parity_invalidation_and_fast_equal() {
+        let mut heap = Box::new(TaggedHeap::new());
+        set_tagged_heap(&mut heap);
+
+        // 1. ASCII unibyte 与 multibyte 的 cached_hash 与 HashKey::StringContent 逐位一致
+        let s_mb = Value::heap_string(LispString::from_utf8("hello-world-cached"));
+        let s_uni = Value::heap_string(LispString::from_unibyte_slice(b"hello-world-cached"));
+        let key_mb = HashKey::string_content(b"hello-world-cached", 18);
+        assert_eq!(hash_index::equal_value_hash(s_mb), hash_index::fx_hash_key(&key_mb));
+        assert_eq!(hash_index::equal_value_hash(s_uni), hash_index::fx_hash_key(&key_mb));
+        let h_before = unsafe { (*s_mb.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) };
+        assert_ne!(h_before, 0);
+        assert!(strings_equal_fast(s_mb, s_uni));
+
+        // 2. 长串尾部失配在首次比对后缓存 cached_hash 并在后续 O(1) 否决
+        let mut a_bytes = vec![b'm'; 4096];
+        let mut b_bytes = vec![b'm'; 4096];
+        a_bytes[4095] = b'a';
+        b_bytes[4095] = b'b';
+        let a = Value::heap_string(LispString::from_unibyte(a_bytes));
+        let b = Value::heap_string(LispString::from_unibyte(b_bytes));
+        let a_cow_clone = Value::heap_string(a.as_lisp_string().unwrap().clone());
+        assert!(strings_equal_fast(a, a_cow_clone), "CoW 别名走指针相等快路径");
+        assert!(!strings_equal_fast(a, b));
+        let ha = unsafe { (*a.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) };
+        let hb = unsafe { (*b.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) };
+        assert_ne!(ha, 0);
+        assert_ne!(hb, 0);
+        assert_ne!(ha, hb);
+
+        // 3. 原地 aset 必须失效 cached_hash，重新比较返回 true
+        assert!(set_string_byte_same_char_count(b, 4095, b'a'));
+        assert_eq!(
+            unsafe { (*b.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) },
+            0
+        );
+        assert!(strings_equal_fast(a, b));
+
+        // 4. with_string_bytes_mut 与 clear_string_contents 均须失效 cached_hash
+        let _ = hash_index::equal_value_hash(b);
+        assert_ne!(
+            unsafe { (*b.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) },
+            0
+        );
+        with_string_bytes_mut(b, |bytes| bytes[0] = b'Z').unwrap();
+        assert_eq!(
+            unsafe { (*b.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) },
+            0
+        );
+        assert!(!strings_equal_fast(a, b));
+
+        let _ = hash_index::equal_value_hash(b);
+        assert!(clear_string_contents(b));
+        assert_eq!(
+            unsafe { (*b.as_string_ptr().unwrap()).cached_hash.load(Ordering::Relaxed) },
+            0
+        );
     }
 }

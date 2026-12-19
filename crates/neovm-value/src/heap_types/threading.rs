@@ -4,7 +4,7 @@
 //! payload's child schema; transport leases and scheduler state stay outside
 //! these collectible owners.
 
-use super::LispString;
+use super::PropertizedString;
 use crate::tagged::gc::{HeapIdentity, TaggedHeap};
 use crate::tagged::header::MutexObj;
 use crate::tagged::transport::{SharedRoot, SharedRootError};
@@ -577,7 +577,7 @@ pub enum MutexOwnership {
 #[doc(hidden)]
 pub struct MutexPayload {
     pub(crate) id: MutexId,
-    pub(crate) name: Option<LispString>,
+    pub(crate) name: Option<PropertizedString>,
     /// Atomic ownership word + recursive depth (`mutex_protocol.rs`,
     /// PVM-ARCHITECTURE r7 §3.1 item 2, §2 mutex edge).
     lock: mutex_protocol::MutexLockState,
@@ -652,7 +652,7 @@ impl MutexReference {
 #[doc(hidden)]
 pub struct CondVarPayload {
     pub(crate) id: CondVarId,
-    pub(crate) name: Option<LispString>,
+    pub(crate) name: Option<PropertizedString>,
     association: MutexReference,
 }
 
@@ -665,7 +665,7 @@ impl CondVarPayload {
     #[doc(hidden)]
     pub fn new(
         id: CondVarId,
-        name: Option<LispString>,
+        name: Option<PropertizedString>,
         association: MutexReference,
     ) -> Result<Self, ForeignMutexAssociation> {
         if id.heap_identity() != association.id().heap_identity() {
@@ -711,16 +711,17 @@ impl CondVarPayload {
     }
 }
 
-fn visit_name_children(name: &Option<LispString>, visit: &mut impl FnMut(TaggedValue)) {
+fn visit_name_children(name: &Option<PropertizedString>, visit: &mut impl FnMut(TaggedValue)) {
     if let Some(name) = name {
-        name.intervals().for_each_root(visit);
+        use crate::gc_trace::GcTrace as _;
+        name.trace_roots_with(visit);
     }
 }
 
-fn name_backing_layout(name: &Option<LispString>) -> (usize, usize) {
+fn name_backing_layout(name: &Option<PropertizedString>) -> (usize, usize) {
     match name {
-        Some(name) if name.has_owned_storage() => {
-            (name.byte_len().saturating_add(1), name.owned_capacity())
+        Some(name) if name.text.has_owned_storage() => {
+            (name.byte_len().saturating_add(1), name.text.owned_capacity())
         }
         Some(_) | None => (0, 0),
     }
@@ -739,7 +740,7 @@ static_assertions::assert_not_impl_any!(CondVarPayload: Send, Sync);
 impl CondVarPayload {
     #[inline]
     #[doc(hidden)]
-    pub fn name(&self) -> &Option<LispString> {
+    pub fn name(&self) -> &Option<PropertizedString> {
         &self.name
     }
 }
@@ -747,7 +748,7 @@ impl CondVarPayload {
 impl MutexPayload {
     #[inline]
     #[doc(hidden)]
-    pub fn name(&self) -> &Option<LispString> {
+    pub fn name(&self) -> &Option<PropertizedString> {
         &self.name
     }
 
@@ -1077,7 +1078,7 @@ impl MutexPayload {
     /// A new mutex is always unlocked: the payload owns no lock state until
     /// the mutator that acquires it records ownership.
     #[doc(hidden)]
-    pub fn new(id: MutexId, name: Option<LispString>) -> Self {
+    pub fn new(id: MutexId, name: Option<PropertizedString>) -> Self {
         Self {
             id,
             name,

@@ -110,12 +110,12 @@ fn parse_syntax(
     match subset {
         ReturnSubset::Scalar => Err(FunctionError::UnsupportedDefinition),
         ReturnSubset::ScalarOrName => {
-            let name = answer
-                .as_lisp_string()
-                .ok_or(FunctionError::UnsupportedDefinition)?;
+            if !answer.is_string() {
+                return Err(FunctionError::UnsupportedDefinition);
+            }
             // Do not recursively admit property graphs or copy/strip this
             // object. Ordinary-name and keyword rules remain C5's intern rule.
-            if name.has_intervals() {
+            if crate::value::string_has_text_property_interval_tree(answer) {
                 return Err(FunctionError::UnsupportedDefinition);
             }
             Ok(ConstantSyntax { parameters, answer })

@@ -38,6 +38,7 @@ pub mod sum_tree;
 pub mod symbol;
 pub mod system_vocab;
 pub mod tagged;
+pub mod text_meta;
 pub mod time_core;
 pub mod tls_fingerprint;
 pub mod tls_scope;

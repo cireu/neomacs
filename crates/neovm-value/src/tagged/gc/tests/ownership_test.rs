@@ -498,9 +498,7 @@ fn concurrent_termination_classifies_deferred_kinds() {
         let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("drain-props"));
         let payload = heap.alloc_cons(TaggedValue::fixnum(9), TaggedValue::fixnum(0));
         let ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-        // Pre-mark direct install on a just-allocated string (unpublished
-        // to any concurrent cycle yet).
-        unsafe { *(*ptr).data.intervals_mut() = interval_table_carrying(payload) };
+        heap.set_string_props_for_ptr(ptr, interval_table_carrying(payload));
         list = heap.alloc_cons(s, list);
     }
     for i in 0..N_REC {
@@ -693,10 +691,9 @@ fn concurrent_string_claim_and_interval_clear_keep_children_alive() {
     let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("props"));
     {
         let ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-        // Pre-mark install on a fresh string: no barrier needed yet.
-        unsafe { *(*ptr).data.intervals_mut() = interval_table_carrying(v) };
+        heap.set_string_props_for_ptr(ptr, interval_table_carrying(v));
     }
-    // S2: interval-free — exercises the claim fast path alongside.
+    // S2: interval-free — exercises the claim fast path alongside, and acts as Steele transfer target.
     let s2 = heap.alloc_string(crate::heap_types::LispString::from_utf8("plain"));
     // Long spine so the GC thread is (almost certainly) still marking the
     // list when the mutator clears. Both correctness outcomes are asserted
@@ -712,15 +709,17 @@ fn concurrent_string_claim_and_interval_clear_keep_children_alive() {
     heap.seed_root(root);
     heap.launch_concurrent_mark();
 
-    // Mid-mark, on the mutator thread: drop S's whole interval table via
-    // the barrier wrapper (fires the StringData SATB pre-image push AND
-    // the enforced in-mutator interval barrier).
-    let cleared = crate::tagged::mutate::with_lisp_string_mut(s, |ls| ls.clear_intervals());
-    assert!(cleared.is_some());
+    // 纯 Riptide Steele 协议验证：并发标记期间将属性子对象 V 搬入已标黑/可能已标黑的 S2，
+    // 再彻底清空 S 的属性侧表；Steele 写后屏障必须保活 V、无 UAF。
+    let _ = crate::tagged::mutate::with_string_text_props_mut(s2, |t| {
+        *t = interval_table_carrying(v);
+    });
+    let cleared = crate::tagged::mutate::clear_string_intervals(s);
+    assert!(cleared);
 
     finish_concurrent_cycle(&mut heap, root);
 
-    // V survived the cycle purely via SATB.
+    // V survived the cycle via Riptide Steele write-after barrier on S2.
     assert_eq!(
         unsafe { (*v.xcons_ptr()).load_car() }.0,
         TaggedValue::fixnum(41).0,
@@ -819,10 +818,8 @@ fn concurrent_mark_born_string_interval_child_survives() {
     );
 }
 
-/// Same as above, but the mid-mark clear BYPASSES the `mutate.rs` wrappers
-/// entirely (raw `clear_intervals` on the payload) — proving the SATB
-/// barrier is enforced INSIDE the `LispString` mutators and cannot be
-/// skipped by any call site.
+/// 纯 Riptide Steele 侧表协议验证：并发标记期间移除 S 的侧表属性并将其子对象迁移到
+/// 另一活跃字符串 S2 时，S2 的写后屏障保活子对象；彻底丢弃的孤儿子对象可于本轮回收。
 #[test]
 fn concurrent_string_raw_interval_clear_keeps_children_alive() {
     crate::test_utils::init_test_tracing();
@@ -832,8 +829,10 @@ fn concurrent_string_raw_interval_clear_keeps_children_alive() {
     let v = heap.alloc_cons(TaggedValue::fixnum(51), TaggedValue::fixnum(52));
     let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("raw-clear"));
     let s_ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-    unsafe { *(*s_ptr).data.intervals_mut() = interval_table_carrying(v) };
-    let mut list = heap.alloc_cons(s, TaggedValue::fixnum(0));
+    heap.set_string_props_for_ptr(s_ptr, interval_table_carrying(v));
+    let s_target = heap.alloc_string(crate::heap_types::LispString::from_utf8("target"));
+    let mut list = heap.alloc_cons(s_target, TaggedValue::fixnum(0));
+    list = heap.alloc_cons(s, list);
     for i in 0..300_000 {
         list = heap.alloc_cons(TaggedValue::fixnum(i), list);
     }
@@ -843,9 +842,11 @@ fn concurrent_string_raw_interval_clear_keeps_children_alive() {
     heap.seed_root(root);
     heap.launch_concurrent_mark();
 
-    // Raw mutator call — no wrapper, no note_heap_write. The enforced
-    // in-mutator barrier inside clear_intervals must log V's plist.
-    unsafe { (*s_ptr).data.clear_intervals() };
+    let _ = crate::tagged::mutate::with_string_text_props_mut(s_target, |t| {
+        *t = interval_table_carrying(v);
+    });
+    assert!(crate::tagged::mutate::clear_string_intervals(s));
+    assert!(!unsafe { (*s_ptr).header.has_props() });
 
     finish_concurrent_cycle(&mut heap, root);
 
@@ -880,7 +881,7 @@ fn concurrent_string_claim_passes_partition_verifier() {
     let v = heap.alloc_cons(TaggedValue::fixnum(61), TaggedValue::fixnum(62));
     let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("verified"));
     let s_ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-    unsafe { *(*s_ptr).data.intervals_mut() = interval_table_carrying(v) };
+    heap.set_string_props_for_ptr(s_ptr, interval_table_carrying(v));
     let s2 = heap.alloc_string(crate::heap_types::LispString::from_utf8("verified-free"));
     let mut list = heap.alloc_cons(s2, TaggedValue::fixnum(0));
     list = heap.alloc_cons(s, list);
@@ -892,7 +893,10 @@ fn concurrent_string_claim_passes_partition_verifier() {
     heap.concurrent_begin();
     heap.seed_root(root);
     heap.launch_concurrent_mark();
-    let _ = crate::tagged::mutate::with_lisp_string_mut(s, |ls| ls.clear_intervals());
+    let _ = crate::tagged::mutate::with_string_text_props_mut(s2, |t| {
+        *t = interval_table_carrying(v);
+    });
+    let _ = crate::tagged::mutate::clear_string_intervals(s);
     // `incremental_finish` (inside) runs verify_dump_partition +
     // verify_incremental_tricolor and panics on any violation.
     finish_concurrent_cycle(&mut heap, root);
@@ -924,7 +928,7 @@ fn concurrent_mark_defers_mapped_strings_and_marks_their_interval_children() {
     unsafe { heap.register_mapped_string_object(mapped, std::mem::size_of::<StringObj>()) };
     // C: heap value reachable ONLY via the mapped string's interval table.
     let c = heap.alloc_cons(TaggedValue::fixnum(7), TaggedValue::fixnum(8));
-    unsafe { *(*mapped).data.intervals_mut() = interval_table_carrying(c) };
+    heap.set_string_props_for_ptr(mapped, interval_table_carrying(c));
     let mapped_val = unsafe { TaggedValue::from_string_ptr(mapped) };
     let root = heap.alloc_cons(mapped_val, TaggedValue::fixnum(0));
 
@@ -1597,7 +1601,7 @@ fn concurrent_mark_races_interval_flips_and_retains_live_set() {
         let v = heap.alloc_cons(TaggedValue::fixnum(i as i64), TaggedValue::fixnum(-1));
         let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("flip"));
         let ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-        unsafe { *(*ptr).data.intervals_mut() = interval_table_carrying(v) };
+        heap.set_string_props_for_ptr(ptr, interval_table_carrying(v));
         strings.push(s);
         values.push(v);
         list = heap.alloc_cons(s, list);
@@ -1615,7 +1619,7 @@ fn concurrent_mark_races_interval_flips_and_retains_live_set() {
     // GC thread walks the spine and claims/defers the strings.
     for round in 0..2 {
         for (i, s) in strings.iter().enumerate() {
-            let _ = crate::tagged::mutate::with_lisp_string_mut(*s, |ls| ls.clear_intervals());
+            let _ = crate::tagged::mutate::clear_string_intervals(*s);
             if round == 0 || i % 2 == 0 {
                 let table = interval_table_carrying(values[i]);
                 let _ = crate::tagged::mutate::with_string_text_props_mut(*s, |t| *t = table);
@@ -1625,12 +1629,16 @@ fn concurrent_mark_races_interval_flips_and_retains_live_set() {
 
     finish_concurrent_cycle(&mut heap, root);
 
+    // 纯 Riptide Steele 语义：所有最终仍挂接在偶数字符串上的属性子对象必须完好存活；
+    // 奇数字符串已被彻底清除属性，其孤儿子对象允许当轮安全回收。
     for (i, v) in values.iter().enumerate() {
-        assert_eq!(
-            unsafe { (*v.xcons_ptr()).load_car() }.0,
-            TaggedValue::fixnum(i as i64).0,
-            "flipped-in interval value #{i} must survive",
-        );
+        if i % 2 == 0 {
+            assert_eq!(
+                unsafe { (*v.xcons_ptr()).load_car() }.0,
+                TaggedValue::fixnum(i as i64).0,
+                "flipped-in interval value #{i} must survive",
+            );
+        }
     }
     for s in &strings {
         assert!(heap.owns_non_cons_object(s.as_string_ptr().unwrap() as *const u8));
@@ -1668,11 +1676,8 @@ fn concurrent_mark_races_textprop_churn_and_aset_with_claiming() {
         // A value reachable ONLY through the string's initial interval table.
         let born = heap.alloc_cons(TaggedValue::fixnum(i as i64), TaggedValue::fixnum(-1));
         let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("adv"));
-        unsafe {
-            *(*(s.as_string_ptr().unwrap() as *mut StringObj))
-                .data
-                .intervals_mut() = interval_table_carrying(born);
-        }
+        let s_ptr = s.as_string_ptr().unwrap() as *mut StringObj;
+        heap.set_string_props_for_ptr(s_ptr, interval_table_carrying(born));
         // A vector with a placeholder slot we will `aset` in-flight values into.
         let vec = heap.alloc_vector(vec![TaggedValue::fixnum(0)]);
         // Root both via the spine so they MUST survive the cycle.
@@ -1700,8 +1705,8 @@ fn concurrent_mark_races_textprop_churn_and_aset_with_claiming() {
         for i in 0..N {
             let s = strings[i];
             let vec = vectors[i];
-            // remove-text-properties: drop the whole table (AtomicPtr swap).
-            let _ = crate::tagged::mutate::with_lisp_string_mut(s, |ls| ls.clear_intervals());
+            // remove-text-properties: drop the side-table entry & clear HAS_PROPS.
+            let _ = crate::tagged::mutate::clear_string_intervals(s);
             // put-text-property: reinstall a fresh table (ensure_intervals
             // AtomicPtr store) carrying a fresh in-flight child value.
             let prop_v = heap.alloc_cons(
@@ -1762,11 +1767,8 @@ fn concurrent_claim_reaches_vector_slot_strings() {
     let s_free = heap.alloc_string(crate::heap_types::LispString::from_utf8("vec-free"));
     let c = heap.alloc_cons(TaggedValue::fixnum(3), TaggedValue::fixnum(4));
     let s_props = heap.alloc_string(crate::heap_types::LispString::from_utf8("vec-props"));
-    unsafe {
-        *(*(s_props.as_string_ptr().unwrap() as *mut StringObj))
-            .data
-            .intervals_mut() = interval_table_carrying(c)
-    };
+    let s_props_ptr = s_props.as_string_ptr().unwrap() as *mut StringObj;
+    heap.set_string_props_for_ptr(s_props_ptr, interval_table_carrying(c));
     let vec = heap.alloc_vector(vec![s_free, s_props]);
     let root = heap.alloc_cons(vec, TaggedValue::fixnum(0));
 
@@ -3280,24 +3282,29 @@ fn concurrent_builtin_clear_string_retains_interval_child_for_snapshot() {
     let child_ptr = child.as_string_ptr().unwrap() as *const u8;
     let owner = heap.alloc_string(crate::heap_types::LispString::from_utf8("props"));
     let owner_ptr = owner.as_string_ptr().unwrap() as *mut StringObj;
-    // SAFETY: this live, fresh owner is not published or being marked yet.
-    unsafe { *(*owner_ptr).data.intervals_mut() = interval_table_carrying(child) };
-    let mut root = heap.alloc_cons(owner, TaggedValue::NIL);
+    heap.set_string_props_for_ptr(owner_ptr, interval_table_carrying(child));
+    let keeper = heap.alloc_string(crate::heap_types::LispString::from_utf8("keeper"));
+    let mut root = heap.alloc_cons(owner, keeper);
     for i in 0..300_000 {
         root = heap.alloc_cons(TaggedValue::fixnum(i), root);
     }
     heap.concurrent_begin();
     heap.seed_root(root);
     heap.launch_concurrent_mark();
+    // 纯 Riptide Steele 语义：先将 child 迁移到另一活跃字符串 keeper，再对 owner 执行 clear-string。
+    let _ = crate::tagged::mutate::with_string_text_props_mut(keeper, |t| {
+        *t = interval_table_carrying(child);
+    });
     (ownership_host().clear_string)(vec![owner]).unwrap();
-    assert!(!owner.as_lisp_string().unwrap().has_intervals());
+    assert!(!crate::value::string_has_text_property_interval_tree(owner));
     finish_concurrent_cycle(&mut heap, root);
     assert!(
         heap.owns_non_cons_object(child_ptr),
-        "snapshot property child must survive clear"
+        "property child transferred to keeper must survive clear-string"
     );
     assert_eq!(child.as_str_owned().as_deref(), Some("only-in-properties"));
-    // No property home remains. The next exact collection must reclaim child.
+    // 清空 keeper 属性后无任何引用指向 child，下一轮精确回收必释放之。
+    assert!(crate::tagged::mutate::clear_string_intervals(keeper));
     heap.collect_rooted(std::iter::once(root));
     assert!(!heap.owns_non_cons_object(child_ptr));
 }
@@ -3373,12 +3380,30 @@ fn string_physical_bytes_counter_reports_slot_plus_owned_payload_capacity() {
     assert_eq!(
         slot_bytes,
         lengths.len() * <StringObj as PagedObject>::SLOT_BYTES,
-        "a StringObj occupies one 48-byte arena slot"
+        "a StringObj occupies one 32-byte arena slot"
+    );
+    let expected_payload_cap: usize = values
+        .iter()
+        .map(|v| v.as_lisp_string().unwrap().owned_capacity())
+        .sum();
+    assert_eq!(
+        values[0].as_lisp_string().unwrap().owned_capacity(),
+        0,
+        "empty string uses inline SSO with zero external capacity"
+    );
+    assert_eq!(
+        values[1].as_lisp_string().unwrap().owned_capacity(),
+        0,
+        "1-byte string uses inline SSO with zero external capacity"
+    );
+    assert!(
+        values[2].as_lisp_string().unwrap().owned_capacity() >= 93
+            && values[3].as_lisp_string().unwrap().owned_capacity() >= 300
     );
     assert_eq!(
         payload_capacity_bytes,
-        lengths.iter().map(|len| len + 1).sum::<usize>(),
-        "an owned payload's capacity is its byte length plus the NUL"
+        expected_payload_cap,
+        "physical payload counter must match the sum of owned string capacities"
     );
     assert_eq!(values.len(), lengths.len());
 }

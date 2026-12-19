@@ -312,7 +312,7 @@ fn payload_pages_freed_at_heap_drop_body(mid_mark: bool) {
             if i % 2 == 0 {
                 let carried = heap.alloc_cons(TaggedValue::fixnum(i), TaggedValue::NIL);
                 let ptr = s.as_string_ptr().unwrap() as *mut StringObj;
-                unsafe { *(*ptr).data.intervals_mut() = interval_table_carrying(carried) };
+                heap.set_string_props_for_ptr(ptr, interval_table_carrying(carried));
             }
             let v = heap.alloc_vector(vec![s; 8]);
             root = heap.alloc_cons(v, root);
@@ -448,11 +448,8 @@ fn tenured_page_owner_keeps_young_cons_child_alive_body(verify: bool) {
     let v = heap.alloc_vector(vec![y_vec]);
     let y_str = heap.alloc_cons(TaggedValue::fixnum(888), TaggedValue::fixnum(0));
     let s = heap.alloc_string(crate::heap_types::LispString::from_utf8("carrier"));
-    unsafe {
-        *(*(s.as_string_ptr().unwrap() as *mut StringObj))
-            .data
-            .intervals_mut() = interval_table_carrying(y_str)
-    };
+    let s_ptr = s.as_string_ptr().unwrap() as *mut StringObj;
+    heap.set_string_props_for_ptr(s_ptr, interval_table_carrying(y_str));
     let tail = heap.alloc_cons(s, TaggedValue::fixnum(0));
     let root = heap.alloc_cons(v, tail);
 

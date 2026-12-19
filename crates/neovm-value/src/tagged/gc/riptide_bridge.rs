@@ -352,15 +352,9 @@ impl TaggedHeap {
                 self.mark_or_push_child(cdr, "riptide-dirty-cdr");
             } else if val.is_string() {
                 if let Some(ptr) = val.gc_string_ptr() {
-                    let ptr = ptr as *const StringObj;
-                    // SAFETY: 脏 String 尚未被清扫，遍历其文本属性根合法。
-                    unsafe {
-                        let intervals = (*ptr).data.intervals();
-                        if !intervals.is_empty() {
-                            intervals.for_each_root(|root| {
-                                self.mark_or_push_child(root, "riptide-dirty-string-interval");
-                            });
-                        }
+                    let roots = self.collect_string_prop_roots(ptr);
+                    for root in roots {
+                        self.mark_or_push_child(root, "riptide-dirty-string-interval");
                     }
                 }
             } else if val.is_veclike() {

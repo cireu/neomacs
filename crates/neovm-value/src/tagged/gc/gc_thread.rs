@@ -773,9 +773,10 @@ pub(super) fn concurrent_try_mark_string(
     if !pages.contains(ChunkClass::String, ptr as usize) {
         return false; // snapshot MISS: mid-cycle page / mapped / residual — defer
     }
-    // Owned page string. Read the interval pointer WORD only (see doc above).
-    if !unsafe { (*ptr).data.intervals_ptr() }.is_null() {
-        return false; // interval-bearing: defer so mark_value traces the children
+    // Owned page string. Read only the atomic HAS_PROPS bit in GcHeader::meta (offset 3),
+    // never touching the side table concurrently.
+    if unsafe { (*ptr).header.has_props() } {
+        return false; // property-bearing: defer so Final STW traces side-table children
     }
     // Interval-free owned string: zero Lisp children, so claiming the mark bit
     // IS the complete trace. The claim swaps in the CYCLE parity (carried into
@@ -812,8 +813,8 @@ fn concurrent_try_mark_string_major<S: WorkerSymbolMarks>(
     if unsafe { (*ptr).header.black_by_generation(job.scope()) } {
         return true;
     }
-    // Read only the atomic pointer word, never the interval table.
-    if !unsafe { (*ptr).data.intervals_ptr() }.is_null() {
+    // Read only the atomic HAS_PROPS bit in GcHeader::meta, never the side table.
+    if unsafe { (*ptr).header.has_props() } {
         return false;
     }
     if unsafe { (*ptr).header.mark_claim_at(job.parity) } {
@@ -2653,6 +2654,20 @@ pub(in crate::tagged) fn current_heap_store_state_ptr()
     }
 }
 
+/// 返回当前线程已安装 `TaggedHeap` 的字符串属性侧表指针（未安装堆时返回 `None`）。
+///
+/// 侧表内部由 256 桶 `parking_lot::RwLock` 保护，不建立 `&TaggedHeap` 借用。
+#[inline(always)]
+pub(crate) fn current_string_props() -> Option<*const super::string_props::StringPropSideTable> {
+    let heap = TAGGED_HEAP.with(Cell::get);
+    if heap.is_null() {
+        None
+    } else {
+        // SAFETY: 堆安装期间 `string_props` 地址稳定，调用方仅通过桶内 RwLock 做叶子访问。
+        Some(unsafe { std::ptr::addr_of!((*heap).string_props) })
+    }
+}
+
 /// The shared store entry: one const-initialized heap TLS load, then inline
 /// scalar fields at fixed offsets. A null installation is supported by native
 /// symbol stores and admission tests; its outlined path never installs a heap.
@@ -3022,49 +3037,6 @@ pub fn concurrent_mark_active() -> bool {
 #[doc(hidden)]
 pub fn concurrent_hash_mutation_active() -> bool {
     TAGGED_HEAP_CONCURRENT_HASH_ACTIVE.with(|active| active.get())
-}
-
-/// SATB pre-image sink for STRING interval-table mutations, called from inside
-/// the `LispString` interval mutators themselves (`ensure_intervals` /
-/// `clear_intervals` in heap_types.rs) so the barrier is enforced at the only
-/// mutation choke points — no call site, wrapper or raw, can drop a string's
-/// interval children unlogged while the concurrent GC thread may have claimed
-/// the string as interval-free. Logs the table's current child VALUES (not an
-/// owner) to the shared SATB buffer, deduped once per string address per cycle
-/// (`satb_string_preimage_addrs`, cleared at `begin_collection`): the first
-/// pre-image is a superset of the start-of-cycle children — the same argument
-/// as `push_value_children_to_satb`'s owner dedup. The caller has
-/// already checked `concurrent_mark_active()`.
-pub(crate) fn note_string_interval_preimage(
-    string_addr: usize,
-    table: &crate::value::text_props::TextPropertyTable,
-) {
-    // SAFETY: records string interval pre-image roots in the SATB buffer only;
-    // never collects, re-enters `with_tagged_heap`, mints capability tokens,
-    // or mutates any Lisp object payload.
-    unsafe {
-        with_tagged_heap(|heap| {
-            if !heap
-                .current_mutator_satb_mut()
-                .satb_string_preimage_addrs
-                .insert(string_addr)
-            {
-                return; // this string's full pre-image was already logged this cycle
-            }
-            let major = heap.generational.major_in_progress;
-            let (mutator, handoff) = heap.satb_parts();
-            table.for_each_root(|value| {
-                if value.is_heap_object()
-                    || (major
-                        && matches!(value.gc_kind(), crate::tagged::value::ValueKind::Symbol(_)))
-                {
-                    // SAFETY: `value` is a live interval root on this heap
-                    // during its active concurrent mark cycle.
-                    mutator.satb.push(value, handoff);
-                }
-            });
-        })
-    };
 }
 
 #[cfg(test)]

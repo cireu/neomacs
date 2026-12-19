@@ -124,10 +124,10 @@ fn check_role(
             }
         }
         CombinedInputRole::DirectName => {
-            let name = value
-                .as_lisp_string()
-                .ok_or(CombinedInputError::Role(role))?;
-            if name.has_intervals() {
+            if !value.is_string() {
+                return Err(CombinedInputError::Role(role));
+            }
+            if crate::value::string_has_text_property_interval_tree(value) {
                 return Err(CombinedInputError::Role(role));
             }
             // This is a graph-sharing check. Keyword/spelling eligibility is

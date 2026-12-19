@@ -5,7 +5,7 @@ use crate::heap_types::LispString;
 fn layout_stats_report_exact_page_occupancy_and_payload_capacity() {
     let mut heap = TaggedHeap::new();
     let _cons = heap.alloc_cons(TaggedValue::NIL, TaggedValue::NIL);
-    let _string = heap.alloc_string(LispString::from_utf8("abc"));
+    let _string = heap.alloc_string(LispString::from_unibyte(b"abc".to_vec()));
     let _vector = heap.alloc_vector(vec![TaggedValue::NIL; 3]);
 
     heap.close_alloc_regions();
@@ -24,8 +24,8 @@ fn layout_stats_report_exact_page_occupancy_and_payload_capacity() {
     assert_eq!(string.pages, 1);
     assert_eq!(string.allocated_slots, 1);
     assert_eq!(string.young_slots, 1);
-    assert_eq!(string.payload_logical_bytes, 4); // "abc" + trailing NUL
-    assert!(string.payload_capacity_bytes >= 4);
+    assert_eq!(string.payload_logical_bytes, 3);
+    assert!(string.payload_capacity_bytes >= 3);
     assert_eq!(string.owned_payloads, 1);
 
     let vector = stats

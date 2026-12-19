@@ -62,6 +62,7 @@ mod publication;
 #[cfg(test)]
 mod publication_owner_seam;
 mod publication_roots;
+mod string_props;
 pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]
 pub use cache_root_scan::CacheRootScan;
@@ -1144,6 +1145,8 @@ pub struct TaggedHeap {
     stopped_telemetry_overlay: Option<Vec<memory_inventory::BufferInventory>>,
     /// WebKit Riptide 风格并发 GC 运行时状态（置于尾部保持前段固定偏移不变）。
     pub(crate) riptide: crate::tagged::riptide::RiptideState,
+    /// ParkingLot 风格字符串文本属性侧表（置于尾部保持前段固定偏移不变）。
+    pub(crate) string_props: string_props::StringPropSideTable,
 }
 
 impl Default for TaggedHeap {
@@ -1426,6 +1429,7 @@ impl TaggedHeap {
             reclaim: qsbr_reclaim::ReclaimRegistry::new(),
             active_reclaim_mark_cycle: None,
             riptide: crate::tagged::riptide::RiptideState::new(),
+            string_props: string_props::StringPropSideTable::new(),
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
@@ -1446,6 +1450,65 @@ impl TaggedHeap {
     #[inline]
     pub fn heap_identity(&self) -> HeapIdentity {
         self.identity
+    }
+
+    /// 遍历指定存活 `StringObj` 挂接的文本属性表 GC 根（仅在 `HAS_PROPS == 1` 时访问侧表）。
+    #[inline]
+    pub(crate) fn for_each_string_prop_root(
+        &self,
+        ptr: *const StringObj,
+        f: impl FnMut(TaggedValue),
+    ) {
+        if unsafe { (*ptr).header.has_props() } {
+            self.string_props.for_each_root_at(ptr as usize, f);
+        }
+    }
+
+    /// 收集指定存活 `StringObj` 挂接的文本属性表 GC 根（`HAS_PROPS == 0` 零侧表访存、零分配）。
+    #[inline]
+    pub(crate) fn collect_string_prop_roots(
+        &self,
+        ptr: *const StringObj,
+    ) -> smallvec::SmallVec<[TaggedValue; 8]> {
+        let mut roots = smallvec::SmallVec::new();
+        if unsafe { (*ptr).header.has_props() } {
+            self.string_props
+                .for_each_root_at(ptr as usize, |root| roots.push(root));
+        }
+        roots
+    }
+
+    /// 查询指定存活 `StringObj` 文本属性表内存遥测（`HAS_PROPS == 0` 零侧表访存）。
+    #[cfg(feature = "gc-memory-telemetry")]
+    #[inline]
+    pub(crate) fn string_prop_memory_telemetry(
+        &self,
+        ptr: *const StringObj,
+    ) -> Option<crate::value::text_props::TextPropertyMemoryStorage> {
+        if unsafe { (*ptr).header.has_props() } {
+            self.string_props.memory_telemetry_at(ptr as usize)
+        } else {
+            None
+        }
+    }
+
+    /// 为指定 `StringObj` 写入完整文本属性表并同步置位 `HAS_PROPS`（供测试与内部构造使用）。
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn set_string_props_for_ptr(
+        &mut self,
+        ptr: *mut StringObj,
+        table: crate::value::text_props::TextPropertyTable,
+    ) {
+        if table.is_empty() {
+            unsafe { (*ptr).header.set_has_props(false) };
+            self.string_props.remove_unlocked(ptr as usize);
+        } else {
+            self.string_props.set_table(ptr as usize, table);
+            unsafe { (*ptr).header.set_has_props(true) };
+            let val = unsafe { TaggedValue::from_string_ptr(ptr) };
+            self.riptide_note_bulk_write(val);
+        }
     }
 
     /// The scope of the collection now running or next to run: which
@@ -2021,7 +2084,7 @@ impl TaggedHeap {
     }
 
     fn string_payload_layout(string: &crate::heap_types::LispString) -> PayloadLayout {
-        let logical_bytes = string.byte_len().saturating_add(1);
+        let logical_bytes = string.byte_len();
         let capacity_bytes = string.owned_capacity();
         PayloadLayout {
             logical_bytes,

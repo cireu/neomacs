@@ -399,8 +399,9 @@ impl TaggedHeap {
         for mutator in self.mutators_mut() {
             mutator.remembered_cache.fill(0);
         }
-        // CONCURRENT STRING MARKING: same per-cycle reset for the enforced
-        // in-mutator string interval pre-image dedup (`note_string_interval_preimage`).
+        // CONCURRENT STRING MARKING: string text properties live in the per-heap
+        // ParkingLot side table guarded by `GcHeader.meta` `HAS_PROPS` + Riptide Steele
+        // write-after barriers (no per-cycle string SATB preimage cache needed).
         // Stage 2 Tier B CONCURRENT VECTOR SCAN: the per-cycle clone-on-write dedup
         // set must start empty so each vector owner is cloned+retired at most once
         // per cycle (a carried-over entry would wrongly suppress this cycle's clone).
@@ -681,11 +682,7 @@ impl TaggedHeap {
             .map(MappedStringObject::ptr)
             .collect();
         for ptr in strings {
-            let mut roots: Vec<TaggedValue> = Vec::new();
-            let intervals = unsafe { (*ptr).data.intervals() };
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| roots.push(root));
-            }
+            let roots = self.collect_string_prop_roots(ptr);
             if roots.iter().any(|r| self.permanent_child_needs_trace(*r)) {
                 let value = unsafe { TaggedValue::from_string_ptr(ptr) };
                 self.remember_owner(value);
@@ -994,11 +991,7 @@ impl TaggedHeap {
             .map(MappedStringObject::ptr)
             .collect();
         for ptr in strings {
-            let mut roots: Vec<TaggedValue> = Vec::new();
-            let intervals = unsafe { (*ptr).data.intervals() };
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| roots.push(root));
-            }
+            let roots = self.collect_string_prop_roots(ptr);
             for root in roots {
                 self.seed_image_child(root, "first-cycle-mapped-string-interval");
             }
@@ -1093,11 +1086,9 @@ impl TaggedHeap {
         } else if owner.is_string()
             && let Some(ptr) = owner.gc_string_ptr()
         {
-            let intervals = unsafe { (*ptr).data.intervals() };
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| {
-                    self.mark_or_push_child(root, origin);
-                });
+            let roots = self.collect_string_prop_roots(ptr);
+            for root in roots {
+                self.mark_or_push_child(root, origin);
             }
         }
         // Floats have no heap children.
@@ -1273,11 +1264,7 @@ impl TaggedHeap {
             .map(MappedStringObject::ptr)
             .collect();
         for ptr in strings {
-            let mut roots: Vec<TaggedValue> = Vec::new();
-            let intervals = unsafe { (*ptr).data.intervals() };
-            if !intervals.is_empty() {
-                intervals.for_each_root(|root| roots.push(root));
-            }
+            let roots = self.collect_string_prop_roots(ptr);
             for child in roots {
                 if child.is_heap_object() && !self.is_value_marked(child) {
                     record("String", child);
@@ -1501,10 +1488,7 @@ impl TaggedHeap {
             },
             HeapObjectKind::String => {
                 let mut roots = Vec::new();
-                let intervals = unsafe { (*(header as *const StringObj)).data.intervals() };
-                if !intervals.is_empty() {
-                    intervals.for_each_root(|root| roots.push(root));
-                }
+                self.for_each_string_prop_root(header as *const StringObj, |root| roots.push(root));
                 roots
             }
             HeapObjectKind::Float => Vec::new(),

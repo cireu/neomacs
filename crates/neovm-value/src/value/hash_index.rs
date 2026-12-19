@@ -291,7 +291,9 @@ impl HashKey {
 /// under.
 #[inline]
 pub(super) fn stored_hash(key: &HashKey, key_value: Value) -> u64 {
-    if key.is_structural() {
+    if key.is_structural()
+        || (matches!(key, HashKey::StringContent(_)) && key_value.is_string())
+    {
         equal_value_hash(key_value)
     } else {
         fx_hash_key(key)

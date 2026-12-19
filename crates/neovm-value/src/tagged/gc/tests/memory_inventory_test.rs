@@ -212,7 +212,7 @@ fn memory_inventory_includes_detached_young_box_sweep_list() {
 fn memory_inventory_includes_string_interval_owned_storage_without_shared_names() {
     let mut heap = heap(false);
     set_tagged_heap(&mut heap);
-    let mut string = LispString::from_utf8("abc");
+    let mut string = crate::heap_types::PropertizedString::from_utf8("abc");
     string.intervals_mut().put_property_in_char_range(
         CharRange::new(CharPos0::new(0), CharPos0::new(3)),
         Value::symbol("face"),
@@ -230,8 +230,8 @@ fn memory_inventory_includes_string_interval_owned_storage_without_shared_names(
             + storage.node_capacity_bytes
             + storage.cached_range_capacity_bytes.unwrap()
     );
-    let string_capacity = string.owned_capacity();
-    heap.alloc_string(string);
+    let string_capacity = string.text.owned_capacity();
+    heap.alloc_propertized_string(string);
     heap.close_alloc_regions();
     let inventory = snapshot(&heap, false);
     let string = inventory

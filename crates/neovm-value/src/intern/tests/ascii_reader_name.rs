@@ -122,8 +122,6 @@ fn ascii_reader_name_keeps_the_first_multibyte_or_unibyte() {
     assert_eq!(first_ub.as_bytes(), ub_name.as_bytes());
     assert_eq!(first_mb.schars(), mb_name.len());
     assert_eq!(first_ub.schars(), ub_name.len());
-    assert!(!first_mb.has_intervals());
-    assert!(!first_ub.has_intervals());
 }
 
 #[test]

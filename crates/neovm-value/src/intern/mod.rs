@@ -761,13 +761,8 @@ impl NameAtomStorage {
             .reserve(required_chunks.saturating_sub(self.chunks.len()));
     }
 
-    fn push(&mut self, mut value: LispString) -> NameAtomRef {
-        // Name atoms outlive every tagged heap. Exact Lisp name objects keep
-        // their rooted text properties separately; the atom stores spelling
-        // only, so it must never retain property Values from that heap.
-        if value.has_intervals() {
-            value.clear_intervals();
-        }
+    fn push(&mut self, value: LispString) -> NameAtomRef {
+        // `LispString` 为纯文本无属性类型，天然不携带堆内属性 Value。
         let chunk_index = self.len / NAME_ATOM_CHUNK;
         let slot_index = self.len % NAME_ATOM_CHUNK;
         if slot_index == 0 {
@@ -1690,10 +1685,6 @@ impl SymbolRegistry {
     /// Freeze only a representation that the identity atom would normalize;
     /// the existing per-heap materializer supplies its first observable object.
     fn reader_name_origin(&mut self, name: LispString, identity: NameId) -> NewSymbolName {
-        assert!(
-            !name.has_intervals(),
-            "reader symbol names carry no properties"
-        );
         let atom = self.names.resolve_lisp_string(identity);
         if name.is_multibyte() == atom.is_multibyte()
             && name.character_count_kind() == atom.character_count_kind()
@@ -1718,10 +1709,6 @@ impl SymbolRegistry {
             // The comparison above already proves the exact representation
             // differs from its identity atom; freeze it without repeating the
             // atom lookup or count-kind/encoding checks.
-            assert!(
-                !exact.has_intervals(),
-                "reader symbol names carry no properties"
-            );
             NewSymbolName::ReaderAtom(
                 self.reader_name_storage
                     .push(exact.borrowed_alias().unwrap_or_else(|| exact.clone())),
@@ -2373,7 +2360,6 @@ where
         let exact = make_name();
         debug_assert_eq!(exact.as_bytes(), name.0.as_bytes());
         debug_assert_eq!(exact.schars(), name.0.len());
-        debug_assert!(!exact.has_intervals());
         registry.intern_reader_name(exact, ReaderSymbolKind::Canonical)
     };
     let canonical_name = registry.resolve(id);

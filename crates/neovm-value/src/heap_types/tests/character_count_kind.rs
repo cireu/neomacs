@@ -14,14 +14,14 @@ fn character_count_kind_normal_constructors_have_computed_proof() {
         LispString::from_emacs_bytes("éλ".as_bytes().to_vec()),
         LispString::from_emacs_bytes_with_chars("éλ".as_bytes().to_vec(), 2),
         LispString::from_unibyte(vec![233]),
-        LispString::from_rodata_unibyte(b"abc\0"),
+        LispString::from_rodata_unibyte(b"abc"),
         LispString::from_utf8(""),
     ] {
         assert_eq!(
             string.character_count_kind(),
             StringCharacterCountKind::Computed
         );
-        assert_eq!(string.size, string.schars());
+        assert_eq!(string.size(), string.schars());
     }
 }
 
@@ -36,7 +36,7 @@ fn character_count_kind_supplied_count_is_masked_independently_of_bytes() {
         assert_eq!(string.schars(), count as usize);
         assert_eq!(string.sbytes(), bytes.len());
         assert_eq!(string.as_bytes(), bytes);
-        assert_ne!(string.size, string.schars());
+        assert_ne!(string.size(), string.schars());
     }
     let maximum = declared(b"a", isize::MAX as i128);
     assert_eq!(maximum.schars(), isize::MAX as usize);
@@ -51,11 +51,11 @@ fn character_count_kind_copies_preserve_the_encoded_word() {
             copy.character_count_kind(),
             StringCharacterCountKind::Supplied
         );
-        assert_eq!(copy.size, source.size);
+        assert_eq!(copy.size(), source.size());
         assert_eq!(copy.schars(), 2);
         assert_eq!(copy.sbytes(), 5);
     }
-    let rodata = LispString::from_rodata_unibyte(b"abc\0");
+    let rodata = LispString::from_rodata_unibyte(b"abc");
     let alias = rodata.borrowed_alias().unwrap();
     assert_eq!(
         alias.character_count_kind(),

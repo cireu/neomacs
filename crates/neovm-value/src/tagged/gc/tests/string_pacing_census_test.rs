@@ -118,7 +118,7 @@ fn string_gc_allocation_charge_is_distinct_from_live_census() {
         ("owned spare capacity", LispString::from_unibyte(reserved)),
         (
             "borrowed payload",
-            LispString::from_rodata_unibyte(b"abc\0"),
+            LispString::from_rodata_unibyte(b"abc"),
         ),
     ] {
         let mut heap = TaggedHeap::new();
@@ -165,7 +165,7 @@ fn string_gc_typed_published_edits_charge_only_new_backing_extents() {
         let mut heap = TaggedHeap::new();
         set_tagged_heap(&mut heap);
         let string = if mode.starts_with("borrowed") {
-            LispString::from_rodata_unibyte(b"abc\0")
+            LispString::from_rodata_unibyte(b"abc")
         } else {
             LispString::from_utf8("abc")
         };
@@ -209,7 +209,7 @@ fn string_gc_typed_published_edits_charge_only_new_backing_extents() {
         if mode.starts_with("borrowed") {
             assert!(storage.payload_capacity_bytes > 0);
         } else {
-            // 40B LispString 对 <= 14B 的 `from_utf8("abc")` 走内联 SSO，外部堆载荷容量严格为 0。
+            // 40B LispString 对 <= 15B 的 `from_utf8("abc")` 走内联 SSO，外部堆载荷容量严格为 0。
             assert_eq!(storage.payload_capacity_bytes, 0);
         }
         observed.push((
@@ -253,7 +253,7 @@ fn string_gc_typed_byte_edits_charge_only_materialization_and_restore_shape() {
             let mut heap = TaggedHeap::new();
             set_tagged_heap(&mut heap);
             let string = if borrowed {
-                LispString::from_rodata_unibyte(b"abc\0")
+                LispString::from_rodata_unibyte(b"abc")
             } else {
                 LispString::from_unibyte(b"abc".to_vec())
             };
@@ -273,8 +273,6 @@ fn string_gc_typed_byte_edits_charge_only_materialization_and_restore_shape() {
             assert_eq!(string.as_bytes(), b"xyz");
             assert_eq!(string.schars(), 3);
             assert_eq!(string.sbytes(), 3);
-            // SAFETY: every live string includes its initialized trailing NUL.
-            assert_eq!(unsafe { *string.data().add(string.sbytes()) }, 0);
             let allocated = if borrowed { string.owned_capacity() } else { 0 };
             assert_eq!(heap.bytes_since_gc_exact() - before, allocated);
             let charged = heap.bytes_since_gc_exact();
@@ -305,11 +303,9 @@ fn string_gc_typed_byte_edits_charge_only_materialization_and_restore_shape() {
     assert_eq!(string.schars(), 2, "fixed bytes may change character count");
     assert_eq!(string.sbytes(), 2);
     assert!(string.is_multibyte());
-    // SAFETY: the fixed-size mutation never exposes or removes this NUL.
-    assert_eq!(unsafe { *string.data().add(2) }, 0);
     assert_eq!(heap.bytes_since_gc_exact(), before);
 
-    let borrowed = heap.alloc_string(LispString::from_rodata_unibyte(b"pin\0"));
+    let borrowed = heap.alloc_string(LispString::from_rodata_unibyte(b"pin"));
     let before = heap.bytes_since_gc_exact();
     assert!(pin_string_immovable(borrowed));
     assert_eq!(

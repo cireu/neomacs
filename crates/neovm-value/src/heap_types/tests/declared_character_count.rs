@@ -24,7 +24,6 @@ fn declared_count_is_not_recovered_from_raw_suffix_bytes() {
     assert_eq!(name.sbytes(), 4);
     assert_eq!(name.as_bytes(), &[b'b', 233, 233, 233]);
     assert!(name.is_multibyte());
-    assert!(name.has_trailing_nul());
     let copy = name.clone();
     assert_eq!(copy.schars(), 4);
     assert_eq!(copy.as_bytes(), name.as_bytes());

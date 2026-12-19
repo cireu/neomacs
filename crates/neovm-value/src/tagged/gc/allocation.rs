@@ -122,6 +122,44 @@ impl TaggedHeap {
         }
     }
 
+    /// 分配可能携带文本属性的堆字符串：装箱拿到稳定 `StringObj` 地址后再登记 ParkingLot 侧表、
+    /// 置位 `HAS_PROPS`，并在并发标记期经纯 Riptide Steele 屏障入队确保 Final STW 扫描其子对象。
+    pub fn alloc_propertized_string(
+        &mut self,
+        s: crate::heap_types::PropertizedString,
+    ) -> TaggedValue {
+        let crate::heap_types::PropertizedString { text, props } = s;
+        let non_empty_props = props.filter(|t| !t.is_empty());
+        let Some(table) = non_empty_props else {
+            return self.alloc_string(text);
+        };
+        // 带属性时若为空串（极端边界/单测）不可共享 canonical_empty_strings，需独立槽位。
+        let value = if text.sbytes() == 0 {
+            self.add_memory_use_count(MemoryUseCountSlot::Strings, 1);
+            let ptr = unsafe { self.string_arena.alloc_slot() };
+            unsafe {
+                std::ptr::write(ptr, StringObj::new(text));
+                (*ptr).header.set_marked(self.mark_parity);
+            }
+            unsafe { self.note_black_born(ptr.cast()) };
+            #[cfg(any(test, feature = "test-support"))]
+            unsafe {
+                alloc_probe::record(ptr as *const GcHeader, self.non_cons_object_addrs.len())
+            };
+            self.current_mutator_gc_mut().allocated_count += 1;
+            self.note_allocation_bytes(unsafe { Self::string_allocation_bytes(&*ptr) });
+            unsafe { TaggedValue::from_string_ptr(ptr) }
+        } else {
+            self.alloc_string(text)
+        };
+        if let Some(ptr) = value.as_string_ptr() {
+            self.string_props.set_table(ptr as usize, *table);
+            unsafe { (*ptr).header.set_has_props(true) };
+            self.riptide_note_bulk_write(value);
+        }
+        value
+    }
+
     /// Allocate a float object from the FLOAT ARENA PAGES.
     ///
     /// The slot comes from the open float allocation region

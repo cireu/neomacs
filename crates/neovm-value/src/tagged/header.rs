@@ -359,19 +359,21 @@ impl GcHeader {
         self.meta.fetch_or(META_IMAGE_RESIDENT, Ordering::Relaxed);
     }
 
-    /// 字符串是否挂有文本属性（供后续 intervals 侧表快路径使用）。
+    /// 字符串是否挂有文本属性（ParkingLot 侧表门控位，`Acquire` 与写侧 `Release` 配对）。
     #[inline(always)]
     pub fn has_props(&self) -> bool {
-        (self.meta.load(Ordering::Relaxed) & META_HAS_PROPS) != 0
+        (self.meta.load(Ordering::Acquire) & META_HAS_PROPS) != 0
     }
 
-    /// 设置字符串文本属性快路径标记位。
+    /// 设置或清除字符串文本属性侧表门控位：
+    /// - 置位用 `Release`：保证并发 GC 一旦观测到 `HAS_PROPS == 1`，侧表条目已发布；
+    /// - 清位用 `AcqRel`：保证先清位再释放侧表条目，STW 不会访问已删键。
     #[inline(always)]
     pub(crate) fn set_has_props(&self, has_props: bool) {
         if has_props {
-            self.meta.fetch_or(META_HAS_PROPS, Ordering::Relaxed);
+            self.meta.fetch_or(META_HAS_PROPS, Ordering::Release);
         } else {
-            self.meta.fetch_and(!META_HAS_PROPS, Ordering::Relaxed);
+            self.meta.fetch_and(!META_HAS_PROPS, Ordering::AcqRel);
         }
     }
 
@@ -664,11 +666,11 @@ impl GcHeader {
 // Typed heap objects
 // ---------------------------------------------------------------------------
 
-/// Heap-allocated string object (48B: 4B `GcHeader` + 4B `cached_hash` + 40B `LispString`).
+/// Heap-allocated string object (32B 整槽: 4B `GcHeader` + 4B `cached_hash` + 24B `LispString`).
 #[repr(C)]
 pub struct StringObj {
     pub header: GcHeader,
-    /// 缓存的字符串哈希值（0 表示尚未缓存，后续用于符号表/哈希表 O(1) 查表）。
+    /// 缓存的字符串 `equal` 哈希值（`0` 表示尚未缓存或已失效；真实 0 夹为 1）。
     pub cached_hash: AtomicU32,
     pub data: crate::heap_types::LispString,
 }
@@ -682,10 +684,39 @@ impl StringObj {
             data,
         }
     }
+
+    /// 读取或按需惰性计算 32 位非零 `equal` 哈希缓存（pdump 映射串在导出期已预计算，不触发脏写）。
+    #[inline(always)]
+    pub fn cached_equal_hash(&self) -> u32 {
+        let cached = self.cached_hash.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        self.compute_and_cache_equal_hash()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_and_cache_equal_hash(&self) -> u32 {
+        let h = crate::value::compute_string_equal_hash32(
+            self.data.as_bytes(),
+            self.data.schars(),
+        );
+        self.cached_hash.store(h, Ordering::Relaxed);
+        h
+    }
+
+    /// 字符串字节内容发生变更前/时失效 `cached_hash`（避免脏缓存）。
+    #[inline(always)]
+    pub fn invalidate_cached_hash(&self) {
+        if self.cached_hash.load(Ordering::Relaxed) != 0 {
+            self.cached_hash.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<StringObj>() == 48);
+    assert!(std::mem::size_of::<StringObj>() == 32);
     assert!(std::mem::offset_of!(StringObj, header) == 0);
     assert!(std::mem::offset_of!(StringObj, cached_hash) == 4);
     assert!(std::mem::offset_of!(StringObj, data) == 8);

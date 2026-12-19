@@ -792,16 +792,37 @@ pub(crate) fn with_string_text_props_mut_with_had<R>(
 ) -> Option<(bool, R)> {
     let ptr = value.as_string_ptr()? as *mut StringObj;
     let _guard = HeapMutClosureGuard::enter_object(ptr as usize);
+    let side_table = crate::tagged::gc::current_string_props()?;
     // SAFETY: `as_string_ptr` validated `ptr` as a live `StringObj`, and `_guard`
-    // excludes re-entry or collection before inspecting `has_intervals`.
-    let had = unsafe { (*ptr).data.has_intervals() };
-    note_heap_write(value, HeapWriteKind::StringTextProps);
-    // SAFETY: the published string is exclusively borrowed until `f` returns.
-    // The journal sentinel is armed here and recorded by the caller only when
-    // the closure changes property contents. The GC barrier stays first.
-    let table = unsafe { (*ptr).data.intervals_mut() };
+    // excludes re-entry or collection on this thread.
+    let had = unsafe { (*ptr).header.has_props() };
+    let (_existed, table_ptr) = unsafe { (*side_table).get_or_insert_mut_ptr(ptr as usize) };
+    // Release 置位 HAS_PROPS：确保并发 GC 一旦观测到 HAS_PROPS == 1 侧表条目已发布并推迟至 Final STW。
+    unsafe { (*ptr).header.set_has_props(true) };
+    let table = unsafe { &mut *table_ptr };
     table.arm_journal_mark();
-    Some((had, f(table)))
+    let result = f(table);
+    // 纯 Riptide Steele 写后屏障：新属性子对象写入完毕后按需降灰/登记脏对象与 mapped_remembered。
+    note_heap_write(value, HeapWriteKind::StringTextProps);
+    Some((had, result))
+}
+
+/// 直接写入整张非空属性表到 ParkingLot 侧表并置位 `HAS_PROPS` + 纯 Riptide Steele 写后屏障。
+#[inline]
+pub(crate) fn set_string_text_props_table(value: TaggedValue, table: TextPropertyTable) -> bool {
+    let Some(ptr) = value.as_string_ptr() else {
+        return false;
+    };
+    let _guard = HeapMutClosureGuard::enter_object(ptr as usize);
+    let Some(side_table) = crate::tagged::gc::current_string_props() else {
+        return false;
+    };
+    unsafe {
+        (*side_table).set_table(ptr as usize, table);
+        (*ptr).header.set_has_props(true);
+    }
+    note_heap_write(value, HeapWriteKind::StringTextProps);
+    true
 }
 
 /// Fixture-only unrestricted edits; production callers use typed string operations.
@@ -822,6 +843,8 @@ pub fn with_lisp_string_mut<R>(
     LispCollectionRevision::changed(value);
     let ptr = value.as_string_ptr()? as *mut StringObj;
     note_heap_write(value, HeapWriteKind::StringData);
+    // 任意字节写路径先失效 `cached_hash`，确保异常展开也不留脏哈希。
+    unsafe { (*ptr).invalidate_cached_hash() };
     // SAFETY: this published string and its serial owner outlive the payload
     // edit, with no callback or safepoint. Declaring `_storage_charge` after
     // `_guard` ensures accounting runs while `_guard` still protects `ptr`.
@@ -844,6 +867,7 @@ pub fn with_string_bytes_mut<R>(value: TaggedValue, f: impl FnOnce(&mut [u8]) ->
     LispCollectionRevision::changed(value);
     let ptr = value.as_string_ptr()? as *mut StringObj;
     note_heap_write(value, HeapWriteKind::StringData);
+    unsafe { (*ptr).invalidate_cached_hash() };
     // SAFETY: the published string is exclusively borrowed until the closure
     // ends. No callback, collector safepoint, or escaping payload loan is allowed.
     let string = unsafe { &mut (*ptr).data };
@@ -871,6 +895,14 @@ pub fn clear_string_contents(value: TaggedValue) -> bool {
         return false;
     };
     note_heap_write(value, HeapWriteKind::StringData);
+    unsafe { (*ptr).invalidate_cached_hash() };
+    // 先清除可能挂在侧表上的文本属性（纯 Riptide Steele 删除引用无需 SATB 记旧值）。
+    if unsafe { (*ptr).header.has_props() } {
+        unsafe { (*ptr).header.set_has_props(false) };
+        if let Some(side_table) = crate::tagged::gc::current_string_props() {
+            unsafe { (*side_table).remove(ptr as usize) };
+        }
+    }
     // SAFETY: this operation has serial access to the initialized string,
     // with no callback or safepoint before the payload loan ends.
     let allocated = unsafe {
@@ -935,33 +967,37 @@ pub fn clear_string_intervals(value: TaggedValue) -> bool {
     // `_guard` proves no mutable loan of this object is active on this thread.
     // The load is atomic and records no collection read, so a string that
     // does have intervals keeps the journal-before-read order below.
-    if unsafe { !(*ptr).data.has_intervals() } {
+    // 95%+ 无属性串单字节位测直接返回，零锁、零侧表访存。
+    if unsafe { !(*ptr).header.has_props() } {
         return false;
     }
     LispCollectionRevision::changed(value);
     let Some(ptr) = value.as_string_ptr() else {
         return false;
     };
+    // 先 AcqRel 清位 HAS_PROPS 再摘除侧表条目；纯 Riptide Steele 删除引用无需 SATB 记旧值。
+    unsafe { (*ptr).header.set_has_props(false) };
+    if let Some(side_table) = crate::tagged::gc::current_string_props() {
+        unsafe { (*side_table).remove(ptr as usize) };
+    }
     note_heap_write(value, HeapWriteKind::StringTextProps);
-    // SAFETY: serial owner access outlives this metadata-only mutation, and
-    // clear_intervals enforces its interval-child SATB preimage barrier.
-    unsafe { (*ptr.cast_mut()).data.clear_intervals() };
     true
 }
 
-/// Drop a table `intervals_mut` installed when the closure changed nothing.
+/// Drop a table `with_string_text_props_mut` installed when the closure changed nothing.
 ///
 /// The string's observable properties are still absent, so this is not a
-/// collection write. The heap barrier still covers the pointer store.
+/// collection write.
 #[inline]
 pub(crate) fn drop_unmodified_string_intervals(value: TaggedValue) {
     let Some(ptr) = value.as_string_ptr() else {
         return;
     };
     let _guard = HeapMutClosureGuard::enter_object(ptr as usize);
-    note_heap_write(value, HeapWriteKind::StringTextProps);
-    // SAFETY: same exclusive string borrow as `clear_string_intervals`.
-    unsafe { (*ptr.cast_mut()).data.clear_intervals() };
+    unsafe { (*ptr).header.set_has_props(false) };
+    if let Some(side_table) = crate::tagged::gc::current_string_props() {
+        unsafe { (*side_table).remove(ptr as usize) };
+    }
 }
 
 /// Overwrite one byte of a string's text in place (see
@@ -1023,6 +1059,7 @@ pub(crate) fn set_string_byte_same_char_count_in_store(
         string.set_byte_same_char_count(byte_pos, byte);
         note_string_backing_allocation_in_store(store, string.owned_capacity());
     }
+    unsafe { (*ptr).invalidate_cached_hash() };
     true
 }
 

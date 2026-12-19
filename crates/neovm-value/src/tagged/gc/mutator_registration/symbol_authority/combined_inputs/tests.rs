@@ -29,22 +29,17 @@ fn name(properties: Properties) -> Value {
     match properties {
         Properties::None => {}
         Properties::Empty => {
-            value
-                .with_lisp_string_mut(|s| {
-                    let _ = s.intervals_mut();
-                })
-                .unwrap();
+            crate::tagged::mutate::with_string_text_props_mut(value, |_| {}).unwrap();
         }
         Properties::Managed => {
-            value
-                .with_lisp_string_mut(|s| {
-                    s.intervals_mut().put_property_in_char_range(
-                        crate::value::positions::CharRange::from_usize(0, 1),
-                        Value::from_sym_id(intern("c6-input-property")),
-                        Value::vector(vec![Value::string("c6-input-property-child")]),
-                    );
-                })
-                .unwrap();
+            crate::tagged::mutate::with_string_text_props_mut(value, |table| {
+                table.put_property_in_char_range(
+                    crate::value::positions::CharRange::from_usize(0, 1),
+                    Value::from_sym_id(intern("c6-input-property")),
+                    Value::vector(vec![Value::string("c6-input-property-child")]),
+                );
+            })
+            .unwrap();
         }
     }
     value

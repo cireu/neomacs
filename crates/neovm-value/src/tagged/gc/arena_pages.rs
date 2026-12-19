@@ -78,7 +78,7 @@ pub(super) trait PagedObject: Sized {
 
 // 紧缩后的对象尺寸与页槽步长（已移除槽尾 8B free-link，改由页描述符二级位图驱动复用）：
 // - FloatObj: 4B GcHeader + 4B _pad + 8B f64 = 16B (align 16) -> 16B 槽（4,096 slots/page，2x 密度）
-// - StringObj: 4B GcHeader + 4B cached_hash + 40B LispString = 48B -> 48B 槽（1,365 slots/page）
+// - StringObj: 4B GcHeader + 4B cached_hash + 24B LispString = 32B -> 32B 槽（2,048 slots/page，2x 密度）
 // - VectorObj / RecordObj: 8B VecLikeHeader + 24B LispValueVec = 32B -> 32B 槽（2,048 slots/page，2x 密度）
 // - SymbolWithPosObj: 8B VecLikeHeader + 16B (sym, pos) = 24B -> 24B 槽（2,730 slots/page，2.67x 密度）
 // - MarkerObj / BignumObj / BoolVectorObj: 8B VecLikeHeader + 32B payload = 40B -> 40B 槽（1,638 slots/page）
@@ -86,8 +86,8 @@ pub(super) trait PagedObject: Sized {
 // - ByteCodeObj: 8B VecLikeHeader + ByteCodeFunction + ByteCodeSlotObjects <= 424B -> 424B 槽（154 slots/page）
 const _: () = assert!(size_of::<FloatObj>() == 16, "FloatObj must stay 16 bytes");
 const _: () = assert!(
-    size_of::<StringObj>() <= 48,
-    "StringObj must fit a 48-byte slot (4B GcHeader + 4B cached_hash + 40B LispString)",
+    size_of::<StringObj>() <= 32,
+    "StringObj must fit a 32-byte slot (4B GcHeader + 4B cached_hash + 24B LispString)",
 );
 const _: () = assert!(
     size_of::<VectorObj>() <= 32,
@@ -203,8 +203,8 @@ impl PagedObject for FloatObj {
 }
 
 impl PagedObject for StringObj {
-    // 48B class (4B GcHeader + 4B cached_hash + 40B LispString): 1,365 slots/page.
-    const SLOT_BYTES: usize = 48;
+    // 32B class (4B GcHeader + 4B cached_hash + 24B LispString): 2,048 slots/page.
+    const SLOT_BYTES: usize = 32;
     const KIND: HeapObjectKind = HeapObjectKind::String;
     const CLASS: &'static str = "string";
     const CHUNK_CLASS: ChunkClass = ChunkClass::String;

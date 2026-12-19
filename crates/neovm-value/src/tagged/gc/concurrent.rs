@@ -1289,10 +1289,10 @@ impl TaggedHeap {
                 }
             }
         } else if let Some(ptr) = owner.gc_string_ptr() {
-            // SAFETY: this is the owner's pre-store interval table, retained
-            // until this barrier returns; enumeration performs no Lisp GC.
-            let intervals = unsafe { (*ptr).data.intervals() };
-            intervals.for_each_root(|child| self.push_satb_child(child));
+            let roots = self.collect_string_prop_roots(ptr);
+            for child in roots {
+                self.push_satb_child(child);
+            }
         }
     }
 
