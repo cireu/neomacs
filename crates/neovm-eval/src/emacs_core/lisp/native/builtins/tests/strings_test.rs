@@ -357,6 +357,7 @@ fn concat_all_unibyte_strings_with_properties_stays_unibyte_like_gnu() {
 #[test]
 fn format_preserves_multibyte_text_properties_as_char_intervals() {
     crate::test_utils::init_test_tracing();
+    let mut ctx = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
 
     let source = Value::string("éz");
     let mut table = neovm_edit::buffer::text_props::TextPropertyTable::new();
@@ -369,7 +370,6 @@ fn format_preserves_multibyte_text_properties_as_char_intervals() {
     );
     neovm_value::value::set_string_text_properties_table_for_value(source, table);
 
-    let mut ctx = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     let result = builtin_format_wrapper_strict_slice(&mut ctx, &[Value::string("%4s"), source])
         .expect("format should preserve string properties");
     let props = neovm_value::value::get_string_text_properties_table_for_value(result)
@@ -443,6 +443,7 @@ fn format_without_directives_returns_the_format_string_unchanged_like_gnu() {
 #[test]
 fn format_reverses_percent_s_text_property_plist_order_like_gnu_add_properties() {
     crate::test_utils::init_test_tracing();
+    let mut ctx = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
 
     let source = Value::string("key");
     let mut table = neovm_edit::buffer::text_props::TextPropertyTable::new();
@@ -462,7 +463,6 @@ fn format_reverses_percent_s_text_property_plist_order_like_gnu_add_properties()
     );
     neovm_value::value::set_string_text_properties_table_for_value(source, table);
 
-    let mut ctx = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     let result = builtin_format_wrapper_strict_slice(&mut ctx, &[Value::string("%s ok"), source])
         .expect("format should preserve string properties");
     let props = neovm_value::value::get_string_text_properties_table_for_value(result)

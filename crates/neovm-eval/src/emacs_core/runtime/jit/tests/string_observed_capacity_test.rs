@@ -83,7 +83,7 @@ fn certify_then_store(context: &mut Context, owner: Value, leaf: &CompiledLeaf) 
 #[test]
 fn observed_string_borrowed_byte_materialization_keeps_the_native_gate() {
     let _mode = ObservedMode::new();
-    let (mut context, owner, leaf) = fixture(LispString::from_rodata_unibyte(b"abc\0"));
+    let (mut context, owner, leaf) = fixture(LispString::from_rodata_unibyte(b"abc"));
     let (_, reads) = capture(|| owner.as_str_owned().expect("borrowed string"));
     crate::emacs_core::builtins::builtin_aset_args(
         crate::emacs_core::builtins::ArraySymbolSource::Bare,
@@ -97,7 +97,7 @@ fn observed_string_borrowed_byte_materialization_keeps_the_native_gate() {
 #[test]
 fn observed_string_borrowed_closure_materialization_keeps_the_native_gate() {
     let _mode = ObservedMode::new();
-    let (mut context, owner, leaf) = fixture(LispString::from_rodata_unibyte(b"abc\0"));
+    let (mut context, owner, leaf) = fixture(LispString::from_rodata_unibyte(b"abc"));
     let (_, reads) = capture(|| owner.as_str_owned().expect("borrowed string"));
     with_lisp_string_mut(owner, |storage| {
         storage.mutate_bytes(|bytes| bytes.push(b'd'))

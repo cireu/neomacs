@@ -697,7 +697,13 @@ impl Context {
 
     #[doc(hidden)]
     #[inline]
-    pub fn current_message(&self) -> &Option<neovm_value::heap_types::LispString> {
+    pub fn current_message(&self) -> Option<&neovm_value::heap_types::LispString> {
+        self.current_message.as_ref().map(|m| &m.text)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn current_message_propertized(&self) -> &Option<neovm_value::heap_types::PropertizedString> {
         &self.current_message
     }
 
@@ -907,7 +913,11 @@ impl Context {
     #[inline]
     /// The World's `Vloads_in_progress`, oldest first.
     pub fn loads_in_progress(&self) -> Vec<neovm_value::heap_types::LispString> {
-        self.loads_in_progress.to_oldest_first()
+        self.loads_in_progress
+            .to_oldest_first()
+            .into_iter()
+            .map(neovm_value::heap_types::PropertizedString::into_plain_text)
+            .collect()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -947,7 +957,8 @@ impl Context {
         &mut self,
         value: neovm_value::heap_types::LispString,
     ) {
-        self.loads_in_progress.push(value);
+        self.loads_in_progress
+            .push(neovm_value::heap_types::PropertizedString::plain(value));
     }
 
     #[doc(hidden)]
@@ -1585,7 +1596,7 @@ impl Context {
     pub fn current_message_value(&self) -> Option<Value> {
         self.current_message
             .as_ref()
-            .map(|message| Value::heap_string(message.clone()))
+            .map(|message| Value::heap_propertized_string(message.clone()))
     }
 
     /// Whether the next redisplay should resize the echo-area mini-window
@@ -1600,12 +1611,29 @@ impl Context {
     }
 
     pub fn set_current_message(&mut self, message: Option<neovm_value::heap_types::LispString>) {
+        self.set_current_message_propertized(
+            message.map(neovm_value::heap_types::PropertizedString::plain),
+        );
+    }
+
+    pub fn set_current_message_propertized(
+        &mut self,
+        message: Option<neovm_value::heap_types::PropertizedString>,
+    ) {
         // An ordinary message takes ownership of the echo area away from the
         // keyboard reader. Keyboard echo publication restores its typed state
         // only after installing its own message.
         self.cancel_key_echo_state();
         self.set_message_buf_print(false);
-        if (*self.current_message) != message {
+        let unchanged = (*self.current_message) == message
+            && !self
+                .current_message
+                .as_ref()
+                .is_some_and(neovm_value::heap_types::PropertizedString::has_intervals)
+            && !message
+                .as_ref()
+                .is_some_and(neovm_value::heap_types::PropertizedString::has_intervals);
+        if !unchanged {
             // GNU keeps no copy: `current_message` (src/xdisp.c:13420) reads the
             // echo buffer back with `make_buffer_string (BEG, Z, true)`
             // (`current_message_1`, src/xdisp.c:13437-13446), so what Lisp sees
@@ -1632,8 +1660,8 @@ impl Context {
     #[doc(hidden)]
     pub fn mirror_message_to_echo_area_buffer(
         &mut self,
-        message: Option<&neovm_value::heap_types::LispString>,
-    ) -> Option<neovm_value::heap_types::LispString> {
+        message: Option<&neovm_value::heap_types::PropertizedString>,
+    ) -> Option<neovm_value::heap_types::PropertizedString> {
         match message {
             Some(message) => {
                 // GNU `set_message_1` runs inside `with_echo_area_buffer`
@@ -1649,7 +1677,7 @@ impl Context {
                 // the flag, so toggling it while the buffer still holds the
                 // previous message — encoded in the OTHER multibyteness — makes
                 // the subsequent full-range delete in
-                // `replace_buffer_contents_lisp_string` miscompute its position
+                // `replace_buffer_contents_propertized_string` miscompute its position
                 // adjustment and panic ("buffer text edit position underflow").
                 // Clear first (with the flag still matching the existing
                 // content), then toggle on the now-empty buffer, then insert.
@@ -1672,7 +1700,7 @@ impl Context {
                 let _ = self
                     .edit
                     .buffers
-                    .replace_buffer_contents_lisp_string(id, &resolved.text);
+                    .replace_buffer_contents_propertized_string(id, &resolved.text);
                 Some(resolved.text)
             }
             None => {
@@ -1740,7 +1768,7 @@ impl Context {
         let multibyte = self
             .current_message
             .as_ref()
-            .map(neovm_value::heap_types::LispString::is_multibyte)
+            .map(neovm_value::heap_types::PropertizedString::is_multibyte)
             .unwrap_or(true);
         let piece = crate::emacs_core::builtins::plain_str_to_lisp_string(text, multibyte);
         self.append_current_message_lisp_string(&piece);
@@ -1752,8 +1780,12 @@ impl Context {
         text: &neovm_value::heap_types::LispString,
     ) {
         match self.current_message.as_mut() {
-            Some(message) => *message = message.concat(text),
-            None => *self.current_message = Some(text.clone()),
+            Some(message) => *message = message.concat_lisp_string(text),
+            None => {
+                *self.current_message = Some(neovm_value::heap_types::PropertizedString::plain(
+                    text.clone(),
+                ))
+            }
         }
         let current = self.current_message.clone();
         if let Some(stored) = self.mirror_message_to_echo_area_buffer(current.as_ref()) {
@@ -1910,7 +1942,9 @@ impl Context {
 
     #[allow(dead_code)] // grandfathered when dead_code lint was enabled; delete or wire up
     #[doc(hidden)]
-    pub fn current_message_slot(&mut self) -> &mut Option<neovm_value::heap_types::LispString> {
+    pub fn current_message_slot(
+        &mut self,
+    ) -> &mut Option<neovm_value::heap_types::PropertizedString> {
         &mut self.current_message
     }
 

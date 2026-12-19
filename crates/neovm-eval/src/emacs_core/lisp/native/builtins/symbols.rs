@@ -2138,12 +2138,7 @@ impl RewrittenSymbolName {
         let bytes = if self.bytes.spilled() {
             self.bytes.into_vec()
         } else {
-            // Inline storage bounds len to 64. Reserve the trailing NUL once,
-            // when a miss requires an owned Lisp name, without growing scratch
-            // or changing the raw query used before name construction.
-            let mut bytes = Vec::with_capacity(self.bytes.len() + 1);
-            bytes.extend_from_slice(&self.bytes);
-            bytes
+            self.bytes.as_slice().to_vec()
         };
         neovm_value::heap_types::LispString::from_emacs_bytes_with_declared_chars(bytes, self.chars)
     }

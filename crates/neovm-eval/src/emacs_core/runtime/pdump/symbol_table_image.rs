@@ -12,7 +12,7 @@ use super::types::DumpSymbolTable;
 use neovm_value::heap_types::LispString;
 
 const SYMBOL_TABLE_MAGIC: [u8; 16] = *b"NEOSYMTABLE\0\0\0\0\0";
-const SYMBOL_TABLE_FORMAT_VERSION: u32 = 1;
+const SYMBOL_TABLE_FORMAT_VERSION: u32 = 2;
 const SECTION_ALIGN: usize = 8;
 const SYMBOL_CANONICAL_FLAG: u32 = 1;
 
@@ -65,7 +65,6 @@ pub(crate) fn symbol_table_section_bytes(table: &DumpSymbolTable) -> Result<Vec<
             DumpError::SerializationError("pdump symbol name byte data is too large".into())
         })?;
         byte_data.extend_from_slice(name.as_bytes());
-        byte_data.push(0);
         let byte_len = u64::try_from(name.as_bytes().len()).map_err(|_| {
             DumpError::SerializationError("pdump symbol name byte length overflows u64".into())
         })?;
@@ -227,12 +226,9 @@ fn with_symbol_table_section<R>(
         let byte_len = usize::try_from(entry.byte_len).map_err(|_| {
             DumpError::ImageFormatError(format!("symbol name {idx} byte length overflows usize"))
         })?;
-        let stored_len = byte_len.checked_add(1).ok_or_else(|| {
-            DumpError::ImageFormatError(format!("symbol name {idx} byte length overflows usize"))
-        })?;
         let name_range = checked_range(
             entry.byte_offset,
-            stored_len,
+            byte_len,
             byte_data.len(),
             "symbol name bytes",
         )?;
@@ -242,11 +238,6 @@ fn with_symbol_table_section<R>(
         validate_name_sizes(idx, entry.byte_len, entry.size, entry.size_byte)?;
 
         let start = byte_data.start + name_range.start;
-        if section[start + byte_len] != 0 {
-            return Err(DumpError::ImageFormatError(format!(
-                "symbol name {idx} is missing GNU trailing NUL"
-            )));
-        }
         let ptr = section[start..start + byte_len].as_ptr();
         let name = unsafe { LispString::from_mapped_bytes(ptr, byte_len, size, entry.size_byte) }
             .map_err(|err| {

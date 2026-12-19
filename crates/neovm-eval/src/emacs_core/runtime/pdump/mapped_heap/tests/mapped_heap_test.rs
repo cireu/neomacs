@@ -83,25 +83,37 @@ fn extracts_string_bytes_into_mapped_heap_section() {
     let mapped = view.bytes(data).unwrap();
     let mapped_bytes = unsafe { std::slice::from_raw_parts(mapped.ptr, mapped.len) };
     assert_eq!(mapped_bytes, b"abc");
-    assert_eq!(unsafe { *mapped.ptr.add(mapped.len) }, 0);
 
     let object_offset = string_span.offset as usize;
     let data_field_offset = object_offset + std::mem::offset_of!(RawStringObj, data);
     assert_eq!(
-        heap.bytes[object_offset + 1],
+        heap.bytes[object_offset + 3] & 0b11,
         u8::from(HeapObjectKind::String)
     );
+    assert_ne!(
+        u32::from_ne_bytes(
+            heap.bytes[object_offset + std::mem::offset_of!(RawStringObj, cached_hash)
+                ..object_offset + std::mem::offset_of!(RawStringObj, cached_hash) + 4]
+                .try_into()
+                .unwrap()
+        ),
+        0
+    );
     assert_eq!(
-        read_usize(
-            &heap.bytes,
-            object_offset + std::mem::offset_of!(RawStringObj, size)
+        u32::from_ne_bytes(
+            heap.bytes[object_offset + std::mem::offset_of!(RawStringObj, byte_len)
+                ..object_offset + std::mem::offset_of!(RawStringObj, byte_len) + 4]
+                .try_into()
+                .unwrap()
         ),
         3
     );
     assert_eq!(
-        read_i64(
-            &heap.bytes,
-            object_offset + std::mem::offset_of!(RawStringObj, size_byte)
+        u32::from_ne_bytes(
+            heap.bytes[object_offset + std::mem::offset_of!(RawStringObj, char_len)
+                ..object_offset + std::mem::offset_of!(RawStringObj, char_len) + 4]
+                .try_into()
+                .unwrap()
         ),
         3
     );
@@ -145,7 +157,7 @@ fn empty_strings_still_create_heap_section_anchor() {
             plain_rows: None,
         },
     );
-    assert!(heap.bytes.len() > std::mem::size_of::<StringObj>());
+    assert!(heap.bytes.len() >= std::mem::size_of::<StringObj>());
     let DumpHeapObject::Str { data, .. } = &tagged_heap.objects[0] else {
         panic!("expected string object");
     };
@@ -154,7 +166,7 @@ fn empty_strings_still_create_heap_section_anchor() {
     let mapped = view.bytes(data).unwrap();
     assert_eq!(mapped.len, 0);
     assert!(mapped.ptr as usize >= heap.bytes.as_ptr() as usize);
-    assert_eq!(unsafe { *mapped.ptr }, 0);
+    assert!(mapped.ptr as usize <= heap.bytes.as_ptr() as usize + heap.bytes.len());
 }
 
 #[test]

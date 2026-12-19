@@ -30,13 +30,10 @@ fn symbol_table_section_round_trips_exact_names() {
         assert_eq!(names.len(), 3);
         assert_eq!(names[0].as_bytes(), &[0xff, b'a']);
         assert!(!names[0].is_multibyte());
-        assert!(names[0].has_trailing_nul());
         assert_eq!(names[1].as_bytes(), b"lambda");
         assert!(names[1].is_multibyte());
-        assert!(names[1].has_trailing_nul());
         assert_eq!(names[2].as_bytes(), "λ".as_bytes());
         assert!(names[2].is_multibyte());
-        assert!(names[2].has_trailing_nul());
         assert_eq!(symbol_names, &[0, 1, 2]);
         assert_eq!(canonical, &[true, false, true]);
         Ok(())

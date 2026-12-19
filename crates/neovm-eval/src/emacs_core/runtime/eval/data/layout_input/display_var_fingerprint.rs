@@ -817,7 +817,7 @@ impl StructuralHasher {
                 bytes.len().hash(&mut self.hasher);
                 self.hasher.write(bytes);
 
-                let intervals = string.intervals();
+                let intervals = neovm_value::value::string_text_properties_ref_for_value(value);
                 if intervals.is_empty() {
                     self.write_u8(0x00);
                     Ok(())

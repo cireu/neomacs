@@ -90,11 +90,11 @@ struct RawBoxedVecLikeHeader {
 struct RawStringObj {
     header: RawGcHeader,
     cached_hash: u32,
-    size: usize,
-    size_byte: i64,
-    intervals: usize,
     data: usize,
-    storage: usize,
+    byte_len: u32,
+    char_len: u32,
+    slice_start: u32,
+    meta_flags: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -214,25 +214,18 @@ impl MappedHeapView {
                 let end = start.checked_add(len).ok_or_else(|| {
                     DumpError::ImageFormatError("mapped heap range overflow".into())
                 })?;
-                let terminator_end = end.checked_add(1).ok_or_else(|| {
-                    DumpError::ImageFormatError("mapped heap terminator range overflow".into())
-                })?;
-                if terminator_end > self.len {
+                if end > self.len {
                     return Err(DumpError::ImageFormatError(format!(
-                        "mapped heap range {start}..{terminator_end} exceeds heap section length {}",
+                        "mapped heap range {start}..{end} exceeds heap section length {}",
                         self.len
                     )));
                 }
-                let terminator = unsafe { *self.ptr.add(end) };
-                if terminator != 0 {
-                    return Err(DumpError::ImageFormatError(format!(
-                        "mapped heap string data at {start}..{end} is missing GNU trailing NUL"
-                    )));
-                }
-                let ptr = if start < self.len {
-                    unsafe { self.ptr.add(start).cast_const() }
-                } else {
+                let ptr = if self.ptr.is_null() {
                     std::ptr::NonNull::<u8>::dangling().as_ptr()
+                } else {
+                    // SAFETY: `start <= end <= self.len`，即使 `start == self.len`（末尾空串），
+                    // one-past-the-end 指针亦合法且与 `ImageRelocation` 偏移严格一致。
+                    unsafe { self.ptr.add(start).cast_const() }
                 };
                 Ok(MappedBytes { ptr, len })
             }
@@ -1163,7 +1156,7 @@ impl HeapLayoutCursor {
     pub fn push_bytes_len(&mut self, payload_len: usize) -> super::types::DumpByteSpan {
         self.align_to(HEAP_PAYLOAD_ALIGN);
         let offset = self.offset;
-        self.offset += payload_len + 1;
+        self.offset += payload_len;
         super::types::DumpByteSpan {
             offset: offset as u64,
             len: payload_len as u64,
@@ -1298,7 +1291,6 @@ impl MappedHeapBuilder {
         self.bytes.resize(self.bytes.len() + padding, 0);
         let offset = self.bytes.len();
         self.bytes.extend_from_slice(payload);
-        self.bytes.push(0);
         super::types::DumpByteSpan {
             offset: offset as u64,
             len: payload.len() as u64,
@@ -1586,25 +1578,6 @@ impl MappedHeapBuilder {
                 _ => {}
             }
         }
-        // The GNU trailing NUL after every mapped string-data span is
-        // load-validated; catch any writer overrunning into a neighbor at
-        // dump time, where the colliding object index is still known.
-        for (index, object) in heap.objects.iter().enumerate() {
-            if let DumpHeapObject::Str {
-                data: super::types::DumpByteData::Mapped(span),
-                ..
-            } = object
-            {
-                let nul = span.offset as usize + span.len as usize;
-                assert_eq!(
-                    self.bytes.get(nul).copied(),
-                    Some(0),
-                    "mapped string data for object {index} at {}..{} lost its trailing NUL",
-                    span.offset,
-                    nul
-                );
-            }
-        }
     }
 
     #[doc(hidden)]
@@ -1687,22 +1660,17 @@ impl MappedHeapBuilder {
         size_byte: i64,
         data: &DumpByteData,
     ) {
-        // Preserve numeric dump fields while regenerating the private count
-        // proof in the baked header. Self-contained mapped strings are already
-        // complete at relocation and need no startup scan or sidecar write.
-        let size = match data {
+        // 32B RawStringObj（v22）：导出期直接预计算 `cached_hash` 与 24B Non-SSO `meta_flags`，
+        // 启动映射后无需重扫也绝不因首次哈希缓存触发 COW 脏页。
+        let (byte_len_usize, cached_hash, meta_flags, data_word) = match data {
             DumpByteData::Mapped(span) => {
                 let start = span.offset as usize;
-                let end = start + span.len as usize;
-                LispString::character_count_word_for_image(&self.bytes[start..end], size, size_byte)
-            }
-            DumpByteData::StaticRoData { .. } => size,
-            DumpByteData::Owned(_) => {
-                unreachable!("owned string bytes should be extracted before raw heap population")
-            }
-        };
-        let data_word = match data {
-            DumpByteData::Mapped(span) => {
+                let len = span.len as usize;
+                let end = start + len;
+                let payload = &self.bytes[start..end];
+                let cached_hash = neovm_value::value::compute_string_equal_hash32(payload, size);
+                let meta_flags =
+                    LispString::mapped_meta_flags_for_image(payload, size, size_byte, false);
                 let data_field_offset = offset
                     + std::mem::offset_of!(StringObj, data)
                     + LispString::data_field_offset();
@@ -1710,22 +1678,34 @@ impl MappedHeapBuilder {
                     location_offset: data_field_offset as u64,
                     addend: 0,
                 });
-                usize::try_from(span.offset)
-                    .expect("mapped string byte offset should fit in a word")
+                let word = usize::try_from(span.offset)
+                    .expect("mapped string byte offset should fit in a word");
+                (len, cached_hash, meta_flags, word)
             }
-            DumpByteData::StaticRoData { .. } => 0,
+            DumpByteData::StaticRoData { len, .. } => {
+                let meta_flags =
+                    LispString::mapped_meta_flags_for_image(&[], size, size_byte, true);
+                (*len as usize, 0, meta_flags, 0)
+            }
             DumpByteData::Owned(_) => {
                 unreachable!("owned string bytes should be extracted before raw heap population")
             }
         };
+        let byte_len =
+            u32::try_from(byte_len_usize).expect("mapped dump string byte_len must fit u32");
+        let char_len = u32::try_from(size).expect("mapped dump string char_len must fit u32");
+        assert!(
+            byte_len < u32::MAX && char_len < u32::MAX,
+            "mapped dump string length cannot collide with u32::MAX overflow sentinel"
+        );
         let raw = RawStringObj {
             header: RawGcHeader::for_kind(HeapObjectKind::String),
-            cached_hash: 0,
-            size,
-            size_byte,
-            intervals: 0,
+            cached_hash,
             data: data_word,
-            storage: 0,
+            byte_len,
+            char_len,
+            slice_start: 0,
+            meta_flags,
         };
         self.write_bytes(offset, bytemuck::bytes_of(&raw));
     }

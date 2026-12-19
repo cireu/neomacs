@@ -12,9 +12,7 @@ fn retained_name_survives_gc(factory: &str, getter: &str) {
         .eval_str(&format!("({getter} retained-name-object)"))
         .unwrap();
     let mut plists = Vec::new();
-    name.as_lisp_string()
-        .unwrap()
-        .intervals()
+    neovm_value::value::string_text_properties_ref_for_value(name)
         .for_each_root(|plist| plists.push(plist));
     assert!(!plists.is_empty());
     for _ in 0..3 {
@@ -335,7 +333,9 @@ fn mutex_create_and_lookup() {
     crate::test_utils::init_test_tracing();
     let mut mgr = ThreadManager::new();
     let id = mgr
-        .create_mutex(Some(LispString::from_unibyte(b"my-lock".to_vec())))
+        .create_mutex(Some(neovm_value::heap_types::PropertizedString::plain(
+            LispString::from_unibyte(b"my-lock".to_vec()),
+        )))
         .expect("mutex creation");
     assert!(mgr.is_mutex(id));
     assert_eq!(
@@ -417,7 +417,12 @@ fn condition_variable_create() {
     crate::test_utils::init_test_tracing();
     let mut mgr = ThreadManager::new();
     let mx = mgr.create_mutex(None).expect("mutex creation");
-    let cv = mgr.create_condition_variable(mx, Some(LispString::from_unibyte(b"cv1".to_vec())));
+    let cv = mgr.create_condition_variable(
+        mx,
+        Some(neovm_value::heap_types::PropertizedString::plain(
+            LispString::from_unibyte(b"cv1".to_vec()),
+        )),
+    );
     assert!(cv.is_ok());
     let cv_id = cv.unwrap();
     assert!(mgr.is_condition_variable(cv_id));

@@ -177,7 +177,11 @@ impl Context {
                     global.registers = registers;
                     global.bookmarks = bookmarks;
                     global.require_stack = ConsStack::from_oldest_first(require_stack);
-                    global.loads_in_progress = ConsStack::from_oldest_first(loads_in_progress);
+                    global.loads_in_progress = ConsStack::from_oldest_first(
+                        loads_in_progress
+                            .into_iter()
+                            .map(neovm_value::heap_types::PropertizedString::plain),
+                    );
                 };
                 if defer_process_wait_backend {
                     super::global_state::GlobalState::fresh_deferred_io_then(

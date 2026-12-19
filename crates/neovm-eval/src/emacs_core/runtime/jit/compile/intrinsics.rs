@@ -375,23 +375,61 @@ fn emit_length(
     let z = fb.ins().iconst(types::I64, Value::fixnum(0).bits() as i64);
     hit(fb, res, merge, z);
 
-    // A string: its character count.
+    // A string: its character count (24B LispString: SSO 分支无条件 select + Non-SSO uload32 含溢出兜底).
     fb.switch_to_block(not_nil);
     fb.seal_block(not_nil);
     let is_string = has_tag(fb, x, TAG_STRING);
     fb.ins().brif(is_string, string, &[], not_string, &[]);
     fb.switch_to_block(string);
     fb.seal_block(string);
-    let size_off = core::mem::offset_of!(neovm_value::tagged::header::StringObj, data)
-        + neovm_value::heap_types::LispString::JIT_SIZE_OFFSET;
-    let size = fb.ins().load(
-        types::I64,
-        trusted(),
-        x,
-        (size_off as i64 - TAG_STRING as i64) as i32,
-    );
-    let v = fixnum_of(fb, size);
-    hit(fb, res, merge, v);
+    {
+        use neovm_value::heap_types::LispString;
+        let data_base = core::mem::offset_of!(neovm_value::tagged::header::StringObj, data) as i64
+            - TAG_STRING as i64;
+        let tag = fb.ins().uload8(
+            types::I64,
+            trusted(),
+            x,
+            (data_base + LispString::JIT_SSO_TAG_OFFSET as i64) as i32,
+        );
+        let sso_flag = band_imm_p(fb, tag, LispString::JIT_SSO_FLAG_BIT as i64);
+        let is_sso = icmp_imm_p(fb, IntCC::NotEqual, sso_flag, 0);
+        let sso_block = fb.create_block();
+        let non_sso_block = fb.create_block();
+        fb.ins().brif(is_sso, sso_block, &[], non_sso_block, &[]);
+
+        fb.switch_to_block(sso_block);
+        fb.seal_block(sso_block);
+        let sso_non_ascii_bit = band_imm_p(fb, tag, LispString::JIT_SSO_NON_ASCII_BIT as i64);
+        let is_sso_non_ascii = icmp_imm_p(fb, IntCC::NotEqual, sso_non_ascii_bit, 0);
+        let inline_chars = fb.ins().uload8(
+            types::I64,
+            trusted(),
+            x,
+            (data_base + LispString::JIT_SSO_CHAR_LEN_OFFSET as i64) as i32,
+        );
+        let inline_bytes = band_imm_p(fb, tag, LispString::JIT_SSO_LEN_MASK as i64);
+        let sso_len = fb
+            .ins()
+            .select(is_sso_non_ascii, inline_chars, inline_bytes);
+        let v_sso = fixnum_of(fb, sso_len);
+        hit(fb, res, merge, v_sso);
+
+        fb.switch_to_block(non_sso_block);
+        fb.seal_block(non_sso_block);
+        let char_len = fb.ins().uload32(
+            trusted(),
+            x,
+            (data_base + LispString::JIT_CHAR_LEN_OFFSET as i64) as i32,
+        );
+        let is_overflow = icmp_imm_p(fb, IntCC::Equal, char_len, u32::MAX as i64);
+        let non_sso_ok = fb.create_block();
+        fb.ins().brif(is_overflow, miss, &[], non_sso_ok, &[]);
+        fb.switch_to_block(non_sso_ok);
+        fb.seal_block(non_sso_ok);
+        let v_non_sso = fixnum_of(fb, char_len);
+        hit(fb, res, merge, v_non_sso);
+    }
 
     // A plain vector or record.
     fb.switch_to_block(not_string);

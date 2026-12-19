@@ -45,8 +45,11 @@ const MMAP_MAGIC: [u8; 16] = *b"NEOMMAPDUMP\0\0\0\0\0";
 // v17: bytecode extras carry full-width depth and explicit parameter kind.
 // v18: sequential physical charset IDs invalidate old allocator snapshots.
 // v19: 4B GcHeader + 8B VecLikeHeader / 16B BoxedVecLikeHeader + 16B align(16) FloatObj
-// + 48B StringObj (cached_hash) + 16B section alignment.
-const MMAP_FORMAT_VERSION: u32 = 19;
+// + 48B StringObj (cached_hash) + 16B section alignment;
+// v20: drop trailing NUL from mapped heap string data and symbol table names.
+// v21: strip `intervals` field from `LispString` / `RawStringObj` (40B StringObj, side-table props).
+// v22: 24B `LispString` + 32B `StringObj` / `RawStringObj` with precomputed `cached_hash` and `meta_flags`.
+const MMAP_FORMAT_VERSION: u32 = 22;
 
 /// The address every production image plans to map at. Above the worst-case
 /// mmap_rnd_bits=32 PIE window top (0x6555_5555_4000) and the ASAN shadow

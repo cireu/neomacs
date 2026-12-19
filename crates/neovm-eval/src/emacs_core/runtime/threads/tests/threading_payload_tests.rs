@@ -51,8 +51,12 @@ enum Cycle {
     Minor,
 }
 
-fn named(text: &str, property: Value, child: Value) -> LispString {
-    let mut name = LispString::from_utf8(text);
+fn named(
+    text: &str,
+    property: Value,
+    child: Value,
+) -> neovm_value::heap_types::PropertizedString {
+    let mut name = neovm_value::heap_types::PropertizedString::from_utf8(text);
     name.intervals_mut()
         .put_property_in_char_range(CharRange::from_usize(0, 1), property, child);
     name
@@ -79,7 +83,7 @@ fn graph(context: &mut Context) -> Graph {
         let children: [Value; 10] =
             std::array::from_fn(|index| Value::vector(vec![Value::fixnum(index as i64)]));
         let property = Value::symbol("p15-stopped-name-child");
-        let thread_name = Value::heap_string(named("thread", property, children[7]));
+        let thread_name = Value::heap_propertized_string(named("thread", property, children[7]));
         let thread_name = PayloadThreadName::from_value(thread_name).unwrap();
         let update = |heap: &mut neovm_value::tagged::gc::TaggedHeap| {
             // SAFETY: the live map roots this same-World object. Setup holds

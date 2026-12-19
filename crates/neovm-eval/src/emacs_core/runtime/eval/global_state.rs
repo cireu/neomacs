@@ -115,7 +115,7 @@ global_state! {
     /// minibuf.c reads (global with `minibuf_level`).
     interactive_minibuffer_read_count: u64,
     /// xdisp.c echo area message.
-    current_message: Option<neovm_value::heap_types::LispString>,
+    current_message: Option<neovm_value::heap_types::PropertizedString>,
     /// xdisp.c `echo_area_buffer[]`.
     echo_area_buffers: EchoAreaBuffers,
     /// minibuf.c `minibuf_selected_window`.
@@ -140,7 +140,7 @@ global_state! {
     materialized_face_table_source: Option<(neovm_value::display_vocab::FrameId, u64)>,
     /// lread.c `Vloads_in_progress` (:237): a static, shared by every
     /// thread, so "Recursive load" counts across threads (r7 B9).
-    loads_in_progress: super::ConsStack<neovm_value::heap_types::LispString>,
+    loads_in_progress: super::ConsStack<neovm_value::heap_types::PropertizedString>,
     /// fns.c `require_nesting_list` (:3768): a static, shared by every
     /// thread, so "Recursive `require'" counts across threads (r7 B9).
     require_stack: super::ConsStack<SymId>,

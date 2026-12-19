@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use neovm_value::display_vocab::FrameId;
-use neovm_value::heap_types::LispString;
+use neovm_value::heap_types::PropertizedString;
 use neovm_value::system_vocab::input::{ExecutingKbdMacroRuntimeSnapshot, InputPendingFilter};
 
 use crate::emacs_core::eval::frontend_events::FrontendEventQueue;
@@ -218,7 +218,7 @@ pub(crate) enum KeyEchoState {
         /// kboard stores `echo_prompt` as a Lisp string rather than flattening
         /// it to bytes, so rebuilding a prefix echo must retain faces and
         /// other display properties.
-        prompt: Option<LispString>,
+        prompt: Option<PropertizedString>,
     },
 }
 
@@ -504,7 +504,7 @@ impl KeyEchoSegment {
 
 /// Build GNU `echo_add_key`'s help-event suffix with its semantic key names
 /// carrying the `help-key-binding` face.
-pub(crate) fn help_event_echo_suffix() -> LispString {
+pub(crate) fn help_event_echo_suffix() -> PropertizedString {
     const SEGMENTS: [KeyEchoSegment; 5] = [
         KeyEchoSegment::Plain(" (Type "),
         KeyEchoSegment::KeyBinding("?"),
@@ -526,7 +526,7 @@ pub(crate) fn help_event_echo_suffix() -> LispString {
         }
     }
 
-    let mut suffix = LispString::from_utf8(&text);
+    let mut suffix = PropertizedString::from_utf8(&text);
     for range in key_binding_ranges {
         suffix.intervals_mut().put_property_in_char_range(
             range,
@@ -1952,7 +1952,7 @@ mod key_reader_scope_tests {
         keyboard.command_keys.push(Value::fixnum(1));
         keyboard.raw_command_keys.push(Value::fixnum(1));
         keyboard.key_echo_state = KeyEchoState::Immediate {
-            prompt: Some(LispString::from_utf8("outer: ")),
+            prompt: Some(PropertizedString::from_utf8("outer: ")),
         };
 
         let mut scopes = KeyReaderScopeStack::default();

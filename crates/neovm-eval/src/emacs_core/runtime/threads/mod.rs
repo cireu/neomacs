@@ -1238,7 +1238,8 @@ pub fn builtin_make_mutex(
         if v.is_nil() {
             None
         } else {
-            Some(ctx.expect_lisp_string(*v)?.clone())
+            let _ = ctx.expect_lisp_string(*v)?;
+            neovm_value::heap_types::PropertizedString::from_value(*v)
         }
     } else {
         None
@@ -1265,7 +1266,7 @@ pub fn builtin_mutex_name(
     expect_args("mutex-name", &args, 1)?;
     let id = expect_mutex_id(&ctx.threads, &args[0])?;
     match ctx.threads.mutex_name(id) {
-        Some(name) => Ok(Value::heap_string(name.clone())),
+        Some(name) => Ok(Value::heap_propertized_string(name.clone())),
         None => Ok(Value::NIL),
     }
 }
@@ -1443,7 +1444,8 @@ pub fn builtin_make_condition_variable(
         if value.is_nil() {
             None
         } else {
-            Some(ctx.expect_lisp_string(*value)?.clone())
+            let _ = ctx.expect_lisp_string(*value)?;
+            neovm_value::heap_types::PropertizedString::from_value(*value)
         }
     } else {
         None
@@ -1475,7 +1477,7 @@ pub fn builtin_condition_name(
     expect_args("condition-name", &args, 1)?;
     let id = expect_cv_id(&ctx.threads, &args[0])?;
     match ctx.threads.condition_variable_name(id) {
-        Some(name) => Ok(Value::heap_string(name.clone())),
+        Some(name) => Ok(Value::heap_propertized_string(name.clone())),
         None => Ok(Value::NIL),
     }
 }

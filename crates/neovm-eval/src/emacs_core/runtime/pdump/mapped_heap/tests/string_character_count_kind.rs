@@ -20,11 +20,23 @@ fn character_count_kind_baked_image_regenerates_masked_size_without_schema_chang
         let span = builder.push_bytes(bytes);
         let data = DumpByteData::mapped(span.offset, span.len);
         builder.write_raw_string_obj(0, count, bytes.len() as i64, &data);
-        let offset = std::mem::offset_of!(RawStringObj, size);
-        let end = offset + std::mem::size_of::<usize>();
-        let encoded = usize::from_ne_bytes(builder.bytes[offset..end].try_into().unwrap());
-        assert_eq!(encoded & LispString::CHARACTER_COUNT_MASK, count);
-        assert_eq!(encoded & !LispString::CHARACTER_COUNT_MASK != 0, supplied);
+        let char_off = std::mem::offset_of!(RawStringObj, char_len);
+        let baked_chars =
+            u32::from_ne_bytes(builder.bytes[char_off..char_off + 4].try_into().unwrap()) as usize;
+        assert_eq!(baked_chars, count);
+        let flags_off = std::mem::offset_of!(RawStringObj, meta_flags);
+        let baked_flags =
+            u32::from_ne_bytes(builder.bytes[flags_off..flags_off + 4].try_into().unwrap());
+        // bit 4 == META_SUPPLIED_COUNT, bit 6 == META_ALL_ASCII
+        assert_eq!((baked_flags & (1 << 4)) != 0, supplied);
+        assert_eq!((baked_flags & (1 << 6)) != 0, !supplied && count == bytes.len());
+        let hash_off = std::mem::offset_of!(RawStringObj, cached_hash);
+        let baked_hash =
+            u32::from_ne_bytes(builder.bytes[hash_off..hash_off + 4].try_into().unwrap());
+        assert_eq!(
+            baked_hash,
+            neovm_value::value::compute_string_equal_hash32(bytes, count)
+        );
         let DumpByteData::Mapped(saved) = data else {
             unreachable!()
         };
@@ -33,6 +45,5 @@ fn character_count_kind_baked_image_regenerates_masked_size_without_schema_chang
             &builder.bytes[saved.offset as usize..saved.offset as usize + bytes.len()],
             bytes
         );
-        assert_eq!(builder.bytes[saved.offset as usize + bytes.len()], 0);
     }
 }

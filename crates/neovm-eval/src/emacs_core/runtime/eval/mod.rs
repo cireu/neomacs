@@ -551,13 +551,13 @@ struct EchoAreaMessageText {
     /// What `enable-multibyte-characters` must be set to before the insert.
     buffer_is_multibyte: bool,
     /// The message text in that representation, text properties carried.
-    text: neovm_value::heap_types::LispString,
+    text: neovm_value::heap_types::PropertizedString,
 }
 
 impl EchoAreaMessageText {
     #[doc(hidden)]
     pub fn resolve(
-        message: &neovm_value::heap_types::LispString,
+        message: &neovm_value::heap_types::PropertizedString,
         buffer_is_multibyte: bool,
         unibyte_display_via_language_environment: bool,
     ) -> Self {
@@ -574,7 +574,7 @@ impl EchoAreaMessageText {
             buffer_is_multibyte
         };
         Self {
-            text: Self::convert(message, buffer_is_multibyte),
+            text: Self::convert_propertized(message, buffer_is_multibyte),
             buffer_is_multibyte,
         }
     }
@@ -591,7 +591,7 @@ impl EchoAreaMessageText {
         if message.is_multibyte() == buffer_is_multibyte {
             return message.clone();
         }
-        let mut converted = if buffer_is_multibyte {
+        if buffer_is_multibyte {
             neovm_value::heap_types::LispString::from_emacs_bytes(
                 neovm_value::emacs_char::str_to_multibyte(message.as_bytes()),
             )
@@ -599,11 +599,18 @@ impl EchoAreaMessageText {
             neovm_value::heap_types::LispString::from_unibyte(
                 neovm_value::emacs_char::str_to_unibyte(message.as_bytes()),
             )
-        };
-        if message.has_intervals() {
-            *converted.intervals_mut() = message.intervals().to_owned_table();
         }
-        converted
+    }
+
+    #[doc(hidden)]
+    pub fn convert_propertized(
+        message: &neovm_value::heap_types::PropertizedString,
+        buffer_is_multibyte: bool,
+    ) -> neovm_value::heap_types::PropertizedString {
+        neovm_value::heap_types::PropertizedString {
+            text: Self::convert(&message.text, buffer_is_multibyte),
+            props: message.props.clone(),
+        }
     }
 }
 
@@ -622,7 +629,7 @@ struct RedisplaySignature {
     selected_frame: Option<u64>,
     selected_window: Option<u64>,
     current_buffer: Option<u64>,
-    current_message: Option<neovm_value::heap_types::LispString>,
+    current_message: Option<neovm_value::heap_types::PropertizedString>,
     /// `0` when `has_active_minibuffer_window == false`.
     active_minibuffer_window: u64,
     minibuffer_selected_window: Option<u64>,
@@ -637,7 +644,7 @@ struct RedisplaySignature {
 }
 
 #[cfg(target_pointer_width = "64")]
-static_assertions::const_assert_eq!(std::mem::size_of::<Option<RedisplaySignature>>(), 288);
+static_assertions::const_assert_eq!(std::mem::size_of::<Option<RedisplaySignature>>(), 280);
 
 /// Revision of GNU's frame menu-bar rebuild boundary.
 ///
@@ -1546,7 +1553,7 @@ pub enum SpecBinding {
     /// `Err(Flow)` propagation, condition-case unwinds, and the
     /// panic-containment boundary.
     LoadsInProgress {
-        saved: ConsStack<neovm_value::heap_types::LispString>,
+        saved: ConsStack<neovm_value::heap_types::PropertizedString>,
     },
     /// Restore `Context::require_stack` to SAVED on unbind: GNU fns.c
     /// `Frequire`'s `record_unwind_protect (require_unwind,
@@ -3644,7 +3651,7 @@ pub struct Context {
     /// `current-global-map`, active key lookup, and legacy `global-set-key`.
     selected_global_map: WorldSlot<crate::emacs_core::eval::keymap_lookup::SelectedGlobalMap>,
     /// Current echo-area message text, mirroring GNU `current-message`.
-    pub(crate) current_message: WorldSlot<Option<neovm_value::heap_types::LispString>>,
+    pub(crate) current_message: WorldSlot<Option<neovm_value::heap_types::PropertizedString>>,
     /// GNU `echo_buffer[2]`, held by identity rather than by name.
     pub(crate) echo_area_buffers: WorldSlot<EchoAreaBuffers>,
     /// Window that was selected when the active minibuffer session began.
@@ -3732,7 +3739,8 @@ pub struct Context {
     pub(crate) require_stack: WorldSlot<ConsStack<SymId>>,
     /// Files currently being loaded: GNU's `Vloads_in_progress`, World-wide
     /// (see [`load_nesting`]).
-    pub(crate) loads_in_progress: WorldSlot<ConsStack<neovm_value::heap_types::LispString>>,
+    pub(crate) loads_in_progress:
+        WorldSlot<ConsStack<neovm_value::heap_types::PropertizedString>>,
     /// Stack of active load-read cursors (nested loads).  Each entry pairs the
     /// heap `LispString` being read with a byte offset that BOTH the
     /// readevalloop AND `(read STREAM=standard-input)` advance — mirroring GNU's

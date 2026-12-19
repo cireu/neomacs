@@ -383,7 +383,7 @@ enum EchoMessageSetResult {
     /// `message3' logged the text, but `inhibit-message' prevented every
     /// echo-area side effect.  The current message must remain untouched.
     Inhibited,
-    EchoArea(neovm_value::heap_types::LispString),
+    EchoArea(neovm_value::heap_types::PropertizedString),
     /// `set-message-function' accepted responsibility for presenting the
     /// message outside GNU's echo-area buffer.
     LispHandled,
@@ -391,7 +391,7 @@ enum EchoMessageSetResult {
 
 fn message_echo_result(
     ctx: &mut super::eval::Context,
-    msg: &neovm_value::heap_types::LispString,
+    msg: &neovm_value::heap_types::PropertizedString,
 ) -> Result<EchoMessageSetResult, neovm_value::error::Flow> {
     if ctx
         .visible_variable_value_or_nil("inhibit-message")
@@ -415,13 +415,13 @@ fn message_echo_result(
     let result = ctx.dsafe_call(
         true,
         set_message_function,
-        vec![Value::heap_string(msg.clone())],
+        vec![Value::heap_propertized_string(msg.clone())],
     )?;
     if result.is_nil() {
         return Ok(EchoMessageSetResult::EchoArea(msg.clone()));
     }
-    if let Some(string) = ctx.lisp_string(result) {
-        return Ok(EchoMessageSetResult::EchoArea(string.clone()));
+    if let Some(string) = neovm_value::heap_types::PropertizedString::from_value(result) {
+        return Ok(EchoMessageSetResult::EchoArea(string));
     }
     Ok(EchoMessageSetResult::LispHandled)
 }
@@ -490,9 +490,11 @@ pub fn display_message_nolog(
     let root_scope = ctx.save_vm_roots();
     ctx.push_vm_frame_root(msg);
     let result = (|| {
-        let lisp_msg = match ctx.lisp_string(msg) {
-            Some(string) => string.clone(),
-            None => neovm_value::heap_types::LispString::from_emacs_bytes(Vec::new()),
+        let lisp_msg = match neovm_value::heap_types::PropertizedString::from_value(msg) {
+            Some(string) => string,
+            None => neovm_value::heap_types::PropertizedString::plain(
+                neovm_value::heap_types::LispString::from_emacs_bytes(Vec::new()),
+            ),
         };
 
         // GNU xdisp.c `message3_frame_nolog`: when the selected frame is the
@@ -509,7 +511,7 @@ pub fn display_message_nolog(
                 .visible_variable_value_or_nil("inhibit-message")
                 .is_truthy();
             if !inhibit_message {
-                write_message_to_stderr(ctx, Some(&lisp_msg));
+                write_message_to_stderr(ctx, Some(&lisp_msg.text));
             }
             return Ok(());
         }
@@ -521,7 +523,7 @@ pub fn display_message_nolog(
         match &displayed_message {
             EchoMessageSetResult::EchoArea(displayed) => {
                 ctx.ensure_echo_area_buffers();
-                ctx.set_current_message(Some(displayed.clone()));
+                ctx.set_current_message_propertized(Some(displayed.clone()));
                 // GNU `message3_nolog` (`src/xdisp.c:12681, 12683`) calls
                 // `do_pending_window_change (false)` around echo-area display.
                 ctx.do_pending_window_change(false);

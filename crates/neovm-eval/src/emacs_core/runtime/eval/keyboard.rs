@@ -3448,7 +3448,10 @@ impl crate::emacs_core::eval::Context {
     /// GNU's key string for a pending sequence in the shape it has when an
     /// echo starts: the key description plus `echo_dash`'s decorations.
     #[doc(hidden)]
-    pub fn prefix_echo_message(&mut self, translated_events: &[Value]) -> Option<LispString> {
+    pub fn prefix_echo_message(
+        &mut self,
+        translated_events: &[Value],
+    ) -> Option<neovm_value::heap_types::PropertizedString> {
         self.key_echo_message(translated_events, KeyEchoDecoration::Start)
     }
 
@@ -3457,7 +3460,10 @@ impl crate::emacs_core::eval::Context {
     /// hint are `echo_now`'s decorations, not part of the string, so a new key
     /// clears them until the next idle period starts a fresh echo.
     #[doc(hidden)]
-    pub fn prefix_echo_plain_message(&mut self, translated_events: &[Value]) -> Option<LispString> {
+    pub fn prefix_echo_plain_message(
+        &mut self,
+        translated_events: &[Value],
+    ) -> Option<neovm_value::heap_types::PropertizedString> {
         self.key_echo_message(translated_events, KeyEchoDecoration::Refresh)
     }
 
@@ -3466,14 +3472,14 @@ impl crate::emacs_core::eval::Context {
         &mut self,
         translated_events: &[Value],
         decoration: KeyEchoDecoration,
-    ) -> Option<LispString> {
+    ) -> Option<neovm_value::heap_types::PropertizedString> {
         let key_vec = Value::vector(translated_events.to_vec());
         let desc = crate::emacs_core::builtins::keymaps::builtin_key_description(
             vec![key_vec],
             self.symbol_mode(),
         )
         .ok()?;
-        let mut message = desc.as_lisp_string()?.clone();
+        let mut message = neovm_value::heap_types::PropertizedString::from_value(desc)?;
         if translated_events.len() == 1
             && translated_events
                 .first()
@@ -3488,7 +3494,7 @@ impl crate::emacs_core::eval::Context {
             // GNU keyboard.c::echo_dash turns a pending prefix into a
             // mini-prompt for the next key, then help.el appends the default
             // keystroke-help hint when `echo-keystrokes-help' is enabled.
-            message = message.concat(&LispString::from_utf8("-"));
+            message = message.concat_lisp_string(&LispString::from_utf8("-"));
             if self
                 .eval_symbol_by_id(ECHO_KEYSTROKES_HELP.id())
                 .unwrap_or(Value::NIL)
@@ -3501,14 +3507,17 @@ impl crate::emacs_core::eval::Context {
                 // binds `help-char` to nil, so this is what selects <f1>.
                 let function = Value::symbol("help--append-keystrokes-help");
                 if self.function_value_is_callable(&function)
-                    && let Ok(appended) =
-                        self.funcall_general(function, vec![Value::heap_string(message.clone())])
-                    && let Some(appended) = appended.as_lisp_string()
+                    && let Ok(appended) = self.funcall_general(
+                        function,
+                        vec![Value::heap_propertized_string(message.clone())],
+                    )
+                    && let Some(appended) =
+                        neovm_value::heap_types::PropertizedString::from_value(appended)
                 {
-                    message = appended.clone();
+                    message = appended;
                 } else if let Some(help_desc) = self.first_key_echo_help_description() {
-                    message =
-                        message.concat(&LispString::from_utf8(&format!(" ({help_desc} for help)")));
+                    message = message
+                        .concat_lisp_string(&LispString::from_utf8(&format!(" ({help_desc} for help)")));
                 }
             }
         }
@@ -3549,7 +3558,7 @@ impl crate::emacs_core::eval::Context {
     pub(crate) fn publish_key_echo_message(
         &mut self,
         events: &[Value],
-        prompt: Option<LispString>,
+        prompt: Option<neovm_value::heap_types::PropertizedString>,
         decoration: KeyEchoDecoration,
     ) {
         let Some(echo) = self.key_echo_message(events, decoration) else {
@@ -3559,7 +3568,7 @@ impl crate::emacs_core::eval::Context {
             Some(prompt) => prompt.concat(&echo),
             None => echo,
         };
-        self.set_current_message(Some(message));
+        self.set_current_message_propertized(Some(message));
         self.command_loop.keyboard.kboard.key_echo_state = KeyEchoState::Immediate { prompt };
     }
 
@@ -5105,15 +5114,13 @@ impl crate::emacs_core::eval::Context {
         // `describe-key`'s "Describe the following key…" is visible before and
         // while the user types the key to describe (neomacs#187). Show it now
         // and prepend it to the typed-key echo below.
-        let key_sequence_prompt: Option<LispString> = options
-            .prompt
-            .as_lisp_string()
-            .filter(|prompt| !prompt.is_empty())
-            .cloned();
+        let key_sequence_prompt: Option<neovm_value::heap_types::PropertizedString> =
+            neovm_value::heap_types::PropertizedString::from_value(options.prompt)
+                .filter(|prompt| !prompt.is_empty());
         if self.keyboard_input_is_interactive()
             && let Some(prompt) = key_sequence_prompt.as_ref()
         {
-            self.set_current_message(Some(prompt.clone()));
+            self.set_current_message_propertized(Some(prompt.clone()));
             self.command_loop.keyboard.kboard.key_echo_state = KeyEchoState::Immediate {
                 prompt: key_sequence_prompt.clone(),
             };
@@ -8137,8 +8144,10 @@ impl crate::emacs_core::eval::Context {
             .unwrap_or(Value::NIL);
         if self.function_value_is_callable(&show_help_function) {
             let _ = self.funcall_general(show_help_function, vec![help])?;
-        } else if let Some(message) = help.as_lisp_string() {
-            self.set_current_message(Some(message.clone()));
+        } else if let Some(message) =
+            neovm_value::heap_types::PropertizedString::from_value(help)
+        {
+            self.set_current_message_propertized(Some(message));
             self.redisplay()?;
         } else {
             self.clear_current_message()?;
@@ -10072,7 +10081,9 @@ mod key_reader_scope_tests {
             .current_key_sequence
             .push_input_event(Value::fixnum(1));
         ctx.command_loop.keyboard.kboard.key_echo_state = KeyEchoState::Immediate {
-            prompt: Some(neovm_value::heap_types::LispString::from_utf8("outer: ")),
+            prompt: Some(neovm_value::heap_types::PropertizedString::from_utf8(
+                "outer: ",
+            )),
         };
 
         let outer_scope = ctx

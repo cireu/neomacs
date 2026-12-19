@@ -2661,7 +2661,7 @@ pub(crate) fn load_file_with_requested_and_found_options(
     let load_count = eval
         .loads_in_progress
         .iter()
-        .filter(|p| load_name_equal(p, found))
+        .filter(|p| load_name_equal(&p.text, found))
         .count();
     if load_count > 3 {
         let found_value = Value::heap_string(found.clone());
@@ -2672,7 +2672,7 @@ pub(crate) fn load_file_with_requested_and_found_options(
             eval.loads_in_progress
                 .iter()
                 .cloned()
-                .map(Value::heap_string)
+                .map(Value::heap_propertized_string)
                 .collect(),
         );
         // GNU passes `Fcons (found, Vloads_in_progress)` to `signal_error`,
@@ -2697,7 +2697,10 @@ pub(crate) fn load_file_with_requested_and_found_options(
         .push(super::eval::SpecBinding::LoadsInProgress {
             saved: (*eval.loads_in_progress).clone(),
         });
-    eval.loads_in_progress.push(found.clone());
+    eval.loads_in_progress
+        .push(neovm_value::heap_types::PropertizedString::plain(
+            found.clone(),
+        ));
     eval.try_specbind_or_unwind_to(spec_entry, intern("load-in-progress"), Value::T)
         .map_err(map_flow)?;
 
@@ -4531,8 +4534,10 @@ fn collect_value_symbol_names(
             if !seen.insert(value.bits()) {
                 return;
             }
-            if let Some(string) = value.as_lisp_string() {
-                string.intervals().for_each_root(|root| {
+            if let Some(props) =
+                neovm_value::value::borrow_string_text_properties_table_for_value(value)
+            {
+                props.for_each_root(|root| {
                     collect_value_symbol_names(root, symbol_names, seen);
                 });
             }

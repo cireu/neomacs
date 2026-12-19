@@ -2126,12 +2126,11 @@ fn world_inline_slot_groups_stay_out_of_the_private_walk() {
 fn a_propertized_load_in_progress_stays_out_of_the_parked_census() {
     use neovm_value::gc_trace::GcTrace as _;
     let mut ev = green();
-    let name = ev
-        .eval_str("(propertize \"b9.el\" 'b9 (list 'b9-prop))")
-        .unwrap()
-        .as_lisp_string()
-        .expect("a string")
-        .clone();
+    let name = neovm_value::heap_types::PropertizedString::from_value(
+        ev.eval_str("(propertize \"b9.el\" 'b9 (list 'b9-prop))")
+            .unwrap(),
+    )
+    .expect("a string");
     // The exact values the entry's interval plist roots.
     let mut plist_roots = Vec::new();
     name.trace_roots_with(&mut |v| plist_roots.push(v));

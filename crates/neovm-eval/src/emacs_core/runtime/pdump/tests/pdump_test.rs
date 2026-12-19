@@ -110,7 +110,7 @@ fn test_clone_active_evaluator_preserves_in_progress_require_and_load_state() {
     let mut eval = Context::new(crate::test_utils::unit_runtime());
     eval.require_stack.push(intern("cl-macs"));
     eval.loads_in_progress
-        .push(neovm_value::heap_types::LispString::from_utf8(
+        .push(neovm_value::heap_types::PropertizedString::from_utf8(
             "/tmp/neomacs-pdump-clone-in-progress.el",
         ));
 
@@ -124,7 +124,7 @@ fn test_clone_active_evaluator_preserves_in_progress_require_and_load_state() {
     );
     assert_eq!(
         cloned.loads_in_progress.to_oldest_first(),
-        vec![neovm_value::heap_types::LispString::from_utf8(
+        vec![neovm_value::heap_types::PropertizedString::from_utf8(
             "/tmp/neomacs-pdump-clone-in-progress.el"
         )]
     );

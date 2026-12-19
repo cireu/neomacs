@@ -345,7 +345,7 @@ impl FastStringMatchSyntax {
         };
         let string = source.string();
         let honor = self.honor_properties
-            && (!string.intervals().is_empty() || supplied_nonidentity_syntax_positions(string));
+            && (!source.intervals().is_empty() || supplied_nonidentity_syntax_positions(string));
         let properties = neovm_text::emacs_core::syntax::SyntaxProperties::for_scan_with_symbols(
             honor,
             vars,
@@ -3565,7 +3565,8 @@ pub(crate) fn builtin_match_string(
             );
             if byte_end <= string.byte_len()
                 && byte_start <= byte_end
-                && let Some(slice) = string.slice(byte_start, byte_end).map(Value::heap_string)
+                && let Some(slice) =
+                    neovm_value::value::slice_string_bytes_with_properties(args[1], byte_start, byte_end)
             {
                 return Ok(slice);
             }
@@ -3586,7 +3587,16 @@ pub(crate) fn builtin_match_string(
         if let super::regex::SearchedString::Heap(val) = searched
             && let Some(string) = eval.lisp_string(*val)
         {
-            if let Some(slice) = slice_lisp_string(string, true) {
+            let (byte_start, byte_end) = (
+                char_pos_to_byte_lisp_string(string, start),
+                char_pos_to_byte_lisp_string(string, end),
+            );
+            if byte_end <= string.byte_len()
+                && byte_start <= byte_end
+                && let Some(slice) = neovm_value::value::slice_string_bytes_with_properties(
+                    *val, byte_start, byte_end,
+                )
+            {
                 return Ok(slice);
             }
             return Ok(Value::NIL);
@@ -4324,19 +4334,23 @@ fn replace_match_declared_string(
         // substring_both copies literal pieces with known character/byte
         // pairs; only Fsubstring of matched groups touches SOURCE's cache.
         let literal_piece = |byte_start, byte_end, char_start, char_end| -> EvalResult {
-            let slice = replacement_string
-                .slice_with_char_bounds(byte_start, byte_end, char_start, char_end)
-                .ok_or_else(|| {
-                    signal(
-                        LispCondition::ArgsOutOfRange,
-                        vec![
-                            replacement,
-                            Value::fixnum(char_start as i64),
-                            Value::fixnum(char_end as i64),
-                        ],
-                    )
-                })?;
-            Ok(Value::heap_string(slice))
+            neovm_value::value::slice_string_with_properties(
+                replacement,
+                byte_start,
+                byte_end,
+                char_start,
+                char_end,
+            )
+            .ok_or_else(|| {
+                signal(
+                    LispCondition::ArgsOutOfRange,
+                    vec![
+                        replacement,
+                        Value::fixnum(char_start as i64),
+                        Value::fixnum(char_end as i64),
+                    ],
+                )
+            })
         };
         let group_piece = |index| -> EvalResult {
             let (start, end) = md
@@ -4565,15 +4579,19 @@ pub(crate) fn builtin_replace_match_with_state_and_flags(
             }
         }
         let string_md_snapshot = md_snapshot.as_ref().map(match_data_for_explicit_string_arg);
-        return match neovm_text::emacs_core::search::replace_match_lisp_string_with_syntax(
-            source,
-            newtext_lisp,
+        let source_prop = neovm_value::heap_types::PropertizedString::from_value(args[3])
+            .expect("source string validated above");
+        let newtext_prop = neovm_value::heap_types::PropertizedString::from_value(args[0])
+            .expect("newtext string validated above");
+        return match neovm_text::emacs_core::search::replace_match_propertized_string_with_syntax(
+            &source_prop,
+            &newtext_prop,
             fixedcase,
             literal,
             subexp,
             &string_md_snapshot,
         ) {
-            Ok(result) => Ok(Value::heap_string(result)),
+            Ok(result) => Ok(Value::heap_propertized_string(result)),
             Err(msg) if msg == missing_subexp_error => Err(missing_subexp_signal(raw_subexp)),
             Err(msg) => Err(c_error(msg)),
         };
@@ -4614,15 +4632,18 @@ pub(crate) fn builtin_replace_match_with_state_and_flags(
                 ));
             }
         }
-        let replacement = neovm_text::emacs_core::search::compute_buffer_replacement_lisp_string(
-            buf,
-            newtext_lisp,
-            fixedcase,
-            literal,
-            subexp,
-            &md_snapshot,
-            mode,
-        )
+        let newtext_prop = neovm_value::heap_types::PropertizedString::from_value(args[0])
+            .expect("newtext string validated above");
+        let replacement =
+            neovm_text::emacs_core::search::compute_buffer_replacement_propertized_string(
+                buf,
+                &newtext_prop,
+                fixedcase,
+                literal,
+                subexp,
+                &md_snapshot,
+                mode,
+            )
         .map_err(|msg| {
             if msg == missing_subexp_error {
                 missing_subexp_signal(raw_subexp)
@@ -4659,7 +4680,7 @@ pub(crate) fn builtin_replace_match_with_state_and_flags(
         .edit_range_for_buffer_emacs_byte_range(current_id, old_byte_range)
         .ok_or_else(|| signal("error", vec![Value::string("No current buffer")]))?;
 
-    super::super::fns::replace_buffer_region_lisp_string_in_manager(
+    super::super::fns::replace_buffer_region_propertized_string_in_manager(
         buffers,
         current_id,
         old_range,
@@ -4676,7 +4697,7 @@ pub(crate) fn builtin_replace_match_with_state_and_flags(
         && let Some(buf) = buffers.get_mut(current_id)
     {
         let start_char = buffer_byte_to_char_pos(buf, replacement_byte_range.start());
-        let cased_text = buf.buffer_substring_lisp_string_range(replacement_byte_range);
+        let cased_text = buf.buffer_substring_propertized_string_range(replacement_byte_range);
         let mut undo_list = buf.get_undo_list();
         if !neovm_edit::buffer::undo::undo_list_is_disabled(&undo_list) {
             let end_char = start_char.add_len(CharLen::new(cased_text.schars()));

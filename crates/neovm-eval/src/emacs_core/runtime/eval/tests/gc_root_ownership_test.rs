@@ -87,7 +87,9 @@ fn propertized_echo_message(ctx: &mut Context) -> Vec<Value> {
     let value = ctx
         .eval_str("(propertize \"echo text\" 'face '(echo-face))")
         .unwrap();
-    ctx.set_current_message(Some(value.as_lisp_string().unwrap().clone()));
+    ctx.set_current_message_propertized(
+        neovm_value::heap_types::PropertizedString::from_value(value),
+    );
     let mut plists = Vec::new();
     ctx.current_message
         .as_ref()
@@ -112,10 +114,7 @@ fn gc_preserves_echo_message_interval_plists_without_the_source_string() {
         }
     }
     let value = ctx.current_message_value().unwrap();
-    let face = value
-        .as_lisp_string()
-        .unwrap()
-        .intervals()
+    let face = neovm_value::value::string_text_properties_ref_for_value(value)
         .get_property_at_char_pos(neovm_edit::buffer::CharPos0::ZERO, Value::symbol("face"))
         .unwrap();
     assert_eq!(crate::emacs_core::print::print_value(&face), "(echo-face)");
@@ -145,8 +144,9 @@ fn gc_preserves_retained_load_name_interval_plists() {
     let value = ctx
         .eval_str("(propertize \"retained-load.el\" 'face '(load-face))")
         .unwrap();
-    ctx.loads_in_progress
-        .push(value.as_lisp_string().unwrap().clone());
+    ctx.loads_in_progress.push(
+        neovm_value::heap_types::PropertizedString::from_value(value).unwrap(),
+    );
     let mut plists = Vec::new();
     ctx.loads_in_progress
         .iter()

@@ -784,7 +784,10 @@ impl ThreadManager {
     }
 
     #[doc(hidden)]
-    pub(crate) fn create_mutex(&mut self, name: Option<LispString>) -> Result<MutexHandle, Flow> {
+    pub(crate) fn create_mutex(
+        &mut self,
+        name: Option<neovm_value::heap_types::PropertizedString>,
+    ) -> Result<MutexHandle, Flow> {
         let id = self.ids.issue_mutex().map_err(identity_exhausted)?;
         // SAFETY: pure arena allocation (`alloc_mutex`); never collects,
         // sweeps, re-enters `with_tagged_heap`, mints capability tokens, or
@@ -824,7 +827,10 @@ impl ThreadManager {
         mutex.value
     }
     #[doc(hidden)]
-    pub(crate) fn mutex_name(&self, mutex: MutexHandle) -> Option<&LispString> {
+    pub(crate) fn mutex_name(
+        &self,
+        mutex: MutexHandle,
+    ) -> Option<&neovm_value::heap_types::PropertizedString> {
         self.mutex_payload(mutex)?.name().as_ref()
     }
     #[doc(hidden)]
@@ -925,7 +931,7 @@ impl ThreadManager {
     pub(crate) fn create_condition_variable(
         &mut self,
         mutex: MutexHandle,
-        name: Option<LispString>,
+        name: Option<neovm_value::heap_types::PropertizedString>,
     ) -> Result<CondVarHandle, Flow> {
         let id = self.ids.issue_condvar().map_err(identity_exhausted)?;
         let ptr = mutex
@@ -980,7 +986,10 @@ impl ThreadManager {
             .is_some()
     }
     #[doc(hidden)]
-    pub(crate) fn condition_variable_name(&self, condition: CondVarHandle) -> Option<&LispString> {
+    pub(crate) fn condition_variable_name(
+        &self,
+        condition: CondVarHandle,
+    ) -> Option<&neovm_value::heap_types::PropertizedString> {
         self.condition_payload(condition)?.name().as_ref()
     }
     #[doc(hidden)]

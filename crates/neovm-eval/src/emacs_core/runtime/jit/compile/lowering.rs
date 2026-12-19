@@ -1253,48 +1253,69 @@ fn emit_inline_string_aref(
     fb.switch_to_block(typed);
     fb.seal_block(typed);
     let object = band_imm_p(fb, array, !(TAG_MASK as i64));
-    let size = fb.ins().load(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SIZE_OFFSET) as i32,
-    );
-    let size_byte = fb.ins().load(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SIZE_BYTE_OFFSET) as i32,
-    );
     let i = sshr_imm_p(fb, index, FIXNUM_SHIFT as i64);
-    // Unsigned: a negative index is out of range too.
-    let in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, size);
-    let unibyte = icmp_imm_p(fb, IntCC::SignedLessThan, size_byte, 0);
-    let all_ascii = fb.ins().icmp(IntCC::Equal, size_byte, size);
-    let one_byte_chars = fb.ins().bor(unibyte, all_ascii);
-    let ok = fb.ins().band(in_range, one_byte_chars);
-    let load = fb.create_block();
-    fb.ins().brif(ok, load, &[], slow, &[]);
-    fb.switch_to_block(load);
-    fb.seal_block(load);
-    // 40B LispString 统一支持 Heap / Static / CoW Slab / 14B Inline SSO：
-    // 字节 39 ∈ 0x80..=0x8E => (tag ^ 0x80) < 0x7f 为 true（内联区起始于 object + base + 24）；
-    // 字节 39 == 0x00（Heap/Static）或 0xFF（CoW Slab）=> 为 false（从 offset 24 读指针）。
-    let sso_tag = fb.ins().uload8(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SSO_TAG_OFFSET) as i32,
-    );
-    let sso_norm = fb.ins().bxor_imm_u(sso_tag, 0x80);
-    let is_sso = icmp_imm_p(fb, IntCC::UnsignedLessThan, sso_norm, 0x7f);
+    // 合并加载 [object + 28..32]：高字节（bit 24..31）即 SSO 判别字节，低位即 Non-SSO `meta_flags`，省一次字节 load。
+    let meta = fb
+        .ins()
+        .uload32(flags, object, (base + LispString::JIT_META_FLAGS_OFFSET) as i32);
+    let sso_flag = band_imm_p(fb, meta, (LispString::JIT_SSO_FLAG_BIT as i64) << 24);
+    let is_sso = icmp_imm_p(fb, IntCC::NotEqual, sso_flag, 0);
+
+    let sso_block = fb.create_block();
+    let non_sso_block = fb.create_block();
+    let load_non_sso_ptr = fb.create_block();
+    let load_byte = fb.create_block();
+    fb.append_block_param(load_byte, types::I64);
+    fb.ins().brif(is_sso, sso_block, &[], non_sso_block, &[]);
+
+    // 分支 A：SSO（零指针解引用，直读 [object + 8 + i]）
+    fb.switch_to_block(sso_block);
+    fb.seal_block(sso_block);
+    let sso_tag = ushr_imm_p(fb, meta, 24);
+    let sso_non_ascii = band_imm_p(fb, sso_tag, LispString::JIT_SSO_NON_ASCII_BIT as i64);
+    let sso_one_byte = icmp_imm_p(fb, IntCC::Equal, sso_non_ascii, 0);
+    let sso_len = band_imm_p(fb, sso_tag, LispString::JIT_SSO_LEN_MASK as i64);
+    let sso_in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, sso_len);
+    let sso_ok = fb.ins().band(sso_one_byte, sso_in_range);
     let inline_data = iadd_imm_p(fb, object, (base + LispString::JIT_DATA_OFFSET) as i64);
+    fb.ins().brif(
+        sso_ok,
+        load_byte,
+        &[BlockArg::Value(inline_data)],
+        slow,
+        &[],
+    );
+
+    // 分支 B：Non-SSO（byte_len == 0 时 OVERFLOW_LEN 零分支自动落慢路径）
+    fb.switch_to_block(non_sso_block);
+    fb.seal_block(non_sso_block);
+    let byte_len = fb
+        .ins()
+        .uload32(flags, object, (base + LispString::JIT_BYTE_LEN_OFFSET) as i32);
+    let non_sso_in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, byte_len);
+    let one_byte_bits = band_imm_p(fb, meta, LispString::JIT_META_ONE_BYTE_MASK as i64);
+    let non_sso_one_byte = icmp_imm_p(
+        fb,
+        IntCC::NotEqual,
+        one_byte_bits,
+        LispString::JIT_META_ONE_BYTE_REJECT as i64,
+    );
+    let non_sso_ok = fb.ins().band(non_sso_in_range, non_sso_one_byte);
+    fb.ins().brif(non_sso_ok, load_non_sso_ptr, &[], slow, &[]);
+
+    fb.switch_to_block(load_non_sso_ptr);
+    fb.seal_block(load_non_sso_ptr);
     let heap_data = fb.ins().load(
         types::I64,
         flags,
         object,
         (base + LispString::JIT_DATA_OFFSET) as i32,
     );
-    let data = fb.ins().select(is_sso, inline_data, heap_data);
+    fb.ins().jump(load_byte, &[BlockArg::Value(heap_data)]);
+
+    fb.switch_to_block(load_byte);
+    fb.seal_block(load_byte);
+    let data = fb.block_params(load_byte)[0];
     let at = fb.ins().iadd(data, i);
     let byte = fb.ins().uload8(types::I64, flags, at, 0);
     let shifted = ishl_imm_p(fb, byte, FIXNUM_SHIFT as i64);
@@ -1307,79 +1328,8 @@ fn emit_inline_string_aref(
     true
 }
 
-/// Compiler-only operands after the String and fixnum shape guards.
-/// `basic_ok` is the I8 zero/one conjunction of range and owned-storage checks.
-struct StringAsetAdmissionValues {
-    object: ClifValue,
-    size: ClifValue,
-    size_byte: ClifValue,
-    code: ClifValue,
-    basic_ok: ClifValue,
-}
-
-/// Observed GEN0 admission keeps the normal unibyte path separate from the
-/// ASCII-multibyte predicates. Every nonzero atomic owner mark refuses before
-/// the store; no callback or safepoint separates that test from the byte write.
-/// Returns the unsealed common store block, whose caller emits one data load,
-/// byte store and result. Off, Eager and GEN1 retain their existing admission.
-fn emit_observed_string_aset_admission(
-    fb: &mut FunctionBuilder,
-    values: StringAsetAdmissionValues,
-    slow: Block,
-) -> Block {
-    use super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET;
-    use neovm_value::heap_types::LispString;
-    let StringAsetAdmissionValues {
-        object,
-        size,
-        size_byte,
-        code,
-        basic_ok,
-    } = values;
-    let flags = MemFlagsData::trusted();
-    let mark_address = iadd_imm_p(fb, object, GC_HEADER_COLLECTION_OBSERVED_OFFSET as i64);
-    let marked = fb.ins().atomic_load(types::I8, flags, mark_address);
-    // I8 comparisons/Boolean operations produce zero or one. Unsigned
-    // comparison therefore admits exactly basic_ok == 1 and marked == 0.
-    let admitted = fb.ins().icmp(IntCC::UnsignedGreaterThan, basic_ok, marked);
-    let classify = fb.create_block();
-    let unibyte = fb.create_block();
-    let multibyte = fb.create_block();
-    fb.set_cold_block(multibyte);
-    let store = fb.create_block();
-    fb.ins().brif(admitted, classify, &[], slow, &[]);
-    fb.switch_to_block(classify);
-    fb.seal_block(classify);
-    let normally_unibyte = icmp_imm_p(
-        fb,
-        IntCC::Equal,
-        size_byte,
-        LispString::JIT_SIZE_BYTE_UNIBYTE,
-    );
-    fb.ins()
-        .brif(normally_unibyte, unibyte, &[], multibyte, &[]);
-    fb.switch_to_block(unibyte);
-    fb.seal_block(unibyte);
-    let byte_fits = icmp_imm_p(fb, IntCC::UnsignedLessThanOrEqual, code, 0xff);
-    fb.ins().brif(byte_fits, store, &[], slow, &[]);
-    fb.switch_to_block(multibyte);
-    fb.seal_block(multibyte);
-    let all_ascii = fb.ins().icmp(IntCC::Equal, size_byte, size);
-    let ascii_fits = icmp_imm_p(fb, IntCC::UnsignedLessThanOrEqual, code, 0x7f);
-    let fits = fb.ins().band(all_ascii, ascii_fits);
-    fb.ins().brif(fits, store, &[], slow, &[]);
-    store
-}
-
 /// I2: `aset` of a character into a string without changing its width,
-/// inline -- exactly `aset_fast`'s string arm where it stores in place:
-/// owned storage (a borrowed or read-only string is copied by the shim
-/// first), an in-range fixnum index, and a fixnum VALUE that is a byte
-/// (0..=255) for a normally allocated unibyte string or ASCII (0..=127) for
-/// an all-ASCII multibyte one. A non-string leaves after the tag test
-/// alone. Like GNU `Baset`, it never consults `aset`'s function cell.
-/// No write barrier: string bytes hold no references. Branches to `slow`
-/// on any miss; on success defines `res` as VALUE and jumps to `merge`.
+/// inline (Phase 6a: 24B `LispString` / 32B `StringObj`, 写入后同步清零 `cached_hash`).
 fn emit_inline_string_aset(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
@@ -1413,87 +1363,120 @@ fn emit_inline_string_aset(
     fb.switch_to_block(typed);
     fb.seal_block(typed);
     let object = band_imm_p(fb, array, !(TAG_MASK as i64));
-    let size = fb.ins().load(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SIZE_OFFSET) as i32,
-    );
-    let size_byte = fb.ins().load(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SIZE_BYTE_OFFSET) as i32,
-    );
-    // String bytes need no GC barrier, so GEN0 and GEN1 share one observed
-    // gate: a marked owner refuses to the setter, which journals it.
-    let observed =
-        super::jit_gen0_collection_journal_on() && !super::jit_gen0_collection_journal_eager();
-    // Capacity is ordinary exclusive payload state, exactly as in OFF.
-    let capacity = fb.ins().load(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_STORAGE_CAPACITY_OFFSET) as i32,
-    );
     let i = sshr_imm_p(fb, index, FIXNUM_SHIFT as i64);
     let code = sshr_imm_p(fb, value, FIXNUM_SHIFT as i64);
-    // Unsigned: a negative index or code is out of range too.
-    let in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, size);
-    // Heap Owned (`capacity > 0`) 与 14B Inline SSO (`(byte39 ^ 0x80) < 0x7f`) 均可零分配原地写；
-    // Static (`0`) 与 CoW SharedByteSlab (`byte39 == 0xFF`, `capacity < 0`) 均退回慢路径脱离共享。
-    let heap_owned = icmp_imm_p(fb, IntCC::SignedGreaterThan, capacity, 0);
-    let sso_tag = fb.ins().uload8(
-        types::I64,
-        flags,
-        object,
-        (base + LispString::JIT_SSO_TAG_OFFSET) as i32,
-    );
-    let sso_norm = fb.ins().bxor_imm_u(sso_tag, 0x80);
-    let is_sso = icmp_imm_p(fb, IntCC::UnsignedLessThan, sso_norm, 0x7f);
-    let owned = fb.ins().bor(heap_owned, is_sso);
-    let store = if observed {
-        let basic_ok = fb.ins().band(in_range, owned);
-        emit_observed_string_aset_admission(
+    let observed =
+        super::jit_gen0_collection_journal_on() && !super::jit_gen0_collection_journal_eager();
+
+    // 单次 32 位 load 同时获取 SSO 判别高字节（bit 24..31）与 Non-SSO `meta_flags`，零冗余访存。
+    let meta = fb
+        .ins()
+        .uload32(flags, object, (base + LispString::JIT_META_FLAGS_OFFSET) as i32);
+    let sso_flag = band_imm_p(fb, meta, (LispString::JIT_SSO_FLAG_BIT as i64) << 24);
+    let is_sso = icmp_imm_p(fb, IntCC::NotEqual, sso_flag, 0);
+
+    let sso_block = fb.create_block();
+    let non_sso_block = fb.create_block();
+    let load_non_sso_ptr = fb.create_block();
+    let store = fb.create_block();
+    fb.append_block_param(store, rt.ptr_ty);
+    fb.ins().brif(is_sso, sso_block, &[], non_sso_block, &[]);
+
+    // 分支 A：23B Inline SSO 原地写（零指针解引用、零 refcount 读取）
+    fb.switch_to_block(sso_block);
+    fb.seal_block(sso_block);
+    let sso_tag = ushr_imm_p(fb, meta, 24);
+    let sso_non_ascii = band_imm_p(fb, sso_tag, LispString::JIT_SSO_NON_ASCII_BIT as i64);
+    let sso_one_byte = icmp_imm_p(fb, IntCC::Equal, sso_non_ascii, 0);
+    let sso_len = band_imm_p(fb, sso_tag, LispString::JIT_SSO_LEN_MASK as i64);
+    let sso_in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, sso_len);
+    let sso_mb_bit = band_imm_p(fb, sso_tag, LispString::JIT_SSO_MULTIBYTE_BIT as i64);
+    let sso_is_mb = icmp_imm_p(fb, IntCC::NotEqual, sso_mb_bit, 0);
+    let limit_ascii_sso = fb.ins().iconst(types::I64, 0x7f);
+    let limit_byte_sso = fb.ins().iconst(types::I64, 0xff);
+    let sso_limit = fb
+        .ins()
+        .select(sso_is_mb, limit_ascii_sso, limit_byte_sso);
+    let sso_code_ok = fb
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, code, sso_limit);
+    let sso_ok = fb.ins().band(sso_one_byte, sso_in_range);
+    let sso_ok = fb.ins().band(sso_ok, sso_code_ok);
+    let sso_admitted = if observed {
+        let mark_address = iadd_imm_p(
             fb,
-            StringAsetAdmissionValues {
-                object,
-                size,
-                size_byte,
-                code,
-                basic_ok,
-            },
-            slow,
-        )
-    } else {
-        let unibyte = icmp_imm_p(
-            fb,
-            IntCC::Equal,
-            size_byte,
-            LispString::JIT_SIZE_BYTE_UNIBYTE,
+            object,
+            super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i64,
         );
-        let byte = icmp_imm_p(fb, IntCC::UnsignedLessThanOrEqual, code, 0xff);
-        let unibyte_fits = fb.ins().band(unibyte, byte);
-        let all_ascii = fb.ins().icmp(IntCC::Equal, size_byte, size);
-        let ascii = icmp_imm_p(fb, IntCC::UnsignedLessThanOrEqual, code, 0x7f);
-        let ascii_fits = fb.ins().band(all_ascii, ascii);
-        let fits = fb.ins().bor(unibyte_fits, ascii_fits);
-        let ok = fb.ins().band(in_range, owned);
-        let ok = fb.ins().band(ok, fits);
-        let store = fb.create_block();
-        fb.ins().brif(ok, store, &[], slow, &[]);
-        store
+        let marked = fb.ins().atomic_load(types::I8, flags, mark_address);
+        fb.ins().icmp(IntCC::UnsignedGreaterThan, sso_ok, marked)
+    } else {
+        sso_ok
     };
-    fb.switch_to_block(store);
-    fb.seal_block(store);
     let inline_data = iadd_imm_p(fb, object, (base + LispString::JIT_DATA_OFFSET) as i64);
+    fb.ins()
+        .brif(sso_admitted, store, &[BlockArg::Value(inline_data)], slow, &[]);
+
+    // 分支 B：Non-SSO 独占 SharedByteSlab 原地写（凭 `META_EXCLUSIVE` 免追 `slab_header` 与 `refcount`；
+    // 共享串或刚恢复独占的串退慢路径一次后即 `detach` 或重装 `META_EXCLUSIVE`）
+    fb.switch_to_block(non_sso_block);
+    fb.seal_block(non_sso_block);
+    let byte_len = fb
+        .ins()
+        .uload32(flags, object, (base + LispString::JIT_BYTE_LEN_OFFSET) as i32);
+    let non_sso_in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, byte_len);
+    let cow_bits = band_imm_p(fb, meta, LispString::JIT_META_WRITABLE_COW_MASK as i64);
+    let is_writable_cow = icmp_imm_p(
+        fb,
+        IntCC::Equal,
+        cow_bits,
+        LispString::JIT_META_WRITABLE_COW_EXPECTED as i64,
+    );
+    let one_byte_bits = band_imm_p(fb, meta, LispString::JIT_META_ONE_BYTE_MASK as i64);
+    let non_sso_one_byte = icmp_imm_p(
+        fb,
+        IntCC::NotEqual,
+        one_byte_bits,
+        LispString::JIT_META_ONE_BYTE_REJECT as i64,
+    );
+    let mb_bit = band_imm_p(fb, meta, LispString::JIT_META_MULTIBYTE as i64);
+    let non_sso_is_mb = icmp_imm_p(fb, IntCC::NotEqual, mb_bit, 0);
+    let limit_ascii = fb.ins().iconst(types::I64, 0x7f);
+    let limit_byte = fb.ins().iconst(types::I64, 0xff);
+    let non_sso_limit = fb.ins().select(non_sso_is_mb, limit_ascii, limit_byte);
+    let non_sso_code_ok = fb
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, code, non_sso_limit);
+    let ok0 = fb.ins().band(non_sso_in_range, is_writable_cow);
+    let ok1 = fb.ins().band(non_sso_one_byte, non_sso_code_ok);
+    let meta_ok = fb.ins().band(ok0, ok1);
+    let non_sso_admitted = if observed {
+        let mark_address = iadd_imm_p(
+            fb,
+            object,
+            super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i64,
+        );
+        let marked = fb.ins().atomic_load(types::I8, flags, mark_address);
+        fb.ins().icmp(IntCC::UnsignedGreaterThan, meta_ok, marked)
+    } else {
+        meta_ok
+    };
+    fb.ins()
+        .brif(non_sso_admitted, load_non_sso_ptr, &[], slow, &[]);
+
+    fb.switch_to_block(load_non_sso_ptr);
+    fb.seal_block(load_non_sso_ptr);
     let heap_data = fb.ins().load(
         rt.ptr_ty,
         flags,
         object,
         (base + LispString::JIT_DATA_OFFSET) as i32,
     );
-    let data = fb.ins().select(is_sso, inline_data, heap_data);
+    fb.ins().jump(store, &[BlockArg::Value(heap_data)]);
+
+    fb.switch_to_block(store);
+    fb.seal_block(store);
+    let data = fb.block_params(store)[0];
     let at = fb.ins().iadd(data, i);
     if super::jit_gen0_collection_journal_eager() {
         let record = rt
@@ -1503,6 +1486,32 @@ fn emit_inline_string_aset(
         fb.ins().call(record, &[array]);
     }
     fb.ins().istore8(flags, code, at, 0);
+    // 仅当 `StringObj::cached_hash != 0` 时才执行冷路径写 0 失效，
+    // 避免紧循环中反复向 [object + 4] 写 0 与下轮 [object + 1] 原子读产生 store-forwarding 停顿。
+    let cur_hash = fb.ins().uload32(
+        flags,
+        object,
+        core::mem::offset_of!(StringObj, cached_hash) as i32,
+    );
+    let has_hash = icmp_imm_p(fb, IntCC::NotEqual, cur_hash, 0);
+    let clear_hash = fb.create_block();
+    fb.set_cold_block(clear_hash);
+    let done = fb.create_block();
+    fb.ins().brif(has_hash, clear_hash, &[], done, &[]);
+
+    fb.switch_to_block(clear_hash);
+    fb.seal_block(clear_hash);
+    let zero_hash = fb.ins().iconst(types::I32, 0);
+    fb.ins().store(
+        flags,
+        zero_hash,
+        object,
+        core::mem::offset_of!(StringObj, cached_hash) as i32,
+    );
+    fb.ins().jump(done, &[]);
+
+    fb.switch_to_block(done);
+    fb.seal_block(done);
     fb.def_var(res, value);
     fb.ins().jump(merge, &[]);
     super::leaf_abi::note_string_inline_site(super::leaf_abi::StringInline::Aset);

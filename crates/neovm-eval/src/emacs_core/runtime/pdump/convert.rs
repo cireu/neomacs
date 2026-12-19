@@ -3275,11 +3275,7 @@ pub(crate) unsafe fn stub_required_only_arity(
 }
 
 pub(super) fn load_lisp_string(dump: &DumpLispString) -> LispString {
-    // One spare slot so the constructor's trailing-NUL push cannot force a
-    // realloc + full re-copy of an exact-capacity clone.
-    let mut data = Vec::with_capacity(dump.data.len() + 1);
-    data.extend_from_slice(&dump.data);
-    LispString::from_dump(data, dump.size, dump.size_byte)
+    LispString::from_dump(dump.data.clone(), dump.size, dump.size_byte)
 }
 
 fn load_lisp_string_owned(dump: DumpLispString) -> LispString {
@@ -5317,7 +5313,7 @@ fn dump_evaluator_for_session(eval: &Context, session: DumpSession) -> DumpConte
             .loads_in_progress
             .to_oldest_first()
             .iter()
-            .map(dump_lisp_string)
+            .map(|s| dump_lisp_string(&s.text))
             .collect(),
         buffers: dump_buffer_manager(&mut encoder, &eval.edit.buffers),
         autoloads: dump_autoload_manager(&mut encoder, &eval.autoloads),

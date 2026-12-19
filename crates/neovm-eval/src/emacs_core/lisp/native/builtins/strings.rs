@@ -73,7 +73,12 @@ typed_subr! {
     #[inline(never)]
     #[doc(hidden)]
     pub fn builtin_string_equal_2(_eval, a: StringDesignator, b: StringDesignator) -> EvalResult {
-        string_equal_designators(a.text(), b.text())
+        match (a, b) {
+            (StringDesignator::String(va), StringDesignator::String(vb)) => {
+                Ok(Value::bool_val(neovm_value::value::strings_equal_fast(va, vb)))
+            }
+            _ => string_equal_designators(a.text(), b.text()),
+        }
     }
 }
 
@@ -3504,14 +3509,28 @@ fn make_string(args: Vec<Value>) -> Result<Value, neovm_value::alloc::Allocation
         // GNU alloc.c:2093-2095 and 1735-1752 distinguish string
         // length overflow from failure to allocate a valid byte extent.
         let bytes = StringByteLength::new(count, len)?;
+        if bytes.0 <= neovm_value::heap_types::LispString::SSO_MAX_BYTES {
+            // 23B/22B 栈上直构 SSO，零 Vec / Slab 堆分配
+            let mut stack = [0u8; neovm_value::heap_types::LispString::SSO_MAX_BYTES];
+            let mut pos = 0usize;
+            for _ in 0..count {
+                stack[pos..pos + len].copy_from_slice(unit);
+                pos += len;
+            }
+            return Ok(Value::heap_string(
+                neovm_value::heap_types::LispString::from_emacs_bytes_slice_with_chars(
+                    &stack[..pos],
+                    count,
+                ),
+            ));
+        }
         let mut data = Vec::new();
-        // Reserve the trailing NUL consumed by LispString as well.
-        data.try_reserve_exact(bytes.0 + 1)?;
+        data.try_reserve_exact(bytes.0)?;
         for _ in 0..count {
             data.extend_from_slice(unit);
         }
         Ok(Value::heap_string(
-            neovm_value::heap_types::LispString::from_emacs_bytes(data),
+            neovm_value::heap_types::LispString::from_emacs_bytes_with_chars(data, count),
         ))
     } else {
         if ch > 0xff {
@@ -3522,9 +3541,14 @@ fn make_string(args: Vec<Value>) -> Result<Value, neovm_value::alloc::Allocation
             .into());
         }
         let bytes = StringByteLength::new(count, 1)?;
+        if bytes.0 <= neovm_value::heap_types::LispString::SSO_MAX_BYTES {
+            let stack = [ch as u8; neovm_value::heap_types::LispString::SSO_MAX_BYTES];
+            return Ok(Value::heap_string(
+                neovm_value::heap_types::LispString::from_unibyte_slice(&stack[..count]),
+            ));
+        }
         let mut data = Vec::new();
-        // Reserve the trailing NUL consumed by LispString as well.
-        data.try_reserve_exact(bytes.0 + 1)?;
+        data.try_reserve_exact(bytes.0)?;
         data.resize(count, ch as u8);
         Ok(Value::heap_string(
             neovm_value::heap_types::LispString::from_unibyte(data),

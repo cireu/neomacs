@@ -443,6 +443,18 @@ pub(crate) fn replace_buffer_region_lisp_string_in_manager(
     Ok(())
 }
 
+pub(crate) fn replace_buffer_region_propertized_string_in_manager(
+    buffers: &mut BufferManager,
+    buffer_id: neovm_edit::buffer::BufferId,
+    range: TextEditRange,
+    replacement: &neovm_value::heap_types::PropertizedString,
+) -> Result<(), Flow> {
+    buffers
+        .replace_buffer_measured_region_propertized_string(buffer_id, range, replacement)
+        .ok_or_else(|| signal("error", vec![Value::string("Selecting deleted buffer")]))?;
+    Ok(())
+}
+
 /// (base64-encode-region START END &optional NO-LINE-BREAK)
 #[doc(hidden)]
 pub fn builtin_base64_encode_region(

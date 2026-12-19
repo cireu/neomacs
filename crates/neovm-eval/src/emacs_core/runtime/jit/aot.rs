@@ -156,7 +156,11 @@ pub(crate) const ABI_TAG: u32 = compute_abi_tag();
 // NEOVM_AOT_DIR unit is not served after a heap-layout change.
 // v55: 统一为 Riptide 并发 GC：JIT 内联 Cons/Slot 写屏障改为单字节
 // `state >= POSSIBLY_BLACK (2)` 检查并跳慢路径降灰，彻底移除 card_table 路径。
-const ABI_TAG_VERSION: u32 = 55;
+// v56: LispString 统一为 SharedByteSlab CoW，JIT 内联 string aset 按 neg_cap + refcount==1 判定原地写。
+// v57: LispString 剥离内联 intervals 字段（JIT_DATA_OFFSET 24->16，x86-64 slab refcount 使用普通 load）。
+// v58: 24B LispString（23B/22B SSO + 32B StringObj 整槽）与 JIT aset 失效 cached_hash。
+// v59: META_EXCLUSIVE 免追 slab_header + 冷分支 cached_hash 写零优化。
+const ABI_TAG_VERSION: u32 = 59;
 
 /// Format version of the AOT descriptor spec-section + the runtime spec ABI
 /// (`SpecSlot`/`spec_expected` sidecar bases, the loader re-classify+arm protocol).
@@ -331,7 +335,15 @@ const fn compute_abi_tag() -> u32 {
     mix_u64!(neovm_value::tagged::value::TAG_VECLIKE as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::VectorObj, data) as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::RecordObj, data) as u64);
+    mix_u64!(core::mem::size_of::<neovm_value::tagged::header::StringObj>() as u64);
+    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::StringObj, cached_hash) as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::StringObj, data) as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_DATA_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_BYTE_LEN_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_CHAR_LEN_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_SLICE_START_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_META_FLAGS_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_SSO_TAG_OFFSET as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::VecLikeHeader, type_tag) as u64);
     mix_u64!(core::mem::size_of::<neovm_value::tagged::header::GcHeader>() as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, riptide_state) as u64);
