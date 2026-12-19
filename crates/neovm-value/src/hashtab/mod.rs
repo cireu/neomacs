@@ -707,12 +707,12 @@ where
 // ---------------------------------------------------------------------------
 
 /// (hash-table-test TABLE) -> symbol
+#[inline]
 #[doc(hidden)]
-pub fn builtin_hash_table_test(args: Vec<Value>) -> EvalResult {
-    expect_args("hash-table-test", &args, 1)?;
-    match args[0].kind() {
+pub fn builtin_hash_table_test_1(table_val: Value) -> EvalResult {
+    match table_val.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap();
+            let table = table_val.as_hash_table().unwrap();
             if let Some(id) = table.test_name {
                 Ok(Value::from_sym_id(id))
             } else {
@@ -721,66 +721,86 @@ pub fn builtin_hash_table_test(args: Vec<Value>) -> EvalResult {
         }
         _ => Err(signal(
             LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
+            vec![Value::symbol("hash-table-p"), table_val],
         )),
     }
 }
 
-/// (hash-table-size TABLE) -> integer
 #[doc(hidden)]
-pub fn builtin_hash_table_size(args: Vec<Value>) -> EvalResult {
-    expect_args("hash-table-size", &args, 1)?;
-    match args[0].kind() {
+pub fn builtin_hash_table_test(args: Vec<Value>) -> EvalResult {
+    expect_args("hash-table-test", &args, 1)?;
+    builtin_hash_table_test_1(args[0])
+}
+
+/// (hash-table-size TABLE) -> integer
+#[inline]
+#[doc(hidden)]
+pub fn builtin_hash_table_size_1(table_val: Value) -> EvalResult {
+    match table_val.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap();
+            let table = table_val.as_hash_table().unwrap();
             Ok(Value::fixnum(table.size))
         }
         _ => Err(signal(
             LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
+            vec![Value::symbol("hash-table-p"), table_val],
         )),
     }
 }
 
-/// (hash-table-rehash-size TABLE) -> float
+#[doc(hidden)]
+pub fn builtin_hash_table_size(args: Vec<Value>) -> EvalResult {
+    expect_args("hash-table-size", &args, 1)?;
+    builtin_hash_table_size_1(args[0])
+}
+
+/// (hash-table-rehash-size TABLE) -> float（对齐 GNU `src/fns.c:5818-5827`，恒返回常量 1.5）
+#[inline]
+#[doc(hidden)]
+pub fn builtin_hash_table_rehash_size_1(table_val: Value) -> EvalResult {
+    if table_val.is_hash_table() {
+        Ok(Value::make_float(DEFAULT_HASH_TABLE_REHASH_SIZE))
+    } else {
+        Err(signal(
+            LispCondition::WrongTypeArgument,
+            vec![Value::symbol("hash-table-p"), table_val],
+        ))
+    }
+}
+
 #[doc(hidden)]
 pub fn builtin_hash_table_rehash_size(args: Vec<Value>) -> EvalResult {
     expect_args("hash-table-rehash-size", &args, 1)?;
-    match args[0].kind() {
-        ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap();
-            Ok(Value::make_float(table.rehash_size))
-        }
-        _ => Err(signal(
+    builtin_hash_table_rehash_size_1(args[0])
+}
+
+/// (hash-table-rehash-threshold TABLE) -> float（对齐 GNU `src/fns.c:5829-5839`，恒返回常量 0.8125）
+#[inline]
+#[doc(hidden)]
+pub fn builtin_hash_table_rehash_threshold_1(table_val: Value) -> EvalResult {
+    if table_val.is_hash_table() {
+        Ok(Value::make_float(DEFAULT_HASH_TABLE_REHASH_THRESHOLD))
+    } else {
+        Err(signal(
             LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
-        )),
+            vec![Value::symbol("hash-table-p"), table_val],
+        ))
     }
 }
 
-/// (hash-table-rehash-threshold TABLE) -> float
 #[doc(hidden)]
 pub fn builtin_hash_table_rehash_threshold(args: Vec<Value>) -> EvalResult {
     expect_args("hash-table-rehash-threshold", &args, 1)?;
-    match args[0].kind() {
-        ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap();
-            Ok(Value::make_float(table.rehash_threshold))
-        }
-        _ => Err(signal(
-            LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
-        )),
-    }
+    builtin_hash_table_rehash_threshold_1(args[0])
 }
 
 /// (hash-table-weakness TABLE) -> nil | symbol
+#[inline]
 #[doc(hidden)]
-pub fn builtin_hash_table_weakness(args: Vec<Value>) -> EvalResult {
-    expect_args("hash-table-weakness", &args, 1)?;
-    match args[0].kind() {
+pub fn builtin_hash_table_weakness_1(table_val: Value) -> EvalResult {
+    match table_val.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap();
+            let table = table_val.as_hash_table().unwrap();
             Ok(match table.weakness {
                 None => Value::NIL,
                 Some(weakness) => Value::symbol(weakness.name()),
@@ -788,18 +808,23 @@ pub fn builtin_hash_table_weakness(args: Vec<Value>) -> EvalResult {
         }
         _ => Err(signal(
             LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
+            vec![Value::symbol("hash-table-p"), table_val],
         )),
     }
 }
 
+#[doc(hidden)]
+pub fn builtin_hash_table_weakness(args: Vec<Value>) -> EvalResult {
+    expect_args("hash-table-weakness", &args, 1)?;
+    builtin_hash_table_weakness_1(args[0])
+}
+
 /// (copy-hash-table TABLE) -> new hash table with same entries
 #[doc(hidden)]
-pub fn builtin_copy_hash_table(args: Vec<Value>) -> EvalResult {
-    expect_args("copy-hash-table", &args, 1)?;
-    match args[0].kind() {
+pub fn builtin_copy_hash_table_1(table_val: Value) -> EvalResult {
+    match table_val.kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let new_table = args[0].as_hash_table().unwrap().clone();
+            let new_table = table_val.as_hash_table().unwrap().clone();
             // GNU copies entries and test functions, but a running test's
             // logical immutability belongs only to its original table. The
             // nesting count lives on the object, and `alloc_hash_table`
@@ -811,9 +836,15 @@ pub fn builtin_copy_hash_table(args: Vec<Value>) -> EvalResult {
         }
         _ => Err(signal(
             LispCondition::WrongTypeArgument,
-            vec![Value::symbol("hash-table-p"), args[0]],
+            vec![Value::symbol("hash-table-p"), table_val],
         )),
     }
+}
+
+#[doc(hidden)]
+pub fn builtin_copy_hash_table(args: Vec<Value>) -> EvalResult {
+    expect_args("copy-hash-table", &args, 1)?;
+    builtin_copy_hash_table_1(args[0])
 }
 
 /// (hash-table-keys TABLE) -> list of keys
@@ -823,13 +854,14 @@ pub(crate) fn builtin_hash_table_keys(args: Vec<Value>) -> EvalResult {
     expect_args("hash-table-keys", &args, 1)?;
     match args[0].kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap().clone();
-            let keys: Vec<Value> = table
-                .data
-                .keyed_entries_in_slot_order()
-                .into_iter()
-                .map(|(_, entry)| entry.key)
-                .collect();
+            let keys: Vec<Value> = {
+                let table = args[0].as_hash_table().unwrap();
+                table
+                    .data
+                    .entries_in_slot_order()
+                    .map(|entry| entry.key)
+                    .collect()
+            };
             Ok(Value::list(keys))
         }
         _ => Err(signal(
@@ -846,13 +878,14 @@ pub(crate) fn builtin_hash_table_values(args: Vec<Value>) -> EvalResult {
     expect_args("hash-table-values", &args, 1)?;
     match args[0].kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap().clone();
-            let values: Vec<Value> = table
-                .data
-                .keyed_entries_in_slot_order()
-                .into_iter()
-                .map(|(_, entry)| entry.value)
-                .collect();
+            let values: Vec<Value> = {
+                let table = args[0].as_hash_table().unwrap();
+                table
+                    .data
+                    .entries_in_slot_order()
+                    .map(|entry| entry.value)
+                    .collect()
+            };
             Ok(Value::list(values))
         }
         _ => Err(signal(
@@ -863,50 +896,76 @@ pub(crate) fn builtin_hash_table_values(args: Vec<Value>) -> EvalResult {
 }
 
 /// `(sxhash-eq OBJECT)` -- hash OBJECT according to `eq` semantics.
+#[inline]
 #[doc(hidden)]
-pub fn builtin_sxhash_eq_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
-    expect_args("sxhash-eq", &args, 1)?;
+pub fn builtin_sxhash_eq_1(obj: Value, symbol_mode: SymbolMode) -> EvalResult {
     Ok(Value::fixnum(sxhash_for(
-        &args[0],
+        &obj,
         HashTableTest::Eq,
         symbol_mode,
     )))
 }
 
-/// `(sxhash-eql OBJECT)` -- hash OBJECT according to `eql` semantics.
 #[doc(hidden)]
-pub fn builtin_sxhash_eql_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
-    expect_args("sxhash-eql", &args, 1)?;
+pub fn builtin_sxhash_eq_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
+    expect_args("sxhash-eq", &args, 1)?;
+    builtin_sxhash_eq_1(args[0], symbol_mode)
+}
+
+/// `(sxhash-eql OBJECT)` -- hash OBJECT according to `eql` semantics.
+#[inline]
+#[doc(hidden)]
+pub fn builtin_sxhash_eql_1(obj: Value, symbol_mode: SymbolMode) -> EvalResult {
     Ok(Value::fixnum(sxhash_for(
-        &args[0],
+        &obj,
         HashTableTest::Eql,
         symbol_mode,
     )))
 }
 
-/// `(sxhash-equal OBJECT)` -- hash OBJECT according to `equal` semantics.
 #[doc(hidden)]
-pub fn builtin_sxhash_equal_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
-    expect_args("sxhash-equal", &args, 1)?;
+pub fn builtin_sxhash_eql_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
+    expect_args("sxhash-eql", &args, 1)?;
+    builtin_sxhash_eql_1(args[0], symbol_mode)
+}
+
+/// `(sxhash-equal OBJECT)` -- hash OBJECT according to `equal` semantics.
+#[inline]
+#[doc(hidden)]
+pub fn builtin_sxhash_equal_1(obj: Value, symbol_mode: SymbolMode) -> EvalResult {
     Ok(Value::fixnum(sxhash_for(
-        &args[0],
+        &obj,
         HashTableTest::Equal,
         symbol_mode,
     )))
 }
 
+#[doc(hidden)]
+pub fn builtin_sxhash_equal_with_mode(args: Vec<Value>, symbol_mode: SymbolMode) -> EvalResult {
+    expect_args("sxhash-equal", &args, 1)?;
+    builtin_sxhash_equal_1(args[0], symbol_mode)
+}
+
 /// `(sxhash-equal-including-properties OBJECT)` -- hash OBJECT like
-/// `equal-including-properties`. NeoVM currently has no text properties, so
-/// this matches `sxhash-equal`.
+/// `equal-including-properties`.
+#[inline]
+#[doc(hidden)]
+pub fn builtin_sxhash_equal_including_properties_1(
+    obj: Value,
+    symbol_mode: SymbolMode,
+) -> EvalResult {
+    Ok(Value::fixnum(reduce_emacs_uint_to_fixnum(
+        sxhash_equal_including_properties_emacs_uint(&obj, symbol_mode),
+    )))
+}
+
 #[doc(hidden)]
 pub fn builtin_sxhash_equal_including_properties_with_mode(
     args: Vec<Value>,
     symbol_mode: SymbolMode,
 ) -> EvalResult {
     expect_args("sxhash-equal-including-properties", &args, 1)?;
-    Ok(Value::fixnum(reduce_emacs_uint_to_fixnum(
-        sxhash_equal_including_properties_emacs_uint(&args[0], symbol_mode),
-    )))
+    builtin_sxhash_equal_including_properties_1(args[0], symbol_mode)
 }
 
 // Bare adapters are available only to existing low-level unit tests.
@@ -940,9 +999,9 @@ pub fn builtin_internal_hash_table_index_size(args: Vec<Value>) -> EvalResult {
     expect_args("internal--hash-table-index-size", &args, 1)?;
     match args[0].kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap().clone();
+            let table = args[0].as_hash_table().unwrap();
             Ok(Value::fixnum(
-                internal_hash_table_index_size(&table).min(i64::MAX as usize) as i64,
+                internal_hash_table_index_size(table).min(i64::MAX as usize) as i64,
             ))
         }
         _ => Err(signal(
@@ -964,8 +1023,10 @@ where
     expect_args("internal--hash-table-buckets", &args, 1)?;
     match args[0].kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap().clone();
-            let buckets = internal_hash_table_nonempty_buckets(&table, sort_key);
+            let buckets = {
+                let table = args[0].as_hash_table().unwrap();
+                internal_hash_table_nonempty_buckets(table, sort_key)
+            };
             if buckets.is_empty() {
                 return Ok(Value::NIL);
             }
@@ -995,10 +1056,12 @@ pub fn builtin_internal_hash_table_histogram(args: Vec<Value>) -> EvalResult {
     expect_args("internal--hash-table-histogram", &args, 1)?;
     match args[0].kind() {
         ValueKind::Veclike(VecLikeType::HashTable) => {
-            let table = args[0].as_hash_table().unwrap().clone();
-            // Only bucket SIZES are rendered; the within-bucket order never
-            // reaches the result, so the value layer needs no printer here.
-            let buckets = internal_hash_table_nonempty_buckets(&table, |_key| String::new());
+            let buckets = {
+                let table = args[0].as_hash_table().unwrap();
+                // Only bucket SIZES are rendered; the within-bucket order never
+                // reaches the result, so the value layer needs no printer here.
+                internal_hash_table_nonempty_buckets(table, |_key| String::new())
+            };
             if buckets.is_empty() {
                 return Ok(Value::NIL);
             }
@@ -1049,6 +1112,16 @@ pub fn maphash_entry_at_slot(table: Value, slot: usize) -> Option<(Value, Value)
     let table = table.as_hash_table()?;
     let entry = table.entry_at(slot)?;
     Some((entry.key, entry.value))
+}
+
+/// 从 `from_slot` 起单次校验并跳空槽找到下一个存活 `(slot, key, value)` 条目，
+/// 避免 `maphash` 在稀疏表上对每个空槽反复跨 crate 校验类型与水化状态。
+#[inline]
+#[doc(hidden)]
+pub fn maphash_next_entry(table: Value, from_slot: usize) -> Option<(usize, Value, Value)> {
+    let table = table.as_hash_table()?;
+    let (slot, entry) = table.next_entry_from(from_slot)?;
+    Some((slot, entry.key, entry.value))
 }
 
 #[cfg(test)]

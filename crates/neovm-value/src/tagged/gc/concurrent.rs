@@ -1034,9 +1034,7 @@ impl TaggedHeap {
                 bytes += mutator
                     .retired_hash_buffers
                     .iter()
-                    .map(|v| {
-                        v.capacity() * std::mem::size_of::<Option<crate::value::HashTableEntry>>()
-                    })
+                    .map(|v| v.capacity() * std::mem::size_of::<crate::value::HashTableEntry>())
                     .sum::<usize>();
             }
             eprintln!("NEOVM_GC hash_retired buffers={buffers} slots={slots} bytes={bytes}");

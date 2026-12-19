@@ -49,7 +49,7 @@ static_assertions::assert_eq_size!(Option<MarkWord>, Option<TaggedValue>);
 static_assertions::assert_eq_align!(Option<MarkWord>, Option<TaggedValue>);
 
 pub(crate) struct HashTableScanEntry {
-    slots: *const Option<HashTableEntry>,
+    slots: *const HashTableEntry,
     slots_len: usize,
     callbacks: HashTableScanCallbacks,
     reader: AtomicU8,
@@ -354,11 +354,9 @@ impl HashTableReadGuard<'_> {
         // SAFETY: capture recorded a complete typed Vec allocation. Reader
         // admission and the held mutex keep it alive/immutable for this slice.
         let slots = unsafe { std::slice::from_raw_parts(self.entry.slots, self.entry.slots_len) };
-        for entry in slots.iter().flatten() {
-            // No raw Option representation, None payload or padding is read.
-            // Both words belong to the initialized typed Some variant.
-            // The lease keeps this original allocation immutable, so these
-            // are plain reads, not atomic views of ordinary Value fields.
+        for entry in slots.iter().filter(|entry| entry.is_occupied()) {
+            // `HashTableEntry` 为 16 字节 `#[repr(C)]`，空槽以 `key == Value::UNBOUND` 哨兵标记。
+            // 读租约保证该快照槽数组只读不变，可直接按普通读取提取键值。
             push(entry.key);
             push(entry.value);
         }
@@ -423,7 +421,7 @@ impl HashTableMutationGuard<'_> {
     pub(crate) fn clone_on_first_write(
         &mut self,
         storage: &mut HashTableStorage,
-        retired: &mut Vec<crate::value::AuxVec<Option<HashTableEntry>>>,
+        retired: &mut Vec<crate::value::AuxVec<HashTableEntry>>,
     ) -> bool {
         match self.policy {
             HashTableScanPolicy::AlwaysClone => {}

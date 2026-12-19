@@ -213,20 +213,20 @@ impl HashTableStorage {
         report: &mut impl FnMut(usize),
     ) -> usize {
         if let Some(slot) = self.free_slots.pop() {
-            debug_assert!(self.slots[slot].is_none());
-            self.slots[slot] = Some(HashTableEntry { key, value });
+            debug_assert!(!self.slots[slot].is_occupied());
+            self.slots[slot] = HashTableEntry { key, value };
             slot
         } else {
             let slot = self.slots.len();
             if slot == self.slots.capacity() {
                 let before = vec_storage_bytes(&self.slots);
-                self.slots.push(Some(HashTableEntry { key, value }));
+                self.slots.push(HashTableEntry { key, value });
                 let grown = vec_storage_bytes(&self.slots).saturating_sub(before);
                 if grown != 0 {
                     report(grown);
                 }
             } else {
-                self.slots.push(Some(HashTableEntry { key, value }));
+                self.slots.push(HashTableEntry { key, value });
             }
             slot
         }

@@ -2266,6 +2266,11 @@ impl TaggedHeap {
                 unsafe {
                     tables.inspect(tptr, |ht| {
                         let weakness = ht.weakness;
+                        // `:weakness t`（KeyAndValue）仅在键与值均已被标活时才保留条目，
+                        // 永远不会新标活任何对象；跳过 fixpoint 扫描，直接交由下方 sweep 阶段清理。
+                        if matches!(weakness, Some(HashTableWeakness::KeyAndValue)) {
+                            return;
+                        }
                         for entry in ht.data.entries_in_slot_order() {
                             #[cfg(any(test, feature = "test-support"))]
                             WEAK_ENTRY_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

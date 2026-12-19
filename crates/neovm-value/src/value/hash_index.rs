@@ -455,19 +455,11 @@ fn equal_hash_obj(value: Value, depth: u32, mut hasher: FxHasher) -> FxHasher {
                 }
                 None => identity(hasher),
             },
-            // Closures hash by kind alone. Reading a byte-code object's
-            // slots would materialize a lazy dump stub, and an interpreted
-            // closure's parameter list is parsed on first use -- hashing
-            // must not change the object it hashes, least of all while a
-            // dump is being loaded.
-            VecLikeType::ByteCode => {
-                EqualHashTag::ByteCode.write(&mut hasher);
-                hasher
-            }
-            VecLikeType::Lambda => {
-                EqualHashTag::Lambda.write(&mut hasher);
-                hasher
-            }
+            // 闭包在 `:test 'equal` 哈希表中的结构哈希（对齐 GNU `sxhash_obj` -> `sxhash_vector`）：
+            // - 严格只读：对 ByteCode 绝不触发懒加载 pdump stub 物化，对 Lambda 绝不触发 `parsed_params` 解析；
+            // - 保持 `equal(a, b) => hash(a) == hash(b)` 与 pdump stub 物化前后比特一致，彻底消除 O(N^2) 碰撞风暴。
+            VecLikeType::ByteCode => equal_hash_bytecode(value, depth, hasher),
+            VecLikeType::Lambda => equal_hash_lambda(value, depth, hasher),
             // Everything else is `equal` only when `eq`.
             _ => identity(hasher),
         },
@@ -478,4 +470,123 @@ fn equal_hash_obj(value: Value, depth: u32, mut hasher: FxHasher) -> FxHasher {
             None => unreachable!("every non-cons, non-veclike value is an equal leaf"),
         },
     }
+}
+
+/// 纯只读哈希解释型闭包 `LambdaObj`（按 `try_closure_equal` 实际比较的 4 个规范槽位递归混合，
+/// 缺失槽位归一化为 `Value::NIL`，永不触发 `parsed_params` 初始化）。
+fn equal_hash_lambda(value: Value, depth: u32, mut hasher: FxHasher) -> FxHasher {
+    EqualHashTag::Lambda.write(&mut hasher);
+    let arglist = value.closure_slot(CLOSURE_ARGLIST).unwrap_or(Value::NIL);
+    let body = value.closure_body_value().unwrap_or(Value::NIL);
+    let env = value.closure_env().flatten().unwrap_or(Value::NIL);
+    let doc = value.closure_doc_value().unwrap_or(Value::NIL);
+    hasher = equal_hash_obj(arglist, depth + 1, hasher);
+    hasher = equal_hash_obj(body, depth + 1, hasher);
+    hasher = equal_hash_obj(env, depth + 1, hasher);
+    equal_hash_obj(doc, depth + 1, hasher)
+}
+
+/// 纯只读哈希字节码闭包 `ByteCodeObj`：
+/// - 若为已物化函数，读取 `observable_closure_slot_count`、`max_stack`、字节码摘要、`constants[..7]` 与 `env`；
+/// - 若为未物化 pdump lazy stub，直接只读紧随其后的不可变 `BytecodeExtras` 映射头与常量槽，
+///   **零分配、零写入、不触发 stub 物化**，且与物化后的 `ByteCodeFunction` 产出 100% 比特一致的哈希值。
+fn equal_hash_bytecode(value: Value, depth: u32, mut hasher: FxHasher) -> FxHasher {
+    use crate::tagged::header::ByteCodeObj;
+    use crate::tagged::pdump_image::{
+        BC_FLAG_HAS_DOC_FORM, BC_FLAG_HAS_DOCSTRING, BC_FLAG_HAS_ENV, BC_FLAG_HAS_GNU,
+        BC_FLAG_HAS_INTERACTIVE, BytecodeExtras,
+    };
+
+    EqualHashTag::ByteCode.write(&mut hasher);
+    let Some(header_ptr) = value.as_veclike_ptr() else {
+        return hasher;
+    };
+    let obj_ptr = header_ptr as *const ByteCodeObj;
+    // SAFETY: 调用方已确认 `value` 为存活的 `VecLikeType::ByteCode` 对象。
+    let data = unsafe { &(*obj_ptr).data };
+    if data.is_pdump_stub() {
+        let extras_len = data.closure_slot_count;
+        if extras_len < std::mem::size_of::<BytecodeExtras>() {
+            return hasher;
+        }
+        let base = obj_ptr as *const u8;
+        let extras_ptr = unsafe { base.add(std::mem::size_of::<ByteCodeObj>()) };
+        let header: BytecodeExtras =
+            unsafe { std::ptr::read_unaligned(extras_ptr.cast::<BytecodeExtras>()) };
+        let flags = header.flags;
+        let mut slot_count = (header.closure_slot_count as usize).max(4);
+        if (flags & (BC_FLAG_HAS_DOCSTRING | BC_FLAG_HAS_DOC_FORM)) != 0 {
+            slot_count = slot_count.max(5);
+        }
+        if (flags & BC_FLAG_HAS_INTERACTIVE) != 0 {
+            slot_count = slot_count.max(6);
+        }
+        if header.n_extra_slots > 0 {
+            slot_count = slot_count.max(6 + header.n_extra_slots as usize);
+        }
+        slot_count.hash(&mut hasher);
+        header.max_stack.hash(&mut hasher);
+        if (flags & BC_FLAG_HAS_GNU) != 0 {
+            let gnu_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    base.offset(header.gnu_rel as isize),
+                    header.gnu_len as usize,
+                )
+            };
+            1u8.hash(&mut hasher);
+            crate::hashtab::emacs_hash_char_array(gnu_bytes).hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+            0usize.hash(&mut hasher);
+        }
+        let const_count = header.const_count as usize;
+        const_count.hash(&mut hasher);
+        if const_count > 0 {
+            let mut slot_ptr = unsafe { base.offset(header.const_rel as isize) };
+            for _ in 0..const_count.min(SXHASH_MAX_LEN) {
+                let raw = unsafe { std::ptr::read_unaligned(slot_ptr.cast::<usize>()) };
+                // SAFETY: 映射镜像完成 fixup 后该槽位为合法 `TaggedValue`。
+                let c = unsafe { Value::from_bits(raw) };
+                hasher = equal_hash_obj(c, depth + 2, hasher);
+                slot_ptr = unsafe { slot_ptr.add(std::mem::size_of::<Value>()) };
+            }
+        }
+        if (flags & BC_FLAG_HAS_ENV) != 0 {
+            1u8.hash(&mut hasher);
+            // SAFETY: 映射镜像完成 fixup 后 `env_word` 为合法 `TaggedValue`。
+            let env_val = unsafe { Value::from_bits(header.env_word as usize) };
+            hasher = equal_hash_obj(env_val, depth + 1, hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        return hasher;
+    }
+
+    data.observable_closure_slot_count().hash(&mut hasher);
+    (data.max_stack().value().as_fixnum().unwrap_or(0) as u64).hash(&mut hasher);
+    match data.gnu_bytecode_bytes() {
+        Some(bytes) => {
+            1u8.hash(&mut hasher);
+            crate::hashtab::emacs_hash_char_array(bytes.as_slice()).hash(&mut hasher);
+        }
+        None => {
+            0u8.hash(&mut hasher);
+            data.ops().len().hash(&mut hasher);
+        }
+    }
+    let consts = data.constants().as_slice();
+    consts.len().hash(&mut hasher);
+    for &c in consts.iter().take(SXHASH_MAX_LEN) {
+        hasher = equal_hash_obj(c, depth + 2, hasher);
+    }
+    match data.env() {
+        Some(env_val) => {
+            1u8.hash(&mut hasher);
+            hasher = equal_hash_obj(env_val, depth + 1, hasher);
+        }
+        None => {
+            0u8.hash(&mut hasher);
+        }
+    }
+    hasher
 }

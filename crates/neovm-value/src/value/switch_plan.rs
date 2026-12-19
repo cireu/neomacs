@@ -535,7 +535,11 @@ impl PlanSlot {
         // snapshots are what the hashed lookup compares against.
         for index_entry in data.index.iter() {
             let hash_key = &index_entry.key;
-            let Some(entry) = data.slots.get(index_entry.slot).and_then(Option::as_ref) else {
+            let Some(entry) = data
+                .slots
+                .get(index_entry.slot)
+                .filter(|entry| entry.is_occupied())
+            else {
                 return PlanSlot::Generic;
             };
             // Anything but a byte offset keeps each tier's own handling of

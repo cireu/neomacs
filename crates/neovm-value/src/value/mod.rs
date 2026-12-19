@@ -936,6 +936,11 @@ impl LambdaData {
 // LispHashTable, HashKey
 // ---------------------------------------------------------------------------
 
+/// GNU Emacs 31.1 废弃的 `:rehash-size` / `:rehash-threshold` 固定常量返回值
+/// （对齐 `src/fns.c:5818-5839`：`Fhash_table_rehash_size` / `Fhash_table_rehash_threshold`）。
+pub const DEFAULT_HASH_TABLE_REHASH_SIZE: f64 = 1.5;
+pub const DEFAULT_HASH_TABLE_REHASH_THRESHOLD: f64 = 0.8125;
+
 /// Hash table with configurable test function.
 ///
 /// The user-test nesting count and the sealed authority word are metadata
@@ -950,8 +955,6 @@ pub struct LispHashTable {
     pub user_hash_function: Option<Value>,
     pub size: i64,
     pub weakness: Option<HashTableWeakness>,
-    pub rehash_size: f64,
-    pub rehash_threshold: f64,
     pub data: HashTableStorage,
 }
 
@@ -964,18 +967,32 @@ impl Clone for LispHashTable {
             user_hash_function: self.user_hash_function,
             size: self.size,
             weakness: self.weakness,
-            rehash_size: self.rehash_size,
-            rehash_threshold: self.rehash_threshold,
             data: self.data.clone(),
         }
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct HashTableEntry {
     pub key: Value,
     pub value: Value,
 }
+
+impl HashTableEntry {
+    /// 空槽位哨兵：使用永不作为合法 Lisp 键出现的 `Value::UNBOUND`，使单槽位保持 16 字节。
+    pub const EMPTY: Self = Self {
+        key: Value::UNBOUND,
+        value: Value::NIL,
+    };
+
+    #[inline(always)]
+    pub fn is_occupied(&self) -> bool {
+        !self.key.is_unbound()
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<HashTableEntry>() == 16);
 
 /// Stack-only description of materialized backing, excluding parked entries.
 /// Byte conversion stays in one place and is unnecessary for unchanged edits.
@@ -990,10 +1007,7 @@ impl HashTableStorageCapacities {
     pub(crate) fn materialized_bytes(self) -> usize {
         self.index
             .saturating_mul(size_of::<hash_index::IndexEntry>())
-            .saturating_add(
-                self.slots
-                    .saturating_mul(size_of::<Option<HashTableEntry>>()),
-            )
+            .saturating_add(self.slots.saturating_mul(size_of::<HashTableEntry>()))
             .saturating_add(self.free_slots.saturating_mul(size_of::<usize>()))
     }
 }
@@ -1003,6 +1017,31 @@ pub(crate) type AuxVec<T> = allocator_api2::vec::Vec<T, neovm_valloc::AuxiliaryA
 pub(crate) type AuxBox<T> = allocator_api2::boxed::Box<T, neovm_valloc::AuxiliaryAllocator>;
 pub(crate) type AuxFxHashMap<K, V> =
     hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher, neovm_valloc::AuxiliaryAllocator>;
+
+/// 普通哈希表极少使用的冷字段（自定义 test 哈希缓存与 pdump 延迟水化条目），
+/// 按需装箱后每张常规哈希表可省去 64 字节内嵌容器头及构造期初始化开销。
+#[derive(Clone, Debug)]
+struct HashTableExtra {
+    user_hashes: AuxFxHashMap<HashKey, i64>,
+    user_buckets: AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+    pending: Option<PendingHashEntries>,
+}
+
+impl HashTableExtra {
+    fn new() -> Self {
+        Self {
+            user_hashes: AuxFxHashMap::with_hasher_in(
+                Default::default(),
+                neovm_valloc::AuxiliaryAllocator,
+            ),
+            user_buckets: AuxFxHashMap::with_hasher_in(
+                Default::default(),
+                neovm_valloc::AuxiliaryAllocator,
+            ),
+            pending: None,
+        }
+    }
+}
 
 /// Compact backing store for a Lisp hash table.
 ///
@@ -1017,46 +1056,10 @@ pub(crate) type AuxFxHashMap<K, V> =
 #[derive(Debug)]
 pub struct HashTableStorage {
     index: HashIndex,
-    slots: AuxVec<Option<HashTableEntry>>,
+    slots: AuxVec<HashTableEntry>,
     free_slots: AuxVec<usize>,
-    /// What the table's user-defined hash function last answered for each
-    /// stored key.
-    ///
-    /// A table made by `define-hash-table-test` is keyed by identity here, so
-    /// a lookup has to ask which stored key the wanted one matches. Asking the
-    /// user's HASH function per candidate meant one Lisp call per entry --
-    /// GNU stores each key's hash and compares integers, which is why its
-    /// lookup is flat where ours grew with the table. Stale entries (for keys
-    /// since removed) are harmless: only keys still in the index are consulted.
-    user_hashes: AuxFxHashMap<HashKey, i64>,
-    /// The reverse of `user_hashes`: which stored keys carry a given hash.
-    ///
-    /// This is GNU's bucket vector plus next-chain (`hash_find_with_hash`,
-    /// fns.c:5086-5100) in map form, and it is what makes a user-test lookup
-    /// flat in the table size instead of linear: without it, finding the keys
-    /// that hash alike means walking every live key.
-    ///
-    /// INVARIANT: a key appears here under `h` exactly when `user_hashes` maps
-    /// it to `h`, and neither map holds a key absent from `index`. The second
-    /// half matters more than it looks. `user_hash_incomplete` derives "some
-    /// live key has no remembered hash" from a length comparison, and a STALE
-    /// entry (a removed key still remembered) would cancel against a live
-    /// unhashed key and make that comparison read "complete" when it is not --
-    /// a lookup would then answer the default for a key that is present. So
-    /// every removal path drops the memo: `remove`, `remove_by_value`,
-    /// `clear`, `retain` and `retain_entries` (the weak-table sweep, which
-    /// frees slots itself and is the one that would otherwise be missed).
-    user_buckets: AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
-    /// Dump entries not yet hydrated into `index`/`slots` (GNU pdumper's
-    /// hash_rehash_needed, lazily: most loaded tables are never touched at
-    /// startup, so the loader parks decoded entries here and the FIRST
-    /// access through `Value::as_hash_table` / `with_hash_table_mut`
-    /// hydrates - those two raw-pointer choke points are the ONLY ways the
-    /// engine reaches a table, so no interior mutability is needed. The GC
-    /// enumerations that bypass them branch on [`Self::pending_entries`].
-    /// Weak tables are hydrated eagerly at load so the weak sweep never
-    /// sees a pending table.
-    pending: Option<AuxBox<PendingHashEntries>>,
+    /// 冷字段外挂盒（仅自定义 test 或未水化 pdump 表才分配）。
+    extra: Option<AuxBox<HashTableExtra>>,
     /// The compiled plan `switch` dispatches through when this table is a
     /// jump table (`switch_plan.rs`). Built on the table's second dispatch;
     /// dropped by every mutation.
@@ -1087,10 +1090,8 @@ impl Clone for HashTableStorage {
             index: self.index.clone(),
             slots: self.slots.clone(),
             free_slots: self.free_slots.clone(),
-            user_hashes: self.user_hashes.clone(),
-            user_buckets: self.user_buckets.clone(),
-            pending: self
-                .pending
+            extra: self
+                .extra
                 .as_ref()
                 .map(|b| AuxBox::new_in((**b).clone(), neovm_valloc::AuxiliaryAllocator)),
             switch_plan: self.switch_plan.clone(),
@@ -1099,7 +1100,7 @@ impl Clone for HashTableStorage {
     }
 }
 
-/// Dump entries parked in `HashTableStorage::pending`: each tuple is
+/// Dump entries parked in `HashTableExtra::pending`: each tuple is
 /// (hash key, value, key snapshot when the key object differs).
 type PendingHashEntries = AuxVec<(HashKey, Value, Option<Value>)>;
 
@@ -1114,7 +1115,7 @@ pub enum HashProbe {
 
 pub struct HashTableIter<'a> {
     index: hashbrown::hash_table::Iter<'a, hash_index::IndexEntry>,
-    slots: &'a [Option<HashTableEntry>],
+    slots: &'a [HashTableEntry],
 }
 
 impl<'a> Iterator for HashTableIter<'a> {
@@ -1122,7 +1123,7 @@ impl<'a> Iterator for HashTableIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         for entry in self.index.by_ref() {
-            if let Some(slot) = self.slots.get(entry.slot).and_then(Option::as_ref) {
+            if let Some(slot) = self.slots.get(entry.slot).filter(|s| s.is_occupied()) {
                 return Some((&entry.key, &slot.value));
             }
         }
@@ -1156,40 +1157,47 @@ impl HashTableStorage {
         capacity: crate::alloc::HashTableSize,
     ) -> Result<Self, crate::error::Flow> {
         use crate::alloc::AllocLen;
+        let cap = capacity.capacity();
+        if cap == 0 {
+            return Ok(Self::default());
+        }
         let mut slots = AuxVec::new_in(neovm_valloc::AuxiliaryAllocator);
         slots
-            .try_reserve_exact(capacity.capacity())
+            .try_reserve_exact(cap)
             .map_err(|_| crate::alloc::memory_exhausted())?;
         Ok(Self::with_index_and_slots(
-            HashIndex::try_with_capacity(capacity.capacity())?,
+            HashIndex::try_with_capacity(cap)?,
             slots,
         ))
     }
 
     fn with_capacity(capacity: usize) -> Self {
+        if capacity == 0 {
+            return Self::default();
+        }
         Self::with_index_and_slots(
             HashIndex::with_capacity(capacity),
             AuxVec::with_capacity_in(capacity, neovm_valloc::AuxiliaryAllocator),
         )
     }
 
-    fn with_index_and_slots(index: HashIndex, slots: AuxVec<Option<HashTableEntry>>) -> Self {
+    fn with_index_and_slots(index: HashIndex, slots: AuxVec<HashTableEntry>) -> Self {
         Self {
             index,
             slots,
             free_slots: AuxVec::new_in(neovm_valloc::AuxiliaryAllocator),
-            user_hashes: AuxFxHashMap::with_hasher_in(
-                Default::default(),
-                neovm_valloc::AuxiliaryAllocator,
-            ),
-            user_buckets: AuxFxHashMap::with_hasher_in(
-                Default::default(),
-                neovm_valloc::AuxiliaryAllocator,
-            ),
-            pending: None,
+            extra: None,
             switch_plan: switch_plan::SwitchPlanCache::default(),
             switch_epoch: 0,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extra_mut(&mut self) -> &mut HashTableExtra {
+        self.extra.get_or_insert_with(|| {
+            AuxBox::new_in(HashTableExtra::new(), neovm_valloc::AuxiliaryAllocator)
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -1200,14 +1208,19 @@ impl HashTableStorage {
         let mut aux_entries =
             AuxVec::with_capacity_in(entries.len(), neovm_valloc::AuxiliaryAllocator);
         aux_entries.extend(entries);
-        self.pending = Some(AuxBox::new_in(
-            aux_entries,
-            neovm_valloc::AuxiliaryAllocator,
-        ));
+        self.extra_mut().pending = Some(aux_entries);
     }
 
     fn take_pending(&mut self) -> Option<PendingHashEntries> {
-        self.pending.take().map(AuxBox::into_inner)
+        let pending = self.extra.as_deref_mut()?.pending.take();
+        if let Some(extra) = self.extra.as_deref()
+            && extra.pending.is_none()
+            && extra.user_hashes.is_empty()
+            && extra.user_buckets.is_empty()
+        {
+            self.extra = None;
+        }
+        pending
     }
 
     /// Parked dump entries awaiting hydration, for the GC enumerations that
@@ -1215,7 +1228,9 @@ impl HashTableStorage {
     /// (hash key, value, key snapshot when the key object differs).
     #[inline]
     pub fn pending_entries(&self) -> Option<&[(HashKey, Value, Option<Value>)]> {
-        self.pending.as_deref().map(|v| v.as_slice())
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.pending.as_deref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1241,7 +1256,7 @@ impl HashTableStorage {
     fn slot_value(&self, slot: usize) -> Option<&Value> {
         self.slots
             .get(slot)
-            .and_then(Option::as_ref)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &entry.value)
     }
 
@@ -1250,7 +1265,7 @@ impl HashTableStorage {
     pub fn slot_value_mut(&mut self, slot: usize) -> Option<&mut Value> {
         self.slots
             .get_mut(slot)
-            .and_then(Option::as_mut)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &mut entry.value)
     }
 
@@ -1329,7 +1344,7 @@ impl HashTableStorage {
         let slots = &self.slots;
         let mut failure = None;
         let found = self.index.find(hash, |entry| {
-            let Some(stored) = slots.get(entry.slot).and_then(Option::as_ref) else {
+            let Some(stored) = slots.get(entry.slot).filter(|s| s.is_occupied()) else {
                 return false;
             };
             if stored.key.bits() == value.bits() {
@@ -1452,10 +1467,10 @@ impl HashTableStorage {
             return None;
         }
         let bits = value.bits();
+        debug_assert!(!value.is_unbound());
         Some(
             self.slots
                 .iter()
-                .flatten()
                 .find(|entry| entry.key.bits() == bits)
                 .map(|entry| &entry.value),
         )
@@ -1556,7 +1571,7 @@ impl HashTableStorage {
         let slot = self.index.find_key(key)?.slot;
         self.slots
             .get(slot)
-            .and_then(Option::as_ref)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &entry.key)
     }
 
@@ -1571,7 +1586,7 @@ impl HashTableStorage {
         let slot = self.slot_by_value(value, test, symbols_with_pos_enabled)?;
         self.slots
             .get(slot)
-            .and_then(Option::as_ref)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &entry.key)
     }
 
@@ -1579,10 +1594,12 @@ impl HashTableStorage {
         let Some(slot) = self.index.find_key(key).map(|entry| entry.slot) else {
             return;
         };
-        self.slots[slot]
-            .as_mut()
-            .expect("hash index points to an empty entry slot")
-            .key = key_value;
+        let entry = &mut self.slots[slot];
+        assert!(
+            entry.is_occupied(),
+            "hash index points to an empty entry slot"
+        );
+        entry.key = key_value;
     }
 
     /// The slot of the entry whose materialized key is `hash_key`, the key
@@ -1601,9 +1618,11 @@ impl HashTableStorage {
     pub fn insert(&mut self, hash_key: HashKey, key: Value, value: Value) -> Option<Value> {
         let hash = stored_hash(&hash_key, key);
         if let Some(slot) = self.slot_of_new_key(hash, &hash_key) {
-            let entry = self.slots[slot]
-                .as_mut()
-                .expect("hash index points to an empty entry slot");
+            let entry = &mut self.slots[slot];
+            assert!(
+                entry.is_occupied(),
+                "hash index points to an empty entry slot"
+            );
             return Some(std::mem::replace(&mut entry.value, value));
         }
         let slot = self.alloc_slot(key, value);
@@ -1619,9 +1638,11 @@ impl HashTableStorage {
     ) -> Option<Value> {
         let hash = stored_hash(&hash_key, key);
         if let Some(slot) = self.slot_of_new_key(hash, &hash_key) {
-            let entry = self.slots[slot]
-                .as_mut()
-                .expect("hash index points to an empty entry slot");
+            let entry = &mut self.slots[slot];
+            assert!(
+                entry.is_occupied(),
+                "hash index points to an empty entry slot"
+            );
             entry.key = key;
             return Some(std::mem::replace(&mut entry.value, value));
         }
@@ -1638,9 +1659,11 @@ impl HashTableStorage {
     /// Free the entry at `slot` (already unlinked from the index) and hand
     /// its value back; the slot joins the free list for reuse.
     fn remove_slot(&mut self, slot: usize) -> Option<Value> {
-        let entry = self.slots[slot]
-            .take()
-            .expect("hash index points to an empty entry slot");
+        let entry = std::mem::replace(&mut self.slots[slot], HashTableEntry::EMPTY);
+        assert!(
+            entry.is_occupied(),
+            "hash index points to an empty entry slot"
+        );
         self.free_slots.push(slot);
         Some(entry.value)
     }
@@ -1653,8 +1676,10 @@ impl HashTableStorage {
         self.index.clear();
         self.slots.clear();
         self.free_slots.clear();
-        if !self.user_hashes.is_empty() || !self.user_buckets.is_empty() {
-            Self::clear_user_hash_maps(&mut self.user_hashes, &mut self.user_buckets);
+        if let Some(extra) = self.extra.as_deref_mut()
+            && (!extra.user_hashes.is_empty() || !extra.user_buckets.is_empty())
+        {
+            Self::clear_user_hash_maps(&mut extra.user_hashes, &mut extra.user_buckets);
         }
     }
 
@@ -1673,12 +1698,15 @@ impl HashTableStorage {
     /// What the user-defined hash function answered for `key`, if it has been
     /// asked since the key was stored.
     pub fn user_hash(&self, key: &HashKey) -> Option<i64> {
-        self.user_hashes.get(key).copied()
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.user_hashes.get(key).copied())
     }
 
     /// Remember what the user-defined hash function answered for `key`.
     pub fn set_user_hash(&mut self, key: HashKey, hash: i64) {
-        if let Some(previous) = self.user_hashes.insert(key.clone(), hash) {
+        let extra = self.extra_mut();
+        if let Some(previous) = extra.user_hashes.insert(key.clone(), hash) {
             if previous == hash {
                 return;
             }
@@ -1687,9 +1715,9 @@ impl HashTableStorage {
             // once, at insertion), but a Lisp hash function is free to be
             // inconsistent, and leaving the key in its old bucket would strand
             // it there. Move it.
-            self.drop_from_user_bucket(previous, &key);
+            drop_from_user_bucket_in(&mut extra.user_buckets, previous, &key);
         }
-        self.user_buckets.entry(hash).or_default().push(key);
+        extra.user_buckets.entry(hash).or_default().push(key);
     }
 
     /// The stored keys whose remembered user hash is `hash`.
@@ -1698,7 +1726,10 @@ impl HashTableStorage {
     /// equality function over them, exactly as GNU compares `hash ==
     /// HASH_HASH (h, i)` before calling `cmpfn` (fns.c:5095-5099).
     pub fn user_candidates(&self, hash: i64) -> &[HashKey] {
-        self.user_buckets.get(&hash).map_or(&[][..], |keys| keys)
+        self.extra
+            .as_deref()
+            .and_then(|extra| extra.user_buckets.get(&hash))
+            .map_or(&[][..], |keys| keys)
     }
 
     /// Whether any live key's user hash is NOT remembered, in which case a
@@ -1707,27 +1738,28 @@ impl HashTableStorage {
     /// Exact only because no removal path leaves a memo behind -- see the
     /// invariant on `user_buckets`.
     pub fn user_hash_incomplete(&self) -> bool {
-        self.index.len() != self.user_hashes.len()
+        let remembered = self
+            .extra
+            .as_deref()
+            .map_or(0, |extra| extra.user_hashes.len());
+        self.index.len() != remembered
     }
 
     /// Forget `key`'s remembered hash, keeping both maps in step.
     fn forget_user_hash(&mut self, key: &HashKey) {
-        forget_user_hash_in(&mut self.user_hashes, &mut self.user_buckets, key);
-    }
-
-    fn drop_from_user_bucket(&mut self, hash: i64, key: &HashKey) {
-        if let Some(bucket) = self.user_buckets.get_mut(&hash) {
-            bucket.retain(|stored| stored != key);
-            if bucket.is_empty() {
-                self.user_buckets.remove(&hash);
-            }
+        if let Some(extra) = self.extra.as_deref_mut()
+            && !extra.user_hashes.is_empty()
+        {
+            forget_user_hash_in(&mut extra.user_hashes, &mut extra.user_buckets, key);
         }
     }
 
     /// Every key with a remembered hash, for the consistency test.
     #[cfg(any(test, feature = "test-support"))]
     pub fn remembered_user_hash_keys(&self) -> Vec<HashKey> {
-        self.user_hashes.keys().cloned().collect()
+        self.extra
+            .as_deref()
+            .map_or_else(Vec::new, |extra| extra.user_hashes.keys().cloned().collect())
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
@@ -1745,30 +1777,42 @@ impl HashTableStorage {
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.slots
             .iter()
-            .filter_map(Option::as_ref)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &entry.value)
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
         self.slots
             .iter_mut()
-            .filter_map(Option::as_mut)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &mut entry.value)
     }
 
     pub fn key_snapshots(&self) -> impl Iterator<Item = &Value> {
         self.slots
             .iter()
-            .filter_map(Option::as_ref)
+            .filter(|entry| entry.is_occupied())
             .map(|entry| &entry.key)
     }
 
-    pub fn entries_in_slot_order(&self) -> impl Iterator<Item = &HashTableEntry> {
-        self.slots.iter().filter_map(Option::as_ref)
+    pub fn entries_in_slot_order(&self) -> impl DoubleEndedIterator<Item = &HashTableEntry> {
+        self.slots.iter().filter(|entry| entry.is_occupied())
     }
 
     pub fn entry_at(&self, slot: usize) -> Option<&HashTableEntry> {
-        self.slots.get(slot).and_then(Option::as_ref)
+        self.slots.get(slot).filter(|entry| entry.is_occupied())
+    }
+
+    /// 从 `from_slot` 起在紧凑切片内一步跳空槽定位下一个有效条目（专供 `maphash` 消除稀疏表逐空槽跨 crate 校验）。
+    #[inline]
+    pub fn next_entry_from(&self, from_slot: usize) -> Option<(usize, &HashTableEntry)> {
+        let slice = self.slots.get(from_slot..)?;
+        for (offset, entry) in slice.iter().enumerate() {
+            if entry.is_occupied() {
+                return Some((from_slot + offset, entry));
+            }
+        }
+        None
     }
 
     pub fn slot_count(&self) -> usize {
@@ -1780,11 +1824,9 @@ impl HashTableStorage {
     /// The collector must keep this allocation attached and unchanged, or
     /// retire it through `clone_slots_for_concurrent_mark`, until an admitted
     /// reader completes its lease. After DONE or DEFERRED, the collector must
-    /// never dereference this pointer again. The `Option` cells have no promised
-    /// atomic word layout: match them only in immutable storage, then atomically
-    /// load the typed initialized key/value fields of `Some`.
+    /// never dereference this pointer again.
     #[inline]
-    pub(crate) fn concurrent_slots_snapshot(&self) -> (*const Option<HashTableEntry>, usize) {
+    pub(crate) fn concurrent_slots_snapshot(&self) -> (*const HashTableEntry, usize) {
         (self.slots.as_ptr(), self.slots.len())
     }
 
@@ -1794,7 +1836,7 @@ impl HashTableStorage {
     /// The collector owns the returned original until every snapshot reader
     /// has joined and the cycle's termination has completed.
     #[inline]
-    pub(crate) fn clone_slots_for_concurrent_mark(&mut self) -> AuxVec<Option<HashTableEntry>> {
+    pub(crate) fn clone_slots_for_concurrent_mark(&mut self) -> AuxVec<HashTableEntry> {
         let replacement = self.slots.clone();
         std::mem::replace(&mut self.slots, replacement)
     }
@@ -1812,7 +1854,7 @@ impl HashTableStorage {
     pub fn keyed_entries_in_slot_order(&self) -> Vec<(&HashKey, &HashTableEntry)> {
         let mut keyed = vec![None; self.slots.len()];
         for entry in self.index.iter() {
-            if let Some(stored) = self.slots.get(entry.slot).and_then(Option::as_ref) {
+            if let Some(stored) = self.slots.get(entry.slot).filter(|s| s.is_occupied()) {
                 keyed[entry.slot] = Some((&entry.key, stored));
             }
         }
@@ -1833,18 +1875,24 @@ impl HashTableStorage {
         // `remove`, so it is the one removal path that would leave the user
         // hash memos behind. A stale memo is not merely wasted memory: it
         // skews `user_hash_incomplete` and can make a present key look absent.
-        let user_hashes = &mut self.user_hashes;
-        let user_buckets = &mut self.user_buckets;
+        let extra = self.extra.as_deref_mut();
+        let mut memos = extra.map(|e| (&mut e.user_hashes, &mut e.user_buckets));
         self.index.retain(|entry| {
             let slot = entry.slot;
-            let stored = slots[slot]
-                .as_ref()
-                .expect("hash index points to an empty entry slot");
+            let stored = &slots[slot];
+            assert!(
+                stored.is_occupied(),
+                "hash index points to an empty entry slot"
+            );
             if keep(stored.key, stored.value) {
                 return true;
             }
-            forget_user_hash_in(user_hashes, user_buckets, &entry.key);
-            slots[slot] = None;
+            if let Some((ref mut user_hashes, ref mut user_buckets)) = memos
+                && !user_hashes.is_empty()
+            {
+                forget_user_hash_in(user_hashes, user_buckets, &entry.key);
+            }
+            slots[slot] = HashTableEntry::EMPTY;
             free_slots.push(slot);
             false
         });
@@ -1856,18 +1904,24 @@ impl HashTableStorage {
         self.switch_plan.invalidate();
         let slots = &mut self.slots;
         let free_slots = &mut self.free_slots;
-        let user_hashes = &mut self.user_hashes;
-        let user_buckets = &mut self.user_buckets;
+        let extra = self.extra.as_deref_mut();
+        let mut memos = extra.map(|e| (&mut e.user_hashes, &mut e.user_buckets));
         self.index.retain(|entry| {
             let slot = entry.slot;
-            let stored = slots[slot]
-                .as_mut()
-                .expect("hash index points to an empty entry slot");
+            let stored = &mut slots[slot];
+            assert!(
+                stored.is_occupied(),
+                "hash index points to an empty entry slot"
+            );
             if keep(&entry.key, &mut stored.value) {
                 return true;
             }
-            forget_user_hash_in(user_hashes, user_buckets, &entry.key);
-            slots[slot] = None;
+            if let Some((ref mut user_hashes, ref mut user_buckets)) = memos
+                && !user_hashes.is_empty()
+            {
+                forget_user_hash_in(user_hashes, user_buckets, &entry.key);
+            }
+            slots[slot] = HashTableEntry::EMPTY;
             free_slots.push(slot);
             false
         });
@@ -1875,8 +1929,12 @@ impl HashTableStorage {
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn known_storage_bytes(&self) -> usize {
-        self.materialized_storage_bytes()
-            .saturating_add(self.pending.as_deref().map_or(0, vec_storage_bytes))
+        self.materialized_storage_bytes().saturating_add(
+            self.extra
+                .as_deref()
+                .and_then(|e| e.pending.as_ref())
+                .map_or(0, vec_storage_bytes),
+        )
     }
 
     /// Runtime backing, excluding parked decoded image entries. GNU thaws
@@ -1909,45 +1967,62 @@ impl HashTableStorage {
     /// sealed leases target bounded tables — B6/B7 (make/copy) revisit
     /// amortizing the key walk to capacity-growth events.
     pub(crate) fn sealed_storage_bytes(&self) -> usize {
-        // Memo map slots: hashbrown allocates capacity * (K + V) plus one
-        // control byte per bucket (~capacity of them). The +1-per-entry
-        // control term is within the load-factor margin.
-        let memo_slot = self
-            .user_hashes
-            .capacity()
-            .saturating_mul(size_of::<HashKey>() + size_of::<i64>() + 1)
-            .saturating_add(self.user_buckets.capacity().saturating_mul(
-                size_of::<i64>() + size_of::<smallvec::SmallVec<[HashKey; 1]>>() + 1,
-            ));
-        // Bucket spill past each SmallVec's inline element. The maps'
-        // invariant (a key is in a bucket exactly when `user_hashes` holds
-        // it) makes the spilled-element count the difference of the two
-        // lengths, so no per-bucket walk is needed.
-        let spill = self
-            .user_hashes
-            .len()
-            .saturating_sub(self.user_buckets.len())
-            .saturating_mul(size_of::<HashKey>());
+        let (memo_slot, spill, extra_key_bytes) = match self.extra.as_deref() {
+            Some(extra) => {
+                // Memo map slots: hashbrown allocates capacity * (K + V) plus one
+                // control byte per bucket (~capacity of them). The +1-per-entry
+                // control term is within the load-factor margin.
+                let memo_slot = extra
+                    .user_hashes
+                    .capacity()
+                    .saturating_mul(size_of::<HashKey>() + size_of::<i64>() + 1)
+                    .saturating_add(extra.user_buckets.capacity().saturating_mul(
+                        size_of::<i64>() + size_of::<smallvec::SmallVec<[HashKey; 1]>>() + 1,
+                    ));
+                // Bucket spill past each SmallVec's inline element.
+                let spill = extra
+                    .user_hashes
+                    .len()
+                    .saturating_sub(extra.user_buckets.len())
+                    .saturating_mul(size_of::<HashKey>());
+                let extra_key_bytes = extra
+                    .pending
+                    .as_ref()
+                    .map_or(0, |p| p.iter().map(|(key, _, _)| key.heap_bytes()).sum())
+                    .saturating_add(
+                        extra
+                            .user_hashes
+                            .keys()
+                            .map(HashKey::heap_bytes)
+                            .sum::<usize>(),
+                    );
+                (memo_slot, spill, extra_key_bytes)
+            }
+            None => (0, 0, 0),
+        };
         let key_bytes = self
             .index
             .iter()
             .map(|entry| entry.key.heap_bytes())
             .sum::<usize>()
-            .saturating_add(
-                self.pending
-                    .as_deref()
-                    .map_or(0, |p| p.iter().map(|(key, _, _)| key.heap_bytes()).sum()),
-            )
-            .saturating_add(
-                self.user_hashes
-                    .keys()
-                    .map(HashKey::heap_bytes)
-                    .sum::<usize>(),
-            );
+            .saturating_add(extra_key_bytes);
         self.known_storage_bytes()
             .saturating_add(memo_slot)
             .saturating_add(spill)
             .saturating_add(key_bytes)
+    }
+}
+
+fn drop_from_user_bucket_in(
+    user_buckets: &mut AuxFxHashMap<i64, smallvec::SmallVec<[HashKey; 1]>>,
+    hash: i64,
+    key: &HashKey,
+) {
+    if let Some(bucket) = user_buckets.get_mut(&hash) {
+        bucket.retain(|stored| stored != key);
+        if bucket.is_empty() {
+            user_buckets.remove(&hash);
+        }
     }
 }
 
@@ -1989,8 +2064,14 @@ impl HashTableTest {
         self.into()
     }
 
+    #[inline]
     pub fn from_symbol_name(name: &str) -> Option<Self> {
-        name.parse().ok()
+        match name {
+            "eq" => Some(Self::Eq),
+            "eql" => Some(Self::Eql),
+            "equal" => Some(Self::Equal),
+            _ => None,
+        }
     }
 
     pub fn from_symbol_value(value: &Value) -> Option<Self> {
@@ -2018,16 +2099,25 @@ pub enum HashTableWeakness {
 }
 
 impl HashTableWeakness {
+    #[inline]
     pub fn from_gnu_code(code: u8) -> Option<Self> {
         Self::try_from(code).ok()
     }
 
+    #[inline]
     pub fn gnu_code(self) -> u8 {
         self.into()
     }
 
+    #[inline]
     pub fn from_symbol_name(name: &str) -> Option<Self> {
-        name.parse().ok()
+        match name {
+            "key" => Some(Self::Key),
+            "value" => Some(Self::Value),
+            "key-or-value" => Some(Self::KeyOrValue),
+            "key-and-value" => Some(Self::KeyAndValue),
+            _ => None,
+        }
     }
 
     pub fn from_symbol_value(value: &Value) -> Option<Self> {
@@ -2052,10 +2142,20 @@ pub enum HashTableMakeKeyword {
 }
 
 impl HashTableMakeKeyword {
+    #[inline]
     pub(crate) fn from_symbol_name(name: &str) -> Option<Self> {
-        name.strip_prefix(':')?.parse().ok()
+        match name {
+            ":test" => Some(Self::Test),
+            ":size" => Some(Self::Size),
+            ":weakness" => Some(Self::Weakness),
+            ":purecopy" => Some(Self::Purecopy),
+            ":rehash-size" => Some(Self::RehashSize),
+            ":rehash-threshold" => Some(Self::RehashThreshold),
+            _ => None,
+        }
     }
 
+    #[inline]
     #[doc(hidden)]
     pub fn from_symbol_value(value: &Value) -> Option<Self> {
         Self::from_symbol_name(value.as_bare_symbol_name()?)
@@ -2081,8 +2181,18 @@ pub enum HashTableLiteralKey {
 }
 
 impl HashTableLiteralKey {
+    #[inline]
     pub(crate) fn from_symbol_name(name: &str) -> Option<Self> {
-        name.parse().ok()
+        match name {
+            "test" => Some(Self::Test),
+            "size" => Some(Self::Size),
+            "purecopy" => Some(Self::Purecopy),
+            "rehash-size" => Some(Self::RehashSize),
+            "rehash-threshold" => Some(Self::RehashThreshold),
+            "weakness" => Some(Self::Weakness),
+            "data" => Some(Self::Data),
+            _ => None,
+        }
     }
 
     #[doc(hidden)]
@@ -2854,53 +2964,46 @@ impl LispHashTable {
         test: HashTableTest,
         size: i64,
         weakness: Option<HashTableWeakness>,
-        rehash_size: f64,
-        rehash_threshold: f64,
+        _rehash_size: f64,
+        _rehash_threshold: f64,
     ) -> Self {
-        Self::with_storage(
-            test,
-            size,
-            weakness,
-            rehash_size,
-            rehash_threshold,
-            HashTableStorage::default(),
-        )
+        Self::with_storage(test, None, None, None, size, weakness, HashTableStorage::default())
     }
 
     pub fn new_with_options(
         test: HashTableTest,
         size: i64,
         weakness: Option<HashTableWeakness>,
-        rehash_size: f64,
-        rehash_threshold: f64,
+        _rehash_size: f64,
+        _rehash_threshold: f64,
     ) -> Self {
         Self::with_storage(
             test,
+            None,
+            None,
+            None,
             size,
             weakness,
-            rehash_size,
-            rehash_threshold,
             HashTableStorage::with_capacity(size.max(0) as usize),
         )
     }
 
     fn with_storage(
         test: HashTableTest,
+        test_name: Option<SymId>,
+        user_cmp_function: Option<Value>,
+        user_hash_function: Option<Value>,
         size: i64,
         weakness: Option<HashTableWeakness>,
-        rehash_size: f64,
-        rehash_threshold: f64,
         data: HashTableStorage,
     ) -> Self {
         Self {
             test,
-            test_name: None,
-            user_cmp_function: None,
-            user_hash_function: None,
+            test_name,
+            user_cmp_function,
+            user_hash_function,
             size,
             weakness,
-            rehash_size,
-            rehash_threshold,
             data,
         }
     }
@@ -2927,12 +3030,17 @@ impl LispHashTable {
         self.data.key_snapshots()
     }
 
-    pub fn entries_in_slot_order(&self) -> impl Iterator<Item = &HashTableEntry> {
+    pub fn entries_in_slot_order(&self) -> impl DoubleEndedIterator<Item = &HashTableEntry> {
         self.data.entries_in_slot_order()
     }
 
     pub fn entry_at(&self, slot: usize) -> Option<&HashTableEntry> {
         self.data.entry_at(slot)
+    }
+
+    #[inline]
+    pub fn next_entry_from(&self, from_slot: usize) -> Option<(usize, &HashTableEntry)> {
+        self.data.next_entry_from(from_slot)
     }
 
     pub fn entry_slot_count(&self) -> usize {
@@ -3582,10 +3690,30 @@ impl TaggedValue {
         size: crate::alloc::HashTableSize,
         weakness: Option<HashTableWeakness>,
     ) -> Result<Self, crate::error::Flow> {
+        Self::try_hash_table_with_full_options(test, None, None, None, size, weakness)
+    }
+
+    /// 一次性写入 `test_name` 与用户比较/哈希函数并完成堆分配，省去分配后的二次 `with_hash_table_mut` 写屏障开销。
+    #[doc(hidden)]
+    pub fn try_hash_table_with_full_options(
+        test: HashTableTest,
+        test_name: Option<SymId>,
+        user_cmp_function: Option<Value>,
+        user_hash_function: Option<Value>,
+        size: crate::alloc::HashTableSize,
+        weakness: Option<HashTableWeakness>,
+    ) -> Result<Self, crate::error::Flow> {
         use crate::alloc::AllocLen;
         let data = HashTableStorage::try_with_capacity(size)?;
-        let table =
-            LispHashTable::with_storage(test, size.capacity() as i64, weakness, 1.5, 0.8125, data);
+        let table = LispHashTable::with_storage(
+            test,
+            test_name,
+            user_cmp_function,
+            user_hash_function,
+            size.capacity() as i64,
+            weakness,
+            data,
+        );
         // SAFETY: pure allocation (`alloc_hash_table`); never collects,
         // sweeps, re-enters `with_tagged_heap`, mints capability tokens, or
         // mutates existing payloads.

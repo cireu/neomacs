@@ -530,7 +530,7 @@ fn tier_h_actual_worker_first_write_before_and_after_claim_preserves_both_child_
                 assert_eq!(state.retired_hash_buffers[0].len(), original.1);
                 let retired_words: Vec<_> = state.retired_hash_buffers[0]
                     .iter()
-                    .flatten()
+                    .filter(|entry| entry.is_occupied())
                     .flat_map(|entry| [entry.key, entry.value])
                     .chain([old_callback])
                     .collect();

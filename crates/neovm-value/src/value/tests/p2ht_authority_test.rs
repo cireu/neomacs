@@ -14,33 +14,25 @@ const WRITER: u64 = 1 << 63;
 fn p2ht_layout_pins_the_jit_read_offset() {
     use std::mem::{offset_of, size_of};
 
-    // Measured after the word and the depth moved onto the object:
-    // storage lost its trailing 8-byte word (200 → 192) and the shell
-    // followed (272 → 264). `test_depth` had been sitting in alignment
-    // padding, so removing it did not move `switch_epoch`. The object is
-    // header + shell + authority + depth, rounded to the 8-byte alignment
-    // (304). 304 does not fit the usable payload of the glibc 304-byte
-    // chunk (304 - 8 = 296), so this shell takes the 320-byte chunk.
-    // That chunk's usable payload is 312. Growth past 312 leaves the class.
-    assert_eq!(size_of::<HashTableObj>(), 304);
+    // 冷字段装箱到 `Option<AuxBox<HashTableExtra>>`（-64B）、移除废弃的
+    // `rehash_size`/`rehash_threshold` 字段（-16B）并叠加缩减后的 16B `BoxedVecLikeHeader`：
+    // HashTableStorage 192 → 128，LispHashTable 264 → 184，HashTableObj 304 → 216。
+    assert_eq!(size_of::<HashTableObj>(), 216);
     assert!(
-        size_of::<HashTableObj>() <= 312,
-        "glibc 320-byte chunk usable payload is 312"
+        size_of::<HashTableObj>() <= 248,
+        "HashTableObj 紧凑布局应控制在 256 字节分配档以内"
     );
-    assert_eq!(size_of::<LispHashTable>(), 264);
-    assert_eq!(size_of::<HashTableStorage>(), 192);
+    assert_eq!(size_of::<LispHashTable>(), 184);
+    assert_eq!(size_of::<HashTableStorage>(), 128);
 
     let epoch_offset = offset_of!(HashTableObj, table.data.switch_epoch);
-    // `HashTableStorage` 内部容器切至 ZST `AuxiliaryAllocator` 后，总尺寸保持 192/264/304 不变，
-    // `#[repr(Rust)]` 字段重排使 `switch_epoch` 偏移由 240 移至 248，`SWITCH_EPOCH_OFFSET` 同步追踪。
-    assert_eq!(epoch_offset, 248);
     assert_eq!(
         switch_plan::SWITCH_EPOCH_OFFSET,
         epoch_offset,
         "the JIT const must name the real field"
     );
-    assert_eq!(offset_of!(HashTableObj, authority), 288);
-    assert_eq!(offset_of!(HashTableObj, test_depth), 296);
+    assert_eq!(offset_of!(HashTableObj, authority), 200);
+    assert_eq!(offset_of!(HashTableObj, test_depth), 208);
 }
 
 #[test]
@@ -134,8 +126,7 @@ fn p2ht_sealed_storage_bytes_counts_memo_maps_and_boxed_keys() {
     // growth source). One remembered Text key under one bucket.
     let text = HashKey::Text("abcdefgh".into());
     assert_eq!(text.heap_bytes(), 8);
-    storage.user_hashes.insert(text.clone(), 7);
-    storage.user_buckets.insert(7, smallvec::smallvec![text]);
+    storage.set_user_hash(text, 7);
     let with_memos = storage.sealed_storage_bytes();
     assert!(with_memos > with_index);
     // The boxed text is present somewhere in the delta (memo key content).

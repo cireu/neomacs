@@ -228,10 +228,10 @@ fn image_hash_pacing_lazy_hydration_is_charged_once() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn image_hash_pacing_pending_replacement_keeps_one_net_charge_on_unwind() {
-    // A size-3 table owns three 40-byte index entries and three 24-byte
-    // Option<HashTableEntry> slots on the supported 64-bit layout. This
-    // expected extent is independent of the pacing calculation under test.
-    const REPLACEMENT_BYTES: usize = 3 * (40 + 24);
+    // A size-3 table owns three 40-byte index entries and three 16-byte
+    // sentinel-tagged HashTableEntry slots on the supported 64-bit layout.
+    // This expected extent is independent of the pacing calculation under test.
+    const REPLACEMENT_BYTES: usize = 3 * (40 + 16);
     for inactive_entry in [false, true] {
         for unwind in [false, true] {
             let mut heap = TestHeap::new();

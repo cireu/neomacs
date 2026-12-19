@@ -1208,10 +1208,10 @@ fn abandoned_marker_retains_retired_tier_h_original() {
     let heap_id = heap.heap_identity();
     let tx = stalled_claims_mark(&mut heap);
     let mut original = crate::value::AuxVec::new_in(neovm_valloc::AuxiliaryAllocator);
-    original.push(Some(HashTableEntry {
+    original.push(HashTableEntry {
         key: TaggedValue::fixnum(41),
         value: TaggedValue::fixnum(42),
-    }));
+    });
     let retired = original.clone();
     let retired_address = retired.as_ptr();
     heap.current_concurrent_hash_mutator()
@@ -1224,8 +1224,8 @@ fn abandoned_marker_retains_retired_tier_h_original() {
     // the claims state; this reader runs after owner destruction.
     let retained = unsafe { std::slice::from_raw_parts(retired_address, original.len()) };
     assert_eq!(
-        retained[0].map(|e| (e.key, e.value)),
-        original[0].map(|e| (e.key, e.value))
+        (retained[0].key, retained[0].value),
+        (original[0].key, original[0].value)
     );
     assert!(
         tx.send(super::super::ConcurrentMarkResult::empty_for_heap(heap_id))
