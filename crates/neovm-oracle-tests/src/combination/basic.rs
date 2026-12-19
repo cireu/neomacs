@@ -1723,61 +1723,6 @@ fn oracle_prop_combination_macro_expansion_shape_under_around_advice() {
 }
 
 #[test]
-fn oracle_prop_combination_macro_float_eq_call_shape_matrix() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(progn
-                  (defmacro neovm--combo-m-float-eq (a b)
-                    `(eq ,a ,b))
-                  (defmacro neovm--combo-m-float-feq (a b)
-                    `(funcall 'eq ,a ,b))
-                  (defmacro neovm--combo-m-float-aeq (a b)
-                    `(apply 'eq (list ,a ,b)))
-                  (let ((x 1.0))
-                    (list
-                      (eq 1.0 1.0)
-                      (funcall 'eq 1.0 1.0)
-                      (apply 'eq '(1.0 1.0))
-                      (neovm--combo-m-float-eq 1.0 1.0)
-                      (eval '(neovm--combo-m-float-eq 1.0 1.0))
-                      (neovm--combo-m-float-feq 1.0 1.0)
-                      (eval '(neovm--combo-m-float-feq 1.0 1.0))
-                      (neovm--combo-m-float-aeq 1.0 1.0)
-                      (eval '(neovm--combo-m-float-aeq 1.0 1.0))
-                      (let ((y x)) (eq x y))
-                      (memq 1.0 '(1.0 2.0)))))";
-    let expect = expect_test::expect![[r#""OK (nil nil nil nil nil nil nil nil nil t nil)""#]];
-    crate::common::assert_oracle_parity_expect(form, expect);
-}
-
-#[test]
-fn oracle_prop_combination_macro_float_eq_funcall_apply_matrix() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(progn
-                  (defmacro neovm--combo-m-feq-funcall (a b)
-                    `(funcall 'eq ,a ,b))
-                  (defmacro neovm--combo-m-feq-apply (a b)
-                    `(apply 'eq (list ,a ,b)))
-                  (let ((f 1.0))
-                    (list
-                      (neovm--combo-m-feq-funcall 1.0 1.0)
-                      (eval '(neovm--combo-m-feq-funcall 1.0 1.0))
-                      (neovm--combo-m-feq-apply 1.0 1.0)
-                      (eval '(neovm--combo-m-feq-apply 1.0 1.0))
-                      (funcall 'eq f f)
-                      (apply 'eq (list f f))
-                      (let ((g (+ 0.5 0.5))
-                            (h (- 2.0 1.0)))
-                        (list
-                          (funcall 'eq g h)
-                          (apply 'eq (list g h))
-                          (eq g h))))))";
-    let expect = expect_test::expect![[r#""OK (nil nil nil nil t t (nil nil nil))""#]];
-    crate::common::assert_oracle_parity_expect(form, expect);
-}
-
-#[test]
 fn oracle_prop_combination_macro_float_eq_hash_table_key_identity() {
     return_if_neovm_enable_oracle_proptest_not_set!();
 

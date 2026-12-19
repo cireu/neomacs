@@ -129,7 +129,7 @@ fn pdump_reconstructed_rows_become_permanent_at_the_first_partition_cycle() {
             // SAFETY: every address in the owned catalog names initialized
             // header storage until it is freed; nothing runs concurrently.
             let header = unsafe { &*(addr as *const crate::tagged::header::GcHeader) };
-            header.flags.image_resident()
+            header.is_image_resident()
         })
         .collect();
     assert!(
@@ -139,7 +139,7 @@ fn pdump_reconstructed_rows_become_permanent_at_the_first_partition_cycle() {
     for &addr in &flagged {
         let header = unsafe { &*(addr as *const crate::tagged::header::GcHeader) };
         assert!(
-            !header.generation.permanent(),
+            !header.is_permanent(),
             "permanence is established by the first partition cycle, not at load",
         );
     }
@@ -153,10 +153,10 @@ fn pdump_reconstructed_rows_become_permanent_at_the_first_partition_cycle() {
             "image resident {addr:#x} was reclaimed by its own partition cycle",
         );
         let header = unsafe { &*(addr as *const crate::tagged::header::GcHeader) };
-        assert!(header.flags.image_resident());
-        assert!(header.tenured);
+        assert!(header.is_image_resident());
+        assert!(header.is_tenured());
         assert!(
-            header.generation.permanent(),
+            header.is_permanent(),
             "image resident {addr:#x} must become permanent",
         );
         assert!(header.black_by_generation(crate::tagged::header::CollectionScope::Full));
@@ -170,7 +170,7 @@ fn pdump_reconstructed_rows_become_permanent_at_the_first_partition_cycle() {
                 .non_cons_object_addrs_contains_for_test(addr)
         );
         let header = unsafe { &*(addr as *const crate::tagged::header::GcHeader) };
-        assert!(header.generation.permanent());
+        assert!(header.is_permanent());
     }
 }
 

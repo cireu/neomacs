@@ -1042,48 +1042,6 @@ fn mir_conses_allocate_inline_or_not_at_all() {
     );
 }
 
-/// `(lambda (a b) (* a b))` with `Float` feedback: the product is boxed
-/// inline — at the site (`NEOVM_JIT_FLONUM=off`) or where it escapes, at the
-/// return (`resident`) — and counted once.
-#[test]
-fn float_boxes_are_inline_and_counted_once() {
-    use crate::emacs_core::jit::NumericFeedback as NF;
-    let mut eval = legacy_context();
-    let ctx_ptr = &mut eval as *mut Context as *mut u8;
-    for mode in [FlonumMode::Off, FlonumMode::Resident] {
-        let mut f = lexical_fn(
-            2,
-            vec![Op::StackRef(1), Op::StackRef(1), Op::Mul, Op::Return],
-            vec![],
-        );
-        f.seal_hand_assembled_ops();
-        f.jit_runtime().record_numeric(2, f.ops().len(), NF::Float);
-        force_flonum_mode_for_test(Some(mode));
-        let emitted = allocs_emitted();
-        let leaf = compile_bytecode_function(&f).expect("compiles");
-        force_flonum_mode_for_test(None);
-        #[cfg(debug_assertions)]
-        assert!(allocs_emitted() > emitted, "{mode:?}: the box is inline");
-        assert!(leaf.needs_vmctx);
-        let a = Value::make_float(1.5);
-        let b = Value::make_float(2.0);
-        let before = floats_counted();
-        let product = match unsafe { leaf.call(ctx_ptr, &[a, b]) } {
-            NativeRun::Ok(bits) => unsafe {
-                /* SAFETY: NativeRun::Ok is a real Value's tagged bits */
-                Value::from_bits(bits)
-            },
-            other => panic!("{mode:?}: must run natively: {other:?}"),
-        };
-        assert_eq!(product.xfloat(), 3.0, "{mode:?}");
-        assert_eq!(
-            floats_counted() - before,
-            1,
-            "{mode:?}: one float, counted once"
-        );
-    }
-}
-
 /// `NEOVM_JIT_INLINE_ALLOC=off`: no inline allocation is emitted; conses
 /// and floats come from the shims, counted exactly the same.
 #[test]

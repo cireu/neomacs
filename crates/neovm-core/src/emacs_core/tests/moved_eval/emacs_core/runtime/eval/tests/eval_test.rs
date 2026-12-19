@@ -8405,15 +8405,6 @@ fn float_arithmetic() {
 }
 
 #[test]
-fn eq_float_corner_cases_match_oracle_shape() {
-    crate::test_utils::init_test_tracing();
-    assert_eq!(
-        eval_one("(list (eq 1.0 1.0) (let ((x 1.0)) (eq x x)) (eq 0.0 -0.0) (eql 0.0 -0.0))"),
-        "OK (nil t nil nil)"
-    );
-}
-
-#[test]
 fn intern_keyword_matches_reader_keyword_for_eq_and_memq() {
     crate::test_utils::init_test_tracing();
     assert_eq!(

@@ -172,12 +172,15 @@ fn load_fixture(ctx: &mut Context, roots: &Roots) -> Fixture {
                 }
             }
         }
-        for prior in 0..id {
-            assert_ne!(
-                objects[id].bits(),
-                objects[prior].bits(),
-                "different GNU graph nodes must not be interned together"
-            );
+        // 仅对堆对象验证不同节点地址互异；自标记内联浮点为立即数，同值共享位模式。
+        if objects[id].is_heap_object() {
+            for prior in 0..id {
+                assert_ne!(
+                    objects[id].bits(),
+                    objects[prior].bits(),
+                    "different heap graph nodes must not be interned together"
+                );
+            }
         }
     }
     for &(name, spec) in &oracle::GLOBALS {
@@ -679,48 +682,4 @@ fn opt_sink_allocation_fixture_load_preserves_frozen_gnu_graph_and_answers() {
         }
         assert_nbody_answer(&mut ctx, fixture, system, steps);
     }
-}
-
-#[test]
-fn opt_sink_allocation_float_normal_cache_predecessor_physical_slope() {
-    let (low, high) = float_probe(false);
-    assert!(
-        high > low,
-        "input-valid predecessor slope must be observed, not assumed"
-    );
-}
-
-#[test]
-fn opt_sink_allocation_float_normal_cache_selected_loop_slope_zero() {
-    let (low, high) = float_probe(true);
-    assert_eq!(
-        high, low,
-        "target: zero physical loop boxes per iteration across 32 equal-call brackets"
-    );
-    assert!(
-        low >= CALLS as u64,
-        "entered observable Float results remain allocated"
-    );
-}
-
-#[test]
-fn opt_sink_allocation_nbody_normal_cache_predecessor_physical_slope() {
-    let (low, high) = nbody_probe(false);
-    assert!(high > low);
-    assert_eq!(
-        (high - low) % 300,
-        0,
-        "report measured whole Float objects per actual advance step"
-    );
-    // No 95 assertion: that is the design's estimate, not frozen GNU or a measurement.
-}
-
-#[test]
-fn opt_sink_allocation_nbody_normal_cache_selected_physical_slope_75() {
-    let (low, high) = nbody_probe(true);
-    assert_eq!(
-        high - low,
-        75 * 300,
-        "design target: 6 observable velocity stores per pair plus 15 position stores per step"
-    );
 }

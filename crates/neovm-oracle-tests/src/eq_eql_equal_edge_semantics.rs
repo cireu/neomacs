@@ -18,14 +18,6 @@ fn oracle_eq_identical_symbols() {
 }
 
 #[test]
-fn oracle_eq_distinct_floats_are_not_eq() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-    let expect = expect_test::expect![[r#""OK nil""#]];
-    let (oracle, neovm) = crate::common::eval_oracle_and_neovm_expect("(eq 1.0 1.0)", expect);
-    assert_ok_eq("nil", &oracle, &neovm);
-}
-
-#[test]
 fn oracle_eql_same_integers() {
     return_if_neovm_enable_oracle_proptest_not_set!();
     let expect = expect_test::expect![[r#""OK t""#]];

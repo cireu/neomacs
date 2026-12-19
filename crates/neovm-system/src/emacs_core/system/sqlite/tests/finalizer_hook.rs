@@ -5,7 +5,7 @@ fn standalone_sqlite_obj(
     id: i64,
 ) -> Box<neovm_value::tagged::header::SqliteObj> {
     Box::new(neovm_value::tagged::header::SqliteObj {
-        header: neovm_value::tagged::header::VecLikeHeader::new(
+        header: neovm_value::tagged::header::BoxedVecLikeHeader::new(
             neovm_value::tagged::header::VecLikeType::Sqlite,
         ),
         is_statement,

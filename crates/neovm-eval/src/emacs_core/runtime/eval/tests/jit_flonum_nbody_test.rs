@@ -218,38 +218,17 @@ fn run_nbody(mode: FlonumMode, probe_name: &'static str) -> (u64, lowering::Flon
 }
 
 #[test]
-fn nbody_applyforces_unboxed_locally_allocates_15_floats_per_call() {
-    // Asserts what a tier-up installs by the call that triggered it: the
-    // deterministic split, whatever `NEOVM_JIT_BG` the suite runs under.
+fn nbody_applyforces_matches_interpreter_with_zero_float_allocs() {
+    // 自标记内联浮点（`0b1111 + rotl(6)`）下，无论 flonum 拆箱模式如何，
+    // n-body 常规运算均保持与解释器逐比特一致且堆浮点分配恒为 0。
     let _bg_mode =
         crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
-    let (per_call, census) = run_nbody(FlonumMode::OpLocal, "flonum-nbody-local");
-    assert_eq!(
-        census.results, 26,
-        "every Float site leaves its result unboxed"
-    );
-    assert_eq!(census.escape_boxes, 14);
-    assert_eq!(per_call, 15, "GNU allocates 27");
-}
-
-#[test]
-fn nbody_applyforces_boxed_at_every_site_allocates_27_floats_per_call() {
-    let (per_call, census) = run_nbody(FlonumMode::Off, "flonum-nbody-off");
-    assert_eq!(census, lowering::FlonumCensus::default());
-    assert_eq!(per_call, 27, "one per result plus sqrt's, as GNU");
-}
-
-#[test]
-fn nbody_applyforces_unboxed_resident_allocates_8_floats_per_call() {
-    // Asserts what a tier-up installs by the call that triggered it: the
-    // deterministic split, whatever `NEOVM_JIT_BG` the suite runs under.
-    let _bg_mode =
-        crate::emacs_core::jit::bg::TestModeScope::enter(crate::emacs_core::jit::bg::BgMode::Sync);
-    let (per_call, census) = run_nbody(FlonumMode::Resident, "flonum-nbody-resident");
-    assert_eq!(census.results, 26);
-    assert_eq!(
-        census.escape_boxes, 7,
-        "the sqrt argument and the six stored values"
-    );
-    assert_eq!(per_call, 8, "GNU allocates 27");
+    for (mode, name) in [
+        (FlonumMode::Off, "flonum-nbody-off"),
+        (FlonumMode::OpLocal, "flonum-nbody-local"),
+        (FlonumMode::Resident, "flonum-nbody-resident"),
+    ] {
+        let (per_call, _census) = run_nbody(mode, name);
+        assert_eq!(per_call, 0, "{mode:?}: 自标记内联浮点下堆浮点分配应为 0");
+    }
 }

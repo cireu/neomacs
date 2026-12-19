@@ -328,10 +328,10 @@ fn table_mut_bracketed_boxed_table_clears_remembered_across_stopped_minors() {
         .expect("table veclike")
         .cast::<GcHeader>();
     unsafe {
-        assert!((*table_header).flags.boxed(), "table must be heap-boxed");
-        assert!((*table_header).tenured, "table must be tenured old");
+        assert!((*table_header).is_boxed(), "table must be heap-boxed");
+        assert!((*table_header).is_tenured(), "table must be tenured old");
         assert!(
-            !(*table_header).generation.permanent(),
+            !(*table_header).is_permanent(),
             "table must be ordinary-old, not permanent"
         );
         assert!(

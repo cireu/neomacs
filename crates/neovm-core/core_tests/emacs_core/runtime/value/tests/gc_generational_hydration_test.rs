@@ -106,8 +106,8 @@ fn gc_generational_hydration_old_owner_keeps_key_through_minors_and_majors() {
     assert!(heap.value_is_old_for_test(owner));
     {
         let object = unsafe { &*owner_pointer };
-        assert!(object.header.gc.tenured);
-        assert!(!object.header.gc.generation.permanent());
+        assert!(object.header.gc.is_tenured());
+        assert!(!object.header.gc.is_permanent());
         assert!(!object.header.gc.is_remembered());
         assert!(object.table.needs_hydration());
     }

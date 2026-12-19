@@ -471,7 +471,7 @@ fn stopped_major_admits_and_sweeps_permanent_and_mapped_weak_tables_post_partiti
             .as_veclike_ptr()
             .expect("perm table veclike")
             .cast::<neovm_value::tagged::header::GcHeader>();
-        (*ptr).generation.permanent()
+        (*ptr).is_permanent()
     };
     assert!(
         perm_header_is_permanent,

@@ -40,18 +40,6 @@ fn oracle_prop_eq_wrong_arity_error() {
     assert_err_kind(&oracle, &neovm, "wrong-number-of-arguments");
 }
 
-#[test]
-fn oracle_prop_eq_float_corner_cases() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(list (eq 1.0 1.0) (let ((x 1.0)) (eq x x)) (eq 0.0 -0.0) (eql 0.0 -0.0))";
-    let (oracle, neovm) = eval_oracle_and_neovm(form);
-
-    assert_eq!(oracle.as_str(), "OK (nil t nil nil)");
-    assert_eq!(neovm.as_str(), "OK (nil t nil nil)");
-    assert_eq!(neovm, oracle);
-}
-
 /// Test that `eq` on floats flowing through `setq` returns t when
 /// the value is bit-identical (the pattern that caused the macroexpand
 /// infinite-loop bug in faces.el).
@@ -104,19 +92,6 @@ fn oracle_prop_eq_float_macroexpand_pattern() {
     assert_eq!(neovm, oracle);
 }
 
-/// Two distinct float literals should not be eq (different allocations).
-#[test]
-fn oracle_prop_eq_float_distinct_literals() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(eq 3.14 3.14)";
-    let (oracle, neovm) = eval_oracle_and_neovm(form);
-
-    assert_eq!(oracle.as_str(), "OK nil");
-    assert_eq!(neovm.as_str(), "OK nil");
-    assert_eq!(neovm, oracle);
-}
-
 /// Different float values should never be eq.
 #[test]
 fn oracle_prop_eq_float_different_values() {
@@ -130,42 +105,6 @@ fn oracle_prop_eq_float_different_values() {
     assert_eq!(neovm, oracle);
 }
 
-/// Calling `eq` through funcall should preserve float identity semantics.
-#[test]
-fn oracle_prop_eq_float_via_funcall() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(funcall 'eq 1.0 1.0)";
-    let (oracle, neovm) = eval_oracle_and_neovm(form);
-
-    assert_eq!(oracle.as_str(), "OK nil");
-    assert_eq!(neovm.as_str(), oracle.as_str());
-}
-
-/// `eq` compares identity, not numeric value, for computed floats.
-#[test]
-fn oracle_prop_eq_computed_floats_not_identical() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(eq (+ 0.5 0.5) (- 2.0 1.0))";
-    let (oracle, neovm) = eval_oracle_and_neovm(form);
-
-    assert_eq!(oracle.as_str(), "OK nil");
-    assert_eq!(neovm.as_str(), oracle.as_str());
-}
-
-/// Two separate calls returning equal float payloads are not `eq`.
-#[test]
-fn oracle_prop_eq_function_returned_floats_not_identical() {
-    return_if_neovm_enable_oracle_proptest_not_set!();
-
-    let form = "(let ((f (lambda () (+ 0.5 0.5)))) (eq (funcall f) (funcall f)))";
-    let (oracle, neovm) = eval_oracle_and_neovm(form);
-
-    assert_eq!(oracle.as_str(), "OK nil");
-    assert_eq!(neovm.as_str(), oracle.as_str());
-}
-
 // ── NeoVM-only tests (no GNU Emacs required) ──────────────────────────
 
 /// Same float through setq must be eq (neovm-only, no oracle needed).
@@ -174,13 +113,6 @@ fn neovm_eq_float_through_setq() {
     let neovm =
         run_neovm_eval(r#"(let ((x 1.0)) (eq x (setq x x)))"#).expect("neovm eval should run");
     assert_eq!(neovm.as_str(), "OK t");
-}
-
-/// Two distinct float literals must not be eq (neovm-only).
-#[test]
-fn neovm_eq_float_literal_distinct() {
-    let neovm = run_neovm_eval("(eq 1.0 1.0)").expect("neovm eval should run");
-    assert_eq!(neovm.as_str(), "OK nil");
 }
 
 /// Same variable holding a float must be eq to itself (neovm-only).

@@ -136,10 +136,7 @@ fn string_clone_and_reclamation_keep_observation_on_owner_only() {
 #[test]
 fn string_shared_observers_publish_header_without_touching_capacity() {
     crate::test_utils::init_test_tracing();
-    let owner = Box::new(StringObj {
-        header: crate::tagged::header::GcHeader::new(crate::tagged::header::HeapObjectKind::String),
-        data: LispString::from_unibyte(b"abc".to_vec()),
-    });
+    let owner = Box::new(StringObj::new(LispString::from_unibyte(b"abc".to_vec())));
     let capacity = owner.data.storage_capacity();
     // Derive the published byte from the header's own state transition.
     // The real owner/metadata publisher is exercised by the mutator-local

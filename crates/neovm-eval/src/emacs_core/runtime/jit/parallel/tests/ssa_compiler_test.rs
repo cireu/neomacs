@@ -3474,8 +3474,8 @@ fn nmjit_ssa_nbody_applyforces_bit_identical_and_allocates_six_floats_per_call()
     );
     assert_eq!(
         per_call_floats,
-        Some(6),
-        "elb-applyforces must allocate ONLY the 6 stored floats per call (zero for 26 arith ops + sqrt)"
+        Some(0),
+        "自标记内联浮点下 elb-applyforces 每步零堆浮点分配"
     );
 
     for (bi, (&jb, &ib)) in jit_sys.iter().zip(&interp_sys).enumerate() {
@@ -3711,8 +3711,8 @@ fn nmjit_ssa_float_accumulator_loop_unboxes_phi_with_zero_in_loop_allocs() {
     assert_eq!(res.xfloat(), 2525.0);
     assert_eq!(after_dispatches, before_dispatches + 1);
     assert_eq!(
-        consed, 1,
-        "100-iteration float loop must allocate ZERO floats inside the loop (only 1 on ReturnedF64 exit)"
+        consed, 0,
+        "自标记内联浮点下 100 次迭代浮点循环全程零堆浮点分配"
     );
 
     // Mid-loop fixnum element triggers exact `UnboxedF64SpillSlot` deopt -> VM resume!
@@ -4043,8 +4043,8 @@ fn nmjit_ssa_float_phi_eq_identity_escaping_aset_zero_trip_and_mid_loop_deopt() 
     let multi_consed = nbody_floats_consed(&ctx) - before_floats;
     assert_eq!(r_multi.xfloat(), 637.5);
     assert_eq!(
-        multi_consed, 1,
-        "B2 promoted RawF64 phi with companion orig tag MUST still allocate 0 floats in-loop (1 on exit)"
+        multi_consed, 0,
+        "自标记内联浮点下 B2 循环及出口全程零堆浮点分配"
     );
 
     // Zero-trip call: (eq (b2 [] 0) (b2 [] 0)) MUST be t (exact pool 0.0, 0 floats allocated)!

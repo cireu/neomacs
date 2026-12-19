@@ -55,7 +55,7 @@ fn image_with_child(
             LispValueVec::owned(vec![TaggedValue::NIL; 3]),
         ),
         child: SubCharTableObj {
-            header: VecLikeHeader::new(VecLikeType::SubCharTable),
+            header: crate::tagged::header::BoxedVecLikeHeader::new(VecLikeType::SubCharTable),
             depth: 3,
             min_char: 0,
             contents: LispValueVec::owned(vec![initial_child; 128]),
@@ -75,22 +75,22 @@ fn image_with_child(
     }
     // SAFETY: headers are fully initialized in process-lifetime storage and are
     // exclusively owned until registration and the admitted collection start.
-    let child = unsafe { TaggedValue::from_veclike_ptr(&image.child.header) };
+    let child = unsafe { TaggedValue::from_veclike_ptr(&image.child.header.veclike) };
     image.table.set_ascii_for_test(child);
     // SAFETY: the registered extents are adjacent, live, initialized image
     // headers. The leaked allocation outlives the heap and its marker.
     unsafe {
         heap.register_mapped_veclike_object(
-            &mut image.table.header,
+            &mut image.table.header.veclike,
             std::mem::size_of::<CharTableObj>(),
         );
         heap.register_mapped_veclike_object(
-            &mut image.child.header,
+            &mut image.child.header.veclike,
             std::mem::size_of::<SubCharTableObj>(),
         );
     }
     // SAFETY: registration retains this initialized table header as image data.
-    let table = unsafe { TaggedValue::from_veclike_ptr(&image.table.header) };
+    let table = unsafe { TaggedValue::from_veclike_ptr(&image.table.header.veclike) };
     let backing = ImageBacking {
         child_slots: &image.child_slots,
         extra_slots: &image.extra_slots,

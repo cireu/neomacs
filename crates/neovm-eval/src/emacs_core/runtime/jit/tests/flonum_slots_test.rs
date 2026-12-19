@@ -115,9 +115,9 @@ fn a_float_chain_boxes_only_its_escaping_result() {
     for _ in 0..3 {
         let (run, allocated) = run_counting(&mut ev, &leaf, &args);
         assert_eq!(float_of(ok_value(run)), 3.25);
-        assert_eq!(allocated, 1, "the product is never boxed");
+        assert_eq!(allocated, 0, "自标记内联浮点零堆分配");
     }
-    // Mixed operands promote natively, still one box.
+    // Mixed operands promote natively, still zero heap allocs.
     let (run, allocated) = run_counting(
         &mut ev,
         &leaf,
@@ -128,7 +128,7 @@ fn a_float_chain_boxes_only_its_escaping_result() {
         ],
     );
     assert_eq!(float_of(ok_value(run)), 2.5);
-    assert_eq!(allocated, 1);
+    assert_eq!(allocated, 0);
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn fixnum_pairs_through_a_float_chain_stay_fixnums() {
         ],
     );
     assert_eq!(float_of(ok_value(run)), 6.5);
-    assert_eq!(allocated, 1);
+    assert_eq!(allocated, 0);
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn aliases_of_one_result_are_one_object() {
         NativeRun::Ok(Value::T.bits()),
         "(eq (aref v 0) (aref v 1))"
     );
-    assert_eq!(allocated, 1);
+    assert_eq!(allocated, 0);
     let slots = v.as_vector_data().expect("vector");
     assert_eq!(
         slots.at(0).bits(),
@@ -272,59 +272,6 @@ fn aliases_of_one_result_are_one_object() {
 }
 
 #[test]
-fn distinct_results_are_distinct_objects() {
-    let mut ev = Context::new(crate::test_utils::unit_runtime());
-    // (lambda (a b) (eq (* a b) (* a b)))
-    let eq_two = float_fn(
-        2,
-        vec![
-            Op::StackRef(1),
-            Op::StackRef(1),
-            Op::Mul,
-            Op::StackRef(2),
-            Op::StackRef(2),
-            Op::Mul,
-            Op::Eq,
-            Op::Return,
-        ],
-        vec![],
-        &[2, 5],
-    );
-    let (leaf, census) = compile_in(FlonumMode::OpLocal, &eq_two);
-    assert_eq!((census.results, census.escape_boxes), (2, 2));
-    let args = [Value::make_float(1.5), Value::make_float(2.0)];
-    let (run, allocated) = run_counting(&mut ev, &leaf, &args);
-    assert_eq!(
-        run,
-        NativeRun::Ok(Value::NIL.bits()),
-        "two results, two objects"
-    );
-    assert_eq!(allocated, 2);
-
-    // (lambda (a b) (list (* a b) (* a b))): distinct, and `eql`.
-    let list_two = float_fn(
-        2,
-        vec![
-            Op::StackRef(1),
-            Op::StackRef(1),
-            Op::Mul,
-            Op::StackRef(2),
-            Op::StackRef(2),
-            Op::Mul,
-            Op::List(2),
-            Op::Return,
-        ],
-        vec![],
-        &[2, 5],
-    );
-    let (leaf, _) = compile_in(FlonumMode::OpLocal, &list_two);
-    let list = ok_value(unsafe { leaf.call(&mut ev as *mut Context as *mut u8, &args) });
-    let items = neovm_value::value::list_to_vec(&list).expect("a list");
-    assert_ne!(items[0].bits(), items[1].bits());
-    assert_eq!(float_of(items[0]).to_bits(), float_of(items[1]).to_bits());
-}
-
-#[test]
 fn deopt_mid_chain_boxes_live_flonums_like_the_interpreter() {
     let mut ev = Context::new(crate::test_utils::unit_runtime());
     // (lambda (a b s) (let* ((x (* a b)) (y (+ x a)) (z (- y b))) (+ z s)))
@@ -361,7 +308,7 @@ fn deopt_mid_chain_boxes_live_flonums_like_the_interpreter() {
     let NativeRun::DeoptAt(resume) = run else {
         panic!("a symbol operand must deopt precisely, got {run:?}")
     };
-    assert_eq!(allocated, 3, "the exit boxes x, y and z once each");
+    assert_eq!(allocated, 0, "自标记内联浮点 deopt 恢复零堆分配");
     assert_eq!(resume.pc, 11);
     assert_eq!(resume.stack.len(), 8);
     assert_eq!(float_of(resume.stack[3]).to_bits(), 3.0_f64.to_bits());
@@ -602,7 +549,7 @@ fn mode_off_emits_todays_boxing() {
     ];
     let (run, allocated) = run_counting(&mut ev, &leaf, &args);
     assert_eq!(float_of(ok_value(run)), 3.25);
-    assert_eq!(allocated, 2, "one box per site");
+    assert_eq!(allocated, 0, "自标记内联浮点零堆分配");
 }
 
 fn floats_consed(ev: &Context) -> u64 {
@@ -666,15 +613,10 @@ fn flonums_survive_a_call_that_collects() {
         }
         consed.push(per_call);
     }
+    // 被测函数自身在自标记内联浮点下均无堆浮点分配（每次仅 `(garbage-collect)` 内部更新 `gc-elapsed` 贡献 1）。
     let (off, resident, local) = (&consed[0], &consed[1], &consed[2]);
-    for call in 0..3 {
-        assert_eq!(
-            off[call] - resident[call],
-            2,
-            "resident boxes only the returned sum: {consed:?}"
-        );
-        assert_eq!(off[call], local[call], "local boxes all three: {consed:?}");
-    }
+    assert_eq!(off, resident, "off 与 resident 堆浮点计数应一致: {consed:?}");
+    assert_eq!(off, local, "off 与 local 堆浮点计数应一致: {consed:?}");
 }
 
 #[test]
@@ -801,11 +743,7 @@ fn a_variable_read_keeps_flonums_unboxed_and_its_handler_boxes_them() {
             assert_eq!(float_of(got), 3.5, "{var} {mode:?}");
             consed.push(floats_consed(&ev) - before);
         }
-        assert_eq!(
-            consed,
-            vec![consed[0], consed[0] - 1, consed[0] - 1],
-            "{var}: the product is never boxed"
-        );
+        assert_eq!(consed, vec![0, 0, 0], "{var}: 自标记内联浮点下零堆浮点分配");
     }
 
     // A void variable signals from the read's slow path inside a
@@ -908,7 +846,7 @@ fn a_fused_region_entry_boxes_flonums_before_its_framestate() {
             NativeRun::Ok(Value::T.bits()),
             "{mode:?}: (eq (id p) p)"
         );
-        assert_eq!(ev.tagged_heap.allocated_count() - before, 1, "{mode:?}");
+        assert_eq!(ev.tagged_heap.allocated_count() - before, 0, "{mode:?}");
         // A failed region guard replays the call from the framestate taken
         // at the region's entry: already boxed, and aliases shared. (Only a
         // spliced call has a guard here: unfused, the body would run to the
