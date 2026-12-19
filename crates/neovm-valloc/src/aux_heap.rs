@@ -12,6 +12,7 @@
 //! - **精确原子字节记账**：`live_bytes()` / `pressure_stats()` 可直接驱动 Riptide `SpaceTimeScheduler`。
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
@@ -27,6 +28,35 @@ use crate::pool::{DataPageSharingPool, PoolConfig};
 use crate::segment::{DEFAULT_PAGE_BYTES, PageOwnerKind, SegmentRegistry};
 use crate::telemetry::{AtomicDomainStats, DomainStats};
 
+/// 专用于页基址 / 指针 `usize` 键的零开销单乘法哈希（消除热路径 SipHash 损耗）。
+#[derive(Default)]
+struct FastUsizeHasher(u64);
+
+impl Hasher for FastUsizeHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ (b as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        // 右移 12 位打散 4 KiB / 64 KiB 页对齐低位，再乘黄金分割常数。
+        let mixed = (i as u64).wrapping_shr(12) ^ (i as u64);
+        self.0 = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type FastUsizeMap<V> = HashMap<usize, V, BuildHasherDefault<FastUsizeHasher>>;
+
 /// Segregated 小对象尺寸表（<= 2 KiB，约 12.5%~25% 步进，全为 16B 倍数）。
 const SEGREGATED_CLASSES: &[usize] = &[
     16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
@@ -34,8 +64,40 @@ const SEGREGATED_CLASSES: &[usize] = &[
 ];
 const NUM_SEGREGATED_CLASSES: usize = SEGREGATED_CLASSES.len();
 
+/// 编译期预计算 `ceil(req_size / 16) -> class_idx`（`eff_align <= 16` 时 O(1) 查表零循环零除法）。
+const SEG_CLASS_LUT: [u8; 129] = {
+    let mut lut = [0u8; 129];
+    let mut i = 1usize;
+    while i <= 128 {
+        let bytes = i * 16;
+        let mut c = 0usize;
+        while c < SEGREGATED_CLASSES.len() && SEGREGATED_CLASSES[c] < bytes {
+            c += 1;
+        }
+        lut[i] = c as u8;
+        i += 1;
+    }
+    lut
+};
+
+#[inline(always)]
+fn lookup_segregated_class(req_size: usize, eff_align: usize) -> Option<usize> {
+    if req_size > 2048 || eff_align > 2048 {
+        return None;
+    }
+    if eff_align <= 16 {
+        let idx = (req_size + 15) >> 4;
+        return Some(SEG_CLASS_LUT[idx] as usize);
+    }
+    SEGREGATED_CLASSES
+        .iter()
+        .position(|&s| s >= req_size && (s & (eff_align - 1)) == 0)
+}
+
 /// Bitfit 中对象上限：16 KiB。
 pub const AUX_BITFIT_MAX_BYTES: usize = 16 * 1024;
+/// Bitfit 最小常规对象颗粒数（`> 2048 B` => 至少 `ceil(2049/64) = 33` 颗粒）。
+const AUX_BITFIT_MIN_ACTIVE_FREE_GRANULES: usize = 33;
 /// Bitfit granule 大小：64 字节（每 64 KiB 页 1024 个 granule = 16 个 u64）。
 const AUX_BITFIT_GRANULE: usize = 64;
 const AUX_BITFIT_GRANULES_PER_PAGE: usize = DEFAULT_PAGE_BYTES / AUX_BITFIT_GRANULE; // 1024
@@ -66,6 +128,8 @@ struct SegregatedPage {
     slot_size: usize,
     slot_count: usize,
     used_slots: usize,
+    /// 二级摘要位图：第 `w` 位为 1 表示 `bitmap[w]` 尚有空槽（64 位覆盖全部 64 个字）。
+    non_full_words: u64,
     /// 每个 bit 表示对应槽位是否已分配（64 * 64 = 4096 槽位，覆盖最小 16B 类）。
     bitmap: [u64; 64],
 }
@@ -77,42 +141,58 @@ impl SegregatedPage {
     fn new(base: NonNull<u8>, class_idx: usize) -> Self {
         let slot_size = SEGREGATED_CLASSES[class_idx];
         let slot_count = DEFAULT_PAGE_BYTES / slot_size;
+        let words = slot_count.div_ceil(64);
+        let non_full_words = if words >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << words) - 1
+        };
         Self {
             base,
             class_idx,
             slot_size,
             slot_count,
             used_slots: 0,
+            non_full_words,
             bitmap: [0; 64],
+        }
+    }
+
+    #[inline(always)]
+    fn valid_word_mask(&self, w: usize) -> u64 {
+        let rem = self.slot_count.saturating_sub(w * 64);
+        if rem >= 64 {
+            u64::MAX
+        } else if rem == 0 {
+            0
+        } else {
+            (1u64 << rem) - 1
         }
     }
 
     #[inline]
     fn has_free_slot(&self) -> bool {
-        self.used_slots < self.slot_count
+        self.non_full_words != 0
     }
 
+    #[inline]
     fn alloc_slot(&mut self) -> Option<NonNull<u8>> {
-        if self.used_slots >= self.slot_count {
+        if self.non_full_words == 0 {
             return None;
         }
-        let words = self.slot_count.div_ceil(64);
-        for w in 0..words {
-            let inv = !self.bitmap[w];
-            if inv != 0 {
-                let bit = inv.trailing_zeros() as usize;
-                let slot = w * 64 + bit;
-                if slot < self.slot_count {
-                    self.bitmap[w] |= 1u64 << bit;
-                    self.used_slots += 1;
-                    let ptr = unsafe {
-                        NonNull::new_unchecked(self.base.as_ptr().add(slot * self.slot_size))
-                    };
-                    return Some(ptr);
-                }
-            }
+        let w = self.non_full_words.trailing_zeros() as usize;
+        let valid = self.valid_word_mask(w);
+        let free = (!self.bitmap[w]) & valid;
+        debug_assert_ne!(free, 0);
+        let bit = free.trailing_zeros() as usize;
+        let slot = w * 64 + bit;
+        self.bitmap[w] |= 1u64 << bit;
+        if (self.bitmap[w] & valid) == valid {
+            self.non_full_words &= !(1u64 << w);
         }
-        None
+        self.used_slots += 1;
+        let ptr = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(slot * self.slot_size)) };
+        Some(ptr)
     }
 
     fn free_slot(&mut self, addr: usize) -> bool {
@@ -136,6 +216,7 @@ impl SegregatedPage {
             "double free in SegregatedPage"
         );
         self.bitmap[w] &= !(1u64 << b);
+        self.non_full_words |= 1u64 << w;
         self.used_slots -= 1;
         true
     }
@@ -148,6 +229,10 @@ struct BitfitAuxPage {
     /// bit = 1 表示该 granule 是某对象的最后一个 granule（libpas 同款 2-bit/granule 编码，O(1) 定位对象尾）。
     end_bitmap: [u64; AUX_BITFIT_WORDS],
     used_granules: usize,
+    /// 严格下界提示：`[0, first_free_hint)` 保证全部已分配，使顺序分配 O(1) 命中。
+    first_free_hint: usize,
+    /// 是否当前挂在 `AuxInner::bitfit_active` 非满页列表中。
+    in_active: bool,
 }
 
 // SAFETY: 由 `AuxInner` 互斥锁保护。
@@ -160,19 +245,38 @@ impl BitfitAuxPage {
             alloc_bitmap: [0; AUX_BITFIT_WORDS],
             end_bitmap: [0; AUX_BITFIT_WORDS],
             used_granules: 0,
+            first_free_hint: 0,
+            in_active: false,
         }
     }
 
+    #[inline]
+    fn free_granules(&self) -> usize {
+        AUX_BITFIT_GRANULES_PER_PAGE - self.used_granules
+    }
+
     fn find_run(&self, need: usize, align_g: usize) -> Option<usize> {
-        if need == 0 || need > AUX_BITFIT_GRANULES_PER_PAGE - self.used_granules {
+        if need == 0 || need > self.free_granules() {
             return None;
         }
         let step = align_g.max(1);
-        let mut start = 0usize;
+        let mut start = self.first_free_hint.div_ceil(step) * step;
         while start + need <= AUX_BITFIT_GRANULES_PER_PAGE {
+            let w = start >> 6;
+            if self.alloc_bitmap[w] == u64::MAX {
+                start = ((w + 1) * 64).div_ceil(step) * step;
+                continue;
+            }
+            let bit = start & 63;
+            let shifted = self.alloc_bitmap[w] >> bit;
+            if (shifted & 1) != 0 {
+                let ones = shifted.trailing_ones() as usize;
+                start = (start + ones).div_ceil(step) * step;
+                continue;
+            }
             let mut ok = true;
             let mut fail = start;
-            for g in start..(start + need) {
+            for g in (start + 1)..(start + need) {
                 if (self.alloc_bitmap[g >> 6] & (1u64 << (g & 63))) != 0 {
                     ok = false;
                     fail = g;
@@ -196,6 +300,9 @@ impl BitfitAuxPage {
         let end_g = start + count - 1;
         self.end_bitmap[end_g >> 6] |= 1u64 << (end_g & 63);
         self.used_granules += count;
+        if start == self.first_free_hint {
+            self.first_free_hint = start + count;
+        }
     }
 
     /// 通过 `end_bitmap` 从 `start` 起 O(1) 扫描对象结束 granule 并释放整段 run，返回释放的 granule 数。
@@ -227,6 +334,9 @@ impl BitfitAuxPage {
         }
         self.end_bitmap[end_g >> 6] &= !(1u64 << (end_g & 63));
         self.used_granules -= count;
+        if start < self.first_free_hint {
+            self.first_free_hint = start;
+        }
         Some(count)
     }
 }
@@ -262,16 +372,18 @@ struct AuxInner {
     /// 每个 Segregated 大小类的活跃非满页列表（页基址），实现 O(1) 热路径查找。
     seg_active_by_class: [Vec<usize>; NUM_SEGREGATED_CLASSES],
     /// 页基址 -> SegregatedPage（页级映射而非对象级映射：每 64 KiB 仅 1 项）。
-    segregated: HashMap<usize, SegregatedPage>,
+    segregated: FastUsizeMap<SegregatedPage>,
+    /// 仍有足够空余颗粒的活跃 Bitfit 页列表（尾部优先命中，避免扫描已满页导致 O(N^2)）。
+    bitfit_active: Vec<usize>,
     /// 页基址 -> BitfitAuxPage。
-    bitfit: HashMap<usize, BitfitAuxPage>,
+    bitfit: FastUsizeMap<BitfitAuxPage>,
     /// 大对象（> 16 KiB）独立映射表。
-    large: HashMap<usize, LargeAuxAlloc>,
+    large: FastUsizeMap<LargeAuxAlloc>,
     /// 中大对象（16 KiB < size <= 256 KiB）延迟热复用缓存（FIFO/就近命中，超时或超限后锁外释放）。
     large_cache: Vec<CachedLargeAlloc>,
     large_cache_bytes: usize,
     /// GWP-ASan 采样槽表。
-    gwp_live: HashMap<usize, GuardedSampleSlot>,
+    gwp_live: FastUsizeMap<GuardedSampleSlot>,
     /// 已释放但暂留 `NoAccess` 的采样槽（延迟释放以抓 UAF）。
     gwp_quarantine: Vec<GuardedSampleSlot>,
 }
@@ -326,12 +438,13 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             stats: AtomicDomainStats::new(),
             inner: Mutex::new(AuxInner {
                 seg_active_by_class: std::array::from_fn(|_| Vec::new()),
-                segregated: HashMap::new(),
-                bitfit: HashMap::new(),
-                large: HashMap::new(),
+                segregated: FastUsizeMap::default(),
+                bitfit_active: Vec::new(),
+                bitfit: FastUsizeMap::default(),
+                large: FastUsizeMap::default(),
                 large_cache: Vec::new(),
                 large_cache_bytes: 0,
-                gwp_live: HashMap::new(),
+                gwp_live: FastUsizeMap::default(),
                 gwp_quarantine: Vec::new(),
             }),
         }
@@ -436,11 +549,8 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
 
         let mut inner = self.inner.lock();
 
-        // 2. 小对象（<= 2 KiB）：Segregated Size Class（按大小类 O(1) 命中非满页）。
-        if req_size <= 2048 && eff_align <= 2048 {
-            if let Some(class_idx) = SEGREGATED_CLASSES
-                .iter()
-                .position(|&s| s >= req_size && s % eff_align == 0)
+        // 2. 小对象（<= 2 KiB）：Segregated Size Class（O(1) 查表 + 二级位图 O(1) 命中非满页）。
+        if let Some(class_idx) = lookup_segregated_class(req_size, eff_align) {
             {
                 let slot_size = SEGREGATED_CLASSES[class_idx];
                 while let Some(&page_base) = inner.seg_active_by_class[class_idx].last() {
@@ -483,21 +593,55 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             }
         }
 
-        // 3. 中对象（<= 16 KiB）：Bitfit（双位图 O(1) 释放；整页保持已提交，空页交由共享热池与 Scavenger 延迟批量回收）。
+        // 3. 中对象（<= 16 KiB）：Bitfit（活跃页尾部优先 O(1) 命中 + `first_free_hint`；双位图 O(1) 释放）。
         if req_size <= AUX_BITFIT_MAX_BYTES && eff_align <= AUX_BITFIT_MAX_BYTES {
             let need_g = align_up(req_size, AUX_BITFIT_GRANULE) / AUX_BITFIT_GRANULE;
             let align_g = (eff_align / AUX_BITFIT_GRANULE).max(1);
 
-            for page in inner.bitfit.values_mut() {
-                if let Some(start_g) = page.find_run(need_g, align_g) {
+            let mut idx = inner.bitfit_active.len();
+            while idx > 0 {
+                idx -= 1;
+                let page_base = inner.bitfit_active[idx];
+                let hit = inner.bitfit.get_mut(&page_base).and_then(|page| {
+                    let start_g = page.find_run(need_g, align_g)?;
                     page.mark_alloc(start_g, need_g);
                     let ptr = unsafe {
-                        NonNull::new_unchecked(page.base.as_ptr().add(start_g * AUX_BITFIT_GRANULE))
+                        NonNull::new_unchecked(
+                            page.base.as_ptr().add(start_g * AUX_BITFIT_GRANULE),
+                        )
                     };
+                    let still_active =
+                        page.free_granules() >= AUX_BITFIT_MIN_ACTIVE_FREE_GRANULES;
+                    if !still_active {
+                        page.in_active = false;
+                    }
+                    Some((ptr, still_active))
+                });
+                if let Some((ptr, still_active)) = hit {
+                    if !still_active {
+                        inner.bitfit_active.swap_remove(idx);
+                    }
                     let bytes = need_g * AUX_BITFIT_GRANULE;
                     self.stats.add_live(bytes);
                     self.alloc_since_gc.fetch_add(bytes, Ordering::Relaxed);
                     return Ok((ptr, bytes));
+                }
+            }
+
+            if need_g < AUX_BITFIT_MIN_ACTIVE_FREE_GRANULES {
+                for page in inner.bitfit.values_mut() {
+                    if let Some(start_g) = page.find_run(need_g, align_g) {
+                        page.mark_alloc(start_g, need_g);
+                        let ptr = unsafe {
+                            NonNull::new_unchecked(
+                                page.base.as_ptr().add(start_g * AUX_BITFIT_GRANULE),
+                            )
+                        };
+                        let bytes = need_g * AUX_BITFIT_GRANULE;
+                        self.stats.add_live(bytes);
+                        self.alloc_since_gc.fetch_add(bytes, Ordering::Relaxed);
+                        return Ok((ptr, bytes));
+                    }
                 }
             }
 
@@ -506,9 +650,14 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
             let page_base = page_ptr.as_ptr() as usize;
             let mut page = BitfitAuxPage::new(page_ptr);
             page.mark_alloc(0, need_g);
+            let push_active = page.free_granules() >= AUX_BITFIT_MIN_ACTIVE_FREE_GRANULES;
+            page.in_active = push_active;
             let bytes = need_g * AUX_BITFIT_GRANULE;
             let mut inner = self.inner.lock();
             inner.bitfit.insert(page_base, page);
+            if push_active {
+                inner.bitfit_active.push(page_base);
+            }
             self.stats.add_committed(DEFAULT_PAGE_BYTES);
             self.stats.add_live(bytes);
             self.alloc_since_gc.fetch_add(bytes, Ordering::Relaxed);
@@ -635,18 +784,34 @@ impl<B: VmBackend> AuxiliaryHeap<B> {
                 Some(PageOwnerKind::AuxBitfit) => {
                     let page_base = align_down(addr, DEFAULT_PAGE_BYTES);
                     let start_g = (addr - page_base) / AUX_BITFIT_GRANULE;
-                    let mut empty_page: Option<NonNull<u8>> = None;
+                    let mut empty_page: Option<(NonNull<u8>, bool)> = None;
+                    let mut reactivate = false;
                     if let Some(page) = inner.bitfit.get_mut(&page_base) {
                         if let Some(count_g) = page.free_run_from(start_g) {
                             let bytes = count_g * AUX_BITFIT_GRANULE;
                             self.stats.sub_live(bytes);
                             if page.used_granules == 0 {
-                                empty_page = Some(page.base);
+                                empty_page = Some((page.base, page.in_active));
+                            } else if !page.in_active
+                                && page.free_granules() >= AUX_BITFIT_MIN_ACTIVE_FREE_GRANULES
+                            {
+                                page.in_active = true;
+                                reactivate = true;
                             }
                         }
                     }
-                    if let Some(base) = empty_page {
+                    if reactivate {
+                        inner.bitfit_active.push(page_base);
+                    }
+                    if let Some((base, was_active)) = empty_page {
                         inner.bitfit.remove(&page_base);
+                        if was_active {
+                            if let Some(pos) =
+                                inner.bitfit_active.iter().position(|&b| b == page_base)
+                            {
+                                inner.bitfit_active.swap_remove(pos);
+                            }
+                        }
                         self.stats.sub_committed(DEFAULT_PAGE_BYTES);
                         retire_page = Some(base);
                     }
