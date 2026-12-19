@@ -354,3 +354,158 @@ fn manhood_regressions_unwind_override_key_description_and_mini_jit_integerp() {
     assert_eq!(last_fix, Value::T);
     assert_eq!(last_str, Value::NIL);
 }
+
+struct MiniJitTestGuard;
+
+impl MiniJitTestGuard {
+    fn new() -> Self {
+        crate::emacs_core::mini_jit::set_enabled_for_test(true);
+        Self
+    }
+}
+
+impl Drop for MiniJitTestGuard {
+    fn drop(&mut self) {
+        crate::emacs_core::mini_jit::set_enabled_for_test(false);
+    }
+}
+
+/// 构造一个满足 MiniJIT 准入条件的 `FunctionParams::Stack` 词法字节码函数。
+fn make_stack_bc(
+    n_args: u16,
+    max_stack: usize,
+    ops: Vec<Op>,
+    constants: Vec<Value>,
+) -> (ByteCodeFunction, Value) {
+    let tmpl = crate::emacs_core::bytecode::ArgTemplate::from(
+        ((i64::from(n_args)) << 8) | i64::from(n_args),
+    );
+    let mut bc = ByteCodeFunction::new(crate::emacs_core::bytecode::FunctionParams::Stack(tmpl));
+    bc.set_ops(ops);
+    bc.set_constants(constants.into());
+    bc.set_max_stack(StackDepth::for_test(max_stack));
+    bc.seal_hand_assembled_ops_for_test();
+    let fval = Value::make_bytecode(bc.clone());
+    (bc, fval)
+}
+
+/// 回归测试：MiniJIT 的 `IrOp::Eq`（`Op::Eq` 字节码与内联 `eq` 调用）必须遵循
+/// GNU Emacs `symbols-with-pos-enabled` 语义，且 `Op::Null`/`Op::Not` 不解包带位置符号。
+#[test]
+fn mini_jit_eq_respects_symbols_with_pos_enabled() {
+    crate::test_utils::init_test_tracing();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+    let _mini_guard = MiniJitTestGuard::new();
+
+    // 路径 1：直接走 `Op::Eq` 字节码
+    let (eq_op_bc, eq_op_fn) =
+        make_stack_bc(2, 4, vec![Op::StackRef(1), Op::StackRef(1), Op::Eq, Op::Return], vec![]);
+    // 路径 2：经 `Op::Call(2)` 内联为 `IrOp::Eq` 的 `(eq a b)`
+    let (eq_call_bc, eq_call_fn) = make_stack_bc(
+        2,
+        5,
+        vec![
+            Op::Constant(0),
+            Op::StackRef(2),
+            Op::StackRef(2),
+            Op::Call(2),
+            Op::Return,
+        ],
+        vec![Value::symbol("eq")],
+    );
+    // 路径 3：`Op::Null` 对 `(position-symbol nil 10)` 必须仍返 nil（与 GNU Emacs 31.1 一致）
+    let (null_op_bc, null_op_fn) =
+        make_stack_bc(1, 3, vec![Op::StackRef(0), Op::Null, Op::Return], vec![]);
+
+    let swp_progn_1 = ctx
+        .eval_str("(position-symbol 'progn 10)")
+        .expect("position-symbol progn 10");
+    let swp_progn_2 = ctx
+        .eval_str("(position-symbol 'progn 20)")
+        .expect("position-symbol progn 20");
+    let swp_other = ctx
+        .eval_str("(position-symbol 'other 10)")
+        .expect("position-symbol other 10");
+    let swp_nil_1 = ctx
+        .eval_str("(position-symbol nil 10)")
+        .expect("position-symbol nil 10");
+    let swp_nil_2 = ctx
+        .eval_str("(position-symbol nil 20)")
+        .expect("position-symbol nil 20");
+    let vec_a = ctx.eval_str("[1]").expect("vec a");
+    let vec_b = ctx.eval_str("[1]").expect("vec b");
+    let bare_progn = Value::symbol("progn");
+
+    let run_mini = |ctx: &mut Context, bc: &ByteCodeFunction, fval: Value, args: &[Value]| -> Value {
+        crate::emacs_core::mini_jit::try_call_bytecode(ctx, bc, args, fval)
+            .expect("must compile and execute directly in mini_jit")
+            .expect("mini_jit call must succeed without signaling")
+    };
+
+    // 验证同一份 MiniJIT 机器码在 `symbols-with-pos-enabled` 动态切换
+    // `nil -> t -> nil` 时始终与 GNU Emacs 31.1 语义一致。
+    for (enabled_lisp, expect_swp_eq) in [("nil", Value::NIL), ("t", Value::T), ("nil", Value::NIL)]
+    {
+        ctx.eval_str(&format!("(setq symbols-with-pos-enabled {enabled_lisp})"))
+            .expect("toggle symbols-with-pos-enabled");
+        for _ in 0..4 {
+            for (bc, fn_val) in [(&eq_op_bc, eq_op_fn), (&eq_call_bc, eq_call_fn)] {
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_progn_1, bare_progn]),
+                    expect_swp_eq,
+                    "swp vs bare when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[bare_progn, swp_progn_1]),
+                    expect_swp_eq,
+                    "bare vs swp when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_progn_1, swp_progn_2]),
+                    expect_swp_eq,
+                    "swp vs swp same sym when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_progn_1, swp_progn_1]),
+                    Value::T,
+                    "identical swp object must always be eq"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_progn_1, swp_other]),
+                    Value::NIL,
+                    "different symbols must never be eq"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_nil_1, Value::NIL]),
+                    expect_swp_eq,
+                    "swp(nil) vs nil when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[Value::NIL, swp_nil_1]),
+                    expect_swp_eq,
+                    "nil vs swp(nil) when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[swp_nil_1, swp_nil_2]),
+                    expect_swp_eq,
+                    "swp(nil) vs swp(nil) when symbols-with-pos-enabled={enabled_lisp}"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[vec_a, vec_b]),
+                    Value::NIL,
+                    "distinct vectors must not be eq"
+                );
+                assert_eq!(
+                    run_mini(&mut ctx, bc, fn_val, &[vec_a, vec_a]),
+                    Value::T,
+                    "identical vector must be eq"
+                );
+            }
+            assert_eq!(
+                run_mini(&mut ctx, &null_op_bc, null_op_fn, &[swp_nil_1]),
+                Value::NIL,
+                "Op::Null must not unwrap SymbolWithPos even when symbols-with-pos-enabled={enabled_lisp}"
+            );
+        }
+    }
+}

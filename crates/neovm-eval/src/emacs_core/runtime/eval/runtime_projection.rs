@@ -27,6 +27,10 @@ pub(crate) const CONTEXT_TAGGED_HEAP_OFFSET: usize = std::mem::offset_of!(Contex
 const _: () = assert!(
     std::mem::size_of::<Box<neovm_value::tagged::gc::TaggedHeap>>() == std::mem::size_of::<usize>()
 );
+/// `Context::symbols_with_pos_enabled` 的字节偏移，供 JIT `eq` 快路径零调用检查。
+pub(crate) const CONTEXT_SYMBOLS_WITH_POS_ENABLED_OFFSET: usize =
+    std::mem::offset_of!(Context, symbols_with_pos_enabled);
+const _: () = assert!(std::mem::size_of::<bool>() == 1);
 /// The gate's membership as one bit per symbol id, resolved against the
 /// current obarray (after any dump remap): the Context mirrors passed in by
 /// `install_core_eval_symbols`, the keyboard maps, the GC settings the

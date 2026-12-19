@@ -17,7 +17,9 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use crate::emacs_core::eval::AttentionMask;
-use crate::emacs_core::eval::runtime_projection::CONTEXT_ATTENTION_OFFSET;
+use crate::emacs_core::eval::runtime_projection::{
+    CONTEXT_ATTENTION_OFFSET, CONTEXT_SYMBOLS_WITH_POS_ENABLED_OFFSET,
+};
 use neovm_value::quit::ASYNC_ATTENTION;
 use neovm_value::tagged::header::{ConsCell, LispValueVec, VecLikeHeader, VecLikeType, VectorObj};
 use neovm_value::tagged::value::{
@@ -52,6 +54,7 @@ pub(crate) fn create_jit_module(
     helper_cons: *const u8,
     helper_prim1: *const u8,
     helper_prim2: *const u8,
+    helper_eq_swp: *const u8,
 ) -> Result<JITModule, String> {
     let mut flag_builder = settings::builder();
     let _ = flag_builder.set("opt_level", "speed");
@@ -69,6 +72,7 @@ pub(crate) fn create_jit_module(
     builder.symbol("mini_jit_cons", helper_cons);
     builder.symbol("mini_jit_prim1", helper_prim1);
     builder.symbol("mini_jit_prim2", helper_prim2);
+    builder.symbol("mini_jit_eq_swp", helper_eq_swp);
     Ok(JITModule::new(builder))
 }
 
@@ -81,6 +85,7 @@ struct HostFuncIds {
     cons: FuncId,
     prim1: FuncId,
     prim2: FuncId,
+    eq_swp: FuncId,
 }
 
 fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
@@ -164,6 +169,15 @@ fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
         .declare_function("mini_jit_prim2", Linkage::Import, &sig_p2)
         .map_err(|e| e.to_string())?;
 
+    // mini_jit_eq_swp(a_bits, b_bits) -> 0|1（纯只读无分配，永不 signal）
+    let mut sig_eq_swp = Signature::new(cc);
+    sig_eq_swp.params.push(AbiParam::new(types::I64));
+    sig_eq_swp.params.push(AbiParam::new(types::I64));
+    sig_eq_swp.returns.push(AbiParam::new(types::I64));
+    let eq_swp = module
+        .declare_function("mini_jit_eq_swp", Linkage::Import, &sig_eq_swp)
+        .map_err(|e| e.to_string())?;
+
     Ok(HostFuncIds {
         call_host,
         build_list,
@@ -172,6 +186,7 @@ fn declare_host_helpers(module: &mut JITModule) -> Result<HostFuncIds, String> {
         cons,
         prim1,
         prim2,
+        eq_swp,
     })
 }
 
@@ -363,6 +378,7 @@ pub(crate) fn compile_ir(
     let cons_ref: FuncRef = module.declare_func_in_func(helpers.cons, b.func);
     let prim1_ref: FuncRef = module.declare_func_in_func(helpers.prim1, b.func);
     let prim2_ref: FuncRef = module.declare_func_in_func(helpers.prim2, b.func);
+    let eq_swp_ref: FuncRef = module.declare_func_in_func(helpers.eq_swp, b.func);
     let self_ref: FuncRef = module.declare_func_in_func(func_id, b.func);
 
     // 为所有 IR 基本块创建对应的 Cranelift Block
@@ -412,6 +428,7 @@ pub(crate) fn compile_ir(
     let invalidated_addr = std::ptr::from_ref(invalidated_flag) as usize as i64;
     let async_attn_addr = ASYNC_ATTENTION.addr() as i64;
     let ctx_attn_off = CONTEXT_ATTENTION_OFFSET as i32;
+    let ctx_swp_off = CONTEXT_SYMBOLS_WITH_POS_ENABLED_OFFSET as i32;
     let quit_attn_mask = i64::from(AttentionMask::QUIT.bits());
     /// 循环回边中断轮询步长（与 GNU Emacs 256 次向后跳转轮询周期一致）。
     const POLL_QUIT_STRIDE: i64 = 256;
@@ -695,10 +712,66 @@ pub(crate) fn compile_ir(
                     Some(b.ins().select(cv, t_val, nil_val))
                 }
                 IrOp::Eq { a, b: rhs } => {
+                    // 1. 快路径：位相等直接返回 1；
+                    // 2. 不等时先读 ctx.symbols_with_pos_enabled（常态为 0，单字节判定直接返回 0）；
+                    // 3. 仅当开启 symbols-with-pos-enabled 且至少一侧为 TAG_VECLIKE（SymbolWithPos）
+                    //    时进入冷路径调用纯只读 helper `mini_jit_eq_swp`。
                     let av = vmap[a.0 as usize].unwrap();
                     let bv = vmap[rhs.0 as usize].unwrap();
-                    let c = b.ins().icmp(IntCC::Equal, av, bv);
-                    Some(b.ins().uextend(types::I64, c))
+                    let bit_eq = b.ins().icmp(IntCC::Equal, av, bv);
+                    let neq_bb = b.create_block();
+                    let check_a_vl_bb = b.create_block();
+                    let check_b_vl_bb = b.create_block();
+                    let slow_bb = b.create_block();
+                    let done_bb = b.create_block();
+                    b.set_cold_block(check_a_vl_bb);
+                    b.set_cold_block(check_b_vl_bb);
+                    b.set_cold_block(slow_bb);
+                    b.append_block_param(done_bb, types::I64);
+                    let one = b.ins().iconst(types::I64, 1);
+                    let zero = b.ins().iconst(types::I64, 0);
+                    b.ins()
+                        .brif(bit_eq, done_bb, &[BlockArg::Value(one)], neq_bb, &[]);
+
+                    b.switch_to_block(neq_bb);
+                    let swp_flag = b.ins().load(
+                        types::I8,
+                        MemFlagsData::trusted(),
+                        p_ctx,
+                        ctx_swp_off,
+                    );
+                    let swp_on = b.ins().icmp_imm(IntCC::NotEqual, swp_flag, 0);
+                    b.ins().brif(
+                        swp_on,
+                        check_a_vl_bb,
+                        &[],
+                        done_bb,
+                        &[BlockArg::Value(zero)],
+                    );
+
+                    b.switch_to_block(check_a_vl_bb);
+                    let a_tag = b.ins().band_imm(av, TAG_MASK as i64);
+                    let a_vl = b.ins().icmp_imm(IntCC::Equal, a_tag, TAG_VECLIKE as i64);
+                    b.ins().brif(a_vl, slow_bb, &[], check_b_vl_bb, &[]);
+
+                    b.switch_to_block(check_b_vl_bb);
+                    let b_tag = b.ins().band_imm(bv, TAG_MASK as i64);
+                    let b_vl = b.ins().icmp_imm(IntCC::Equal, b_tag, TAG_VECLIKE as i64);
+                    b.ins().brif(
+                        b_vl,
+                        slow_bb,
+                        &[],
+                        done_bb,
+                        &[BlockArg::Value(zero)],
+                    );
+
+                    b.switch_to_block(slow_bb);
+                    let call = b.ins().call(eq_swp_ref, &[av, bv]);
+                    let slow_res = b.inst_results(call)[0];
+                    b.ins().jump(done_bb, &[BlockArg::Value(slow_res)]);
+
+                    b.switch_to_block(done_bb);
+                    Some(b.block_params(done_bb)[0])
                 }
                 IrOp::IsNil(val) => {
                     let v = vmap[val.0 as usize].unwrap();

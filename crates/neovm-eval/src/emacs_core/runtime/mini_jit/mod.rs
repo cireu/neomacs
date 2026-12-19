@@ -221,6 +221,14 @@ unsafe extern "C" fn mini_jit_prim2(
     }
 }
 
+/// 宿主辅助函数：`symbols-with-pos-enabled` 开启且操作数含 veclike 时的 `eq` 冷路径（纯只读，无分配、永不 signal）。
+unsafe extern "C" fn mini_jit_eq_swp(a_bits: i64, b_bits: i64) -> i64 {
+    // SAFETY: `a_bits`/`b_bits` 均为机器码寄存器中存活的合法 tagged `Value`。
+    let a = unsafe { Value::from_bits(a_bits as usize) };
+    let b = unsafe { Value::from_bits(b_bits as usize) };
+    i64::from(neovm_value::value::eq_value_swp(&a, &b, true))
+}
+
 /// 尝试将入口字节码函数整体解析、优化并编译为 `MiniJitUnit`。
 fn compile_entry(
     ctx: &Context,
@@ -247,6 +255,7 @@ fn compile_entry(
                 mini_jit_cons as *const () as *const u8,
                 mini_jit_prim1 as *const () as *const u8,
                 mini_jit_prim2 as *const () as *const u8,
+                mini_jit_eq_swp as *const () as *const u8,
             )?;
             st.jit_module = Some(m);
         }
