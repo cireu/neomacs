@@ -290,10 +290,10 @@ fn reserves_mapped_float_objects_as_heap_objects() {
     assert_eq!(ptr.cast::<u8>(), heap.bytes.as_mut_ptr());
 
     assert_eq!(
-        heap.bytes[first.offset as usize + 1],
+        heap.bytes[first.offset as usize + std::mem::offset_of!(RawGcHeader, meta)] & 0b11,
         u8::from(HeapObjectKind::Float)
     );
-    let value_offset = first.offset as usize + std::mem::size_of::<RawGcHeader>();
+    let value_offset = first.offset as usize + std::mem::offset_of!(RawFloatObj, value);
     let value = f64::from_ne_bytes(
         heap.bytes[value_offset..value_offset + std::mem::size_of::<f64>()]
             .try_into()

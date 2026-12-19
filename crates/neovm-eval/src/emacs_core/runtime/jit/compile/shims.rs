@@ -116,6 +116,10 @@ pub(crate) unsafe extern "C" fn neovm_jit_cons(car: i64, cdr: i64) -> i64 {
 /// while the caller's other values sit in native slots.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn neovm_jit_make_float(value: f64) -> i64 {
+    // 优先走零堆分配自标记内联浮点编码（`0b1111 + rotl(6)`）。
+    if let Some(inline) = Value::from_f64_inline(value) {
+        return inline.bits() as i64;
+    }
     // SAFETY: pure arena slot allocation (`alloc_float_inline`); never
     // collects, sweeps, re-enters `with_tagged_heap`, mints capability tokens,
     // or mutates existing payloads.

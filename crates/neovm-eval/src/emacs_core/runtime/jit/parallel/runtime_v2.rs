@@ -695,6 +695,10 @@ const _: () = {
 /// # Safety
 /// `rt` must point to the active pinned [`OwnerRuntimeV2`] for this call.
 pub(crate) unsafe extern "C" fn nmjit_alloc_float(rt: *mut OwnerRuntimeV2, value: f64) -> u64 {
+    // 优先走零堆分配自标记内联浮点编码（无需访问 world_heap）。
+    if let Some(inline) = Value::from_f64_inline(value) {
+        return inline.bits() as u64;
+    }
     // SAFETY: `rt` is pinned for the duration of the native activation.
     let heap = unsafe { (*rt).world_heap };
     if heap.is_null() {

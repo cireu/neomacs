@@ -5353,7 +5353,7 @@ impl<'a> Vm<'a> {
                     let ptr = v.as_string_ptr().unwrap();
                     let hdr = unsafe { &(*ptr).header };
                     if !matches!(
-                        hdr.kind,
+                        hdr.kind(),
                         neovm_value::tagged::header::HeapObjectKind::String
                     ) {
                         panic!(
@@ -5362,7 +5362,7 @@ impl<'a> Vm<'a> {
                             i,
                             v.bits(),
                             ptr,
-                            hdr.kind,
+                            hdr.kind(),
                             nargs,
                             n_required,
                             n_optional,
@@ -8081,13 +8081,13 @@ impl<'a> Vm<'a> {
                     let ptr = v.as_string_ptr().unwrap();
                     let hdr =
                         unsafe { &(*(ptr as *const neovm_value::tagged::header::StringObj)).header };
-                    if !matches!(hdr.kind, neovm_value::tagged::header::HeapObjectKind::String) {
+                    if !matches!(hdr.kind(), neovm_value::tagged::header::HeapObjectKind::String) {
                         panic!(
                             "BC_BUF PUSH BUG: pushing corrupt string {:#x} (ptr {:?}, kind={:?}) \
                              at pc={}, op={:?}, bc_buf.len()={}, frame_base={}",
                             v.bits(),
                             ptr,
-                            hdr.kind,
+                            hdr.kind(),
                             pc_local.saturating_sub(1),
                             ops.get(pc_local.saturating_sub(1)),
                             cursor.len,

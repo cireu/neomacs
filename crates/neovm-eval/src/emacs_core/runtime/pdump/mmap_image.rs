@@ -44,7 +44,9 @@ const MMAP_MAGIC: [u8; 16] = *b"NEOMMAPDUMP\0\0\0\0\0";
 // bytecode extras region by 16 bytes.
 // v17: bytecode extras carry full-width depth and explicit parameter kind.
 // v18: sequential physical charset IDs invalidate old allocator snapshots.
-const MMAP_FORMAT_VERSION: u32 = 18;
+// v19: 4B GcHeader + 8B VecLikeHeader / 16B BoxedVecLikeHeader + 16B align(16) FloatObj
+// + 48B StringObj (cached_hash) + 16B section alignment.
+const MMAP_FORMAT_VERSION: u32 = 19;
 
 /// The address every production image plans to map at. Above the worst-case
 /// mmap_rnd_bits=32 PIE window top (0x6555_5555_4000) and the ASAN shadow
@@ -56,7 +58,7 @@ const MMAP_FORMAT_VERSION: u32 = 18;
 /// bootstrap-chain fallback story. Note: baking fixes the Lisp heap address
 /// across runs (GNU pdumper keeps ASLR) — a deliberate, documented trade.
 pub(crate) const PLANNED_MAP_BASE: u64 = 0x6900_0000_0000;
-const SECTION_ALIGN: u64 = 8;
+const SECTION_ALIGN: u64 = 16;
 const RELOCATION_TAG_BITS: u64 = 4;
 const RELOCATION_TAG_MASK: u64 = (1 << RELOCATION_TAG_BITS) - 1;
 

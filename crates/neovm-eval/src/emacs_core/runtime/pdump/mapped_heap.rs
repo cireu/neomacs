@@ -17,9 +17,9 @@ use super::value_fixups::RawValueFixup;
 use bytemuck::{Pod, Zeroable};
 use neovm_value::heap_types::LispString;
 use neovm_value::tagged::header::{
-    ByteCodeObj, ByteCodeSlotObject, ByteCodeSlotObjects, CharTableObj, ConsCell, FloatObj,
-    GcHeader, HeapObjectKind, LambdaObj, MacroObj, MarkerObj, OverlayObj, RecordObj, StringObj,
-    SubCharTableObj, VecLikeHeader, VecLikeType, VectorObj,
+    BoxedVecLikeHeader, ByteCodeObj, ByteCodeSlotObject, ByteCodeSlotObjects, CharTableObj,
+    ConsCell, FloatObj, GcHeader, HeapObjectKind, LambdaObj, MacroObj, MarkerObj, OverlayObj,
+    RecordObj, StringObj, SubCharTableObj, VecLikeHeader, VecLikeType, VectorObj,
 };
 use neovm_value::tagged::pdump_image::{
     BC_FLAG_HAS_ARGLIST, BC_FLAG_HAS_DOC_FORM, BC_FLAG_HAS_DOCSTRING, BC_FLAG_HAS_ENV,
@@ -44,31 +44,52 @@ pub(crate) struct MappedHeapPayload {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RawGcHeader {
+    riptide_state: u8,
+    collection_observed: u8,
     marked: u8,
-    kind: u8,
-    padding: [u8; 6],
-    next: usize,
+    meta: u8,
 }
 
-#[repr(C)]
+impl RawGcHeader {
+    #[inline]
+    fn for_kind(kind: HeapObjectKind) -> Self {
+        Self {
+            riptide_state: 0,
+            collection_observed: 0,
+            marked: 0,
+            meta: u8::from(kind),
+        }
+    }
+}
+
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RawFloatObj {
     header: RawGcHeader,
+    _pad: u32,
     value: f64,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RawVecLikeHeader {
     header: RawGcHeader,
     type_tag: u8,
-    padding: [u8; 7],
+    class_flags: [u8; 3],
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RawBoxedVecLikeHeader {
+    veclike: RawVecLikeHeader,
+    next: usize,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RawStringObj {
     header: RawGcHeader,
+    cached_hash: u32,
     size: usize,
     size_byte: i64,
     intervals: usize,
@@ -1613,6 +1634,14 @@ impl MappedHeapBuilder {
             std::mem::align_of::<VecLikeHeader>()
         );
         debug_assert_eq!(
+            std::mem::size_of::<RawBoxedVecLikeHeader>(),
+            std::mem::size_of::<BoxedVecLikeHeader>()
+        );
+        debug_assert_eq!(
+            std::mem::align_of::<RawBoxedVecLikeHeader>(),
+            std::mem::align_of::<BoxedVecLikeHeader>()
+        );
+        debug_assert_eq!(
             std::mem::size_of::<RawStringObj>(),
             std::mem::size_of::<StringObj>()
         );
@@ -1625,12 +1654,8 @@ impl MappedHeapBuilder {
     #[doc(hidden)]
     pub fn write_raw_float_obj(&mut self, offset: usize, value: f64) {
         let raw = RawFloatObj {
-            header: RawGcHeader {
-                marked: 0,
-                kind: u8::from(HeapObjectKind::Float),
-                padding: [0; 6],
-                next: 0,
-            },
+            header: RawGcHeader::for_kind(HeapObjectKind::Float),
+            _pad: 0,
             value,
         };
         self.write_bytes(offset, bytemuck::bytes_of(&raw));
@@ -1639,14 +1664,9 @@ impl MappedHeapBuilder {
     #[doc(hidden)]
     pub fn write_raw_veclike_header(&mut self, offset: usize, type_tag: VecLikeType) {
         let raw = RawVecLikeHeader {
-            header: RawGcHeader {
-                marked: 0,
-                kind: u8::from(HeapObjectKind::VecLike),
-                padding: [0; 6],
-                next: 0,
-            },
+            header: RawGcHeader::for_kind(HeapObjectKind::VecLike),
             type_tag: u8::from(type_tag),
-            padding: [0; 7],
+            class_flags: [0; 3],
         };
         self.write_bytes(offset, bytemuck::bytes_of(&raw));
     }
@@ -1699,12 +1719,8 @@ impl MappedHeapBuilder {
             }
         };
         let raw = RawStringObj {
-            header: RawGcHeader {
-                marked: 0,
-                kind: u8::from(HeapObjectKind::String),
-                padding: [0; 6],
-                next: 0,
-            },
+            header: RawGcHeader::for_kind(HeapObjectKind::String),
+            cached_hash: 0,
             size,
             size_byte,
             intervals: 0,

@@ -149,7 +149,9 @@ pub(crate) fn is_fixnum_const(fb: &FunctionBuilder, v: ClifValue) -> bool {
 pub(crate) fn is_nonheap_const(fb: &FunctionBuilder, v: ClifValue) -> bool {
     if let Some(bits) = iconst_bits(fb, v) {
         let bits = bits as usize;
-        if (bits & FIXNUM_CHECK_MASK) == FIXNUM_CHECK_VALUE {
+        if (bits & FIXNUM_CHECK_MASK) == FIXNUM_CHECK_VALUE
+            || neovm_value::tagged::value::TaggedValue::bits_are_inline_float(bits)
+        {
             return true;
         }
         if (bits & TAG_MASK) == TAG_SYMBOL {
@@ -292,18 +294,132 @@ pub(crate) fn guard_float(fb: &mut FunctionBuilder, deopt: Block, v: ClifValue) 
     fb.seal_block(cont);
 }
 
-/// The `f64` payload of a value already proved to be a float.
+/// The `f64` payload of a value already proved to be a float (`(v & 7) == 7`).
 ///
-/// Reads at [`FLOAT_VALUE_OFFSET`], the same offset the runtime writes through
-/// `FloatObj`, so the two can never drift.
+/// 按低 4 位子标签分发：
+/// - 热路径（bit 3 == 1，`0b1111` 自标记内联浮点）：零内存读取、无分支 `rotl(6)` 逆解码（含 `±0.0`）；
+/// - 冷路径（bit 3 == 0，`0b0111` 16B 装箱 `FloatObj`）：按 [`FLOAT_VALUE_OFFSET`] 加载 `f64`。
 pub(crate) fn unbox_float(fb: &mut FunctionBuilder, v: ClifValue) -> ClifValue {
-    let ptr = fb.ins().band_imm_u(v, !(TAG_MASK as i64));
-    fb.ins().load(
+    use neovm_value::tagged::value::INLINE_FLOAT_POS_ZERO_BITS;
+
+    let c8 = fb.ins().iconst(types::I64, 0x8);
+    let bit3 = fb.ins().band(v, c8);
+    let c0 = fb.ins().iconst(types::I64, 0);
+    let is_inline = fb.ins().icmp(IntCC::NotEqual, bit3, c0);
+
+    let inline_blk = fb.create_block();
+    let boxed_blk = fb.create_block();
+    let merge_blk = fb.create_block();
+    fb.append_block_param(merge_blk, types::F64);
+    fb.set_cold_block(boxed_blk);
+
+    fb.ins().brif(is_inline, inline_blk, &[], boxed_blk, &[]);
+
+    // 热路径：内联浮点 `0b1111 + rotl(6)` 逆变换（零内存访存）
+    fb.switch_to_block(inline_blk);
+    fb.seal_block(inline_blk);
+    let c10 = fb.ins().iconst(types::I64, 0x10);
+    let t = fb.ins().band(v, c10);
+    let c4 = fb.ins().iconst(types::I64, 4);
+    let t_shr = fb.ins().ushr(t, c4);
+    let mask = fb.ins().isub(t, t_shr);
+    let unmasked = fb.ins().bxor(v, mask);
+    let c6 = fb.ins().iconst(types::I64, 6);
+    let normal_bits = fb.ins().rotr(unmasked, c6);
+
+    let cleared_sign_mask = fb.ins().iconst(types::I64, !0x20_i64);
+    let cleared_sign = fb.ins().band(v, cleared_sign_mask);
+    let pos_zero_bits = fb
+        .ins()
+        .iconst(types::I64, INLINE_FLOAT_POS_ZERO_BITS as i64);
+    let is_zero = fb.ins().icmp(IntCC::Equal, cleared_sign, pos_zero_bits);
+    let c20 = fb.ins().iconst(types::I64, 0x20);
+    let sign_bit = fb.ins().band(v, c20);
+    let c58 = fb.ins().iconst(types::I64, 58);
+    let zero_bits = fb.ins().ishl(sign_bit, c58);
+    let f_bits = fb.ins().select(is_zero, zero_bits, normal_bits);
+    let inline_f = fb.ins().bitcast(types::F64, MemFlagsData::new(), f_bits);
+    fb.ins().jump(merge_blk, &[BlockArg::Value(inline_f)]);
+
+    // 冷路径：16B 对齐装箱 `FloatObj`
+    fb.switch_to_block(boxed_blk);
+    fb.seal_block(boxed_blk);
+    let ptr_mask = fb.ins().iconst(types::I64, !(TAG_MASK as i64));
+    let ptr = fb.ins().band(v, ptr_mask);
+    let boxed_f = fb.ins().load(
         types::F64,
         MemFlagsData::trusted(),
         ptr,
         super::jit_layout::heap::FLOAT_VALUE_OFFSET,
-    )
+    );
+    fb.ins().jump(merge_blk, &[BlockArg::Value(boxed_f)]);
+
+    fb.switch_to_block(merge_blk);
+    fb.seal_block(merge_blk);
+    fb.block_params(merge_blk)[0]
+}
+
+/// 尝试将寄存器 `f64` 零堆分配编码为自标记内联浮点（`0b1111 + rotl(6)`）。
+///
+/// - 命中常规指数区间 `[0x3C1..=0x43F]` 或 `±0.0`：直接跳转到 `merge_blk(&[BlockArg::Value(tagged_i64)])`；
+/// - 极端指数、`NaN`、`±Inf` 或亚正规数：跳转到未密封的 `slow_blk(&[])` 交由调用方装箱。
+///
+/// 调用方负责为 `merge_blk` 预先添加 `types::I64` 块参数，并在返回后填充与密封 `slow_blk` 及 `merge_blk`。
+pub(crate) fn emit_try_box_inline_float(
+    fb: &mut FunctionBuilder,
+    value: ClifValue,
+    slow_blk: Block,
+    merge_blk: Block,
+) {
+    use neovm_value::tagged::value::{
+        INLINE_FLOAT_EXP_COUNT, INLINE_FLOAT_EXP_MIN, TAG_INLINE_FLOAT,
+    };
+
+    let u = fb.ins().bitcast(types::I64, MemFlagsData::new(), value);
+    let c52 = fb.ins().iconst(types::I64, 52);
+    let shifted = fb.ins().ushr(u, c52);
+    let c7ff = fb.ins().iconst(types::I64, 0x7FF);
+    let exp = fb.ins().band(shifted, c7ff);
+    let c_neg_min = fb.ins().iconst(types::I64, -(INLINE_FLOAT_EXP_MIN as i64));
+    let off = fb.ins().iadd(exp, c_neg_min);
+    let c_cnt = fb.ins().iconst(types::I64, INLINE_FLOAT_EXP_COUNT as i64);
+    let in_range = fb.ins().icmp(IntCC::UnsignedLessThan, off, c_cnt);
+
+    let normal_blk = fb.create_block();
+    let not_normal_blk = fb.create_block();
+    let zero_blk = fb.create_block();
+    fb.set_cold_block(not_normal_blk);
+    fb.set_cold_block(zero_blk);
+
+    fb.ins()
+        .brif(in_range, normal_blk, &[], not_normal_blk, &[]);
+
+    // 热路径：普通正规浮点数，2 条 ALU 指令完成自标记编码
+    fb.switch_to_block(normal_blk);
+    fb.seal_block(normal_blk);
+    let c6 = fb.ins().iconst(types::I64, 6);
+    let rot = fb.ins().rotl(u, c6);
+    let c_tag = fb.ins().iconst(types::I64, TAG_INLINE_FLOAT as i64);
+    let tagged_normal = fb.ins().bor(rot, c_tag);
+    fb.ins()
+        .jump(merge_blk, &[BlockArg::Value(tagged_normal)]);
+
+    // 冷路径 1：区分 `±0.0`（零分配编码）与真正需要装箱的极端值
+    fb.switch_to_block(not_normal_blk);
+    fb.seal_block(not_normal_blk);
+    let abs_mask = fb.ins().iconst(types::I64, 0x7FFF_FFFF_FFFF_FFFF_i64);
+    let abs_u = fb.ins().band(u, abs_mask);
+    let c0 = fb.ins().iconst(types::I64, 0);
+    let is_zero = fb.ins().icmp(IntCC::Equal, abs_u, c0);
+    fb.ins().brif(is_zero, zero_blk, &[], slow_blk, &[]);
+
+    fb.switch_to_block(zero_blk);
+    fb.seal_block(zero_blk);
+    let c58 = fb.ins().iconst(types::I64, 58);
+    let sign_shifted = fb.ins().ushr(u, c58);
+    let c_tag2 = fb.ins().iconst(types::I64, TAG_INLINE_FLOAT as i64);
+    let tagged_zero = fb.ins().bor(sign_shifted, c_tag2);
+    fb.ins().jump(merge_blk, &[BlockArg::Value(tagged_zero)]);
 }
 
 /// Model-stack slot `k` as an `f64` at a FLOAT site, accepting a fixnum too:

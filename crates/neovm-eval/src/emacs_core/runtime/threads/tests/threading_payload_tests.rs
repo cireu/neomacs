@@ -178,7 +178,7 @@ fn inspect(
                 assert_eq!((*ptr).type_tag, VecLikeType::Vector);
                 let object = &*ptr.cast::<VectorObj>();
                 assert_eq!(object.data.as_slice(), &[Value::fixnum(index as i64)]);
-                match (*ptr).gc.tenured {
+                match (*ptr).gc.is_tenured() {
                     true => Age::Old,
                     false => Age::Young,
                 }

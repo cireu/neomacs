@@ -206,7 +206,7 @@ fn allocate_initialized_subr(metadata: SubrMetadata, function: Option<SubrFn>) -
 #[cfg(test)]
 #[repr(C)]
 struct PreviousSubrLayout {
-    header: VecLikeHeader,
+    header: neovm_value::tagged::header::BoxedVecLikeHeader,
     sym_id: SymId,
     name: neovm_value::intern::NameId,
     min_args: u16,

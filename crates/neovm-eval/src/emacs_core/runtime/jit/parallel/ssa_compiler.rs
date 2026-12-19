@@ -2422,24 +2422,16 @@ impl<'a, 'b> SsaLowerer<'a, 'b> {
                     let is_flt = self.fb.ins().icmp_imm(IntCC::Equal, tag, TAG_FLOAT as i64);
                     self.guard_require(is_flt, inst.frame, DeoptReason::TypeOrOverflow)?;
                 }
-                let ptr = self.fb.ins().iadd_imm(tagged, -(TAG_FLOAT as i64));
-                Some(self.fb.ins().load(
-                    types::F64,
-                    MemFlagsData::trusted(),
-                    ptr,
-                    FLOAT_VALUE_OFFSET,
+                Some(crate::emacs_core::jit::compile::lowering::unbox_float(
+                    self.fb, tagged,
                 ))
             }
             ir::Opcode::UnboxF64 => {
                 let arg = inst.args[0];
                 let tagged = self.use_val(arg);
                 if self.val_ty(arg).is_subset(opt_types::TypeSet::FLOAT) {
-                    let ptr = self.fb.ins().iadd_imm(tagged, -(TAG_FLOAT as i64));
-                    Some(self.fb.ins().load(
-                        types::F64,
-                        MemFlagsData::trusted(),
-                        ptr,
-                        FLOAT_VALUE_OFFSET,
+                    Some(crate::emacs_core::jit::compile::lowering::unbox_float(
+                        self.fb, tagged,
                     ))
                 } else {
                     // Accept both `Float` and exact-precision `Fixnum` (GNU
@@ -2452,12 +2444,8 @@ impl<'a, 'b> SsaLowerer<'a, 'b> {
                     self.fb.append_block_param(join_blk, types::F64);
                     self.fb.ins().brif(is_flt, flt_blk, &[], fix_blk, &[]);
                     self.fb.switch_to_block(flt_blk);
-                    let ptr = self.fb.ins().iadd_imm(tagged, -(TAG_FLOAT as i64));
-                    let fv = self.fb.ins().load(
-                        types::F64,
-                        MemFlagsData::trusted(),
-                        ptr,
-                        FLOAT_VALUE_OFFSET,
+                    let fv = crate::emacs_core::jit::compile::lowering::unbox_float(
+                        self.fb, tagged,
                     );
                     self.fb.ins().jump(join_blk, &[BlockArg::Value(fv)]);
                     self.fb.switch_to_block(fix_blk);
@@ -2473,11 +2461,22 @@ impl<'a, 'b> SsaLowerer<'a, 'b> {
             ir::Opcode::AllocFloat => {
                 let raw_f = self.use_val(inst.args[0]);
                 let rt = self.fb.use_var(self.v_rt);
+                let slow_blk = self.fb.create_block();
+                let merge_blk = self.fb.create_block();
+                self.fb.append_block_param(merge_blk, types::I64);
+                self.fb.set_cold_block(slow_blk);
+                crate::emacs_core::jit::compile::lowering::emit_try_box_inline_float(
+                    self.fb, raw_f, slow_blk, merge_blk,
+                );
+                self.fb.switch_to_block(slow_blk);
                 let af_ref = self
                     .alloc_float_ref
                     .expect("AllocFloat helper declared when needs_world_heap");
                 let call = self.fb.ins().call(af_ref, &[rt, raw_f]);
-                Some(self.fb.inst_results(call)[0])
+                let boxed = self.fb.inst_results(call)[0];
+                self.fb.ins().jump(merge_blk, &[BlockArg::Value(boxed)]);
+                self.fb.switch_to_block(merge_blk);
+                Some(self.fb.block_params(merge_blk)[0])
             }
             ir::Opcode::StoreVecElem => {
                 let vec = self.use_val(inst.args[0]);

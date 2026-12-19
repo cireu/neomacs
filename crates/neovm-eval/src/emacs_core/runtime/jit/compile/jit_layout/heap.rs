@@ -12,8 +12,8 @@
 //! The owning modules keep the definitions; this is the JIT's one place to
 //! import them from.
 
-use neovm_value::tagged::header::{GcHeader, HeapObjectKind};
-use std::mem::{offset_of, size_of};
+use neovm_value::tagged::header::{BoxedVecLikeHeader, GcHeader};
+use std::mem::{align_of, offset_of, size_of};
 
 pub(crate) use neovm_value::tagged::gc::{
     CONS_AGE_OFFSET, CONS_BLOCK_BYTES, CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET,
@@ -26,33 +26,18 @@ pub(crate) use neovm_value::tagged::header::{
 };
 pub(crate) use neovm_value::tagged::riptide::{GC_HEADER_RIPTIDE_STATE_OFFSET, POSSIBLY_BLACK};
 
-/// The bytes of a `GcHeader` (p3-0-integration §3.1). Bytes 0–3 and 6 are
-/// live today, as is sticky observation byte 7; 4 and 5 are zero bytes RESERVED,
-/// which land by turning the reserved field into a real one at exactly that
-/// offset (the header's own const asserts pin every field). Bytes 8–15 are
-/// the `next` link.
+/// 4 字节 `GcHeader` 字节偏移图（JIT 仅直读偏移 0 与偏移 1）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum GcHeaderByte {
-    /// `marked`: the tri-state mark byte (P3.1 C2.2): 0 unmarked, 1 or 2
-    /// marked at that cycle's parity.
-    Marked = 0,
-    /// `kind`: the object's [`HeapObjectKind`].
-    Kind = 1,
-    /// `tenured`: old or permanent, sticky.
-    Tenured = 2,
-    /// `remembered`: the owner is in the remembered set (P0.7b).
-    Remembered = 3,
-    /// Byte 4: Riptide 单字节三态机（White=0 / Grey=1 / Black=2 / PermanentBlack=3）。
-    RiptideState = 4,
-    /// Reserved: object `flags` (P3.2 L2: plain slots, bool-vector; L4b
-    /// code constants).
-    Flags = 5,
-    /// `generation`: the [`GenBits`](neovm_value::tagged::header::GenBits), bit 0
-    /// `permanent` (P3.1 C2.1), bit 1 age (C3.3).
-    Gen = 6,
-    /// Sticky collection-certificate observation mark.
-    CollectionObserved = 7,
+    /// Byte 0: Riptide 单字节三态机（White=0 / Grey=1 / Black=2 / PermanentBlack=3）。
+    RiptideState = 0,
+    /// Byte 1: 粘性集合读取/分类监视标记位。
+    CollectionObserved = 1,
+    /// Byte 2: 三态并发标记奇偶字节（0=未标，1/2=MarkParity）。
+    Marked = 2,
+    /// Byte 3: 打包元数据原子字节（kind/gen/boxed/image_resident/remembered/has_props）。
+    Meta = 3,
 }
 
 impl GcHeaderByte {
@@ -61,54 +46,28 @@ impl GcHeaderByte {
     pub const fn offset(self) -> usize {
         self as usize
     }
-
-    /// Whether the byte is reserved today (always 0) for a later claim.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "consumer: the header claims (P3.2 L1, L2)")
-    )]
-    #[doc(hidden)]
-    pub const fn is_reserved(self) -> bool {
-        matches!(self, GcHeaderByte::Flags)
-    }
 }
 
-/// Byte offset of the `next` link, after the eight flag bytes.
-pub(crate) const GC_HEADER_NEXT_OFFSET: usize = offset_of!(GcHeader, next);
+/// 残余 Box VecLike 对象头中 `next` 链表指针的字节偏移。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const BOXED_VECLIKE_NEXT_OFFSET: usize = offset_of!(BoxedVecLikeHeader, next);
 
 const _: () = {
-    assert!(size_of::<GcHeader>() == 16);
-    assert!(offset_of!(GcHeader, marked) == GcHeaderByte::Marked.offset());
-    assert!(offset_of!(GcHeader, kind) == GcHeaderByte::Kind.offset());
-    assert!(offset_of!(GcHeader, tenured) == GcHeaderByte::Tenured.offset());
-    assert!(offset_of!(GcHeader, remembered) == GcHeaderByte::Remembered.offset());
-    assert!(offset_of!(GcHeader, riptide_state) == GcHeaderByte::RiptideState.offset());
-    assert!(offset_of!(GcHeader, generation) == GcHeaderByte::Gen.offset());
-    assert!(GC_HEADER_COLLECTION_OBSERVED_OFFSET == GcHeaderByte::CollectionObserved.offset());
+    assert!(size_of::<GcHeader>() == 4);
+    assert!(align_of::<GcHeader>() == 1);
     assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == GcHeaderByte::RiptideState.offset());
-    // The live fields are one byte each, so the reserved claims fit in the
-    // eight flag bytes without growing the header.
+    assert!(GC_HEADER_COLLECTION_OBSERVED_OFFSET == GcHeaderByte::CollectionObserved.offset());
+    assert!(offset_of!(GcHeader, marked) == GcHeaderByte::Marked.offset());
+    assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == 0);
+    assert!(GC_HEADER_COLLECTION_OBSERVED_OFFSET == 1);
     assert!(size_of::<std::sync::atomic::AtomicU8>() == 1);
-    assert!(size_of::<std::sync::atomic::AtomicBool>() == 1);
-    assert!(size_of::<HeapObjectKind>() == 1);
-    assert!(size_of::<bool>() == 1);
-    assert!(size_of::<neovm_value::tagged::header::GenBits>() == 1);
-    assert!(GC_HEADER_NEXT_OFFSET == 8);
-    // The claims are the four bytes before `next`, in order: two reserved,
-    // the live generation byte, one reserved.
-    assert!(GcHeaderByte::RiptideState.offset() == GcHeaderByte::Remembered.offset() + 1);
-    assert!(GcHeaderByte::Flags.offset() == GcHeaderByte::RiptideState.offset() + 1);
-    assert!(GcHeaderByte::Gen.offset() == GcHeaderByte::Flags.offset() + 1);
-    assert!(GcHeaderByte::CollectionObserved.offset() == GcHeaderByte::Gen.offset() + 1);
-    assert!(GcHeaderByte::CollectionObserved.offset() + 1 == GC_HEADER_NEXT_OFFSET);
-    // P0.7's inline `u16` test reads `tenured` and `remembered` as one pair.
-    assert!(GcHeaderByte::Remembered.offset() == GcHeaderByte::Tenured.offset() + 1);
+    assert!(BOXED_VECLIKE_NEXT_OFFSET == 8);
 };
 
 const _: () = {
-    // A float's value is one word after its header, read and written in
-    // place; the slot stride covers header and value.
-    assert!(FLOAT_VALUE_OFFSET as usize == size_of::<GcHeader>());
+    // FloatObj 为 16B (align 16)：4B GcHeader + 4B _pad + 8B f64，value 位于偏移 8。
+    assert!(FLOAT_VALUE_OFFSET as usize == 8);
+    assert!(FLOAT_SLOT_BYTES == 16);
     assert!(FLOAT_SLOT_BYTES >= FLOAT_VALUE_OFFSET as usize + size_of::<f64>());
     // The cons-block trailer: the mark words sit right after the cells,
     // inside the block.

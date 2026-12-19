@@ -830,19 +830,27 @@ pub(crate) fn emit_inline_cons(
     fb.use_var(res)
 }
 
-/// Box the `f64` `value` inline — GNU `make_float`: bump a slot out of the
-/// open float region (its header was written at the region's grant, born
-/// at the current parity) and store the value; an exhausted region calls
-/// `neovm_jit_make_float` (cold). Returns the tagged float.
+/// Box the `f64` `value` inline:
+/// 1. 热路径优先零堆分配编码为自标记内联浮点（`0b1111 + rotl(6)`，覆盖 `[2^-62, 2^65)` 与 `±0.0`）；
+/// 2. 极端值冷路径从打开的 `float_arena` region 分配 16B 对齐 `FloatObj`（`0b0111`），
+///    region 耗尽时再回落调用 `neovm_jit_make_float`。
 pub(crate) fn emit_inline_box_float(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
     value: ClifValue,
 ) -> ClifValue {
     use super::jit_layout::heap::FLOAT_VALUE_OFFSET;
-    let res = fb.declare_var(types::I64);
-    let slow = fb.create_block();
+    let slow_region = fb.create_block();
     let merge = fb.create_block();
+    fb.append_block_param(merge, types::I64);
+    fb.set_cold_block(slow_region);
+
+    super::lowering::emit_try_box_inline_float(fb, value, slow_region, merge);
+
+    fb.switch_to_block(slow_region);
+    fb.seal_block(slow_region);
+    let slow_shim = fb.create_block();
+    fb.set_cold_block(slow_shim);
     let heap = heap_ptr(fb, rt);
     let slot = emit_region_bump(
         fb,
@@ -850,27 +858,30 @@ pub(crate) fn emit_inline_box_float(
         HEAP_JIT_FLOAT_CUR,
         HEAP_JIT_FLOAT_LIM,
         FLOAT_SLOT_BYTES,
-        slow,
+        slow_shim,
     );
     fb.ins()
         .store(MemFlagsData::trusted(), value, slot, FLOAT_VALUE_OFFSET);
-    let tagged = bor_imm_p(fb, slot, neovm_value::tagged::value::TAG_FLOAT as i64);
-    fb.def_var(res, tagged);
-    fb.ins().jump(merge, &[]);
-    fb.switch_to_block(slow);
-    fb.seal_block(slow);
-    fb.set_cold_block(slow);
+    let tagged = bor_imm_p(
+        fb,
+        slot,
+        neovm_value::tagged::value::TAG_BOXED_FLOAT as i64,
+    );
+    fb.ins().jump(merge, &[BlockArg::Value(tagged)]);
+
+    fb.switch_to_block(slow_shim);
+    fb.seal_block(slow_shim);
     let make_float = rt.refs.get(fb.func, Shim::MakeFloat);
     let call = fb.ins().call(make_float, &[value]);
     let boxed = fb.inst_results(call)[0];
-    fb.def_var(res, boxed);
-    fb.ins().jump(merge, &[]);
+    fb.ins().jump(merge, &[BlockArg::Value(boxed)]);
+
     fb.switch_to_block(merge);
     fb.seal_block(merge);
     note_inline_site();
     #[cfg(debug_assertions)]
     INLINE_ALLOCS_EMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    fb.use_var(res)
+    fb.block_params(merge)[0]
 }
 
 /// Box `value` at a hot site: inline when the function allows it

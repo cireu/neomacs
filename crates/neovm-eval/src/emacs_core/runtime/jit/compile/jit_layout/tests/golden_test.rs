@@ -526,41 +526,41 @@ fn the_runtime_word_is_the_field_and_the_constant_base_is_the_pool() {
 #[test]
 fn heap_words_are_where_compiled_code_reads_them() {
     let _harness = crate::test_utils::unit_harness();
-    let v = Value::make_float(2.5);
+    // 常规浮点走自标记内联浮点（零堆分配）
+    let inline_v = Value::make_float(2.5);
+    assert!(inline_v.is_inline_float());
+    assert_eq!(inline_v.xfloat(), 2.5);
+
+    // 超出内联指数范围的浮点回落到 16B 对齐堆 `FloatObj`，验证 4B GcHeader 与 payload 偏移。
+    let v = Value::make_float(1e100);
+    assert!(v.is_boxed_float());
     let object = (v.bits() & !neovm_value::tagged::value::TAG_MASK) as *const u8;
     // SAFETY: a live float object; its value word is at FLOAT_VALUE_OFFSET.
     let read = unsafe { object.add(FLOAT_VALUE_OFFSET as usize).cast::<f64>().read() };
-    assert_eq!(read, 2.5);
+    assert_eq!(read, 1e100);
     let bytes = [
-        GcHeaderByte::Marked,
-        GcHeaderByte::Kind,
-        GcHeaderByte::Tenured,
-        GcHeaderByte::Remembered,
         GcHeaderByte::RiptideState,
-        GcHeaderByte::Flags,
-        GcHeaderByte::Gen,
         GcHeaderByte::CollectionObserved,
+        GcHeaderByte::Marked,
+        GcHeaderByte::Meta,
     ];
     for (i, byte) in bytes.iter().enumerate() {
         assert_eq!(byte.offset(), i);
-        assert_eq!(byte.is_reserved(), i == 5, "{byte:?}");
     }
-    // 新分配年轻对象的 Riptide 状态字节为 DEFINITELY_WHITE(0)，保留字节也为 0。
+    // 新分配年轻对象的 Riptide 状态与集合观察字节均为 0。
     for byte in [
         GcHeaderByte::RiptideState,
-        GcHeaderByte::Flags,
-        GcHeaderByte::Gen,
         GcHeaderByte::CollectionObserved,
     ] {
-        // SAFETY: a live float object starts with its 16-byte header.
+        // SAFETY: a live float object starts with its 4-byte GcHeader.
         let b = unsafe { object.add(byte.offset()).read() };
         assert_eq!(b, 0, "{byte:?}");
     }
-    // Byte 1 of a live header is its kind.
+    // Byte 3 (meta) 低 2 位为对象大类 kind。
     // SAFETY: a live float object starts with its header.
-    let kind = unsafe { object.add(GcHeaderByte::Kind.offset()).read() };
+    let meta = unsafe { object.add(GcHeaderByte::Meta.offset()).read() };
     assert_eq!(
-        kind,
+        meta & 0b11,
         neovm_value::tagged::header::HeapObjectKind::Float as u8
     );
     assert!(value_vec_slice_offsets().is_some());

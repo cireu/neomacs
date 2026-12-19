@@ -1896,7 +1896,7 @@ pub fn builtin_intern_fn(eval: &mut super::eval::Context, args: Vec<Value>) -> E
         let ptr = args[0].as_string_ptr().unwrap();
         let header = unsafe { &(*ptr).header };
         if !matches!(
-            header.kind,
+            header.kind(),
             neovm_value::tagged::header::HeapObjectKind::String
         ) {
             // Dump bc_buf state for debugging
@@ -1913,7 +1913,7 @@ pub fn builtin_intern_fn(eval: &mut super::eval::Context, args: Vec<Value>) -> E
                  All args: {:?}",
                 args[0].bits(),
                 ptr,
-                header.kind,
+                header.kind(),
                 bc_buf_len,
                 bc_frames_info,
                 args.iter()

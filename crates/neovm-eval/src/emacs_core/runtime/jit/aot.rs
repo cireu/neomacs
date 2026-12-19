@@ -334,13 +334,18 @@ const fn compute_abi_tag() -> u32 {
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::StringObj, data) as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::VecLikeHeader, type_tag) as u64);
     mix_u64!(core::mem::size_of::<neovm_value::tagged::header::GcHeader>() as u64);
+    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, riptide_state) as u64);
+    mix_u64!(neovm_value::tagged::header::GC_HEADER_COLLECTION_OBSERVED_OFFSET as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, marked) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, kind) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, tenured) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, remembered) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, flags) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, generation) as u64);
-    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::GcHeader, next) as u64);
+    mix_u64!(core::mem::size_of::<neovm_value::tagged::header::VecLikeHeader>() as u64);
+    mix_u64!(core::mem::size_of::<neovm_value::tagged::header::BoxedVecLikeHeader>() as u64);
+    mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::BoxedVecLikeHeader, next) as u64);
+    mix_u64!(neovm_value::tagged::header::FLOAT_VALUE_OFFSET as u64);
+    mix_u64!(neovm_value::tagged::value::FLOAT_SUBTAG_MASK as u64);
+    mix_u64!(neovm_value::tagged::value::TAG_BOXED_FLOAT as u64);
+    mix_u64!(neovm_value::tagged::value::TAG_INLINE_FLOAT as u64);
+    mix_u64!(neovm_value::tagged::value::INLINE_FLOAT_EXP_MIN);
+    mix_u64!(neovm_value::tagged::value::INLINE_FLOAT_EXP_COUNT);
     h
 }
 

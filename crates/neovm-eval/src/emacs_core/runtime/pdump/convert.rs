@@ -69,9 +69,9 @@ use neovm_value::kmacro::KmacroManager;
 use neovm_value::symbol::{LispSymbol, Obarray, SymbolTrappedWrite};
 use neovm_value::tagged::gc::with_tagged_heap;
 use neovm_value::tagged::header::{
-    ByteCodeObj, ByteCodeSlotObject, ByteCodeSlotObjects, CLOSURE_MIN_SLOTS, CharTableObj,
-    ConsCell, FloatObj, HeapObjectKind, LambdaObj, LispValueVec, MacroObj, MarkerObj, OverlayObj,
-    RecordObj, StringObj, SubCharTableObj, VecLikeHeader, VectorObj,
+    BoxedVecLikeHeader, ByteCodeObj, ByteCodeSlotObject, ByteCodeSlotObjects, CLOSURE_MIN_SLOTS,
+    CharTableObj, ConsCell, FloatObj, HeapObjectKind, LambdaObj, LispValueVec, MacroObj,
+    MarkerObj, OverlayObj, RecordObj, StringObj, SubCharTableObj, VecLikeHeader, VectorObj,
 };
 use neovm_value::tagged::value::TaggedValue;
 use neovm_value::value::{
@@ -257,7 +257,8 @@ impl DumpEncoder {
 
     #[doc(hidden)]
     pub fn value_to_heap_ref(&mut self, v: &Value) -> TaggedHeapRef {
-        debug_assert!(v.is_heap_object());
+        // 自标记内联浮点（`0b1111`）虽为立即数，仍复用对象表序列化为 `DumpHeapObject::Float` 并按位去重。
+        debug_assert!(v.is_heap_object() || v.is_float());
         let bits = v.bits();
         if let Some(id) = self.state.object_ids.get(&bits).copied() {
             return id;
@@ -1189,7 +1190,7 @@ impl<'a> LoadDecoder<'a> {
                 // extras storage, never the inline value words.
                 unsafe {
                     std::ptr::addr_of_mut!((*ptr).header)
-                        .write(VecLikeHeader::new(VecLikeType::CharTable));
+                        .write(BoxedVecLikeHeader::new(VecLikeType::CharTable));
                     std::ptr::addr_of_mut!((*ptr).extras).write(extras);
                     Value::from_veclike_ptr(ptr.cast::<VecLikeHeader>())
                 }
@@ -1209,7 +1210,7 @@ impl<'a> LoadDecoder<'a> {
                 // runtime header and the contents storage.
                 unsafe {
                     std::ptr::addr_of_mut!((*ptr).header)
-                        .write(VecLikeHeader::new(VecLikeType::SubCharTable));
+                        .write(BoxedVecLikeHeader::new(VecLikeType::SubCharTable));
                     std::ptr::addr_of_mut!((*ptr).contents).write(contents);
                     Value::from_veclike_ptr(ptr.cast::<VecLikeHeader>())
                 }
@@ -1547,7 +1548,7 @@ impl<'a> LoadDecoder<'a> {
             )
         })?;
         unsafe {
-            debug_assert!(matches!((*ptr).header.kind, HeapObjectKind::String));
+            debug_assert!(matches!((*ptr).header.kind(), HeapObjectKind::String));
         }
         // Self-contained strings are always DumpByteData::Mapped, whose
         // sidecar the relocation pass already installed; the call is
@@ -1933,7 +1934,7 @@ impl<'a> LoadDecoder<'a> {
             } => {
                 if let Some(ptr) = self.mapped_string_obj_for_object(id)? {
                     unsafe {
-                        debug_assert!(matches!((*ptr).header.kind, HeapObjectKind::String));
+                        debug_assert!(matches!((*ptr).header.kind(), HeapObjectKind::String));
                         debug_assert_eq!((*ptr).data.schars(), *size);
                         debug_assert_eq!((*ptr).data.size_byte(), *size_byte);
                     }
@@ -2129,7 +2130,7 @@ impl<'a> LoadDecoder<'a> {
                         std::ptr::write(
                             ptr,
                             OverlayObj {
-                                header: VecLikeHeader::new(VecLikeType::Overlay),
+                                header: BoxedVecLikeHeader::new(VecLikeType::Overlay),
                                 data,
                             },
                         );
