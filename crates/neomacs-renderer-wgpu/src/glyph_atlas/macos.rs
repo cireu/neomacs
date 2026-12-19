@@ -54,12 +54,28 @@ impl NativeRasterizer {
         postscript_name: &str,
         key: CacheKey,
     ) -> Option<RasterGlyphImage> {
-        self.rasterize_with_polarity(source, postscript_name, key, MaskPolarity::DarkOnLight)
+        self.rasterize_inner(source, postscript_name, None, key, MaskPolarity::DarkOnLight)
+    }
+
+    pub(super) fn rasterize_with_info(
+        &mut self,
+        source: &Font,
+        info: &fontdb::FaceInfo,
+        key: CacheKey,
+    ) -> Option<RasterGlyphImage> {
+        self.rasterize_inner(
+            source,
+            &info.post_script_name,
+            Some(info),
+            key,
+            MaskPolarity::DarkOnLight,
+        )
     }
 
     /// Rasterize with an explicit mask polarity. Production uses the
     /// dark-on-light polarity of ordinary macOS text; tests render the
     /// light-on-dark control to keep the contrast choice honest.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn rasterize_with_polarity(
         &mut self,
         source: &Font,
@@ -67,17 +83,43 @@ impl NativeRasterizer {
         key: CacheKey,
         polarity: MaskPolarity,
     ) -> Option<RasterGlyphImage> {
-        let face = source.as_swash();
+        self.rasterize_inner(source, postscript_name, None, key, polarity)
+    }
+
+    fn rasterize_inner(
+        &mut self,
+        source: &Font,
+        postscript_name: &str,
+        info: Option<&fontdb::FaceInfo>,
+        key: CacheKey,
+        polarity: MaskPolarity,
+    ) -> Option<RasterGlyphImage> {
+        if key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
+            || key.flags.contains(CacheKeyFlags::PIXEL_FONT)
+        {
+            return None;
+        }
         // Keep variable instances, synthetic styles and embedded strikes on
         // their existing paths until the native adapter can replay their full
         // contract. Color artwork has already been handled by glyph_image.
-        if face.variations().next().is_some()
-            || key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
-            || key.flags.contains(CacheKeyFlags::PIXEL_FONT)
-            || [*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
-                .iter()
-                .any(|tag| face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
-        {
+        // 文件型字体优先命中 FontAssetManager 预计算的 NativeOutlineRasterFlags，避免每字形重复扫表。
+        let supports_native = info
+            .and_then(|face_info| match &face_info.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                    neomacs_font_materializer::FontAssetManager::global()
+                        .cached_file_face(path, face_info.index)
+                        .map(|record| record.supports_freetype_or_coretext_outline_raster())
+                }
+                fontdb::Source::Binary(_) => None,
+            })
+            .unwrap_or_else(|| {
+                let face = source.as_swash();
+                face.variations().next().is_none()
+                    && ![*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
+                        .iter()
+                        .any(|tag| face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
+            });
+        if !supports_native {
             return None;
         }
         let size = f32::from_bits(key.font_size_bits);

@@ -12,7 +12,10 @@ use flate2::read::GzDecoder;
 use neomacs_display_protocol::font::{FontFileAsset, FontMemoryAsset, FontOutlineAsset};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::raster_sources::{SfntFaceRasterSources, classify_sfnt_face, classify_table_directory};
@@ -196,7 +199,7 @@ const OTTO_TAG: u32 = u32::from_be_bytes(*b"OTTO");
 const TRUE_TYPE_TAG: u32 = 0x0001_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FontContainer {
+pub(crate) enum FontContainer {
     Sfnt,
     WebFont,
     LegacyBitmap(LegacyBitmapFormat),
@@ -335,6 +338,7 @@ pub(crate) fn classify_sfnt_stream(
 }
 
 impl FontContainer {
+    #[cfg(test)]
     fn read_source(
         source: &mut (impl Read + Seek),
         path: &Path,
@@ -371,7 +375,7 @@ impl FontContainer {
         }
     }
 
-    fn detect(path: &Path, bytes: &[u8], face_index: u32) -> Self {
+    pub(crate) fn detect(path: &Path, bytes: &[u8], face_index: u32) -> Self {
         if bytes.starts_with(b"wOFF") || bytes.starts_with(b"wOF2") {
             return Self::WebFont;
         }
@@ -651,63 +655,35 @@ impl FontFileCache {
         file_path: &str,
         face_index: u32,
     ) -> Result<OpenedFontDbSource, FontDbSourceError> {
-        let read_error = |error: std::io::Error| FontDbSourceError::Read {
-            path: file_path.to_owned(),
-            reason: error.to_string(),
-        };
-        let mut file = std::fs::File::open(file_path).map_err(read_error)?;
-        let (container, bytes) =
-            FontContainer::read_source(&mut file, Path::new(file_path), face_index)
-                .map_err(read_error)?;
-        match container {
-            FontContainer::LegacyBitmap(format) => Err(FontDbSourceError::Unsupported { format }),
-            // Fontconfig may resolve to WOFF/WOFF2. fontdb/ttf-parser doesn't
-            // parse those containers directly, so decode to SFNT first.
-            FontContainer::WebFont => {
-                let ids = Self::load_web_font_source(db, file_path, face_index, &bytes)?;
-                let selected_id =
-                    ids.first()
-                        .copied()
-                        .ok_or_else(|| FontDbSourceError::MissingFace {
-                            path: file_path.to_owned(),
-                            face_index,
-                        })?;
-                // Decoding extracts exactly the requested collection member
-                // into a standalone SFNT, whose local face index is zero. The
-                // durable source selector remains `face_index`; `selected_id`
-                // is the explicit mapping between those two domains.
-                Ok(OpenedFontDbSource { ids, selected_id })
-            }
-            FontContainer::Sfnt => {
-                let ids: Vec<_> = db
-                    .load_font_source(fontdb::Source::File(file_path.into()))
-                    .into_iter()
-                    .collect();
-                if ids.is_empty() {
-                    Err(FontDbSourceError::Rejected {
-                        path: file_path.to_owned(),
-                    })
-                } else {
-                    let selected_id = ids
-                        .iter()
-                        .copied()
-                        .find(|&id| db.face(id).map(|face| face.index) == Some(face_index));
-                    let Some(selected_id) = selected_id else {
-                        // `load_font_source` mutates fontdb. A rejected source
-                        // selector must not leave unrelated collection faces
-                        // registered behind an error result.
-                        for id in ids {
-                            db.remove_face(id);
-                        }
-                        return Err(FontDbSourceError::MissingFace {
-                            path: file_path.to_owned(),
-                            face_index,
-                        });
-                    };
-                    Ok(OpenedFontDbSource { ids, selected_id })
-                }
-            }
+        // 经由进程级 FontAssetManager（域 4 AssetHeap）统一读盘、容器检测与 WebFont 解码，
+        // 以 `Source::SharedFile(path, Arc<AssetBytes>)` 零拷贝注入 fontdb，彻底消除重复读盘。
+        let record = crate::asset_manager::FontAssetManager::global()
+            .open_file_face(Path::new(file_path), face_index)?;
+        let target_index = record.sfnt_face_index();
+        let ids: Vec<_> = db
+            .load_font_source(record.fontdb_source())
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Err(FontDbSourceError::Rejected {
+                path: file_path.to_owned(),
+            });
         }
+        let selected_id = ids
+            .iter()
+            .copied()
+            .find(|&id| db.face(id).map(|face| face.index) == Some(target_index));
+        let Some(selected_id) = selected_id else {
+            // `load_font_source` 会修改 fontdb；若目标 face 索引不存在，必须清理同集合其它 face。
+            for id in ids {
+                db.remove_face(id);
+            }
+            return Err(FontDbSourceError::MissingFace {
+                path: file_path.to_owned(),
+                face_index,
+            });
+        };
+        Ok(OpenedFontDbSource { ids, selected_id })
     }
 
     /// Register one exact source face under a caller-owned synthetic family.
@@ -775,34 +751,7 @@ impl FontFileCache {
         }
     }
 
-    fn load_web_font_source(
-        db: &mut fontdb::Database,
-        file_path: &str,
-        face_index: u32,
-        bytes: &[u8],
-    ) -> Result<Vec<fontdb::ID>, FontDbSourceError> {
-        let sfnt = Self::decode_web_font_to_sfnt(file_path, face_index, bytes)?;
-        ttf_parser::Face::parse(&sfnt, 0).map_err(|error| FontDbSourceError::Decode {
-            path: file_path.to_owned(),
-            reason: format!("decoded face {face_index} is not a valid standalone SFNT: {error}"),
-        })?;
-        // Keep the platform-selected webfont path as the face's durable
-        // identity while fontdb consumes the decoded standalone SFNT bytes.
-        // `Binary` would erase that identity and make exact-primary
-        // publication report no source file.
-        let ids = db.load_font_source(fontdb::Source::SharedFile(
-            PathBuf::from(file_path),
-            Arc::new(sfnt),
-        ));
-        if ids.is_empty() {
-            return Err(FontDbSourceError::Rejected {
-                path: file_path.to_owned(),
-            });
-        }
-        Ok(ids.into_iter().collect())
-    }
-
-    fn decode_web_font_to_sfnt(
+    pub(crate) fn decode_web_font_to_sfnt(
         file_path: &str,
         face_index: u32,
         bytes: &[u8],

@@ -4035,6 +4035,8 @@ dependencies = [
  "freetype-rs",
  "neomacs-display-protocol",
  "neomacs-test-fonts",
+ "neovm-valloc",
+ "parking_lot",
  "resvg",
  "sys-locale",
  "tempfile",

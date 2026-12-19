@@ -44,7 +44,9 @@ struct CachedCpuGlyph {
 
 /// 纯 CPU 字形光栅化缓存器。
 pub struct CpuGlyphCache {
-    font_system: FontSystem,
+    /// 延迟初始化的字体系统：构造时不触发全系统字体目录扫描，
+    /// 首次实际光栅化字形时通过 `neomacs_font_materializer::reset_system_font_system` 按平台策略加载。
+    font_system: Option<FontSystem>,
     swash_cache: SwashCache,
     entries: FxHashMap<CpuGlyphKey, CachedCpuGlyph>,
     single_char_cache: FxHashMap<char, Arc<str>>,
@@ -61,13 +63,22 @@ impl Default for CpuGlyphCache {
 impl CpuGlyphCache {
     pub fn new() -> Self {
         Self {
-            font_system: FontSystem::new(),
+            font_system: None,
             swash_cache: SwashCache::new(),
             entries: FxHashMap::default(),
             single_char_cache: FxHashMap::default(),
             hits: 0,
             misses: 0,
         }
+    }
+
+    fn ensure_font_system(&mut self) -> &mut FontSystem {
+        self.font_system.get_or_insert_with(|| {
+            let mut system =
+                FontSystem::new_with_locale_and_db("en-US".to_owned(), cosmic_text::fontdb::Database::new());
+            neomacs_font_materializer::reset_system_font_system(&mut system);
+            system
+        })
     }
 
     pub fn sweep_stale(&mut self, current_frame: u64, max_idle_frames: u64) {
@@ -151,7 +162,9 @@ impl CpuGlyphCache {
         font_size: f32,
         scale_factor: f32,
     ) -> Option<CpuGlyphBitmap> {
-        if self.font_system.db().faces().next().is_none() {
+        let _ = self.ensure_font_system();
+        let font_system = self.font_system.as_mut()?;
+        if font_system.db().faces().next().is_none() {
             return None;
         }
         let fam = match family.to_ascii_lowercase().as_str() {
@@ -166,17 +179,17 @@ impl CpuGlyphCache {
             .style(if italic { Style::Italic } else { Style::Normal });
 
         let metrics = Metrics::new(font_size, (font_size * 1.3).max(font_size + 1.0));
-        let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        buffer.set_size(&mut self.font_system, None, None);
-        buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.font_system, false);
+        let mut buffer = Buffer::new(font_system, metrics);
+        buffer.set_size(font_system, None, None);
+        buffer.set_text(font_system, text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(font_system, false);
 
         for run in buffer.layout_runs() {
             for glyph in run.glyphs.iter() {
                 let physical = glyph.physical((0.0, 0.0), scale_factor);
                 let Some(img) = self
                     .swash_cache
-                    .get_image_uncached(&mut self.font_system, physical.cache_key)
+                    .get_image_uncached(font_system, physical.cache_key)
                 else {
                     continue;
                 };

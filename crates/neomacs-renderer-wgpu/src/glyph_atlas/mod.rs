@@ -1771,9 +1771,9 @@ impl WgpuGlyphAtlas {
         #[cfg(target_os = "macos")]
         if render_mode == GlyphRenderMode::Alpha
             && let Some(info) = self.font_system.db().face(cache_key.font_id)
-            && let Some(image) =
-                self.native_rasterizer
-                    .rasterize(&font, &info.post_script_name, cache_key)
+            && let Some(image) = self
+                .native_rasterizer
+                .rasterize_with_info(&font, info, cache_key)
         {
             return Some(image);
         }

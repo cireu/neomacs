@@ -980,111 +980,38 @@ std::cfg_select! {
     }
 }
 
-/// One langsys of an OpenType script: `None` tag = the default langsys.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OtfLangSys {
-    pub tag: Option<String>,
-    pub features: Vec<String>,
-}
+pub use neomacs_font_materializer::{
+    OtfCapability, OtfLangSys, OtfScript, otf_capability_from_bytes,
+};
 
-/// One script of a GSUB/GPOS table with its langsyses (default first).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OtfScript {
-    pub tag: String,
-    pub lang_syses: Vec<OtfLangSys>,
-}
-
-/// GSUB/GPOS capability of a font file, shaped like GNU's
-/// `hbfont_otf_capability` (src/hbfont.c): per table, scripts in table
-/// order; per script the default langsys first (tag `None`) then named
-/// langsyses in table order, langsyses without features skipped; features
-/// are the langsys's feature indices mapped to tags in index order. Tags
-/// keep their trailing spaces ("MKD ").
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct OtfCapability {
-    pub gsub: Vec<OtfScript>,
-    pub gpos: Vec<OtfScript>,
-}
-
-/// Metadata belongs to the native FontMetricsService and is retired with its
-/// caches. Store only parsed capabilities, never whole font allocations.
+/// 供 `FontMetricsService` 持有的 OTF 能力查询适配器。
+///
+/// 生产路径直接委托给进程级 `FontAssetManager`（共享域 4 `AssetHeap` 中的 `FontBlob` 与
+/// `OnceLock<OtfCapability>`，避免与 `fontdb` / 度量层重复整文件读盘）；
+/// `otf_cache_test` 所需的自定义读取注入入口仅保留在 `#[cfg(all(test, unix))]` 中。
 #[derive(Default)]
 pub(crate) struct OtfCapabilityCache {
-    entries: std::collections::HashMap<(String, u32), (OtfFileIdentity, Option<OtfCapability>)>,
+    #[cfg(all(test, unix))]
+    entries: std::collections::HashMap<
+        (String, u32),
+        (neomacs_font_materializer::FontFileIdentity, Option<OtfCapability>),
+    >,
 }
 
+#[cfg(all(test, unix))]
 const OTF_CAPABILITY_CACHE_CAP: usize = 256;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OtfFileIdentity {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    changed: (i64, i64),
-    #[cfg(windows)]
-    created: u64,
-    #[cfg(windows)]
-    last_write_ticks: u64,
-    #[cfg(windows)]
-    file_attributes: u32,
-}
-
-impl OtfFileIdentity {
-    fn for_file(file: &str) -> Option<Self> {
-        // Unix 使用 (dev, ino, ctime, mtime, len)；Windows 使用单次轻量
-        // GetFileAttributesExW 获取的 100ns 精度创建时间/修改时间、大小与属性，
-        // 避免缓存恒 miss 导致每次 font-info/font-at 都整文件重读十几 MB 的字体。
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = file;
-            None
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            let metadata = std::fs::metadata(file).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some(Self {
-                len: metadata.file_size(),
-                modified: metadata.modified().ok()?,
-                created: metadata.creation_time(),
-                last_write_ticks: metadata.last_write_time(),
-                file_attributes: metadata.file_attributes(),
-            })
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::metadata(file).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            Some(Self {
-                len: metadata.len(),
-                modified: metadata.modified().ok()?,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            })
-        }
-    }
-}
 
 impl OtfCapabilityCache {
     pub(crate) fn clear(&mut self) {
+        #[cfg(all(test, unix))]
         self.entries.clear();
     }
 
     pub(crate) fn get(&mut self, file: &str, face_index: u32) -> Option<OtfCapability> {
-        self.get_with(file, face_index, |path| std::fs::read(path))
+        neomacs_font_materializer::FontAssetManager::global().otf_capability(file, face_index)
     }
 
+    #[cfg(all(test, unix))]
     fn get_with(
         &mut self,
         file: &str,
@@ -1092,23 +1019,20 @@ impl OtfCapabilityCache {
         read: impl FnOnce(&str) -> std::io::Result<Vec<u8>>,
     ) -> Option<OtfCapability> {
         let key = (file.to_owned(), face_index);
-        let identity = OtfFileIdentity::for_file(file);
+        let identity = neomacs_font_materializer::FontFileIdentity::for_file(std::path::Path::new(file));
         if let Some(identity) = &identity
             && let Some((cached_identity, capability)) = self.entries.get(&key)
             && identity == cached_identity
         {
             return capability.clone();
         }
-        // Never return an earlier successful observation after a missing,
-        // unreadable or changed file. Read errors remain immediately retryable.
         self.entries.remove(&key);
         let data = read(file).ok()?;
         let capability = otf_capability_from_bytes(&data, face_index);
-        // A malformed but unchanged readable asset may cache None; a changing
-        // asset is not cached. This is a metadata observation, not an atomic
-        // defense against adversarial concurrent file replacement.
         if let Some(identity) = identity
-            && Some(&identity) == OtfFileIdentity::for_file(file).as_ref()
+            && Some(&identity)
+                == neomacs_font_materializer::FontFileIdentity::for_file(std::path::Path::new(file))
+                    .as_ref()
         {
             if self.entries.len() >= OTF_CAPABILITY_CACHE_CAP {
                 self.clear();
@@ -1124,68 +1048,8 @@ impl OtfCapabilityCache {
 mod otf_cache_tests;
 
 pub fn otf_capability(file: &str, face_index: u32) -> Option<OtfCapability> {
-    // 独立调用入口同样走受文件身份校验保护的共享缓存，避免绕过缓存重复整文件读取。
-    static GLOBAL_OTF_CAPABILITY_CACHE: std::sync::OnceLock<std::sync::Mutex<OtfCapabilityCache>> =
-        std::sync::OnceLock::new();
-    let cache = GLOBAL_OTF_CAPABILITY_CACHE.get_or_init(|| {
-        std::sync::Mutex::new(OtfCapabilityCache::default())
-    });
-    cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(file, face_index)
-}
-
-pub fn otf_capability_from_bytes(data: &[u8], face_index: u32) -> Option<OtfCapability> {
-    let face = ttf_parser::Face::parse(data, face_index).ok()?;
-    let tables = face.tables();
-    Some(OtfCapability {
-        gsub: tables.gsub.map(otf_table_scripts).unwrap_or_default(),
-        gpos: tables.gpos.map(otf_table_scripts).unwrap_or_default(),
-    })
-}
-
-fn otf_table_scripts(table: ttf_parser::opentype_layout::LayoutTable) -> Vec<OtfScript> {
-    // GNU only reports a table with at least one feature tag.
-    if table.features.is_empty() {
-        return Vec::new();
-    }
-    let feature_tag = |index: u16| -> Option<String> {
-        table
-            .features
-            .get(index)
-            .map(|feature| tag_string(feature.tag))
-    };
-    let mut scripts = Vec::new();
-    for script in table.scripts {
-        let mut lang_syses = Vec::new();
-        let mut push_langsys =
-            |tag: Option<String>, lang: ttf_parser::opentype_layout::LanguageSystem| {
-                let features: Vec<String> = lang
-                    .feature_indices
-                    .into_iter()
-                    .filter_map(feature_tag)
-                    .collect();
-                if !features.is_empty() {
-                    lang_syses.push(OtfLangSys { tag, features });
-                }
-            };
-        if let Some(default) = script.default_language {
-            push_langsys(None, default);
-        }
-        for lang in script.languages {
-            push_langsys(Some(tag_string(lang.tag)), lang);
-        }
-        scripts.push(OtfScript {
-            tag: tag_string(script.tag),
-            lang_syses,
-        });
-    }
-    scripts
-}
-
-fn tag_string(tag: ttf_parser::Tag) -> String {
-    String::from_utf8_lossy(&tag.to_bytes()).into_owned()
+    // 统一经由进程级 FontAssetManager 查询，与 fontdb / 度量层共享同一份 AssetHeap 字体载荷。
+    neomacs_font_materializer::FontAssetManager::global().otf_capability(file, face_index)
 }
 
 #[cfg(test)]

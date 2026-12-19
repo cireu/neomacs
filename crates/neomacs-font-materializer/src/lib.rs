@@ -5,6 +5,7 @@
 //! opened font. File-container detection, FreeType handles, fixed-strike
 //! selection, and pixel-format normalization remain implementation details.
 
+pub mod asset_manager;
 pub mod cluster;
 pub mod color_glyph;
 pub mod font_match;
@@ -14,6 +15,12 @@ mod fontdb;
 pub mod raster_sources;
 pub mod subpixel;
 
+pub use asset_manager::{
+    FontAssetManager, FontAssetManagerStats, FontBlob, FontBytesBacking, FontFaceRecord,
+    FontFileIdentity, NativeOutlineRasterFlags, OtfCapability, OtfLangSys, OtfScript,
+    PortableFontPxMetrics, PortableFontTableMetrics, otf_capability_from_bytes,
+    portable_px_metrics_from_bytes,
+};
 pub use color_glyph::{
     ColorGlyphError, ColorGlyphRaster, ColorGlyphRasterizer, ColorGlyphRequest, Tag,
     layered_color_glyph_claim,

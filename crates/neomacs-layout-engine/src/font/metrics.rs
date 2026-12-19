@@ -47,7 +47,7 @@ fn swash_file_replay(identity: &ResolvedFontIdentity) -> Option<FontReplay> {
         asset: FontOutlineAsset::File(asset),
     })
 }
-use ttf_parser::Face as TtfFace;
+use neomacs_font_materializer::{FontAssetManager, PortableFontPxMetrics, PortableFontTableMetrics};
 
 #[cfg(test)]
 pub(crate) mod test_catalog;
@@ -107,6 +107,18 @@ impl FontVerticalMetrics {
     }
 }
 
+fn font_px_metrics_from_portable(metrics: PortableFontPxMetrics) -> crate::font::probe::FontPxMetrics {
+    crate::font::probe::FontPxMetrics {
+        pixel_size: metrics.pixel_size,
+        height: metrics.height,
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        max_width: metrics.max_width,
+        space_width: metrics.space_width,
+        average_width: metrics.average_width,
+    }
+}
+
 /// Compute portable OpenType table pixel metrics from raw outline bytes.
 ///
 /// Shared by `FontMetricsService::font_px_metrics_from_selected_face` and
@@ -119,77 +131,28 @@ pub(crate) fn font_px_metrics_from_outline_bytes(
     font_size: f32,
     variations: &[neomacs_display_protocol::font::FontVariationCoord],
 ) -> Option<crate::font::probe::FontPxMetrics> {
-    let mut face = TtfFace::parse(font_data, face_index).ok()?;
-    for variation in variations {
-        let tag = variation.tag().to_be_bytes();
-        let _ = face.set_variation(ttf_parser::Tag::from_bytes(&tag), variation.value());
-    }
-
-    let pixel_size = font_size.round().max(1.0) as u32;
-    let units_per_em = face.units_per_em().max(1) as f32;
-    let scale = pixel_size as f32 / units_per_em;
-    let ascent = (face.ascender() as f32 * scale).ceil().max(0.0) as i32;
-    let descent = (-(face.descender() as f32) * scale).ceil().max(0.0) as i32;
-    let height = ascent + descent;
-
-    let mut max_width = 0i32;
-    let mut space_width = 0i32;
-    let mut average_width = 0i64;
-    let mut count = 0i64;
-    for byte in 32u8..127 {
-        let glyph = face
-            .glyph_index(char::from(byte))
-            .unwrap_or(ttf_parser::GlyphId(0));
-        let width = face
-            .glyph_hor_advance(glyph)
-            .map(|advance| (advance as f32 * scale).round().max(0.0) as i32)
-            .unwrap_or(0);
-        if width <= 0 {
-            continue;
-        }
-        max_width = max_width.max(width);
-        if byte == b' ' {
-            space_width = width;
-        }
-        average_width += i64::from(width);
-        count += 1;
-    }
-    if count == 0 || height <= 0 {
-        return None;
-    }
-
-    Some(crate::font::probe::FontPxMetrics {
-        pixel_size,
-        height,
-        ascent,
-        descent,
-        max_width,
-        space_width,
-        average_width: (average_width / count) as i32,
-    })
+    neomacs_font_materializer::portable_px_metrics_from_bytes(
+        font_data,
+        face_index,
+        font_size,
+        variations,
+    )
+    .map(font_px_metrics_from_portable)
 }
 
 /// Compute portable OpenType table pixel metrics from a materialized outline
 /// asset (`File` or `Memory`).
+///
+/// 统一经由进程级 `FontAssetManager` 查询缓存的 `PortableFontTableMetrics`：
+/// 无变体轴坐标时零读盘、零 `Face::parse`；含变体轴坐标时亦复用 `AssetHeap` 内存字节。
 pub(crate) fn font_px_metrics_from_outline_asset(
     asset: &neomacs_display_protocol::font::FontOutlineAsset,
     font_size: f32,
     variations: &[neomacs_display_protocol::font::FontVariationCoord],
 ) -> Option<crate::font::probe::FontPxMetrics> {
-    match asset {
-        neomacs_display_protocol::font::FontOutlineAsset::Memory(memory) => {
-            font_px_metrics_from_outline_bytes(
-                memory.bytes(),
-                memory.face_index(),
-                font_size,
-                variations,
-            )
-        }
-        neomacs_display_protocol::font::FontOutlineAsset::File(file) => {
-            let bytes = std::fs::read(file.path()).ok()?;
-            font_px_metrics_from_outline_bytes(&bytes, file.face_index(), font_size, variations)
-        }
-    }
+    FontAssetManager::global()
+        .portable_px_metrics(asset, font_size, variations)
+        .map(font_px_metrics_from_portable)
 }
 
 /// Provenance of one metric observation.
@@ -2213,6 +2176,9 @@ impl FontMetricsService {
                 && process_catalog_generation_changed(
                     self.font_resolver.published_catalog_generation(),
                 );
+            if process_catalog_changed {
+                let _ = FontAssetManager::global().on_catalog_generation_changed();
+            }
             let process_rendering_changed =
                 policy_changed && process_render_options_changed(options);
             let clear_orders = process_catalog_changed || process_rendering_changed;
@@ -3638,54 +3604,55 @@ impl FontMetricsService {
             }
         }
 
+        let build_observation = |table_metrics: &PortableFontTableMetrics| {
+            let (ascent, descent, line_height) = table_metrics.vertical_metrics_at(font_size);
+
+            // GNU xdisp.c prefers font-global metrics (FONT_BASE /
+            // FONT_DESCENT) and only falls back to per-glyph extents for
+            // pathological fonts. Reject obviously bogus table data here
+            // and let the caller fall back to glyph-box probing.
+            if !ascent.is_finite()
+                || !descent.is_finite()
+                || !line_height.is_finite()
+                || ascent <= 0.0
+                || descent <= 0.0
+                || line_height <= 0.0
+                || line_height > font_size * 4.0
+            {
+                return None;
+            }
+
+            Some(FontVerticalObservation {
+                metrics: FontVerticalMetrics {
+                    ascent,
+                    descent,
+                    line_height,
+                },
+                advances: None,
+                effective_size: GraphicFontSizePx::new(font_size),
+                // 复用同一份表度量快照计算 canonical integer opening metric，零二次 Face::parse。
+                image_pixel_size: table_metrics
+                    .px_metrics_at(font_size)
+                    .and_then(|metrics| std::num::NonZeroU32::new(metrics.pixel_size)),
+                source: FontMetricSource::SelectedFontTables,
+            })
+        };
+
+        // 优先从进程级 FontAssetManager 直接命中缓存的 PortableFontTableMetrics。
+        if let Some(face_info) = self.font_system.db().face(font_id)
+            && let fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) =
+                &face_info.source
+            && let Some(record) =
+                FontAssetManager::global().cached_file_face(path, face_info.index)
+        {
+            return build_observation(record.portable_table_metrics());
+        }
+
         self.font_system
             .db()
             .with_face_data(font_id, |font_data, face_index| {
-                let face = TtfFace::parse(font_data, face_index).ok()?;
-                let units_per_em = face.units_per_em().max(1) as f32;
-                let scale = font_size / units_per_em;
-                // GNU GUI backends publish frame line height as the font
-                // backend's integer ascent plus integer descent.  Do the
-                // same here instead of trusting the typographic height table
-                // or a synthetic multiplier.
-                let ascent = (face.ascender() as f32 * scale).ceil().max(0.0);
-                let descent = (-(face.descender() as f32) * scale).ceil().max(0.0);
-                let line_height = (ascent + descent).max(1.0);
-
-                // GNU xdisp.c prefers font-global metrics (FONT_BASE /
-                // FONT_DESCENT) and only falls back to per-glyph extents for
-                // pathological fonts. Reject obviously bogus table data here
-                // and let the caller fall back to glyph-box probing.
-                if !ascent.is_finite()
-                    || !descent.is_finite()
-                    || !line_height.is_finite()
-                    || ascent <= 0.0
-                    || descent <= 0.0
-                    || line_height <= 0.0
-                    || line_height > font_size * 4.0
-                {
-                    return None;
-                }
-
-                Some(FontVerticalObservation {
-                    metrics: FontVerticalMetrics {
-                        ascent,
-                        descent,
-                        line_height,
-                    },
-                    advances: None,
-                    effective_size: GraphicFontSizePx::new(font_size),
-                    // The same selected outline supplies the canonical integer
-                    // opening metric; keep generic fractional geometry intact.
-                    image_pixel_size: font_px_metrics_from_outline_bytes(
-                        font_data,
-                        face_index,
-                        font_size,
-                        &[],
-                    )
-                    .and_then(|metrics| std::num::NonZeroU32::new(metrics.pixel_size)),
-                    source: FontMetricSource::SelectedFontTables,
-                })
+                let table_metrics = PortableFontTableMetrics::from_bytes(font_data, face_index)?;
+                build_observation(&table_metrics)
             })
             .flatten()
     }
@@ -6182,6 +6149,7 @@ impl FontMetricsService {
         let _ = self.font_catalog.observe(change);
         let _ =
             process_catalog_generation_changed(self.font_resolver.published_catalog_generation());
+        let _ = FontAssetManager::global().on_catalog_generation_changed();
         self.clear_caches();
         self.font_instances.invalidate_catalog_records();
     }

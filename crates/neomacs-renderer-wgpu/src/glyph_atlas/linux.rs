@@ -77,16 +77,30 @@ impl NativeRasterizer {
         key: CacheKey,
         mode: GlyphRenderMode,
     ) -> Option<RasterGlyphImage> {
-        let swash_face = source.as_swash();
+        if key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
+            || key.flags.contains(CacheKeyFlags::PIXEL_FONT)
+        {
+            return None;
+        }
         // These sources need their existing variation, synthesis or artwork
         // replay contracts. A monochrome outline must not replace that ink.
-        if swash_face.variations().next().is_some()
-            || key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
-            || key.flags.contains(CacheKeyFlags::PIXEL_FONT)
-            || [*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
-                .iter()
-                .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
-        {
+        // 优先直接读取 FontAssetManager 预计算好的 NativeOutlineRasterFlags，避免每字形重复扫表。
+        let supports_native = match &info.source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                neomacs_font_materializer::FontAssetManager::global()
+                    .cached_file_face(path, info.index)
+                    .map(|record| record.supports_freetype_or_coretext_outline_raster())
+            }
+            fontdb::Source::Binary(_) => None,
+        }
+        .unwrap_or_else(|| {
+            let swash_face = source.as_swash();
+            swash_face.variations().next().is_none()
+                && ![*b"sbix", *b"CBDT", *b"EBDT", *b"COLR", *b"SVG "]
+                    .iter()
+                    .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
+        });
+        if !supports_native {
             return None;
         }
         let size = f32::from_bits(key.font_size_bits);

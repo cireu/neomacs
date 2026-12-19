@@ -783,12 +783,7 @@ fn supported_variation_axis_tags(font: &CTFont) -> Vec<u32> {
 }
 
 fn is_font_collection_file(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 4];
-    file.read_exact(&mut header).is_ok() && &header == b"ttcf"
+    neomacs_font_materializer::FontAssetManager::global().is_font_collection_file(Path::new(path))
 }
 
 fn open_exact_coretext_font(

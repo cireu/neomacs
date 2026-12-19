@@ -260,6 +260,14 @@ fn face_file_and_index(face: &fontdb::FaceInfo) -> Option<(String, u32)> {
 }
 
 fn face_weight_axis_range(db: &Database, id: fontdb::ID) -> Option<(u16, u16)> {
+    // 优先复用 FontAssetManager 已缓存的变体轴元信息，避免重复执行 `ttf_parser::Face::parse`。
+    if let Some(info) = db.face(id)
+        && let Some((path, index)) = face_file_and_index(info)
+        && let Some(record) =
+            crate::asset_manager::FontAssetManager::global().cached_file_face(std::path::Path::new(&path), index)
+    {
+        return record.weight_axis_range();
+    }
     db.with_face_data(id, |font_data, face_index| {
         let face = TtfFace::parse(font_data, face_index).ok()?;
         let wght = Tag::from_bytes(b"wght");

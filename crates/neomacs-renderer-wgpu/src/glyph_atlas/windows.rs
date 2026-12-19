@@ -124,19 +124,30 @@ impl NativeRasterizer {
         if !size.is_finite() || size <= 0.0 || size > 8192.0 {
             return Err(DWriteRasterError::InvalidSize);
         }
-        // 按 fontdb::ID 缓存表检查结果、is_thin_font 与 IDWriteFontFace，
-        // 避免每个冷字形都重复扫描 7 个 OpenType 表和 variations()。
+        // 按 fontdb::ID 缓存表检查结果、is_thin_font 与 IDWriteFontFace；
+        // 文件型字体优先直接读取 FontAssetManager 预计算好的 NativeOutlineRasterFlags，
+        // 避免重复扫描 7 个 OpenType 表和 variations()。
         let cached = match self.faces.entry(key.font_id).or_insert_with(|| {
-            let swash_face = source.as_swash();
-            let has_outline = [*b"glyf", *b"CFF ", *b"CFF2"]
-                .iter()
-                .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some());
-            if !has_outline
-                || swash_face.variations().next().is_some()
-                || [*b"sbix", *b"CBDT", *b"COLR", *b"SVG "]
+            let supports_native = match &info.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                    neomacs_font_materializer::FontAssetManager::global()
+                        .cached_file_face(path, info.index)
+                        .map(|record| record.supports_dwrite_outline_raster())
+                }
+                fontdb::Source::Binary(_) => None,
+            }
+            .unwrap_or_else(|| {
+                let swash_face = source.as_swash();
+                let has_outline = [*b"glyf", *b"CFF ", *b"CFF2"]
                     .iter()
-                    .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
-            {
+                    .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some());
+                has_outline
+                    && swash_face.variations().next().is_none()
+                    && ![*b"sbix", *b"CBDT", *b"COLR", *b"SVG "]
+                        .iter()
+                        .any(|tag| swash_face.table_by_tag(u32::from_be_bytes(*tag)).is_some())
+            });
+            if !supports_native {
                 return CachedFaceEntry::Unsupported;
             }
             let Some(font_file) =

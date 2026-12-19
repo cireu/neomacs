@@ -17,9 +17,12 @@
 mod colr;
 mod svg;
 
-use crate::raster_sources::{ColorGlyphSource, SfntFaceRasterSources, classify_sfnt_face};
+use crate::asset_manager::{FontAssetManager, FontFaceRecord};
+use crate::fontdb::FontDbSourceError;
+use crate::raster_sources::{ColorGlyphSource, SfntFaceRasterSources};
 use neomacs_display_protocol::font::FontOutlineAsset;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// A rasterized color glyph, positioned relative to the pen origin.
@@ -132,32 +135,6 @@ impl ColorGlyphRaster {
     }
 }
 
-/// Classify one file face from its table directory, without reading its
-/// payload.
-///
-/// `None` covers "not an SFNT container" and "no such face index", both of
-/// which mean this rasterizer owns nothing in the file.
-fn classify_file(
-    path: &str,
-    face_index: u32,
-) -> Result<Option<SfntFaceRasterSources>, ColorGlyphError> {
-    use std::io::Read;
-    let read_error = |error: std::io::Error| ColorGlyphError::Read {
-        path: path.to_owned(),
-        reason: error.to_string(),
-    };
-    let mut file = std::fs::File::open(path).map_err(read_error)?;
-    let mut header = Vec::with_capacity(12);
-    (&mut file)
-        .take(12)
-        .read_to_end(&mut header)
-        .map_err(read_error)?;
-    match crate::fontdb::classify_sfnt_stream(&mut file, &header, face_index).map_err(read_error)? {
-        crate::fontdb::StreamedSfntSource::Sfnt(sources) => Ok(sources),
-        crate::fontdb::StreamedSfntSource::NotSfnt => Ok(None),
-    }
-}
-
 /// Key for one exact source face, mirroring the identity the display side
 /// uses for pinning: durable path or verified memory payload, plus face index.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -181,17 +158,16 @@ impl ColorFaceKey {
     }
 }
 
-/// Bytes plus the face index they must be parsed at.
+/// 基于 `FontAssetManager` 托管的不可变 face 记录，零拷贝复用 `AssetHeap` 字节。
 #[derive(Clone, Debug)]
 struct ColorFaceBytes {
-    bytes: Arc<Vec<u8>>,
-    face_index: u32,
+    record: Arc<FontFaceRecord>,
     sources: SfntFaceRasterSources,
 }
 
 impl ColorFaceBytes {
     fn face(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(&self.bytes, self.face_index).ok()
+        self.record.ttf_face()
     }
 }
 
@@ -307,45 +283,72 @@ impl ColorGlyphRasterizer {
     fn open_color_face(
         asset: &FontOutlineAsset,
     ) -> Result<Option<ColorFaceBytes>, ColorGlyphError> {
-        let (path, bytes, face_index) = match asset {
-            FontOutlineAsset::File(asset) => {
-                let path = asset.path().to_owned();
-                let face_index = asset.face_index();
-                // Classify from the table directory first: the overwhelming
-                // majority of faces carry no color source, and reading a
-                // multi-megabyte font to learn that is avoidable work.
-                if classify_file(&path, face_index)?
+        let manager = FontAssetManager::global();
+        let (path, face_index, record) = match asset {
+            FontOutlineAsset::File(file) => {
+                let path = file.path().to_owned();
+                let face_index = file.face_index();
+                // 优先走 FontAssetManager 缓存或轻量表目录流式探测：无彩色表的非缓存字体无需整文件入堆。
+                let classified = manager
+                    .classify_file_face(Path::new(&path), face_index)
+                    .map_err(|error| ColorGlyphError::Read {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    })?;
+                if classified
                     .is_none_or(|sources| sources.color_glyph_sources().next().is_none())
                 {
                     return Ok(None);
                 }
-                let bytes = std::fs::read(&path).map_err(|error| ColorGlyphError::Read {
-                    path: path.clone(),
-                    reason: error.to_string(),
-                })?;
-                (path, Arc::new(bytes), face_index)
+                let record = manager
+                    .open_file_face(Path::new(&path), face_index)
+                    .map_err(|error| map_fontdb_error_to_color(&path, face_index, error))?;
+                (path, face_index, record)
             }
-            FontOutlineAsset::Memory(asset) => (
-                asset.key().to_owned(),
-                asset.shared_bytes(),
-                asset.face_index(),
-            ),
+            FontOutlineAsset::Memory(memory) => {
+                let path = memory.key().to_owned();
+                let face_index = memory.face_index();
+                // 内存资产可能不是有效彩色字体：若表目录无彩色表直接返回 Ok(None)，保持既有契约。
+                let Some(sources) =
+                    crate::raster_sources::classify_sfnt_face(memory.bytes(), face_index)
+                else {
+                    return Ok(None);
+                };
+                if sources.color_glyph_sources().next().is_none() {
+                    return Ok(None);
+                }
+                let record = manager
+                    .open_memory_face(memory)
+                    .map_err(|error| map_fontdb_error_to_color(&path, face_index, error))?;
+                (path, face_index, record)
+            }
         };
-        let Some(sources) = classify_sfnt_face(&bytes[..], face_index) else {
-            return Ok(None);
-        };
+        let sources = record.raster_sources();
         if sources.color_glyph_sources().next().is_none() {
             return Ok(None);
         }
-        let face = ColorFaceBytes {
-            bytes,
-            face_index,
-            sources,
-        };
+        let face = ColorFaceBytes { record, sources };
         if face.face().is_none() {
             return Err(ColorGlyphError::MissingFace { path, face_index });
         }
         Ok(Some(face))
+    }
+}
+
+fn map_fontdb_error_to_color(
+    path: &str,
+    face_index: u32,
+    error: FontDbSourceError,
+) -> ColorGlyphError {
+    match error {
+        FontDbSourceError::Read { path, reason } => ColorGlyphError::Read { path, reason },
+        FontDbSourceError::MissingFace { path, face_index } => {
+            ColorGlyphError::MissingFace { path, face_index }
+        }
+        _ => ColorGlyphError::MissingFace {
+            path: path.to_owned(),
+            face_index,
+        },
     }
 }
 

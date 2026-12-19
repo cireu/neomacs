@@ -22,7 +22,7 @@ use super::{
 };
 use neomacs_display_protocol::font::{FontBackendKind, ResolvedFontIdentity};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Coverage cache key for CoreText fonts. Character coverage is determined by
@@ -30,24 +30,11 @@ use std::sync::{Arc, Mutex};
 /// coordinates.
 type CoreTextCoverageKey = (Option<String>, u32, Option<String>);
 
-/// Cached face-index table for a local font file read by `CoreTextBackend`.
-///
-/// A single-face file (including single-file variable fonts like `Skia.ttf`
-/// whose named instances have distinct PostScript names) always maps every
-/// instance to face index `0`, independent of which PostScript name was queried
-/// first. Multi-face collections map each face's PostScript name to its index.
-#[derive(Debug)]
-enum CachedFileFaces {
-    SingleFace,
-    Collection(HashMap<String, u32>),
-}
-
 /// CoreText adapter for native macOS family matching and cascade fallback.
 #[derive(Debug, Default)]
 pub struct CoreTextBackend {
     catalog: catalog::CoreTextCatalogMonitor,
     native_assets: NativeFontAssetCache,
-    file_faces: Mutex<HashMap<PathBuf, CachedFileFaces>>,
     /// Per-backend `CFCharacterSet` bitmap snapshots for opened fonts, keyed by
     /// `(file_path, file_face_index, postscript_name)` (without variation
     /// coords) and cleared on every catalog generation bump.
@@ -148,10 +135,6 @@ impl FontBackend for CoreTextBackend {
 
     fn advance_catalog_generation(&mut self) {
         self.native_assets.clear();
-        self.file_faces
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
         self.opened_charsets
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -372,50 +355,9 @@ impl CoreTextBackend {
         path: &Path,
         postscript_name: &str,
     ) -> Option<u32> {
-        {
-            let cache = self
-                .file_faces
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(cached) = cache.get(path) {
-                return match cached {
-                    CachedFileFaces::SingleFace => Some(0),
-                    CachedFileFaces::Collection(faces) => faces.get(postscript_name).copied(),
-                };
-            }
-        }
-
-        let data = std::fs::read(path).ok()?;
-        let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
-        let (cached, selected) = if face_count == 1 {
-            ttf_parser::Face::parse(&data, 0).ok()?;
-            (CachedFileFaces::SingleFace, Some(0))
-        } else {
-            let mut faces = HashMap::new();
-            for face_index in 0..face_count {
-                let name = ttf_parser::Face::parse(&data, face_index)
-                    .ok()
-                    .and_then(|face| {
-                        face.names()
-                            .into_iter()
-                            .find(|name| {
-                                name.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
-                                    && name.is_unicode()
-                            })
-                            .and_then(|name| name.to_string())
-                    });
-                if let Some(name) = name {
-                    faces.insert(name, face_index);
-                }
-            }
-            let selected = faces.get(postscript_name).copied();
-            (CachedFileFaces::Collection(faces), selected)
-        };
-        self.file_faces
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.to_path_buf(), cached);
-        selected
+        // 统一委托给进程级 FontAssetManager 复用 AssetHeap 字节与延迟构建的 TTC PostScript 索引。
+        neomacs_font_materializer::FontAssetManager::global()
+            .find_face_by_postscript(path, postscript_name)
     }
 }
 
