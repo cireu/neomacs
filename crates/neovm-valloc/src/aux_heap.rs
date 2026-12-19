@@ -969,10 +969,15 @@ unsafe impl allocator_api2::alloc::Allocator for AuxiliaryAllocator {
             let dangling = NonNull::without_provenance(align);
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
-        let (ptr, usable) = AuxiliaryHeap::global()
+        let (ptr, _usable) = AuxiliaryHeap::global()
             .alloc_usable(layout.size(), layout.align())
             .map_err(|_| allocator_api2::alloc::AllocError)?;
-        Ok(NonNull::slice_from_raw_parts(ptr, usable))
+        // 严禁把大于 `layout.size()` 的 `usable`（例如 `large_cache` 最高 2x 复用块）
+        // 暴露给 `allocator_api2::alloc::Allocator` 消费者：
+        // `hashbrown::raw::RawTableInner::new_uninitialized` 会依据返回切片长度自动放大
+        // `new_table.bucket_mask`，而 `RawTable::clone` 随后按 `new_table.bucket_mask + 17`
+        // 拷贝 `old_table.ctrl`，必然导致跨页越界读崩溃或静默破坏哈希桶映射。
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
     #[inline]
@@ -982,5 +987,35 @@ unsafe impl allocator_api2::alloc::Allocator for AuxiliaryAllocator {
         }
         // SAFETY: `ptr` 由本 `AuxiliaryAllocator::allocate` 在 `layout.size() > 0` 时返回且尚未释放。
         unsafe { AuxiliaryHeap::global().dealloc(ptr) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allocator_api2::alloc::{Allocator, Layout};
+
+    /// 回归测试：大对象 `large_cache` 命中高达 2x 的复用块时，
+    /// `AuxiliaryAllocator::allocate` 返回切片长度必须严格等于 `layout.size()`，
+    /// 避免 `hashbrown::RawTableInner::new_uninitialized` 据此擅自翻倍 `bucket_mask`
+    /// 进而引发 `RawTable::clone()` 跨页越界读（0xC0000005）或静默破坏哈希表。
+    #[test]
+    fn aux_allocator_returns_exact_layout_size_on_large_cache_2x_reuse() {
+        let alloc = AuxiliaryAllocator;
+        // 先申请并释放 0x2a000（42 页）进入 `large_cache`（<= 256 KiB）
+        let big_layout = Layout::from_size_align(0x2a000, 16).unwrap();
+        let big_slice = alloc.allocate(big_layout).expect("allocate big block");
+        assert_eq!(big_slice.len(), big_layout.size());
+        unsafe { alloc.deallocate(big_slice.cast::<u8>(), big_layout) };
+
+        // 再申请 2048 桶 * 40B + 2048 + 16 = 0x14810（对齐后 0x15000，恰好 <= 0x2a000 <= 2 * 0x15000）
+        let small_layout = Layout::from_size_align(0x14810, 16).unwrap();
+        let small_slice = alloc.allocate(small_layout).expect("allocate 2048-bucket table");
+        assert_eq!(
+            small_slice.len(),
+            small_layout.size(),
+            "Allocator::allocate 严禁向 hashbrown 暴露超额 usable 长度"
+        );
+        unsafe { alloc.deallocate(small_slice.cast::<u8>(), small_layout) };
     }
 }

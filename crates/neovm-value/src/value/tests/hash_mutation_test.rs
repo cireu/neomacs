@@ -370,3 +370,33 @@ fn image_hash_pacing_typed_remove_preserves_net_growth_hydration_and_unwind() {
         "the first hydrated removal charges only its separate net growth"
     );
 }
+
+/// 回归测试：当 `AuxiliaryHeap::large_cache` 中存在 4096 桶规模（~0x2a000）的热复用块时，
+/// 克隆 2048 桶 `LispHashTable`（~0x15000）绝不可触发 `hashbrown::RawTable::clone` 越界读或桶映射破坏。
+#[test]
+fn clone_2048_bucket_table_with_primed_2x_large_cache_does_not_corrupt_or_oob() {
+    let _heap = TestHeap::new();
+    // 1. 先构造一张 4096 桶表并释放，把 ~0x2a000 字节块送入 `AuxiliaryHeap::large_cache`
+    {
+        let mut big = LispHashTable::new_with_options(HashTableTest::Eq, 3000, None, 1.5, 0.8125);
+        for i in 0..2500_i64 {
+            big.insert(HashKey::Int(i), Value::fixnum(i), Value::fixnum(i * 3));
+        }
+        assert_eq!(big.data.len(), 2500);
+    }
+
+    // 2. 构造一张 2048 桶表（~0x14810 -> mapped 0x15000），写入 1500 个条目后执行 clone()
+    let mut table = LispHashTable::new_with_options(HashTableTest::Eq, 1500, None, 1.5, 0.8125);
+    for i in 0..1500_i64 {
+        table.insert(HashKey::Int(i), Value::fixnum(i), Value::fixnum(i * 7 + 1));
+    }
+    let cloned = table.clone();
+    assert_eq!(cloned.data.len(), 1500);
+    for i in 0..1500_i64 {
+        assert_eq!(
+            cloned.data.lookup(Value::fixnum(i), HashTableTest::Eq, false),
+            Some(&Value::fixnum(i * 7 + 1)),
+            "cloned hash table lost or misfiled key {i}"
+        );
+    }
+}
