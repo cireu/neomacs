@@ -396,13 +396,15 @@ use strum::{EnumIter, EnumString, IntoEnumIterator, IntoStaticStr};
 use super::font::alternative_font_registry_alist;
 use super::font::{
     FONT_SPEC_TAG, FrameFontRealization, default_face_font_attr_affects_frame_font,
-    face_remapping_for_current_buffer, font_name_value, font_spec_from_name, font_string_text,
-    font_value_fields, font_value_text, font_vector_get_flexible, frame_device_designator_p,
-    frame_id_from_designator, frame_parameter_for_face_attribute, is_font, is_font_entity,
+    face_remapping_for_current_buffer, face_remapping_value_for_current_buffer, font_name_value,
+    font_spec_from_name, font_string_text, font_value_fields, font_value_text,
+    font_vector_get_flexible, frame_device_designator_p, frame_id_from_designator,
+    frame_parameter_for_face_attribute, host_font_catalog_generation, is_font, is_font_entity,
     is_font_spec, live_frame_designator_in_state, live_frame_font_attribute_fallback,
     opened_font_from_resolved_match, publish_face_attribute_to_frame_parameter,
-    replace_alternative_font_family_alist, replace_alternative_font_registry_alist,
-    resolve_font_match, sync_live_default_face_font_state, sync_live_frame_font_state,
+    realized_face_font_object, replace_alternative_font_family_alist,
+    replace_alternative_font_registry_alist, resolve_font_match, symbol_font_policy_inputs,
+    sync_live_default_face_font_state, sync_live_frame_font_state,
 };
 use neovm_value::error::{Flow, LispCondition, signal, signal_error_with_arg};
 
@@ -6062,9 +6064,6 @@ pub fn builtin_face_font(
     }
 
     let resolved_face = resolve_face_name_for_domain(eval, &args[0], false)?;
-    let remapping = face_remapping_for_current_buffer(eval);
-    let face = FrameFaceView::new(eval, frame_id, false)
-        .resolve_named_with_remapping(resolved_face.symbol(), &remapping);
     let character = if let Some(character) = args.get(2).filter(|value| !value.is_nil()) {
         let code = neovm_eval::emacs_core::builtins::expect_character_code(character)? as u32;
         let Some(ch) = neovm_value::emacs_char::EmacsChar::from_code(code) else {
@@ -6077,11 +6076,66 @@ pub fn builtin_face_font(
         // an XLFD pixel size; fabricating a name corrupts window-font-*.
         neovm_value::emacs_char::EmacsChar::from_char('M')
     };
+
+    // 无 buffer-local `face-remapping-alist` 且主线程直连宿主时，走帧级 O(1) 名称缓存，
+    // 镜像 GNU `Fface_font` 直接读取 `fface->font->props[FONT_NAME_INDEX]` 的语义。
+    let remapping_val = face_remapping_value_for_current_buffer(eval);
+    let cache_key = if remapping_val.is_nil()
+        && matches!(
+            eval.host_route_tier(),
+            neovm_eval::emacs_core::eval::HostRouteTier::LocalMain
+        ) {
+        let (use_primary_font, char_script_table) = symbol_font_policy_inputs(eval);
+        let key = neovm_eval::emacs_core::eval::data::face::FaceFontNameCacheKey {
+            face_change_count: eval.face_change_count(),
+            fontset_generation: super::fontset::fontset_generation(),
+            catalog_generation: host_font_catalog_generation(eval),
+            face_sym: resolved_face.0,
+            character: character.code(),
+            use_primary_font,
+            char_script_table_identity: char_script_table.map(|table| table.bits()),
+            char_script_table_generation: super::fontset::char_script_table_generation(),
+        };
+        if let Some(cached) = eval
+            .frame_manager()
+            .get(frame_id)
+            .and_then(|frame| frame.face_realization.face_font_name_cache.get(&key))
+            .copied()
+        {
+            return Ok(cached);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let remapping = if remapping_val.is_nil() {
+        FaceRemapping::new()
+    } else {
+        face_remapping_for_current_buffer(eval)
+    };
+    let face = FrameFaceView::new(eval, frame_id, false)
+        .resolve_named_with_remapping(resolved_face.symbol(), &remapping);
     // Named `face-font` has no buffer position, so it stays on the implicit
-    // fontset. Buffer `(font-at)` is the path that carries the realized id.
-    Ok(resolve_font_match(eval, frame_id, character, &face, None)?
-        .and_then(|matched| font_name_value(&opened_font_from_resolved_match(&face, &matched)))
-        .unwrap_or(Value::NIL))
+    // fontset. 复用帧级 `opened_font_objects`，避免每次构造一次性 font-object 与 OTF 树。
+    let result = resolve_font_match(eval, frame_id, character, &face, None)?
+        .and_then(|matched| {
+            let font_object = realized_face_font_object(eval, frame_id, &face, &matched);
+            font_name_value(&font_object)
+        })
+        .unwrap_or(Value::NIL);
+    if let Some(key) = cache_key
+        && !result.is_nil()
+        && let Some(frame) = eval.frame_manager_mut().get_mut(frame_id)
+    {
+        const FACE_FONT_NAME_CACHE_CAP: usize = 128;
+        let cache = &mut frame.face_realization.face_font_name_cache;
+        if cache.len() >= FACE_FONT_NAME_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, result);
+    }
+    Ok(result)
 }
 
 /// `(internal-face-x-get-resource RESOURCE CLASS &optional FRAME)` -- validate

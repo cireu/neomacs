@@ -3715,6 +3715,9 @@ pub fn builtin_clear_face_cache(ctx: &mut super::eval::Context, args: Vec<Value>
     expect_max_args("clear-face-cache", &args, 1)?;
     let thoroughly = args.first().copied().is_some_and(Value::is_truthy);
     ctx.face_change_count += 1;
+    for frame in ctx.frame_manager_mut().frames_mut() {
+        frame.face_realization.clear_font_query_caches();
+    }
     let _ = ctx.with_local_display_host(|_, host| host.clear_face_cache(thoroughly));
     Ok(Value::NIL)
 }

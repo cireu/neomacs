@@ -2281,6 +2281,16 @@ impl FontMetricsService {
         self.font_resolver.list_families()
     }
 
+    /// 返回当前已发布的原生字体目录代数（O(1) 无锁读取，供 Lisp 侧字体查询缓存做失效键）。
+    pub fn published_catalog_generation(&self) -> u64 {
+        self.font_resolver.published_catalog_generation()
+    }
+
+    /// 返回当前度量缓存代数（每次 `clear_measurement_caches` 递增），供帧级基本 face 预热缓存判定失效。
+    pub(crate) fn realized_cache_epoch(&self) -> u64 {
+        self.realized_cache_epoch
+    }
+
     /// Probe one selected collection face, reusing unchanged file metadata.
     /// Clearing this service's native caches also retires these observations.
     /// GNU `font_otf_capability` reads the opened font's GSUB/GPOS tables.
@@ -2290,8 +2300,18 @@ impl FontMetricsService {
         &mut self,
         file: &str,
         face_index: u32,
-    ) -> Option<crate::font::probe::OtfCapability> {
+    ) -> Option<std::sync::Arc<crate::font::probe::OtfCapability>> {
         self.font_resolver.otf_capability_for_file(file, face_index)
+    }
+
+    /// 返回按 `Arc` 共享的求值器侧 OTF 能力，供 `DisplayHost::font_otf_capability` 零拷贝复用。
+    pub fn core_otf_capability_for_file(
+        &mut self,
+        file: &str,
+        face_index: u32,
+    ) -> Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>> {
+        self.font_resolver
+            .core_otf_capability_for_file(file, face_index)
     }
 
     pub fn resolve_font_entity(

@@ -2680,6 +2680,43 @@ pub struct FrameFaceRealizationCache {
     /// face (`face->font`) and returns it from `internal-char-font`. A new
     /// realization drops the map, so a face change builds the next object once.
     pub opened_font_objects: rustc_hash::FxHashMap<String, Value>,
+    /// 无 buffer 级 `face-remapping-alist` 时的 `(face-font FACE FRAME CHAR)` O(1) 结果缓存。
+    pub face_font_name_cache: rustc_hash::FxHashMap<FaceFontNameCacheKey, Value>,
+    /// `(font-info NAME FRAME)` 的不可变 14 槽缓存（命中时每次构造新 vector 返回以隔离突变）。
+    pub named_font_info_cache: rustc_hash::FxHashMap<NamedFontInfoCacheKey, CachedNamedFontInfo>,
+    /// 已构造的 Lisp OTF 能力表缓存：按 `Arc<FontOtfCapability>` 指针身份强持有保活，
+    /// 避免重复调用 `otf_capability_to_lisp` 分配数千 cons 与 `intern()`。
+    pub otf_lisp_cache:
+        rustc_hash::FxHashMap<usize, (std::sync::Arc<super::super::FontOtfCapability>, Value)>,
+}
+
+/// `(face-font FACE FRAME CHAR)` 的 O(1) 缓存键。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FaceFontNameCacheKey {
+    pub face_change_count: u64,
+    pub fontset_generation: u64,
+    pub catalog_generation: u64,
+    pub face_sym: SymId,
+    pub character: u32,
+    pub use_primary_font: bool,
+    pub char_script_table_identity: Option<usize>,
+    pub char_script_table_generation: u64,
+}
+
+/// `(font-info NAME FRAME)` 的有界缓存键。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NamedFontInfoCacheKey {
+    pub name: String,
+    pub frame_fontsize_bits: Option<u64>,
+    pub device_scale_bits: u64,
+    pub fontset_generation: u64,
+    pub catalog_generation: u64,
+}
+
+/// `(font-info NAME FRAME)` 返回向量的 14 个槽位快照。
+#[derive(Clone, Copy, Debug)]
+pub struct CachedNamedFontInfo {
+    pub slots: [Value; 14],
 }
 
 // --- K2: face realization lifecycle flag (stage-4) ---
@@ -2751,6 +2788,13 @@ impl FrameFaceRealizationCache {
             .as_ref()
             .is_some_and(|current| current.same_as(epoch))
     }
+    /// 清空本帧所有字体查询相关 Lisp 缓存（供 face/font 失效与切换 display host 时统一调用）。
+    pub fn clear_font_query_caches(&mut self) {
+        self.opened_font_objects.clear();
+        self.face_font_name_cache.clear();
+        self.named_font_info_cache.clear();
+        self.otf_lisp_cache.clear();
+    }
 }
 
 impl GcTrace for FrameFaceRealizationCache {
@@ -2776,5 +2820,10 @@ impl GcTrace for FrameFaceRealizationCache {
             }
         }
         roots.extend(self.opened_font_objects.values().copied());
+        roots.extend(self.face_font_name_cache.values().copied());
+        for entry in self.named_font_info_cache.values() {
+            roots.extend(entry.slots);
+        }
+        roots.extend(self.otf_lisp_cache.values().map(|(_, value)| *value));
     }
 }

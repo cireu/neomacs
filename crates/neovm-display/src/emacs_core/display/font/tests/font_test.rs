@@ -490,8 +490,8 @@ impl DisplayHost for FontAtDisplayHost {
         &mut self,
         _file: &str,
         _face_index: u32,
-    ) -> Result<Option<FontOtfCapability>, String> {
-        Ok(self.capability.clone())
+    ) -> Result<Option<std::sync::Arc<FontOtfCapability>>, String> {
+        Ok(self.capability.clone().map(std::sync::Arc::new))
     }
 }
 
@@ -5762,4 +5762,293 @@ fn find_font_forwards_driver_type_and_exposes_entity_type() {
         Some(intern("ftcrhb")),
         "find-font must forward interned string :type symbol"
     );
+}
+
+#[test]
+fn face_font_o1_cache_hits_and_invalidates_on_face_font_catalog_and_remapping() {
+    use std::cell::Cell;
+
+    struct CountingFaceFontHost {
+        resolve_calls: Rc<Cell<usize>>,
+        catalog_gen: Rc<Cell<u64>>,
+        capability: std::sync::Arc<FontOtfCapability>,
+    }
+
+    impl DisplayHost for CountingFaceFontHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resolve_font_for_char(
+            &mut self,
+            request: FontResolveRequest,
+        ) -> Result<Option<ResolvedFontMatch>, String> {
+            self.resolve_calls.set(self.resolve_calls.get() + 1);
+            let px = match request.face.height {
+                Some(neovm_eval::emacs_core::eval::data::face::FaceHeight::Absolute(h))
+                    if h >= 180 =>
+                {
+                    20
+                }
+                _ => 16,
+            };
+            let mut matched = resolved_font_match(
+                "CacheFaceMono",
+                Some("/fixture/cache-face.ttf"),
+                Some("CacheFaceMono-Regular"),
+                Some(0x4D),
+                FontPxProbeResult {
+                    pixel_size: px,
+                    height: px as i32 + 2,
+                    ascent: px as i32,
+                    descent: 2,
+                    max_width: 9,
+                    space_width: 8,
+                    average_width: 8,
+                },
+                None,
+            );
+            matched.font.capability = Some(std::sync::Arc::clone(&self.capability));
+            Ok(Some(matched))
+        }
+        fn font_catalog_generation(&self) -> u64 {
+            self.catalog_gen.get()
+        }
+    }
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let frame_id = ensure_selected_gui_frame(&mut eval);
+    let resolve_calls = Rc::new(Cell::new(0usize));
+    let catalog_gen = Rc::new(Cell::new(1u64));
+    let capability = std::sync::Arc::new(FontOtfCapability {
+        gsub: vec![("DFLT".into(), vec![(None, vec!["liga".into()])])],
+        gpos: Vec::new(),
+    });
+    eval.set_display_host(Box::new(CountingFaceFontHost {
+        resolve_calls: resolve_calls.clone(),
+        catalog_gen: catalog_gen.clone(),
+        capability,
+    }));
+
+    reset_opened_font_otf_builds();
+    let first = crate::emacs_core::xfaces::builtin_face_font(
+        &mut eval,
+        &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    for _ in 0..10 {
+        let next = crate::emacs_core::xfaces::builtin_face_font(
+            &mut eval,
+            &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+        )
+        .unwrap();
+        assert_eq!(next, first);
+    }
+    assert_eq!(
+        resolve_calls.get(),
+        1,
+        "连续 11 次 (face-font 'default) 应命中帧级 O(1) 缓存，仅访问宿主 1 次"
+    );
+    assert!(
+        opened_font_otf_builds() <= 1,
+        "face-font 不应每次重建 Lisp OTF 表"
+    );
+
+    // 1. `(clear-font-cache)` 必须清空缓存并触发重新解析。
+    clear_font_cache(&mut eval, vec![]).unwrap();
+    let _ = crate::emacs_core::xfaces::builtin_face_font(
+        &mut eval,
+        &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_eq!(resolve_calls.get(), 2);
+
+    // 2. `(clear-face-cache)` 必须清空缓存并触发重新解析。
+    eval.eval_str("(clear-face-cache)").unwrap();
+    let _ = crate::emacs_core::xfaces::builtin_face_font(
+        &mut eval,
+        &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_eq!(resolve_calls.get(), 3);
+
+    // 3. 宿主字体目录代数变化必须自动令缓存失效。
+    catalog_gen.set(2);
+    let _ = crate::emacs_core::xfaces::builtin_face_font(
+        &mut eval,
+        &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_eq!(resolve_calls.get(), 4);
+
+    // 4. buffer-local `face-remapping-alist` 生效时不得误用无 remapping 缓存。
+    eval.eval_str("(set 'face-remapping-alist '((default (:height 200))))")
+        .unwrap();
+    let remapped = crate::emacs_core::xfaces::builtin_face_font(
+        &mut eval,
+        &[Value::symbol("default"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_ne!(remapped, first);
+    assert_eq!(resolve_calls.get(), 5);
+}
+
+#[test]
+fn font_info_named_caches_hits_isolates_mutation_and_reuses_arc_otf() {
+    use std::cell::Cell;
+
+    struct CountingFontInfoHost {
+        spec_calls: Rc<Cell<usize>>,
+        metric_calls: Rc<Cell<usize>>,
+        catalog_gen: Rc<Cell<u64>>,
+        capability: std::sync::Arc<FontOtfCapability>,
+    }
+
+    impl DisplayHost for CountingFontInfoHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resolve_font_for_spec(
+            &mut self,
+            _request: FontSpecResolveRequest,
+        ) -> Result<Option<ResolvedFontSpecMatch>, String> {
+            self.spec_calls.set(self.spec_calls.get() + 1);
+            Ok(Some(ResolvedFontSpecMatch {
+                coverage_handle: None,
+                driver: None,
+                foundry: Some(LispString::from_utf8("fixture")),
+                family: LispString::from_utf8("CacheInfoMono"),
+                registry: Some(LispString::from_utf8("iso10646-1")),
+                file: Some(LispString::from_utf8("/fixture/cache-info.ttf")),
+                weight: Some(FontWeight::NORMAL),
+                slant: Some(FontSlant::Normal),
+                width: Some(FontWidth::Normal),
+                postscript_name: None,
+                spacing: Some(100),
+            }))
+        }
+        fn probe_font_entity_metrics(
+            &mut self,
+            request: FontEntityMetricsRequest,
+        ) -> Result<Option<ResolvedFontEntityMetrics>, String> {
+            self.metric_calls.set(self.metric_calls.get() + 1);
+            let px = match request.size {
+                FontOpeningSize::NamedDefault {
+                    frame_fontsize: Some(pt),
+                } => pt.get().round() as u32,
+                FontOpeningSize::Pixels(px) => px.get(),
+                _ => 16,
+            };
+            Ok(Some(ResolvedFontEntityMetrics {
+                metrics: FontPxProbeResult {
+                    pixel_size: px,
+                    height: px as i32 + 4,
+                    ascent: px as i32,
+                    descent: 4,
+                    max_width: 9,
+                    space_width: 8,
+                    average_width: 8,
+                },
+                file: Some(LispString::from_utf8("/fixture/cache-info.ttf")),
+                capability: Some(std::sync::Arc::clone(&self.capability)),
+            }))
+        }
+        fn font_catalog_generation(&self) -> u64 {
+            self.catalog_gen.get()
+        }
+    }
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let frame_id = ensure_selected_gui_frame(&mut eval);
+    if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+        frame.set_parameter(Value::symbol("fontsize"), Value::fixnum(14));
+    }
+    let spec_calls = Rc::new(Cell::new(0usize));
+    let metric_calls = Rc::new(Cell::new(0usize));
+    let catalog_gen = Rc::new(Cell::new(1u64));
+    let capability = std::sync::Arc::new(FontOtfCapability {
+        gsub: vec![("DFLT".into(), vec![(None, vec!["liga".into(), "calt".into()])])],
+        gpos: vec![("DFLT".into(), vec![(None, vec!["kern".into()])])],
+    });
+    eval.set_display_host(Box::new(CountingFontInfoHost {
+        spec_calls: spec_calls.clone(),
+        metric_calls: metric_calls.clone(),
+        catalog_gen: catalog_gen.clone(),
+        capability,
+    }));
+
+    reset_opened_font_otf_builds();
+    let first = font_info(
+        &mut eval,
+        vec![Value::string("CacheInfoMono"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    for _ in 0..10 {
+        let next = font_info(
+            &mut eval,
+            vec![Value::string("CacheInfoMono"), Value::make_frame(frame_id.0)],
+        )
+        .unwrap();
+        assert_eq!(
+            next.as_vector_data().unwrap().at(11),
+            Value::fixnum(8),
+            "cached named font-info must preserve average-width"
+        );
+    }
+    assert_eq!(spec_calls.get(), 1, "重复 (font-info NAME) 仅解析一次 spec");
+    assert_eq!(metric_calls.get(), 1, "重复 (font-info NAME) 仅探测一次 metrics");
+    assert_eq!(opened_font_otf_builds(), 1, "OTF Lisp 表仅构建一次");
+
+    // 突变返回向量不会污染缓存，且后续查询仍命中缓存。
+    first.set_vector_slot(0, Value::string("corrupted"));
+    let after_mutate = font_info(
+        &mut eval,
+        vec![Value::string("CacheInfoMono"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_ne!(
+        after_mutate.as_vector_data().unwrap().at(0),
+        Value::string("corrupted")
+    );
+    assert_eq!(metric_calls.get(), 1);
+
+    // Spec 路径通过共享 Arc<FontOtfCapability> 复用同一份 Lisp OTF 表（不再重复构建）。
+    let spec = font_spec(vec![
+        Value::keyword("family"),
+        Value::string("CacheInfoMono"),
+    ])
+    .unwrap();
+    let _ = font_info(&mut eval, vec![spec, Value::make_frame(frame_id.0)]).unwrap();
+    assert_eq!(
+        opened_font_otf_builds(),
+        1,
+        "共享同一个 Arc<FontOtfCapability> 时 Spec 路径应复用已缓存的 Lisp OTF 表"
+    );
+
+    // 字体目录代数前进后，`named_font_info_cache` 必须立即失效重查。
+    catalog_gen.set(2);
+    let _ = font_info(
+        &mut eval,
+        vec![Value::string("CacheInfoMono"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_eq!(spec_calls.get(), 3); // 1(Named) + 1(Spec) + 1(catalog_gen=2)
+    assert_eq!(metric_calls.get(), 3);
+
+    // `(clear-font-cache)` 清空全部缓存后重查。
+    clear_font_cache(&mut eval, vec![]).unwrap();
+    let _ = font_info(
+        &mut eval,
+        vec![Value::string("CacheInfoMono"), Value::make_frame(frame_id.0)],
+    )
+    .unwrap();
+    assert_eq!(spec_calls.get(), 4);
+    assert_eq!(metric_calls.get(), 4);
 }

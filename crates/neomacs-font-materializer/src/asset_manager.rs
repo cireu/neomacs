@@ -517,8 +517,8 @@ pub struct FontFaceRecord {
     native_raster_flags: NativeOutlineRasterFlags,
     /// 若为含 `wght` 轴的可变字体，记录其 `[min, max]` CSS 字重范围。
     weight_axis_range: Option<(u16, u16)>,
-    /// 按需延迟解析的 GSUB/GPOS OpenType 能力。
-    otf_capability: OnceLock<OtfCapability>,
+    /// 按需延迟解析的 GSUB/GPOS OpenType 能力（以 `Arc` 共享，避免热路径反复深拷贝）。
+    otf_capability: OnceLock<Arc<OtfCapability>>,
     /// 按需延迟提取的可移植 OpenType 表度量快照。
     portable_metrics: OnceLock<PortableFontTableMetrics>,
 }
@@ -648,14 +648,30 @@ impl FontFaceRecord {
         ttf_parser::Face::parse(self.sfnt_bytes.as_slice(), self.sfnt_face_index).ok()
     }
 
-    /// 获取（按需延迟解析并缓存的）GSUB/GPOS 能力摘要。
+    /// 获取（按需延迟解析并缓存的）GSUB/GPOS 能力摘要（以 `Arc` 共享，避免深拷贝）。
+    #[must_use]
+    pub fn otf_capability_arc(&self) -> Arc<OtfCapability> {
+        Arc::clone(self.otf_capability.get_or_init(|| {
+            Arc::new(
+                self.ttf_face()
+                    .map(|face| otf_capability_from_face(&face))
+                    .unwrap_or_default(),
+            )
+        }))
+    }
+
+    /// 获取（按需延迟解析并缓存的）GSUB/GPOS 能力摘要引用。
     #[must_use]
     pub fn otf_capability(&self) -> &OtfCapability {
-        self.otf_capability.get_or_init(|| {
-            self.ttf_face()
-                .map(|face| otf_capability_from_face(&face))
-                .unwrap_or_default()
-        })
+        self.otf_capability
+            .get_or_init(|| {
+                Arc::new(
+                    self.ttf_face()
+                        .map(|face| otf_capability_from_face(&face))
+                        .unwrap_or_default(),
+                )
+            })
+            .as_ref()
     }
 
     /// 获取（按需延迟提取并缓存的）可移植 OpenType 表度量快照。
@@ -1175,8 +1191,8 @@ impl FontAssetManager {
         self.open_file_face(Path::new(asset.path()), asset.face_index())
     }
 
-    /// 获取指定磁盘字体文件 face 的 GSUB/GPOS OpenType 能力（复用 `FontBlob` 与负向身份缓存）。
-    pub fn otf_capability(&self, file: &str, face_index: u32) -> Option<OtfCapability> {
+    /// 获取指定磁盘字体文件 face 的 GSUB/GPOS OpenType 能力（返回 `Arc` 零深拷贝共享）。
+    pub fn otf_capability_arc(&self, file: &str, face_index: u32) -> Option<Arc<OtfCapability>> {
         let path = Path::new(file);
         let identity = FontFileIdentity::for_file(path);
         if let Some(id) = &identity {
@@ -1195,7 +1211,13 @@ impl FontAssetManager {
         }
 
         let record = self.open_file_face(path, face_index).ok()?;
-        Some(record.otf_capability().clone())
+        Some(record.otf_capability_arc())
+    }
+
+    /// 获取指定磁盘字体文件 face 的 GSUB/GPOS OpenType 能力（复用 `FontBlob` 与负向身份缓存）。
+    pub fn otf_capability(&self, file: &str, face_index: u32) -> Option<OtfCapability> {
+        self.otf_capability_arc(file, face_index)
+            .map(|cap| (*cap).clone())
     }
 
     /// 获取指定 `FontOutlineAsset` 的可移植像素度量（无变体轴坐标时走 `OnceLock` 零解析快路径）。

@@ -3425,11 +3425,16 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         &mut self,
         file: &str,
         face_index: u32,
-    ) -> Result<Option<neovm_core::emacs_core::eval::FontOtfCapability>, String> {
+    ) -> Result<Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>>, String> {
         Ok(self
             .synchronized_font_metrics()
-            .otf_capability_for_file(file, face_index)
-            .map(core_font_otf_capability))
+            .core_otf_capability_for_file(file, face_index))
+    }
+
+    fn font_catalog_generation(&self) -> u64 {
+        self.font_metrics
+            .as_ref()
+            .map_or(0, FontMetricsService::published_catalog_generation)
     }
 
     fn resolve_image_sync(
@@ -7145,14 +7150,14 @@ impl BootstrapFrameMetrics {
 fn font_otf_capability_for_file(
     file: &str,
     face_index: u32,
-) -> Option<neovm_core::emacs_core::eval::FontOtfCapability> {
-    neomacs_layout_engine::font::probe::otf_capability(file, face_index)
-        .map(core_font_otf_capability)
+) -> Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>> {
+    neomacs_layout_engine::font::probe::otf_capability_arc(file, face_index)
+        .map(|caps| std::sync::Arc::new(neomacs_layout_engine::font::probe::otf_capability_to_core(&caps)))
 }
 
 fn font_otf_capability_for_asset(
     asset: &neomacs_display_protocol::font::FontOutlineAsset,
-) -> Option<neovm_core::emacs_core::eval::FontOtfCapability> {
+) -> Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>> {
     match asset {
         neomacs_display_protocol::font::FontOutlineAsset::File(file) => {
             font_otf_capability_for_file(file.path(), file.face_index())
@@ -7162,32 +7167,12 @@ fn font_otf_capability_for_asset(
                 memory.bytes(),
                 memory.face_index(),
             )
-            .map(core_font_otf_capability)
-        }
-    }
-}
-
-fn core_font_otf_capability(
-    caps: neomacs_layout_engine::font::probe::OtfCapability,
-) -> neovm_core::emacs_core::eval::FontOtfCapability {
-    let side = |scripts: Vec<neomacs_layout_engine::font::probe::OtfScript>| {
-        scripts
-            .into_iter()
-            .map(|script| {
-                (
-                    script.tag,
-                    script
-                        .lang_syses
-                        .into_iter()
-                        .map(|lang| (lang.tag, lang.features))
-                        .collect(),
-                )
+            .map(|caps| {
+                std::sync::Arc::new(neomacs_layout_engine::font::probe::otf_capability_to_core(
+                    &caps,
+                ))
             })
-            .collect()
-    };
-    neovm_core::emacs_core::eval::FontOtfCapability {
-        gsub: side(caps.gsub),
-        gpos: side(caps.gpos),
+        }
     }
 }
 
@@ -7211,7 +7196,7 @@ fn core_font_px_metrics(
 /// geometry, glyph lookup, and OTF capability describe the same realization.
 fn core_opened_font_from_selection(
     font: SelectedFontInfo,
-    mut capability_for_file: impl FnMut(&str, u32) -> Option<FontOtfCapability>,
+    mut capability_for_file: impl FnMut(&str, u32) -> Option<std::sync::Arc<FontOtfCapability>>,
 ) -> ResolvedOpenedFont {
     let identity = &font.resolved.identity;
     let capability = identity

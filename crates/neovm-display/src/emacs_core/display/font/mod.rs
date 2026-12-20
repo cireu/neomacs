@@ -486,7 +486,7 @@ fn build_frame_font_object_from_resolution(
         OpenedFontMetrics::from_probe(opened.metrics),
         opened
             .capability
-            .as_ref()
+            .as_deref()
             .map(otf_capability_to_lisp)
             .unwrap_or(Value::NIL),
         canonical.identity.clone(),
@@ -3442,6 +3442,21 @@ fn match_font_spec_request(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     request: neovm_eval::emacs_core::eval::FontSpecResolveRequest,
 ) -> EvalResult {
+    // 主线程直连宿主时跳过 JSON wire 编解码，仅在 routed worker 经由编码信封转发。
+    match eval.host_route_tier() {
+        neovm_eval::emacs_core::eval::HostRouteTier::LocalMain => {
+            return match eval
+                .with_local_display_host(|_eval, host| host.resolve_font_for_spec(request))
+            {
+                Some(Ok(Some(matched))) => Ok(build_font_entity_for_spec_match(&matched)),
+                Some(Ok(None)) | None => Ok(Value::NIL),
+                Some(Err(err)) => Err(signal("error", vec![Value::string(err)])),
+            };
+        }
+        neovm_eval::emacs_core::eval::HostRouteTier::NoHost => return Ok(Value::NIL),
+        neovm_eval::emacs_core::eval::HostRouteTier::RoutedGreen(_)
+        | neovm_eval::emacs_core::eval::HostRouteTier::RoutedParallel(_) => {}
+    }
     use neovm_eval::emacs_core::eval::font_host::{
         FontHostOutcome, FontHostReply, FontHostRequest, FontSpecRequestWire,
     };
@@ -3472,6 +3487,9 @@ pub(crate) fn clear_font_cache(
     args: Vec<Value>,
 ) -> EvalResult {
     expect_max_args("clear-font-cache", &args, 0)?;
+    for frame in eval.frame_manager_mut().frames_mut() {
+        frame.face_realization.clear_font_query_caches();
+    }
     eval.font_host(neovm_eval::emacs_core::eval::font_host::FontHostRequest::ClearFontCache)?;
     Ok(Value::NIL)
 }
@@ -3702,7 +3720,9 @@ fn face_remapping_for_buffer(
     }
 }
 
-fn face_remapping_value_for_current_buffer(eval: &neovm_eval::emacs_core::eval::Context) -> Value {
+pub(crate) fn face_remapping_value_for_current_buffer(
+    eval: &neovm_eval::emacs_core::eval::Context,
+) -> Value {
     eval.edit
         .buffers
         .current_buffer()
@@ -4138,7 +4158,7 @@ fn opened_font_from_resolved_match_with_size(
         OpenedFontMetrics::from_probe(opened.metrics),
         opened
             .capability
-            .as_ref()
+            .as_deref()
             .map(otf_capability_to_lisp)
             .unwrap_or(Value::NIL),
         canonical.identity.clone(),
@@ -4423,11 +4443,13 @@ fn font_info_vector_for_entity(
     // Element 14: (opentype GSUB . GPOS) like GNU's
     // `Fcons (Qopentype, otf_capability (font))` (font.c Ffont_info).
     let capability = match opened.capability.as_ref() {
-        Some(capability) => otf_capability_to_lisp(capability),
+        Some(capability) => otf_capability_to_lisp_cached(eval, frame_id, capability),
         None => match file_value.as_utf8_str().map(str::to_owned) {
             Some(file) => {
                 roots.push(file_value);
-                eval.routed_host_hop(roots.as_slice(), |eval| otf_capability_lisp(eval, &file))?
+                eval.routed_host_hop(roots.as_slice(), |eval| {
+                    otf_capability_lisp(eval, frame_id, &file)
+                })?
             }
             None => Value::NIL,
         },
@@ -4480,6 +4502,21 @@ fn routed_entity_metrics(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     request: neovm_eval::emacs_core::eval::FontEntityMetricsRequest,
 ) -> Result<Option<neovm_eval::emacs_core::eval::ResolvedFontEntityMetrics>, Flow> {
+    // 主线程直连宿主时直接传递 Arc<FontOtfCapability>，彻底省掉数十 KB OTF JSON 编解码。
+    match eval.host_route_tier() {
+        neovm_eval::emacs_core::eval::HostRouteTier::LocalMain => {
+            return match eval
+                .with_local_display_host(|_eval, host| host.probe_font_entity_metrics(request))
+            {
+                Some(Ok(metrics)) => Ok(metrics),
+                None => Ok(None),
+                Some(Err(err)) => Err(signal("error", vec![Value::string(err)])),
+            };
+        }
+        neovm_eval::emacs_core::eval::HostRouteTier::NoHost => return Ok(None),
+        neovm_eval::emacs_core::eval::HostRouteTier::RoutedGreen(_)
+        | neovm_eval::emacs_core::eval::HostRouteTier::RoutedParallel(_) => {}
+    }
     use neovm_eval::emacs_core::eval::font_host::{
         EntityMetricsRequestWire, FontHostReply, FontHostRequest,
     };
@@ -4542,14 +4579,72 @@ fn font_full_name(fields: &[Value], pixel_size: i64) -> String {
     full_name
 }
 
+/// 读取当前本地显示宿主发布的字体目录代数（非 LocalMain 时返回 0，不跨 hop）。
+pub(crate) fn host_font_catalog_generation(eval: &mut neovm_eval::emacs_core::eval::Context) -> u64 {
+    if matches!(
+        eval.host_route_tier(),
+        neovm_eval::emacs_core::eval::HostRouteTier::LocalMain
+    ) {
+        eval.with_local_display_host(|_eval, host| host.font_catalog_generation())
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// 按 `Arc<FontOtfCapability>` 身份在当前帧缓存已转换好的 Lisp OTF 能力表，
+/// 避免高频 `(font-info NAME)` 反复分配数千个 Lisp cons 单元并调用 `intern()`。
+const OTF_LISP_CACHE_CAP: usize = 64;
+const NAMED_FONT_INFO_CACHE_CAP: usize = 64;
+
+fn otf_capability_to_lisp_cached(
+    eval: &mut neovm_eval::emacs_core::eval::Context,
+    frame_id: crate::window::FrameId,
+    caps: &std::sync::Arc<neovm_eval::emacs_core::eval::FontOtfCapability>,
+) -> Value {
+    let key = std::sync::Arc::as_ptr(caps) as usize;
+    if let Some(existing) = eval
+        .frame_manager()
+        .get(frame_id)
+        .and_then(|frame| frame.face_realization.otf_lisp_cache.get(&key))
+        .and_then(|(cached_arc, cached_val)| {
+            std::sync::Arc::ptr_eq(cached_arc, caps).then_some(*cached_val)
+        })
+    {
+        return existing;
+    }
+    let built = otf_capability_to_lisp(caps);
+    if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+        let cache = &mut frame.face_realization.otf_lisp_cache;
+        if cache.len() >= OTF_LISP_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, (std::sync::Arc::clone(caps), built));
+    }
+    built
+}
+
 /// `(opentype GSUB . GPOS)` for a font file, or nil when unavailable.
 /// FILE's OpenType capability where the display host is (S3b.1 class
 /// 1b-ii). A host refusal or no catalog is nil, as before; a quit or other
 /// hop terminal propagates.
 fn otf_capability_lisp(
     eval: &mut neovm_eval::emacs_core::eval::Context,
+    frame_id: crate::window::FrameId,
     file: &str,
 ) -> Result<Value, Flow> {
+    if matches!(
+        eval.host_route_tier(),
+        neovm_eval::emacs_core::eval::HostRouteTier::LocalMain
+    ) {
+        return match eval
+            .with_local_display_host(|_eval, host| host.font_otf_capability(file, 0))
+        {
+            Some(Ok(Some(cap))) => Ok(otf_capability_to_lisp_cached(eval, frame_id, &cap)),
+            Some(Ok(None)) | None => Ok(Value::NIL),
+            Some(Err(err)) => Err(signal("error", vec![Value::string(err)])),
+        };
+    }
     use neovm_eval::emacs_core::eval::font_host::{FontHostReply, FontHostRequest};
     Ok(
         match eval.font_host_reply(FontHostRequest::OtfCapability {
@@ -4639,7 +4734,7 @@ fn otf_side_to_lisp(side: &neovm_eval::emacs_core::eval::OtfSideCapability) -> V
 /// evaluator publishes those inputs at the same point GNU reads them. An
 /// unbound `use-default-font-for-symbols` keeps the DEFVAR_BOOL default,
 /// like GNU's C global outliving any Lisp `makunbound`.
-fn symbol_font_policy_inputs(
+pub(crate) fn symbol_font_policy_inputs(
     eval: &mut neovm_eval::emacs_core::eval::Context,
 ) -> (bool, Option<Value>) {
     let use_primary_font = neovm_eval::emacs_core::builtins::symbols::builtin_symbol_value_1(
@@ -5169,7 +5264,7 @@ pub(crate) fn internal_char_font(
 /// GNU returns `face->font` (`src/font.c` `Finternal_char_font`). A later
 /// call with the same realized font is `eq` to the first. Face realization
 /// clears the map, so the next face change builds one new object.
-fn realized_face_font_object(
+pub(crate) fn realized_face_font_object(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     frame_id: FrameId,
     face: &RuntimeFace,
@@ -5321,6 +5416,42 @@ pub(crate) fn font_info(
             // Share the GNU font-name parser with font-spec, including
             // fontconfig/Pango names and XLFD pixel/point units.
             let text = font_string_text(&name).expect("validated font name");
+            let use_cache = matches!(
+                eval.host_route_tier(),
+                neovm_eval::emacs_core::eval::HostRouteTier::LocalMain
+            );
+            let named_cache_key = if use_cache {
+                let (frame_fontsize_bits, device_scale_bits) = {
+                    let frame = eval.frame_manager().get(frame_id).expect("validated frame");
+                    let fontsize_bits = frame
+                        .fixed_parameter(crate::window::FrameQueryParam::Fontsize)
+                        .and_then(|value| match value.kind() {
+                            ValueKind::Fixnum(points) => Some((points as f64).to_bits()),
+                            ValueKind::Float => Some(value.xfloat().to_bits()),
+                            _ => None,
+                        });
+                    (fontsize_bits, frame.device_scale_factor.to_bits())
+                };
+                let key = neovm_eval::emacs_core::eval::data::face::NamedFontInfoCacheKey {
+                    name: text.clone(),
+                    frame_fontsize_bits,
+                    device_scale_bits,
+                    fontset_generation: super::fontset::fontset_generation(),
+                    catalog_generation: host_font_catalog_generation(eval),
+                };
+                if let Some(cached) = eval
+                    .frame_manager()
+                    .get(frame_id)
+                    .and_then(|frame| frame.face_realization.named_font_info_cache.get(&key))
+                    .copied()
+                {
+                    // 每次返回全新 14 槽 vector，保证调用方 `(aset info ...)` 不会污染缓存。
+                    return Ok(Value::vector(cached.slots.to_vec()));
+                }
+                Some(key)
+            } else {
+                None
+            };
             let spec = font_spec_from_name(&text)?
                 .ok_or_else(|| signal("error", vec![Value::string("Invalid font name"), name]))?;
             let size = named_font_opening_size(
@@ -5334,7 +5465,28 @@ pub(crate) fn font_info(
                 font_spec_resolve_request(eval, &spec, Some(&Value::make_frame(frame_id.0)))?;
             request.selection = neovm_eval::emacs_core::eval::FontSpecSelection::OpenBySpec;
             let entity = match_font_spec_request(eval, request)?;
-            (entity, size)
+            let result = font_info_vector_for_entity(eval, frame_id, &entity, size)?
+                .unwrap_or(Value::NIL);
+            if let Some(key) = named_cache_key
+                && let Some(elems) = result.as_vector_data()
+                && elems.len() == 14
+            {
+                let mut slots = [Value::NIL; 14];
+                for (dst, idx) in slots.iter_mut().zip(0..14) {
+                    *dst = elems.at(idx);
+                }
+                if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+                    let cache = &mut frame.face_realization.named_font_info_cache;
+                    if cache.len() >= NAMED_FONT_INFO_CACHE_CAP {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        key,
+                        neovm_eval::emacs_core::eval::data::face::CachedNamedFontInfo { slots },
+                    );
+                }
+            }
+            return Ok(result);
         }
     };
     Ok(font_info_vector_for_entity(eval, frame_id, &entity, size)?.unwrap_or(Value::NIL))

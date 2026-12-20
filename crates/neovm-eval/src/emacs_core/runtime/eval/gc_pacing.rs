@@ -1238,6 +1238,10 @@ impl Context {
         cell.store(limit.to_bits(), std::sync::atomic::Ordering::Release);
         host.attach_frame_alpha_lower_limit(cell);
         self.display_host = Some(host);
+        // 切换显示宿主后字体目录与已打开实体句柄均已变更，清空所有帧的 Lisp 侧字体查询缓存。
+        for frame in self.frame_manager_mut().frames_mut() {
+            frame.face_realization.clear_font_query_caches();
+        }
         // Cut-4 flip. Only a Green World activates. S3 made Green the default
         // dispatch, so the GUI/TTY path now takes the owned local arm:
         // activation is cut-4b's hosted wiring and is independent of whether

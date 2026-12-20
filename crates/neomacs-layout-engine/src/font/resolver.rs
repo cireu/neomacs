@@ -2173,7 +2173,7 @@ impl FontResolver {
         otf_spec_matches_for_listing(otf, &capability)
     }
 
-    fn otf_capability(&self, asset: &FontFileAsset) -> Option<OtfCapability> {
+    fn otf_capability(&self, asset: &FontFileAsset) -> Option<std::sync::Arc<OtfCapability>> {
         self.otf_capability_for_file(asset.path(), asset.face_index())
     }
 
@@ -2184,11 +2184,23 @@ impl FontResolver {
         &self,
         file: &str,
         face_index: u32,
-    ) -> Option<OtfCapability> {
+    ) -> Option<std::sync::Arc<OtfCapability>> {
         self.otf_capability_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(file, face_index)
+    }
+
+    /// 返回按 `Arc` 缓存的求值器侧 `FontOtfCapability`，避免每次宿主查询深拷贝 OTF 表。
+    pub(crate) fn core_otf_capability_for_file(
+        &self,
+        file: &str,
+        face_index: u32,
+    ) -> Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>> {
+        self.otf_capability_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_core(file, face_index)
     }
 
     #[cfg(test)]

@@ -984,13 +984,47 @@ pub use neomacs_font_materializer::{
     OtfCapability, OtfLangSys, OtfScript, otf_capability_from_bytes,
 };
 
+/// 将 `OtfCapability` 投影为求值器侧 `FontOtfCapability`。
+pub fn otf_capability_to_core(
+    caps: &OtfCapability,
+) -> neovm_core::emacs_core::eval::FontOtfCapability {
+    let side = |scripts: &[OtfScript]| {
+        scripts
+            .iter()
+            .map(|script| {
+                (
+                    script.tag.clone(),
+                    script
+                        .lang_syses
+                        .iter()
+                        .map(|lang| (lang.tag.clone(), lang.features.clone()))
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    neovm_core::emacs_core::eval::FontOtfCapability {
+        gsub: side(&caps.gsub),
+        gpos: side(&caps.gpos),
+    }
+}
+
 /// 供 `FontMetricsService` 持有的 OTF 能力查询适配器。
 ///
 /// 生产路径直接委托给进程级 `FontAssetManager`（共享域 4 `AssetHeap` 中的 `FontBlob` 与
-/// `OnceLock<OtfCapability>`，避免与 `fontdb` / 度量层重复整文件读盘）；
+/// `OnceLock<Arc<OtfCapability>>`，避免与 `fontdb` / 度量层重复整文件读盘），
+/// 同时按 `Arc<OtfCapability>` 指针身份缓存求值器侧 `Arc<FontOtfCapability>`，
+/// 消除高频 `font-info` / `face-font` / `font-at` 调用时的千级字符串深拷贝；
 /// `otf_cache_test` 所需的自定义读取注入入口仅保留在 `#[cfg(all(test, unix))]` 中。
 #[derive(Default)]
 pub(crate) struct OtfCapabilityCache {
+    core_entries: rustc_hash::FxHashMap<
+        (String, u32),
+        (
+            std::sync::Arc<OtfCapability>,
+            std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>,
+        ),
+    >,
     #[cfg(all(test, unix))]
     entries: std::collections::HashMap<
         (String, u32),
@@ -998,17 +1032,40 @@ pub(crate) struct OtfCapabilityCache {
     >,
 }
 
-#[cfg(all(test, unix))]
 const OTF_CAPABILITY_CACHE_CAP: usize = 256;
 
 impl OtfCapabilityCache {
     pub(crate) fn clear(&mut self) {
+        self.core_entries.clear();
         #[cfg(all(test, unix))]
         self.entries.clear();
     }
 
-    pub(crate) fn get(&mut self, file: &str, face_index: u32) -> Option<OtfCapability> {
-        neomacs_font_materializer::FontAssetManager::global().otf_capability(file, face_index)
+    pub(crate) fn get(&mut self, file: &str, face_index: u32) -> Option<std::sync::Arc<OtfCapability>> {
+        neomacs_font_materializer::FontAssetManager::global().otf_capability_arc(file, face_index)
+    }
+
+    /// 返回按 `Arc<OtfCapability>` 指针保活缓存的求值器侧 `Arc<FontOtfCapability>`。
+    /// 若底层字体文件被替换，`FontAssetManager` 会产出新的 `Arc`，此处自动失效重建。
+    pub(crate) fn get_core(
+        &mut self,
+        file: &str,
+        face_index: u32,
+    ) -> Option<std::sync::Arc<neovm_core::emacs_core::eval::FontOtfCapability>> {
+        let raw = self.get(file, face_index)?;
+        let key = (file.to_owned(), face_index);
+        if let Some((cached_raw, cached_core)) = self.core_entries.get(&key)
+            && std::sync::Arc::ptr_eq(cached_raw, &raw)
+        {
+            return Some(std::sync::Arc::clone(cached_core));
+        }
+        let core = std::sync::Arc::new(otf_capability_to_core(&raw));
+        if self.core_entries.len() >= OTF_CAPABILITY_CACHE_CAP {
+            self.core_entries.clear();
+        }
+        self.core_entries
+            .insert(key, (raw, std::sync::Arc::clone(&core)));
+        Some(core)
     }
 
     #[cfg(all(test, unix))]
@@ -1050,6 +1107,11 @@ mod otf_cache_tests;
 pub fn otf_capability(file: &str, face_index: u32) -> Option<OtfCapability> {
     // 统一经由进程级 FontAssetManager 查询，与 fontdb / 度量层共享同一份 AssetHeap 字体载荷。
     neomacs_font_materializer::FontAssetManager::global().otf_capability(file, face_index)
+}
+
+pub fn otf_capability_arc(file: &str, face_index: u32) -> Option<std::sync::Arc<OtfCapability>> {
+    // 统一经由进程级 FontAssetManager 返回 Arc 共享视图，避免热路径反复深拷贝。
+    neomacs_font_materializer::FontAssetManager::global().otf_capability_arc(file, face_index)
 }
 
 #[cfg(test)]

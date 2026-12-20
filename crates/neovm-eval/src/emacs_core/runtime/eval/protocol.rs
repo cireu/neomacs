@@ -950,8 +950,12 @@ pub trait DisplayHost {
         &mut self,
         _file: &str,
         _face_index: u32,
-    ) -> Result<Option<FontOtfCapability>, String> {
+    ) -> Result<Option<std::sync::Arc<FontOtfCapability>>, String> {
         Ok(None)
+    }
+    /// 返回宿主当前已发布的字体目录代数（O(1) 无锁读取），用于驱动 Lisp 侧字体查询缓存自动失效。
+    fn font_catalog_generation(&self) -> u64 {
+        0
     }
     /// Clear host-side font resolution and opened-font metric caches for GNU
     /// `(clear-font-cache)` (`src/font.c:4576`).

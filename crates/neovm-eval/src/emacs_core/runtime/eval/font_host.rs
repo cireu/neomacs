@@ -102,7 +102,7 @@ pub(crate) fn perform_font_host(
         FontHostRequest::OtfCapability { file, index } => {
             match host.font_otf_capability(&file, index) {
                 Ok(capability) => FontHostReply::Otf(
-                    capability.map(|capability| (capability.gsub, capability.gpos)),
+                    capability.map(|capability| (capability.gsub.clone(), capability.gpos.clone())),
                 ),
                 Err(message) => FontHostReply::HostError(message),
             }
@@ -707,7 +707,7 @@ impl EntityMetricsWire {
             file: self.file.map(WireText::into_lisp),
             capability: self
                 .capability
-                .map(|(gsub, gpos)| super::FontOtfCapability { gsub, gpos }),
+                .map(|(gsub, gpos)| std::sync::Arc::new(super::FontOtfCapability { gsub, gpos })),
         }
     }
 }
@@ -939,7 +939,7 @@ impl OpenedFontWire {
             },
             capability: self
                 .capability
-                .map(|(gsub, gpos)| super::FontOtfCapability { gsub, gpos }),
+                .map(|(gsub, gpos)| std::sync::Arc::new(super::FontOtfCapability { gsub, gpos })),
         })
     }
 }
