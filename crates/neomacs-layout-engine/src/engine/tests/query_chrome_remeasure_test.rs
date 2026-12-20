@@ -224,7 +224,7 @@ fn position_query_remeasures_chrome_when_retained_height_leaves_no_body() {
     let retained = crate::window_layout::WindowChromeMetrics::from_snapshot(&tall);
     // Reproduce the accepted partition carried by a presentation, then resize
     // the leaf below that height while leaving room for the shorter header.
-    engine.retained_window_chrome_metrics.insert(
+    std::sync::Arc::make_mut(&mut engine.retained_window_chrome_metrics).insert(
         neomacs_display_protocol::types::DisplayWindowId::new(window.0 as i64),
         retained,
     );

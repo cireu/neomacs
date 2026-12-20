@@ -406,7 +406,11 @@ impl<'run> QueryRun<'run> {
         let invalid = fonts.resolver.take_invalid_face_references();
         log_invalid_face_references(self.evaluator, &invalid);
         let chrome = measured?;
-        accepted.insert(chrome.display_window(), chrome.metrics());
+        let chrome_win = chrome.display_window();
+        let chrome_metrics = chrome.metrics();
+        if accepted.get(&chrome_win) != Some(&chrome_metrics) {
+            std::sync::Arc::make_mut(&mut accepted).insert(chrome_win, chrome_metrics);
+        }
         // Any Lisp edits precede the body observation. Recollect from the
         // original path, refusing replacement of the window/buffer owner.
         let inputs = collect_live_window_layout_inputs(

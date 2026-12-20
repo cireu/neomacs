@@ -447,7 +447,8 @@ pub enum FrameLayoutAttempt {
 /// renderer state; only a presentation engine can produce this seed.
 #[derive(Clone)]
 pub struct WindowLayoutQuerySeed {
-    retained_window_chrome_metrics: rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>,
+    retained_window_chrome_metrics:
+        std::sync::Arc<rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>>,
 }
 
 /// Canonical row producer for GNU stack-local display queries.
@@ -512,7 +513,11 @@ impl WindowLayoutQueryEngine {
     }
 
     pub fn synchronize(&mut self, seed: WindowLayoutQuerySeed) {
-        if self.inner.retained_window_chrome_metrics != seed.retained_window_chrome_metrics {
+        if !std::sync::Arc::ptr_eq(
+            &self.inner.retained_window_chrome_metrics,
+            &seed.retained_window_chrome_metrics,
+        ) && self.inner.retained_window_chrome_metrics != seed.retained_window_chrome_metrics
+        {
             self.inner.query_cache.clear();
         }
         self.inner.retained_window_chrome_metrics = seed.retained_window_chrome_metrics;
@@ -951,6 +956,7 @@ fn live_window_frame_metadata(
 struct FrameFontInputs {
     bootstrap: FrameParams,
     window_system: Option<String>,
+    device_scale: neomacs_display_protocol::geometry::DeviceScale,
 }
 
 struct PreparedFrameFonts {
@@ -1203,6 +1209,14 @@ pub struct LayoutEngine {
     /// retries discard that attempt, and only a sealed presentation replaces
     /// the committed arena.
     frame_face_arenas: rustc_hash::FxHashMap<neovm_core::window::FrameId, FrameFaceArena>,
+    /// 已完成 `BasicFace::iter()` 字体预热的帧快照键：
+    /// `(face_epoch, catalog_generation, realized_cache_epoch, device_scale_bits, opened_default_px_bits)`。
+    /// 当帧的 face 定义、字体目录与度量缓存均未变化时跳过重复预热（显著加速高频 `TextExtent` 测量）。
+    realized_basic_faces_key:
+        rustc_hash::FxHashMap<neovm_core::window::FrameId, (u64, u64, u64, u32, u32)>,
+    /// 测试统计：`realize_frame_fonts` 实际执行全量 `BasicFace::iter()` 预热的次数。
+    #[cfg(test)]
+    basic_face_realize_sweeps: usize,
     /// The previous frame layout's composed-source cache and the face table
     /// snapshot it was folded against.
     ///
@@ -1262,7 +1276,8 @@ pub struct LayoutEngine {
     /// Accepted intrinsic chrome metrics, the Rust equivalent of GNU's
     /// current-matrix tab/header/mode-line heights.  They seed the next
     /// speculative layout and are replaced only by a sealed frame.
-    retained_window_chrome_metrics: rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>,
+    retained_window_chrome_metrics:
+        std::sync::Arc<rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>>,
     /// Monotonic counter minting distinct `body_content_id`s for newly laid-out
     /// text-window bodies so `retained_frame_body_fonts` can verify body reuse.
     next_body_content_id: u64,
@@ -2012,7 +2027,7 @@ enum WindowReuseChoice {
 #[derive(Default)]
 struct RetainedFrameState {
     matrices: rustc_hash::FxHashMap<DisplayWindowId, RetainedWindowMatrix>,
-    chrome_metrics: rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>,
+    chrome_metrics: std::sync::Arc<rustc_hash::FxHashMap<DisplayWindowId, WindowChromeMetrics>>,
     scroll_preview_coverage: scroll_preview::ScrollPreviewCoverage,
     auxiliary_base: Option<auxiliary_coverage::AuxiliaryCoverageBase>,
     composition_advances: rustc_hash::FxHashMap<DisplayWindowId, RetainedCompositionAdvances>,
@@ -2340,13 +2355,14 @@ impl LayoutEngine {
         self.query_cache.clear();
         self.frame_visual_histories = FrameVisualHistories::default();
         self.frame_face_arenas.clear();
+        self.realized_basic_faces_key.clear();
         self.face_composed_sources = None;
         self.face_tty_realization = None;
         self.retained_window_matrices.clear();
         self.retained_composition_advances.clear();
         self.prepared_viewports = PreparedViewports::default();
         self.scroll_coverage.cancel();
-        self.retained_window_chrome_metrics.clear();
+        std::sync::Arc::make_mut(&mut self.retained_window_chrome_metrics).clear();
         self.last_frame_display_state = None;
         self.retained_frame_body_fonts = None;
         self.cached_gui_menu_bar = None;
@@ -2638,6 +2654,9 @@ impl LayoutEngine {
             scroll_preview_coverage: scroll_preview::ScrollPreviewCoverage::default(),
             auxiliary_base: None,
             frame_face_arenas: rustc_hash::FxHashMap::default(),
+            realized_basic_faces_key: rustc_hash::FxHashMap::default(),
+            #[cfg(test)]
+            basic_face_realize_sweeps: 0,
             face_composed_sources: None,
             face_tty_realization: None,
             retained_window_matrices: rustc_hash::FxHashMap::default(),
@@ -2652,7 +2671,7 @@ impl LayoutEngine {
             scroll_coverage: scroll_coverage::ScrollCoverage::default(),
             retained_by_frame: rustc_hash::FxHashMap::default(),
             retained_frame: None,
-            retained_window_chrome_metrics: rustc_hash::FxHashMap::default(),
+            retained_window_chrome_metrics: std::sync::Arc::new(rustc_hash::FxHashMap::default()),
             next_body_content_id: 0,
             retained_frame_body_fonts: None,
             cursor_only_window_ids: rustc_hash::FxHashSet::default(),
@@ -2731,6 +2750,9 @@ impl LayoutEngine {
             scroll_preview_coverage: scroll_preview::ScrollPreviewCoverage::default(),
             auxiliary_base: None,
             frame_face_arenas: rustc_hash::FxHashMap::default(),
+            realized_basic_faces_key: rustc_hash::FxHashMap::default(),
+            #[cfg(test)]
+            basic_face_realize_sweeps: 0,
             face_composed_sources: None,
             face_tty_realization: None,
             retained_window_matrices: rustc_hash::FxHashMap::default(),
@@ -2745,7 +2767,7 @@ impl LayoutEngine {
             scroll_coverage: scroll_coverage::ScrollCoverage::default(),
             retained_by_frame: rustc_hash::FxHashMap::default(),
             retained_frame: None,
-            retained_window_chrome_metrics: rustc_hash::FxHashMap::default(),
+            retained_window_chrome_metrics: std::sync::Arc::new(rustc_hash::FxHashMap::default()),
             next_body_content_id: 0,
             retained_frame_body_fonts: None,
             cursor_only_window_ids: rustc_hash::FxHashSet::default(),
@@ -2810,6 +2832,7 @@ impl LayoutEngine {
     /// the binary that constructs the layout engine.
     pub fn disable_cosmic_metrics(&mut self) {
         self.query_cache.clear();
+        self.realized_basic_faces_key.clear();
         self.font_metrics = None;
     }
 
@@ -2832,6 +2855,7 @@ impl LayoutEngine {
         identity: neomacs_display_protocol::GraphicalDisplayIdentity,
     ) {
         self.query_cache.clear();
+        self.realized_basic_faces_key.clear();
         if let Some(service) = self.font_metrics.as_mut() {
             service.set_display_identity(identity.clone());
         }
@@ -2840,6 +2864,7 @@ impl LayoutEngine {
 
     pub fn enable_cosmic_metrics(&mut self) {
         self.query_cache.clear();
+        self.realized_basic_faces_key.clear();
         if self.font_metrics.is_none() {
             let mut service = FontMetricsService::new();
             if let Some(identity) = self.display_identity.as_ref() {
@@ -2851,6 +2876,7 @@ impl LayoutEngine {
 
     pub fn set_font_sizing(&mut self, font_sizing: FontSizing) {
         self.query_cache.clear();
+        self.realized_basic_faces_key.clear();
         self.font_sizing = font_sizing;
     }
 
@@ -3119,6 +3145,7 @@ impl LayoutEngine {
         Some(FrameFontInputs {
             bootstrap,
             window_system,
+            device_scale,
         })
     }
 
@@ -3211,31 +3238,47 @@ impl LayoutEngine {
             None => {}
         }
 
-        if matches!(default_geometry, Some(FrameCellGeometry::Graphic(_)))
+        if let Some(FrameCellGeometry::Graphic(geometry)) = default_geometry
             && let Some(service) = self.font_metrics.as_mut()
         {
-            use neovm_core::face::BasicFace;
-            use strum::IntoEnumIterator;
+            let basic_faces_key = (
+                face_epoch.get(),
+                service.published_catalog_generation(),
+                service.realized_cache_epoch(),
+                inputs.device_scale.get().to_bits(),
+                geometry.font_size.get().to_bits(),
+            );
+            if self.realized_basic_faces_key.get(&frame_id) != Some(&basic_faces_key) {
+                use neovm_core::face::BasicFace;
+                use strum::IntoEnumIterator;
 
-            let default_face = face_resolver.default_face();
-            if service
-                .resolved_font_for_face_selection(default_face.font_selection())
-                .is_some()
-            {
-                // GNU xfaces.c:5950 realizes every basic GUI face after the
-                // default font opens, including hidden chrome, before desired
-                // matrices use the minimum. Bypass buffer face remapping.
-                let table = evaluator.face_table();
-                let default =
-                    table.resolve_fixed_symbol(&neovm_core::emacs_core::intern::WellKnown::Default);
-                for basic in BasicFace::iter().filter(|basic| !matches!(basic, BasicFace::Default))
+                let default_face = face_resolver.default_face();
+                if service
+                    .resolved_font_for_face_selection(default_face.font_selection())
+                    .is_some()
                 {
-                    // Merge relative point heights before pixel conversion, as
-                    // GNU merge_face_heights does; opened default pixels may
-                    // have already rounded to a different size.
-                    let attributes = default.merge(&table.resolve(basic.name()));
-                    let face = face_resolver.realize_face(&attributes);
-                    let _ = service.resolved_font_for_face_selection(face.font_selection());
+                    #[cfg(test)]
+                    {
+                        self.basic_face_realize_sweeps += 1;
+                    }
+                    // GNU xfaces.c:5950 realizes every basic GUI face after the
+                    // default font opens, including hidden chrome, before desired
+                    // matrices use the minimum. Bypass buffer face remapping.
+                    let table = evaluator.face_table();
+                    let default = table
+                        .resolve_fixed_symbol(&neovm_core::emacs_core::intern::WellKnown::Default);
+                    for basic in
+                        BasicFace::iter().filter(|basic| !matches!(basic, BasicFace::Default))
+                    {
+                        // Merge relative point heights before pixel conversion, as
+                        // GNU merge_face_heights does; opened default pixels may
+                        // have already rounded to a different size.
+                        let attributes = default.merge(&table.resolve(basic.name()));
+                        let face = face_resolver.realize_face(&attributes);
+                        let _ = service.resolved_font_for_face_selection(face.font_selection());
+                    }
+                    self.realized_basic_faces_key
+                        .insert(frame_id, basic_faces_key);
                 }
             }
         }
@@ -3376,7 +3419,12 @@ impl LayoutEngine {
         };
         let window_system = font_inputs.window_system.clone();
         let presentation_id = evaluator.begin_interaction_presentation();
-        let previous_visual_history = self.frame_visual_histories.snapshot(frame_id);
+        // 同步查询不会提交 presentation，也无需导航视觉历史快照，避免整帧 history 深拷贝。
+        let previous_visual_history = if query_window.is_some() {
+            FrameVisualHistory::default()
+        } else {
+            self.frame_visual_histories.snapshot(frame_id)
+        };
         let pending_frame_navigation = query_window
             .is_none()
             .then(|| {
@@ -3428,9 +3476,12 @@ impl LayoutEngine {
                 .as_mut()
                 .expect("local RedisplayLispLedger initialized when external is None"),
         };
-        let mut window_chrome_metrics = self.retained_window_chrome_metrics.clone();
+        // 以 Arc 共享已接受的 chrome 度量：同步只读查询（含 `TextExtent`）无需整表深拷贝，
+        // 仅在需要写入时触发 Copy-on-Write，同时避免持有 `&self` 借用冲突。
+        let mut window_chrome_metrics = std::sync::Arc::clone(&self.retained_window_chrome_metrics);
         if let Some(measured) = position_chrome {
-            window_chrome_metrics.insert(measured.display_window(), measured.metrics());
+            std::sync::Arc::make_mut(&mut window_chrome_metrics)
+                .insert(measured.display_window(), measured.metrics());
         }
         // GNU retires every realized face when `face_change` is set
         // (`free_realized_faces`, src/xfaces.c:4889-4954, driven by
@@ -4054,16 +4105,22 @@ impl LayoutEngine {
             // Snapshot the exact accepted partition along with the other
             // incremental-layout inputs. A retry discards this vector, so only
             // signatures derived from a converged WindowLayoutBox are retained.
-            let mut retained_keys: Vec<(DisplayWindowId, RetainedWindowKey)> = window_params_list
-                .iter()
-                .zip(&window_layout_inputs)
-                .map(|(params, (_, layout_box))| {
-                    (
-                        DisplayWindowId::new(params.window_id),
-                        RetainedWindowKey::from_params(params, *layout_box, evaluator),
-                    )
-                })
-                .collect();
+            // 同步查询直接走单叶非缓存测量并在 Phase B 结束早退，不构造全套 `RetainedWindowKey`。
+            let mut retained_keys: Vec<(DisplayWindowId, RetainedWindowKey)> =
+                if query_window.is_some() {
+                    Vec::new()
+                } else {
+                    window_params_list
+                        .iter()
+                        .zip(&window_layout_inputs)
+                        .map(|(params, (_, layout_box))| {
+                            (
+                                DisplayWindowId::new(params.window_id),
+                                RetainedWindowKey::from_params(params, *layout_box, evaluator),
+                            )
+                        })
+                        .collect()
+                };
             let mut carried_body_face_ids: rustc_hash::FxHashMap<
                 DisplayWindowId,
                 std::sync::Arc<[FaceId]>,
@@ -4078,10 +4135,10 @@ impl LayoutEngine {
             lisp_ledger.replay_sources.clear();
             let mut window_plans: Vec<IncrementalWindowPlan> =
                 Vec::with_capacity(window_params_list.len());
-            for ((params, (window_geometry, layout_box)), (_, key)) in window_params_list
+            for (idx, (params, (window_geometry, layout_box))) in window_params_list
                 .iter()
                 .zip(&window_layout_inputs)
-                .zip(&retained_keys)
+                .enumerate()
             {
                 if query_window.is_some()
                     || layout_walk_purpose == WindowLayoutWalkPurpose::Snapshot
@@ -4101,6 +4158,7 @@ impl LayoutEngine {
                     });
                     continue;
                 }
+                let (_, key) = &retained_keys[idx];
                 // The mini-window is probe-excluded from retention: its
                 // layout runs `resize_mini_window` measurement passes whose
                 // results must not become a reusable matrix, and it is one
@@ -4715,7 +4773,9 @@ impl LayoutEngine {
                         settle_no_safe: false,
                     };
                 }
-                let live_key = if live_key_from_phase_a {
+                let live_key = if query_window.is_some() {
+                    None
+                } else if live_key_from_phase_a {
                     #[cfg(debug_assertions)]
                     {
                         let fresh_key = RetainedWindowKey::from_params_uncounted(
@@ -4732,11 +4792,18 @@ impl LayoutEngine {
                             fresh_key,
                         );
                     }
-                    retained_keys[window_index].1.clone()
+                    Some(retained_keys[window_index].1.clone())
                 } else {
-                    RetainedWindowKey::from_params(&live_inputs.window, layout_box, evaluator)
+                    Some(RetainedWindowKey::from_params(
+                        &live_inputs.window,
+                        layout_box,
+                        evaluator,
+                    ))
                 };
                 if let Some(skip) = plan.gnu_skip.take() {
+                    let live_key = live_key
+                        .as_ref()
+                        .expect("gnu_skip only enabled for non-query frames");
                     let live_buf_id = neovm_core::buffer::BufferId(live_inputs.window.buffer_id);
                     let retained_layout_box = WindowLayoutBox::resolve(
                         &live_inputs.window,
@@ -4757,7 +4824,7 @@ impl LayoutEngine {
                             .is_some_and(|buf| buf.is_modified() == skip.chrome_modified_flag)
                         && RetainedWindowKey::gnu_no_redisplay_eligible(
                             &skip.retained_key,
-                            &live_key,
+                            live_key,
                         )
                         && retained_layout_box.regions() == skip.display_snapshot.regions;
                     if skip_still_valid {
@@ -4935,7 +5002,8 @@ impl LayoutEngine {
                             ));
                         self.cursor_only_window_ids.insert(wid);
                         self.gnu_skipped_window_ids.insert(wid);
-                        window_chrome_metrics.insert(wid, retained_layout_box.chrome());
+                        std::sync::Arc::make_mut(&mut window_chrome_metrics)
+                            .insert(wid, retained_layout_box.chrome());
                         retained_keys[window_index] = (wid, skip.retained_key);
                         if let Some(snapshot) = self
                             .window_snapshots
@@ -5007,7 +5075,9 @@ impl LayoutEngine {
                     }
                     // Sibling Lisp woke this window during Phase B; rebuild normally.
                     plan.disable_reuse();
-                } else if retained_keys[window_index].1 != live_key {
+                } else if let Some(live_key) = live_key.as_ref()
+                    && retained_keys[window_index].1 != *live_key
+                {
                     plan.disable_reuse();
                 }
                 drop(_prof_phase_b_prep);
@@ -5047,7 +5117,7 @@ impl LayoutEngine {
                 let mut cursor_only_replay = plan.cursor_only.take();
                 let mut scroll_replay = plan.scroll.take();
                 let mut is_edit = plan.is_edit;
-                let mut precomputed_leaf_key = Some(live_key);
+                let mut precomputed_leaf_key = live_key;
                 let mut tall_point_row_temp_scroll_step = plan.tall_point_row_temp_scroll_step;
                 let mut tall_point_row_settled = false;
                 let mut tall_point_row_initial_extra: i64 = 0;
@@ -5629,13 +5699,15 @@ impl LayoutEngine {
                                 layout_walk_purpose,
                                 live_inputs.source,
                             );
-                            let live_key = RetainedWindowKey::from_params(
-                                &live_inputs.window,
-                                layout_box,
-                                evaluator,
-                            );
-                            retained_keys[window_index] =
-                                (DisplayWindowId::new(live_inputs.window.window_id), live_key);
+                            if query_window.is_none() {
+                                let live_key = RetainedWindowKey::from_params(
+                                    &live_inputs.window,
+                                    layout_box,
+                                    evaluator,
+                                );
+                                retained_keys[window_index] =
+                                    (DisplayWindowId::new(live_inputs.window.window_id), live_key);
+                            }
                             self.prepared_window_ids
                                 .remove(&DisplayWindowId::new(live_inputs.window.window_id));
                             cursor_only_replay = None;
@@ -5730,8 +5802,12 @@ impl LayoutEngine {
                         layout_box,
                         effective_default_face,
                     } => {
-                        window_chrome_metrics
-                            .insert(DisplayWindowId::new(params.window_id), layout_box.chrome());
+                        if query_window.is_none() {
+                            std::sync::Arc::make_mut(&mut window_chrome_metrics).insert(
+                                DisplayWindowId::new(params.window_id),
+                                layout_box.chrome(),
+                            );
+                        }
                         (layout_box, Some(effective_default_face))
                     }
                     WindowLayoutOutcome::Skipped => (layout_box, None),
@@ -5752,14 +5828,14 @@ impl LayoutEngine {
                             request,
                         ) {
                             RelayoutDecision::Retry => {
-                                window_chrome_metrics
+                                std::sync::Arc::make_mut(&mut window_chrome_metrics)
                                     .insert(DisplayWindowId::new(params.window_id), measured);
                                 chrome_remeasured_next_round
                                     .insert(DisplayWindowId::new(params.window_id));
                                 continue 'frame_layout;
                             }
                             RelayoutDecision::EnterExhaustionSnapshot => {
-                                window_chrome_metrics
+                                std::sync::Arc::make_mut(&mut window_chrome_metrics)
                                     .insert(DisplayWindowId::new(params.window_id), measured);
                                 attempt_mode = FrameAttemptMode::ExhaustionSnapshot;
                                 continue 'frame_layout;
@@ -5774,15 +5850,23 @@ impl LayoutEngine {
                     minibuffer_measurement_needs_begv = false;
                 }
 
-                retained_keys[window_index] = (
-                    DisplayWindowId::new(params.window_id),
-                    completed_row_key.unwrap_or_else(|| {
-                        RetainedWindowKey::from_params(params, accepted_layout_box, evaluator)
-                    }),
-                );
+                if query_window.is_none() {
+                    retained_keys[window_index] = (
+                        DisplayWindowId::new(params.window_id),
+                        completed_row_key.unwrap_or_else(|| {
+                            RetainedWindowKey::from_params(params, accepted_layout_box, evaluator)
+                        }),
+                    );
+                }
                 if let Some(body_face_ids) = completed_body_face_ids {
                     carried_body_face_ids
                         .insert(DisplayWindowId::new(params.window_id), body_face_ids);
+                }
+
+                // 同步只读查询（`SynchronousQuery`，含 `TextExtent`）后续仅读取 `window_snapshots`
+                // 并在循环结束后立即丢弃 `frame_output`，无需发布窗口几何或绘制导航/装饰特效。
+                if matches!(purpose, LayoutPurpose::SynchronousQuery { .. }) {
+                    continue;
                 }
 
                 if let Some(snapshot) = self
@@ -7017,10 +7101,11 @@ impl LayoutEngine {
         // Commit retained state only after the visual, spatial, and revision
         // invariants have sealed. A rejected presentation cannot acknowledge
         // buffer edits or replace the GNU "current matrix" analogue.
-        if self.retained_window_chrome_metrics != accepted_window_chrome_metrics {
+        if *self.retained_window_chrome_metrics != accepted_window_chrome_metrics {
             self.query_cache.clear();
+            self.retained_window_chrome_metrics =
+                std::sync::Arc::new(accepted_window_chrome_metrics);
         }
-        self.retained_window_chrome_metrics = accepted_window_chrome_metrics;
         self.layout_stats = next_layout_stats;
         // Admitted work: what the frame SPENT to decide, not what it emitted.
         let (snapshots, composition_bytes, reused_chrome) =

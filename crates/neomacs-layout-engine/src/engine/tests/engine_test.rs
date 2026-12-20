@@ -43857,3 +43857,58 @@ fn display_string_spanning_eq_equal_uncoalesced_intervals_renders_once_914() {
         "eq-equal display string across two uncoalesced intervals must render once"
     );
 }
+
+#[test]
+fn text_extent_reuses_basic_face_realization_and_invalidates_on_face_epoch_change() {
+    let (mut eval, frame_id, buf_id, win_id) = incr_editing_frame("Status: OK", 800, 600);
+    realize_test_gui_frame(&mut eval, frame_id);
+
+    let mut engine = crate::font::metrics::test_catalog::layout_engine();
+    let scope = neovm_core::window::WindowLayoutQueryScope::TextExtent {
+        buffer: buf_id,
+        start: LispCharPos1::ONE,
+        end: LispCharPos1::new(11),
+        width: None,
+        height: None,
+    };
+
+    let first = engine
+        .query_window_layout(&mut eval, frame_id, win_id, scope)
+        .expect("first text extent")
+        .into_geometry()
+        .expect("first geometry");
+    assert_eq!(
+        engine.basic_face_realize_sweeps, 1,
+        "首次 GUI TextExtent 应执行 1 次 BasicFace 预热"
+    );
+    assert!(!first.rows.is_empty());
+
+    // 同一 face_epoch 下连续执行多次 TextExtent：结果一致，且不再重复遍历全部 BasicFace::iter()。
+    for _ in 0..8 {
+        let next = engine
+            .query_window_layout(&mut eval, frame_id, win_id, scope)
+            .expect("repeated text extent")
+            .into_geometry()
+            .expect("repeated geometry");
+        assert_eq!(next.rows.len(), first.rows.len());
+        assert_eq!(next.rows[0].end_x, first.rows[0].end_x);
+        assert_eq!(next.rows[0].height, first.rows[0].height);
+    }
+    assert_eq!(
+        engine.basic_face_realize_sweeps, 1,
+        "未发生 face/font 变更时重复 TextExtent 不得重复执行 BasicFace 全量预热"
+    );
+
+    // 递增 face_change_count（如 clear-face-cache / set-face-attribute）后必须自动重跑预热。
+    eval.eval_str("(clear-face-cache)").expect("clear-face-cache");
+    let after_clear = engine
+        .query_window_layout(&mut eval, frame_id, win_id, scope)
+        .expect("post-clear text extent")
+        .into_geometry()
+        .expect("post-clear geometry");
+    assert_eq!(after_clear.rows[0].end_x, first.rows[0].end_x);
+    assert_eq!(
+        engine.basic_face_realize_sweeps, 2,
+        "face_epoch 变化后 BasicFace 预热缓存必须失效重算"
+    );
+}
