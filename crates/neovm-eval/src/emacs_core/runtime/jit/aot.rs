@@ -358,6 +358,8 @@ const fn compute_abi_tag() -> u32 {
     mix_u64!(neovm_value::tagged::value::TAG_INLINE_FLOAT as u64);
     mix_u64!(neovm_value::tagged::value::INLINE_FLOAT_EXP_MIN);
     mix_u64!(neovm_value::tagged::value::INLINE_FLOAT_EXP_COUNT);
+    mix_u64!(super::compile::jit_layout::heap::HEAP_JIT_CONS_NEXT_INTERVAL as u64);
+    mix_u64!(super::compile::jit_layout::heap::CONS_INTERVAL_HEADER_OFFSET as u64);
     h
 }
 

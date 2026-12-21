@@ -1175,5 +1175,68 @@ fn inline_aref_and_aset_have_no_slot0_test() {
     super::force_aref_slot0_for_test(None);
 }
 
+/// JIT 两级内联区间跳跃回归测试：构造棋盘格 1 活 1 死碎片块后运行原生编译的 cons 循环，
+/// 证明 Cranelift 机器码在块内跨过数百个活对象空洞时直接走二级内联跳段，而非逐格回落 `neovm_jit_cons`。
+#[test]
+fn compiled_cons_loop_hops_fragmented_intervals_without_per_cell_refills() {
+    let mut eval = legacy_context();
+    // 构造足够跨越整个 64 KiB ConsBlock 的棋盘格（偶数保活、奇数死亡），
+    // 确保回收后产生大批 1-cell 孤立碎洞。
+    eval.eval_str(
+        "(progn
+           (garbage-collect)
+           (defvar neovm-test-iv-kept (make-vector 2048 nil))
+           (let ((i 0))
+             (while (< i 2048)
+               (aset neovm-test-iv-kept i (cons i nil))
+               (cons (- -1 i) nil)
+               (setq i (1+ i))))
+           (garbage-collect)
+           t)",
+    )
+    .expect("fragmentation setup");
+
+    let f = cons_loop_fn(-1);
+    let emitted = allocs_emitted();
+    let leaf = compile_bytecode_function_with(&f, Some(&eval.obarray)).expect("compiles");
+    #[cfg(debug_assertions)]
+    assert!(allocs_emitted() > emitted, "cons must be emitted inline");
+
+    // 先触发第一次分配进入碎片块，确认 open region 已携带待跳区间链表。
+    let ctx_ptr = &mut eval as *mut Context as *mut u8;
+    const N: i64 = 500;
+    let refills_before = eval.tagged_heap.region_stats_for_test().cons_refills();
+    let cons_before = conses_counted();
+    let got = match unsafe { leaf.call(ctx_ptr, &[Value::make_int(N)]) } {
+        NativeRun::Ok(bits) => unsafe { Value::from_bits(bits) },
+        other => panic!("fragmented cons loop must run natively: {other:?}"),
+    };
+    let refills_after = eval.tagged_heap.region_stats_for_test().cons_refills();
+    let cons_delta = conses_counted() - cons_before;
+
+    check_counted_list(got, N, "fragmented-interval-hop");
+    assert_eq!(cons_delta, N, "精确记账必须等于分配的 500 格");
+    let refill_delta = refills_after - refills_before;
+    assert!(
+        refill_delta <= 10,
+        "棋盘格碎片块分配 {N} 个 cons 若逐格回落慢路径需 ~500 次 refill；\
+         两级内联跳段应合并为极少次数（实测 refill_delta={refill_delta}）"
+    );
+    // 校验 2048 个保活偶数 cons 全部完好无损。
+    let check_ok = eval
+        .eval_str(
+            "(let ((i 0) (ok t))
+               (while (and ok (< i 2048))
+                 (let ((c (aref neovm-test-iv-kept i)))
+                   (if (and (consp c) (= (car c) i) (null (cdr c)))
+                       nil
+                     (setq ok nil)))
+                 (setq i (1+ i)))
+               ok)",
+        )
+        .expect("verify survivors");
+    assert_eq!(check_ok, Value::T, "碎片块中的所有既有活 cons 必须完好无损");
+}
+
 #[path = "inline_heap_store_state_consistency_test.rs"]
 mod store_state_consistency_tests;

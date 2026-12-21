@@ -18,9 +18,12 @@ use std::mem::{align_of, offset_of, size_of};
 pub(crate) use neovm_value::tagged::gc::{
     CONS_AGE_OFFSET, CONS_BLOCK_BYTES, CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET,
     FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
-    HEAP_JIT_CONS_LIM, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO, HEAP_JIT_FLOAT_CUR,
-    HEAP_JIT_FLOAT_LIM, HEAP_JIT_SINGLE_CONS,
+    HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO,
+    HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, HEAP_JIT_SINGLE_CONS,
 };
+/// 空闲区间头中压缩编码词 `(len_bytes << 32 | offset_to_next_i32)` 在 `ConsCell` 中的字节偏移。
+pub(crate) const CONS_INTERVAL_HEADER_OFFSET: i32 =
+    neovm_value::tagged::header::ConsCell::CDR_OFFSET as i32;
 pub(crate) use neovm_value::tagged::header::{
     FLOAT_VALUE_OFFSET, GC_HEADER_COLLECTION_OBSERVED_OFFSET,
 };

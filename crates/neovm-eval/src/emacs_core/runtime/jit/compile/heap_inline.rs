@@ -39,8 +39,9 @@
 
 use super::jit_layout::CONTEXT_TAGGED_HEAP_OFFSET;
 use super::jit_layout::heap::{
-    FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
-    HEAP_JIT_CONS_LIM, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM,
+    CONS_INTERVAL_HEADER_OFFSET, FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO,
+    HEAP_JIT_CONS_CUR, HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_FLOAT_CUR,
+    HEAP_JIT_FLOAT_LIM,
 };
 use super::*;
 
@@ -784,50 +785,133 @@ fn emit_region_bump(
     cur
 }
 
-/// `(cons car cdr)` inline — GNU `Fcons`: bump a cell out of the open cons
-/// region and write car and cdr; an exhausted region calls
-/// `neovm_jit_cons` (cold), which refills. Returns the tagged cons. Like
-/// the shim, nothing here reaches a safe point, so the operands and the
-/// residual stack need no roots.
+/// `(cons car cdr)` 两级内联分配（WebKit JSC Interval-Based FreeList 风格）：
+/// 1. Level 1（热路径）：`cons_cur < cons_lim` 时纯指针 bump 切出 1 格；
+/// 2. Level 2（次热路径）：当前连续段耗尽但 `cons_next_interval != 0` 时，直接在 JIT 内联
+///    读取区间头 `(len_bytes << 32 | offset_to_next_i32)` 跳入同块下一段空闲区间并切出首格，
+///    无需退回 `neovm_jit_cons` C 慢路径；
+/// 3. Level 3（冷路径）：整批区间耗尽时才调用 `neovm_jit_cons` 触发 refill。
+/// 整个过程不触及安全点，无需保存根或重整栈帧。
 pub(crate) fn emit_inline_cons(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
     car: ClifValue,
     cdr: ClifValue,
 ) -> ClifValue {
-    let res = fb.declare_var(types::I64);
+    let cons_stride = core::mem::size_of::<ConsCell>() as i64;
+    let fast_bump = fb.create_block();
+    let next_iv = fb.create_block();
+    let hop_iv = fb.create_block();
+    let init_cell = fb.create_block();
+    fb.append_block_param(init_cell, types::I64);
     let slow = fb.create_block();
     let merge = fb.create_block();
+    fb.append_block_param(merge, types::I64);
+
     let heap = heap_ptr(fb, rt);
-    let cell = emit_region_bump(
-        fb,
+    let cur = fb.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
         heap,
-        HEAP_JIT_CONS_CUR,
-        HEAP_JIT_CONS_LIM,
-        core::mem::size_of::<ConsCell>(),
-        slow,
+        HEAP_JIT_CONS_CUR as i32,
     );
+    let lim = fb.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        heap,
+        HEAP_JIT_CONS_LIM as i32,
+    );
+    let room = fb.ins().icmp(IntCC::UnsignedLessThan, cur, lim);
+    fb.ins().brif(room, fast_bump, &[], next_iv, &[]);
+
+    // Level 1：最热路径纯 bump（与旧版完全相同的指令数）。
+    fb.switch_to_block(fast_bump);
+    fb.seal_block(fast_bump);
+    let bumped = iadd_imm_p(fb, cur, cons_stride);
+    fb.ins().store(
+        MemFlagsData::trusted(),
+        bumped,
+        heap,
+        HEAP_JIT_CONS_CUR as i32,
+    );
+    fb.ins().jump(init_cell, &[BlockArg::Value(cur)]);
+
+    // Level 2 检查：当前连续段耗尽，检查同 region 是否挂有下一段空闲区间。
+    fb.switch_to_block(next_iv);
+    fb.seal_block(next_iv);
+    let iv_head = fb.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        heap,
+        HEAP_JIT_CONS_NEXT_INTERVAL as i32,
+    );
+    let has_iv = fb.ins().icmp_imm(IntCC::NotEqual, iv_head, 0);
+    fb.ins().brif(has_iv, hop_iv, &[], slow, &[]);
+
+    // Level 2 执行：内联解码空闲区间头并切出首格，更新 (cons_cur, cons_lim, cons_next_interval)。
+    fb.switch_to_block(hop_iv);
+    fb.seal_block(hop_iv);
+    let packed = fb.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        iv_head,
+        CONS_INTERVAL_HEADER_OFFSET,
+    );
+    let len_bytes = fb.ins().ushr_imm(packed, 32);
+    let new_cur = iadd_imm_p(fb, iv_head, cons_stride);
+    let new_lim = fb.ins().iadd(iv_head, len_bytes);
+    fb.ins().store(
+        MemFlagsData::trusted(),
+        new_cur,
+        heap,
+        HEAP_JIT_CONS_CUR as i32,
+    );
+    fb.ins().store(
+        MemFlagsData::trusted(),
+        new_lim,
+        heap,
+        HEAP_JIT_CONS_LIM as i32,
+    );
+    let off32 = fb.ins().ireduce(types::I32, packed);
+    let off64 = fb.ins().sextend(types::I64, off32);
+    let is_end = fb.ins().icmp_imm(IntCC::Equal, off64, 0);
+    let cand_next = fb.ins().iadd(iv_head, off64);
+    let zero = fb.ins().iconst(types::I64, 0);
+    let new_next = fb.ins().select(is_end, zero, cand_next);
+    fb.ins().store(
+        MemFlagsData::trusted(),
+        new_next,
+        heap,
+        HEAP_JIT_CONS_NEXT_INTERVAL as i32,
+    );
+    fb.ins().jump(init_cell, &[BlockArg::Value(iv_head)]);
+
+    // 共享初始化块：写入新 cons 的 car/cdr 并打上 TAG_CONS。
+    fb.switch_to_block(init_cell);
+    fb.seal_block(init_cell);
+    let cell = fb.block_params(init_cell)[0];
     let car_admission = NativeConsStoreAdmission::new_untagged(cell, false);
     let cdr_admission = NativeConsStoreAdmission::new_untagged(cell, true);
     emit_cons_word_store(fb, car_admission, car);
     emit_cons_word_store(fb, cdr_admission, cdr);
     let tagged = bor_imm_p(fb, cell, TAG_CONS as i64);
-    fb.def_var(res, tagged);
-    fb.ins().jump(merge, &[]);
+    fb.ins().jump(merge, &[BlockArg::Value(tagged)]);
+
+    // Level 3：冷路径，整批区间耗尽时才调用 `neovm_jit_cons`。
     fb.switch_to_block(slow);
     fb.seal_block(slow);
     fb.set_cold_block(slow);
     let cons = rt.refs.get(fb.func, Shim::Cons);
     let call = fb.ins().call(cons, &[car, cdr]);
     let boxed = fb.inst_results(call)[0];
-    fb.def_var(res, boxed);
-    fb.ins().jump(merge, &[]);
+    fb.ins().jump(merge, &[BlockArg::Value(boxed)]);
+
     fb.switch_to_block(merge);
     fb.seal_block(merge);
     note_inline_site();
     #[cfg(debug_assertions)]
     INLINE_ALLOCS_EMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    fb.use_var(res)
+    fb.block_params(merge)[0]
 }
 
 /// Box the `f64` `value` inline:
