@@ -24,7 +24,7 @@ impl TooltipParameter {
     fn apply(
         self,
         value: Value,
-        platform_colors: &neomacs_display_protocol::PlatformColorMap,
+        platform_colors: &dyn neomacs_display_protocol::PlatformColorLookup,
         request: &mut TooltipRequest,
     ) -> Result<(), Flow> {
         let color = |value: Value| -> Result<u32, Flow> {
@@ -185,7 +185,7 @@ pub fn builtin_x_show_tip_eval(ctx: &mut Context, args: Vec<Value>) -> EvalResul
                 .map_err(|_| signal("error", vec![Value::string("Tooltip offset out of range")]))?;
         }
     }
-    let platform_colors = ctx.live_platform_colors_arc();
+    let platform_colors = ctx.live_platform_colors();
     let mut params = args.get(2).copied().unwrap_or(Value::NIL);
     while params.is_cons() {
         let entry = params.cons_car();

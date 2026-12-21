@@ -512,7 +512,7 @@ pub trait DisplayHost {
 
     /// Enumerate platform logical system colors once per display connection open
     /// (Win32 `Control Panel\Colors` -> `"System*"` names, GNU `src/w32fns.c:883-927`).
-    fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+    fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
         Vec::new()
     }
 

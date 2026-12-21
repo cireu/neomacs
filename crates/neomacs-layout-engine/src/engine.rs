@@ -4023,7 +4023,7 @@ impl LayoutEngine {
                     border_color: Color::from_pixel(child_frame_border.bg),
                     outer_border_width: frame.outer_border_width() as f32,
                     outer_border_color: {
-                        let platform_colors = evaluator.live_platform_colors_arc();
+                        let platform_colors = evaluator.live_platform_colors();
                         frame
                             .known_parameter(FrameParam::BorderColor)
                             .and_then(|value| value.as_utf8_str())

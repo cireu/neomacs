@@ -1289,7 +1289,7 @@ pub fn builtin_display_supports_face_attributes_p(
     // xfaces.c).  Keep font selection behind DisplayHost: core owns GNU face
     // semantics while the GUI host owns the platform font database.
     let default_face = eval.face_table().resolve("default");
-    let platform_colors = eval.live_platform_colors_arc();
+    let platform_colors = eval.live_platform_colors();
     let requested_attributes = crate::face::Face::from_plist_realized_with_platform(
         "anonymous",
         &attributes,
@@ -3992,7 +3992,7 @@ fn scan_c_int(mut bytes: &[u8]) -> Option<(i32, &[u8])> {
 ///   can construct a Lisp string via GNU `make_string` semantics
 ///   (`src/alloc.c:2209-2223`);
 /// - reduces each channel to 8 bits via `RGB(red, green, blue)` (`& 0xff`).
-fn parse_w32_rgb_txt_bytes(bytes: &[u8]) -> Vec<(Vec<u8>, (u8, u8, u8))> {
+fn parse_w32_rgb_txt_bytes(bytes: &[u8]) -> Vec<(Vec<u8>, neomacs_display_protocol::RGB8)> {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut chunk = Vec::with_capacity(512);
@@ -4035,11 +4035,11 @@ fn parse_w32_rgb_txt_bytes(bytes: &[u8]) -> Vec<(Vec<u8>, (u8, u8, u8))> {
         let name = rest.strip_suffix(b"\n").unwrap_or(rest);
         out.push((
             name.to_vec(),
-            (
-                (red & 0xff) as u8,
-                (green & 0xff) as u8,
-                (blue & 0xff) as u8,
-            ),
+            neomacs_display_protocol::RGB8 {
+                r: (red & 0xff) as u8,
+                g: (green & 0xff) as u8,
+                b: (blue & 0xff) as u8,
+            },
         ));
     }
     out
@@ -4105,11 +4105,13 @@ fn load_platform_logical_colors(
     //   if (NILP (Vw32_color_map))
     //     Vw32_color_map = w32_default_color_map ();
     //   add_system_logical_colors_to_map (&Vw32_color_map);
-    let colorref = |(r, g, b): (u8, u8, u8)| -> Value {
-        Value::fixnum((i64::from(b) << 16) | (i64::from(g) << 8) | i64::from(r))
+    let colorref = |rgb: neomacs_display_protocol::RGB8| -> Value {
+        Value::fixnum((i64::from(rgb.b) << 16) | (i64::from(rgb.g) << 8) | i64::from(rgb.r))
     };
-    let palettergb = |(r, g, b): (u8, u8, u8)| -> Value {
-        Value::fixnum(0x0200_0000 | (i64::from(b) << 16) | (i64::from(g) << 8) | i64::from(r))
+    let palettergb = |rgb: neomacs_display_protocol::RGB8| -> Value {
+        Value::fixnum(
+            0x0200_0000 | (i64::from(rgb.b) << 16) | (i64::from(rgb.g) << 8) | i64::from(rgb.r),
+        )
     };
     let user_rgb_path =
         neovm_eval::emacs_core::eval::data::file_name_expand::expand_file_name("~/rgb.txt", None);

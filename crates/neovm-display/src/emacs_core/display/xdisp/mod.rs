@@ -11775,7 +11775,7 @@ fn line_number_faces_are_remapped(
     if value.is_nil() {
         return false;
     }
-    let platform_colors = eval.live_platform_colors_arc();
+    let platform_colors = eval.live_platform_colors();
     let remapping = crate::face::FaceRemapping::from_lisp_with_colors(&value, &platform_colors);
     remapping.get("line-number").is_some() || remapping.get("line-number-current-line").is_some()
 }

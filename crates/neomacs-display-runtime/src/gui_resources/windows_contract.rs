@@ -98,20 +98,24 @@ fn scan_c_uint(mut bytes: &[u8]) -> Option<(u32, &[u8])> {
 /// (`src/w32fns.c:914-916`: `sscanf(color_buffer, " %u %u %u", &r, &g, &b) == 3`
 /// followed by `RGB(r, g, b)`).
 #[must_use]
-pub fn parse_control_panel_color_rgb(value: &str) -> Option<(u8, u8, u8)> {
+pub fn parse_control_panel_color_rgb(value: &str) -> Option<neomacs_display_protocol::RGB8> {
     let (r, rest) = scan_c_uint(value.as_bytes())?;
     let (g, rest) = scan_c_uint(rest)?;
     let (b, _) = scan_c_uint(rest)?;
-    Some(((r & 0xff) as u8, (g & 0xff) as u8, (b & 0xff) as u8))
+    Some(neomacs_display_protocol::RGB8 {
+        r: (r & 0xff) as u8,
+        g: (g & 0xff) as u8,
+        b: (b & 0xff) as u8,
+    })
 }
 
-/// Build one `(name, (r, g, b))` entry from a `Control Panel\Colors` registry
+/// Build one `(name, RGB8)` entry from a `Control Panel\Colors` registry
 /// value name and string payload, prepending [`SYSTEM_COLOR_PREFIX`].
 #[must_use]
 pub fn system_logical_color_entry(
     registry_name: &str,
     value: &str,
-) -> Option<(String, (u8, u8, u8))> {
+) -> Option<(String, neomacs_display_protocol::RGB8)> {
     let rgb = parse_control_panel_color_rgb(value)?;
     Some((format!("{SYSTEM_COLOR_PREFIX}{registry_name}"), rgb))
 }
@@ -171,30 +175,34 @@ mod tests {
 
     #[test]
     fn control_panel_color_parser_matches_gnu_sscanf_contract() {
-        assert_eq!(parse_control_panel_color_rgb("0 0 0"), Some((0, 0, 0)));
+        let rgb = |r, g, b| neomacs_display_protocol::RGB8 { r, g, b };
+        assert_eq!(parse_control_panel_color_rgb("0 0 0"), Some(rgb(0, 0, 0)));
         assert_eq!(
             parse_control_panel_color_rgb("  240 240 240  "),
-            Some((240, 240, 240))
+            Some(rgb(240, 240, 240))
         );
         assert_eq!(
             parse_control_panel_color_rgb("12\t34\t56 trailing"),
-            Some((12, 34, 56))
+            Some(rgb(12, 34, 56))
         );
         // C `sscanf(" %u %u %u")` accepts signs, ignores trailing junk after the 3rd
         // field, and Win32 `RGB(r, g, b)` truncates each `unsigned` to `(BYTE)`.
-        assert_eq!(parse_control_panel_color_rgb("256 1 2"), Some((0, 1, 2)));
-        assert_eq!(parse_control_panel_color_rgb("-1 0 0"), Some((255, 0, 0)));
+        assert_eq!(parse_control_panel_color_rgb("256 1 2"), Some(rgb(0, 1, 2)));
+        assert_eq!(
+            parse_control_panel_color_rgb("-1 0 0"),
+            Some(rgb(255, 0, 0))
+        );
         assert_eq!(
             parse_control_panel_color_rgb("+10 20 30"),
-            Some((10, 20, 30))
+            Some(rgb(10, 20, 30))
         );
         assert_eq!(
             parse_control_panel_color_rgb("10 20 30x"),
-            Some((10, 20, 30))
+            Some(rgb(10, 20, 30))
         );
         assert_eq!(
             parse_control_panel_color_rgb("10+20+30"),
-            Some((10, 20, 30))
+            Some(rgb(10, 20, 30))
         );
 
         for invalid in ["", "10 20", "abc 0 0", "10x 20 30", "10,20,30", "- 0 0"] {
@@ -203,7 +211,7 @@ mod tests {
 
         assert_eq!(
             system_logical_color_entry("WindowText", "10 20 30"),
-            Some(("SystemWindowText".into(), (10, 20, 30)))
+            Some(("SystemWindowText".into(), rgb(10, 20, 30)))
         );
         assert_eq!(system_logical_color_entry("WindowText", "bad"), None);
     }

@@ -174,18 +174,20 @@ fn windows_system_logical_colors_and_default_resources_match_gnu_registry_contra
 
     let resources = GuiResources::default();
 
+    let rgb = |r, g, b| neomacs_display_protocol::RGB8 { r, g, b };
+
     // When `HKCU\Control Panel\Colors` is absent, GNU falls back to HKLM.
     let hklm_colors = resources.platform_logical_colors();
     assert!(
-        hklm_colors.contains(&("SystemWindowText".into(), (10, 20, 30))),
+        hklm_colors.contains(&("SystemWindowText".into(), rgb(10, 20, 30))),
         "hklm_colors={hklm_colors:?}"
     );
     assert!(
-        hklm_colors.contains(&("SystemWindow".into(), (250, 245, 240))),
+        hklm_colors.contains(&("SystemWindow".into(), rgb(250, 245, 240))),
         "hklm_colors={hklm_colors:?}"
     );
     assert!(
-        hklm_colors.contains(&("SystemExpandedColor".into(), (40, 50, 60))),
+        hklm_colors.contains(&("SystemExpandedColor".into(), rgb(40, 50, 60))),
         "GNU reads REG_EXPAND_SZ in Control Panel\\Colors: {hklm_colors:?}"
     );
     assert!(
@@ -202,7 +204,7 @@ fn windows_system_logical_colors_and_default_resources_match_gnu_registry_contra
         .unwrap();
     user_colors.set_value("WindowText", &"1 2 3").unwrap();
     let hkcu_colors = resources.platform_logical_colors();
-    assert_eq!(hkcu_colors, vec![("SystemWindowText".into(), (1, 2, 3))]);
+    assert_eq!(hkcu_colors, vec![("SystemWindowText".into(), rgb(1, 2, 3))]);
 
     // `SYSTEM_DEFAULT_RESOURCES` matches both `emacs.*` and `neomacs.*`, never custom `-name`.
     for (name, expected) in [

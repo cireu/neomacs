@@ -360,9 +360,30 @@ static char *win[] = {
     // `PlatformColorMap` (including trailing-digit stripping, GNU
     // `xpm_load_image`, `src/image.c:6496, 6507`, UNATTESTED on Windows).
     let win32 = neomacs_display_protocol::PlatformColorMap::win32(vec![
-        ("SystemWindow".into(), (240, 241, 242)),
-        ("SystemWindowText".into(), (10, 20, 30)),
-        ("SystemHighlight".into(), (0, 120, 215)),
+        (
+            "SystemWindow".into(),
+            neomacs_display_protocol::RGB8 {
+                r: 240,
+                g: 241,
+                b: 242,
+            },
+        ),
+        (
+            "SystemWindowText".into(),
+            neomacs_display_protocol::RGB8 {
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+        ),
+        (
+            "SystemHighlight".into(),
+            neomacs_display_protocol::RGB8 {
+                r: 0,
+                g: 120,
+                b: 215,
+            },
+        ),
     ]);
     let (w, h, rgba) =
         decode_xpm_data_with_colors(xpm, fallback, &symbols, &win32).expect("Win32 XPM decodes");

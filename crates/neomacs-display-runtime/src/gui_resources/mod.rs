@@ -50,7 +50,7 @@ impl GuiResources {
         let _ = resources;
     }
 
-    pub fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+    pub fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
         #[cfg(target_os = "windows")]
         {
             windows::read_system_logical_colors()

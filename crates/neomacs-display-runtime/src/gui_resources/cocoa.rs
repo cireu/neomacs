@@ -38,16 +38,16 @@ pub(super) fn read_ns_color_list_entries() -> Vec<neomacs_display_protocol::NsCo
                 unsafe {
                     converted.getRed_green_blue_alpha(&mut r, &mut g, &mut b, &mut a);
                 }
-                let xw_rgb16 = (
-                    (r * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
-                    (g * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
-                    (b * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
-                );
-                let defined_rgb16 = (
-                    (r * 65535.0).clamp(0.0, 65535.0) as u16,
-                    (g * 65535.0).clamp(0.0, 65535.0) as u16,
-                    (b * 65535.0).clamp(0.0, 65535.0) as u16,
-                );
+                let xw_rgb16 = neomacs_display_protocol::RGB16 {
+                    r: (r * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
+                    g: (g * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
+                    b: (b * 65535.0).round_ties_even().clamp(0.0, 65535.0) as u16,
+                };
+                let defined_rgb16 = neomacs_display_protocol::RGB16 {
+                    r: (r * 65535.0).clamp(0.0, 65535.0) as u16,
+                    g: (g * 65535.0).clamp(0.0, 65535.0) as u16,
+                    b: (b * 65535.0).clamp(0.0, 65535.0) as u16,
+                };
                 out.push(neomacs_display_protocol::NsColorEntry {
                     name: key.to_string(),
                     xw_rgb16,

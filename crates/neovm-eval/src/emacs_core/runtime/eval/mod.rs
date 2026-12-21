@@ -6518,56 +6518,54 @@ impl Context {
         std::sync::Arc::clone(&self.frame_manager().platform_colors)
     }
 
-    /// Resolve a live `PlatformColorMap` view reflecting any Lisp mutations to
+    /// 返回主线程实时平台颜色查询视图（零堆分配）。
+    ///
+    /// - 非 Win32 后端（X11/Wayland/macOS）或 Win32 下 `w32-color-map` 未绑定时，
+    ///   直接复用帧管理器内缓存的 [`neomacs_display_protocol::PlatformColorMap`]。
+    /// - Win32 且 `w32-color-map` 已绑定时，查色时原地遍历实时 Lisp alist（含 Floyd 环检测），
+    ///   对 `setq`/`setcar`/`setcdr`/`aset` 等所有修改即时生效，无需拷贝或快照重建。
+    #[inline]
+    pub fn live_platform_colors(&self) -> LivePlatformColors<'_> {
+        let stored = self.platform_colors();
+        let w32_alist = if stored.is_win32() {
+            self.variable_value_in_buffer(
+                self.buffer_manager().current_buffer(),
+                w32_color_map_sym(),
+            )
+        } else {
+            None
+        };
+        LivePlatformColors { stored, w32_alist }
+    }
+
+    /// Resolve a live `PlatformColorMap` handle reflecting any Lisp mutations to
     /// `w32-color-map` on Win32 (GNU `w32_color_map_lookup`,
     /// `src/w32fns.c:852-879`, **UNATTESTED** against a Windows GNU Emacs 31.1
     /// binary).
     ///
-    /// On non-Win32 backends (`X11`, `Ns`), returns a cheap `Arc::clone` of
-    /// the stored map with zero allocation and no Lisp variable lookup.
-    /// On Win32, when `w32-color-map` is bound, walks the live alist (with
-    /// Floyd cycle detection) into [`PlatformColorMap::win32_live`]; if
-    /// `w32-color-map` is unbound (e.g. unit tests without `x-open-connection`),
-    /// returns the stored `PlatformColorMap` handle.
+    /// 供跨线程图片解码请求或需要持有所有权 `Arc` 的边界使用：
+    /// - 非 Win32 后端或 `w32-color-map` 未绑定时直接 `Arc::clone`。
+    /// - Win32 且 `w32-color-map` 已绑定时，先对当前缓存的 `Win32LiveAlist` 做零分配原地比对；
+    ///   内容未变化则直接复用原 `Arc`，仅在检测到修改时才分配新快照。
     pub fn live_platform_colors_arc(
         &self,
     ) -> std::sync::Arc<neomacs_display_protocol::PlatformColorMap> {
-        if !self.frame_manager().platform_colors.is_win32() {
-            return std::sync::Arc::clone(&self.frame_manager().platform_colors);
+        let stored = &self.frame_manager().platform_colors;
+        if !stored.is_win32() {
+            return std::sync::Arc::clone(stored);
         }
         let Some(map_val) = self.variable_value_in_buffer(
             self.buffer_manager().current_buffer(),
-            neovm_value::intern::intern("w32-color-map"),
+            w32_color_map_sym(),
         ) else {
-            return std::sync::Arc::clone(&self.frame_manager().platform_colors);
+            return std::sync::Arc::clone(stored);
         };
-        let mut entries = Vec::new();
-        let mut cursor = map_val;
-        let mut slow = map_val;
-        let mut advance_slow = false;
-        while cursor.is_cons() {
-            let elt = cursor.cons_car();
-            if elt.is_cons()
-                && let Some(key) = elt.cons_car().as_lisp_string()
-                && let Some(colorref) = elt.cons_cdr().as_fixnum()
-            {
-                let r = (colorref & 0xff) as u8;
-                let g = ((colorref >> 8) & 0xff) as u8;
-                let b = ((colorref >> 16) & 0xff) as u8;
-                entries.push((key.as_bytes().to_vec(), (r, g, b)));
-            }
-            cursor = cursor.cons_cdr();
-            if advance_slow && slow.is_cons() {
-                slow = slow.cons_cdr();
-                if cursor == slow {
-                    break;
-                }
-            }
-            advance_slow = !advance_slow;
+        if let Some(expected) = stored.win32_live_entries()
+            && matches_live_w32_color_alist(expected, map_val)
+        {
+            return std::sync::Arc::clone(stored);
         }
-        std::sync::Arc::new(neomacs_display_protocol::PlatformColorMap::win32_live(
-            entries,
-        ))
+        std::sync::Arc::new(collect_live_w32_color_map(map_val))
     }
 
     /// Install the platform logical color map established by `x-open-connection`
@@ -6596,9 +6594,20 @@ impl Context {
         &mut self,
         frame_id: neovm_value::display_vocab::FrameId,
     ) -> bool {
-        if self.frame_manager().platform_colors.is_win32() {
-            let live = self.live_platform_colors_arc();
-            if *self.frame_manager().platform_colors != *live {
+        if self.frame_manager().platform_colors.is_win32()
+            && let Some(map_val) = self.variable_value_in_buffer(
+                self.buffer_manager().current_buffer(),
+                w32_color_map_sym(),
+            )
+        {
+            // 原地零分配比对 `w32-color-map` 与已缓存的扁平快照；未改动时不做任何堆分配或缓存失效
+            let unchanged = self
+                .frame_manager()
+                .platform_colors
+                .win32_live_entries()
+                .is_some_and(|expected| matches_live_w32_color_alist(expected, map_val));
+            if !unchanged {
+                let live = std::sync::Arc::new(collect_live_w32_color_map(map_val));
                 self.frame_manager_mut().platform_colors = std::sync::Arc::clone(&live);
                 self.face_table.set_platform_colors(live);
                 *self.materialized_face_table_source = None;
@@ -9354,6 +9363,152 @@ impl Context {
         receiver: crate::emacs_core::eval::host_input::HostInputReceiver,
     ) {
         self.publish_host_input(receiver);
+    }
+}
+
+/// 缓存 `w32-color-map` 的符号 ID，避免每次查色或帧同步重复调用 `intern()`。
+#[inline]
+fn w32_color_map_sym() -> SymId {
+    static SYM: OnceLock<SymId> = OnceLock::new();
+    *SYM.get_or_init(|| intern("w32-color-map"))
+}
+
+/// 按 GNU `w32_color_map_lookup`（`src/w32fns.c:852-879`）规则遍历 `w32-color-map` alist，
+/// 使用 Floyd 环检测保证循环列表安全终止，对每个合法的 `(字符串键 . fixnum COLORREF)` 调用 `visit`。
+#[inline]
+fn visit_live_w32_color_alist<F>(map_val: Value, mut visit: F)
+where
+    F: FnMut(&[u8], neomacs_display_protocol::RGB8) -> std::ops::ControlFlow<()>,
+{
+    let mut cursor = map_val;
+    let mut slow = map_val;
+    let mut advance_slow = false;
+    while cursor.is_cons() {
+        let elt = cursor.cons_car();
+        if elt.is_cons()
+            && let Some(key) = elt.cons_car().as_lisp_string()
+            && let Some(colorref) = elt.cons_cdr().as_fixnum()
+        {
+            let rgb = neomacs_display_protocol::rgb8_from_win32_colorref(colorref);
+            if visit(key.as_bytes(), rgb).is_break() {
+                return;
+            }
+        }
+        cursor = cursor.cons_cdr();
+        if advance_slow && slow.is_cons() {
+            slow = slow.cons_cdr();
+            if cursor == slow {
+                break;
+            }
+        }
+        advance_slow = !advance_slow;
+    }
+}
+
+/// 在主线程实时 `w32-color-map` alist 中按 ASCII 大小写不敏感方式原地查找首个匹配项（零分配）。
+fn lookup_live_w32_color_alist_rgb8(
+    map_val: Value,
+    name: &[u8],
+) -> Option<neomacs_display_protocol::RGB8> {
+    let mut found = None;
+    visit_live_w32_color_alist(map_val, |key_bytes, rgb| {
+        if key_bytes.eq_ignore_ascii_case(name) {
+            found = Some(rgb);
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    found
+}
+
+/// 原地零分配比对已缓存的扁平 `Win32LiveEntries` 与实时 `w32-color-map` alist 是否逐项相等。
+fn matches_live_w32_color_alist(
+    expected: neomacs_display_protocol::Win32LiveEntries<'_>,
+    map_val: Value,
+) -> bool {
+    let mut idx = 0usize;
+    let mut mismatch = false;
+    visit_live_w32_color_alist(map_val, |key_bytes, rgb| {
+        if let Some((exp_key, exp_rgb)) = expected.get(idx)
+            && exp_rgb == rgb
+            && exp_key == key_bytes
+        {
+            idx += 1;
+            std::ops::ControlFlow::Continue(())
+        } else {
+            mismatch = true;
+            std::ops::ControlFlow::Break(())
+        }
+    });
+    !mismatch && idx == expected.len()
+}
+
+/// 将实时 `w32-color-map` alist 采集为扁平化 [`neomacs_display_protocol::PlatformColorMap`] 快照。
+fn collect_live_w32_color_map(map_val: Value) -> neomacs_display_protocol::PlatformColorMap {
+    let mut builder = neomacs_display_protocol::Win32LiveColorMapBuilder::new();
+    visit_live_w32_color_alist(map_val, |key_bytes, rgb| {
+        builder.push(key_bytes, rgb);
+        std::ops::ControlFlow::Continue(())
+    });
+    builder.build()
+}
+
+/// 主线程零分配实时平台颜色查询视图。
+///
+/// 生命周期 `'a` 绑定到不可变借用 `&'a Context`，由借用检查器静态保证在其存活期间
+/// 不会触发 Lisp GC 或就地变更，因此直接持有实时 `w32-color-map` 头节点 `Value` 是内存安全的。
+#[derive(Clone, Copy)]
+pub struct LivePlatformColors<'a> {
+    stored: &'a neomacs_display_protocol::PlatformColorMap,
+    w32_alist: Option<Value>,
+}
+
+impl<'a> LivePlatformColors<'a> {
+    /// 构造脱离 Lisp 上下文的纯静态查询视图。
+    #[inline]
+    #[must_use]
+    pub const fn from_static(stored: &'a neomacs_display_protocol::PlatformColorMap) -> Self {
+        Self {
+            stored,
+            w32_alist: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn resolve_16bit(&self, spec: &str) -> Option<neomacs_display_protocol::RGB16> {
+        <Self as neomacs_display_protocol::PlatformColorLookup>::resolve_16bit(self, spec)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn resolve_defined_16bit(&self, spec: &str) -> Option<neomacs_display_protocol::RGB16> {
+        <Self as neomacs_display_protocol::PlatformColorLookup>::resolve_defined_16bit(self, spec)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn resolve_rgb8(&self, spec: &str) -> Option<neomacs_display_protocol::RGB8> {
+        <Self as neomacs_display_protocol::PlatformColorLookup>::resolve_rgb8(self, spec)
+    }
+}
+
+impl neomacs_display_protocol::PlatformColorLookup for LivePlatformColors<'_> {
+    fn resolve_16bit(&self, spec: &str) -> Option<neomacs_display_protocol::RGB16> {
+        match self.w32_alist {
+            Some(map_val) => neomacs_display_protocol::resolve_win32_16bit_with(spec, |name| {
+                lookup_live_w32_color_alist_rgb8(map_val, name.as_bytes())
+            }),
+            None => self.stored.resolve_16bit(spec),
+        }
+    }
+
+    fn resolve_defined_16bit(&self, spec: &str) -> Option<neomacs_display_protocol::RGB16> {
+        match self.w32_alist {
+            Some(_) => self.resolve_16bit(spec),
+            None => self.stored.resolve_defined_16bit(spec),
+        }
     }
 }
 

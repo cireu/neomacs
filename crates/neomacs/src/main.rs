@@ -2335,7 +2335,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
         self.resources.query(query)
     }
 
-    fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+    fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
         self.resources.platform_logical_colors()
     }
 

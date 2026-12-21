@@ -76,7 +76,7 @@ impl FaceRemapping {
     /// `load_color`, `src/xfaces.c`).
     pub fn from_lisp_with_colors(
         value: &Value,
-        platform_colors: &neomacs_display_protocol::PlatformColorMap,
+        platform_colors: &dyn neomacs_display_protocol::PlatformColorLookup,
     ) -> Self {
         use neovm_value::value::list_to_vec;
 
@@ -121,7 +121,7 @@ impl FaceRemapping {
     /// Parse a single remapping spec (the CDR of an alist entry).
     fn parse_remap_spec(
         spec: &Value,
-        platform_colors: &neomacs_display_protocol::PlatformColorMap,
+        platform_colors: &dyn neomacs_display_protocol::PlatformColorLookup,
     ) -> Vec<FaceRemapEntry> {
         use neovm_value::value::list_to_vec;
 

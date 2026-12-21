@@ -44,7 +44,7 @@ pub(super) fn query(query: &GuiResourceQuery) -> Option<String> {
 ///   (matching `while (RegEnumValueA(..., color_buffer[64], ...) == ERROR_SUCCESS)`,
 ///   where `winreg::enum_values` would otherwise grow its buffer on `ERROR_MORE_DATA`).
 /// - Do not filter out `REG_EXPAND_SZ` (GNU passes `NULL` for `lpType`).
-pub(super) fn read_system_logical_colors() -> Vec<(String, (u8, u8, u8))> {
+pub(super) fn read_system_logical_colors() -> Vec<(String, neomacs_display_protocol::RGB8)> {
     let key = HKCU
         .open_subkey(r"Control Panel\Colors")
         .or_else(|_| HKLM.open_subkey(r"Control Panel\Colors"));

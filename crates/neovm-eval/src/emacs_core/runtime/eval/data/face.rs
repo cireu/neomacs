@@ -144,7 +144,7 @@ impl RealizedColor {
     /// [`neomacs_display_protocol::x11_hex_color`], shared with the XPM decoder:
     /// a second copy here is how those two came to disagree (issue #545).
     pub fn from_hex(s: &str) -> Option<Self> {
-        neomacs_display_protocol::x11_hex_color(s).map(|(r, g, b)| Color::rgb(r, g, b))
+        neomacs_display_protocol::x11_hex_color(s).map(|rgb| Color::rgb(rgb.r, rgb.g, rgb.b))
     }
 
     /// Convert to "#RRGGBB" hex string.
@@ -159,24 +159,24 @@ impl RealizedColor {
     /// database, shared with the image decoders that resolve names (XPM `c`
     /// keys), so a face and an XPM carrying the same name cannot disagree.
     pub fn from_name(name: &str) -> Option<Self> {
-        neomacs_display_protocol::x11_color_lookup(name).map(|(r, g, b)| Color::rgb(r, g, b))
+        neomacs_display_protocol::x11_color_lookup(name).map(|rgb| Color::rgb(rgb.r, rgb.g, rgb.b))
     }
 
     /// Parse a color spec the way GNU's color hook does: a numeric form
     /// (`#`-hex, `rgb:`, `rgbi:`) or a database name.
     pub fn parse(spec: &str) -> Option<Self> {
-        neomacs_display_protocol::x11_color_value(spec).map(|(r, g, b)| Color::rgb(r, g, b))
+        neomacs_display_protocol::x11_color_value(spec).map(|rgb| Color::rgb(rgb.r, rgb.g, rgb.b))
     }
 
-    /// Parse a color spec through the active platform logical color map
-    /// (numeric spec -> platform logical map -> X11 `rgb.txt`).
+    /// Parse a color spec through the active platform color lookup
+    /// (numeric spec -> platform logical map / live `w32-color-map` -> X11 `rgb.txt`).
     pub fn parse_with_platform(
         spec: &str,
-        platform: &neomacs_display_protocol::PlatformColorMap,
+        platform: &dyn neomacs_display_protocol::PlatformColorLookup,
     ) -> Option<Self> {
         platform
             .resolve_rgb8(spec)
-            .map(|(r, g, b)| Color::rgb(r, g, b))
+            .map(|rgb| Color::rgb(rgb.r, rgb.g, rgb.b))
     }
 }
 
@@ -514,7 +514,7 @@ pub fn realize_color_spec(
 pub fn realize_color_spec_with_platform(
     spec: &str,
     palette: Option<&neomacs_display_protocol::TtyPalette>,
-    platform: &neomacs_display_protocol::PlatformColorMap,
+    platform: &dyn neomacs_display_protocol::PlatformColorLookup,
 ) -> Option<RealizedColor> {
     let Some(palette) = palette.filter(|palette| !palette.is_empty()) else {
         return RealizedColor::parse_with_platform(spec, platform);
@@ -1211,7 +1211,7 @@ impl Face {
         name: &str,
         plist: &[Value],
         palette: Option<&neomacs_display_protocol::TtyPalette>,
-        platform: &neomacs_display_protocol::PlatformColorMap,
+        platform: &dyn neomacs_display_protocol::PlatformColorLookup,
     ) -> Self {
         let mut face = Face::new(name);
         let mut i = 0;
@@ -1457,7 +1457,7 @@ pub fn parse_underline_value(
 pub fn parse_underline_value_with_platform(
     value: &Value,
     palette: Option<&neomacs_display_protocol::TtyPalette>,
-    platform: &neomacs_display_protocol::PlatformColorMap,
+    platform: &dyn neomacs_display_protocol::PlatformColorLookup,
 ) -> FaceDecoration<Underline> {
     match value.kind() {
         ValueKind::T => FaceDecoration::Enabled(Underline {
@@ -1566,7 +1566,7 @@ pub fn parse_box_value(value: &Value) -> FaceDecoration<BoxBorder> {
 #[doc(hidden)]
 pub fn parse_box_value_with_platform(
     value: &Value,
-    platform: &neomacs_display_protocol::PlatformColorMap,
+    platform: &dyn neomacs_display_protocol::PlatformColorLookup,
 ) -> FaceDecoration<BoxBorder> {
     match value.kind() {
         ValueKind::T => FaceDecoration::Enabled(BoxBorder::uniform(None, 1, BoxStyle::Simple)),
@@ -1674,7 +1674,7 @@ pub fn parse_color_value(value: &Value) -> Option<Color> {
 #[doc(hidden)]
 pub fn parse_color_value_with_platform(
     value: &Value,
-    platform: &neomacs_display_protocol::PlatformColorMap,
+    platform: &dyn neomacs_display_protocol::PlatformColorLookup,
 ) -> Option<Color> {
     face_runtime_string(value)
         .as_deref()

@@ -47,12 +47,15 @@ fn nyan_mode_xpm_keeps_its_gray_ladder() {
         .map(|pixel| [pixel[0], pixel[1], pixel[2]])
         .collect();
     for name in NYAN_MODE_PAINTED_GRAYS {
-        let (red, green, blue) = neomacs_display_protocol::x11_color_lookup(name)
+        let rgb = neomacs_display_protocol::x11_color_lookup(name)
             .expect("the ladder is in the database");
         assert!(
-            painted.contains(&[red, green, blue]),
-            "{name} is not painted as ({red}, {green}, {blue}) in nyan.xpm -- \
-             the gray ladder has collapsed"
+            painted.contains(&[rgb.r, rgb.g, rgb.b]),
+            "{name} is not painted as ({}, {}, {}) in nyan.xpm -- \
+             the gray ladder has collapsed",
+            rgb.r,
+            rgb.g,
+            rgb.b
         );
     }
 

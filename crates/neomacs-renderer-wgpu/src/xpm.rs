@@ -421,7 +421,7 @@ fn resolve_color_value(value: &[u8], platform_colors: &PlatformColorMap) -> Opti
     }
     platform_colors
         .resolve_rgb8(value)
-        .map(|(r, g, b)| XpmColorValue::Rgb([r, g, b]))
+        .map(|rgb| XpmColorValue::Rgb([rgb.r, rgb.g, rgb.b]))
 }
 
 #[cfg(test)]

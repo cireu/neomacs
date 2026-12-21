@@ -43,9 +43,12 @@ pub(crate) fn perform_platform_host(
             };
             PlatformHostReply::Resource(host.gui_resource(&query))
         }
-        PlatformHostRequest::PlatformLogicalColors => {
-            PlatformHostReply::LogicalColors(host.platform_logical_colors())
-        }
+        PlatformHostRequest::PlatformLogicalColors => PlatformHostReply::LogicalColors(
+            host.platform_logical_colors()
+                .into_iter()
+                .map(|(name, rgb)| (name, (rgb.r, rgb.g, rgb.b)))
+                .collect(),
+        ),
         PlatformHostRequest::NsColorListEntries => PlatformHostReply::NsColorListEntries(
             host.ns_color_list_entries()
                 .into_iter()
@@ -87,16 +90,28 @@ fn ns_color_list_entry_from_display(
 ) -> NsColorListEntry {
     NsColorListEntry {
         name: entry.name,
-        xw_rgb16: entry.xw_rgb16,
-        defined_rgb16: entry.defined_rgb16,
+        xw_rgb16: (entry.xw_rgb16.r, entry.xw_rgb16.g, entry.xw_rgb16.b),
+        defined_rgb16: (
+            entry.defined_rgb16.r,
+            entry.defined_rgb16.g,
+            entry.defined_rgb16.b,
+        ),
     }
 }
 
 fn ns_color_entry_from_hop(entry: NsColorListEntry) -> neomacs_display_protocol::NsColorEntry {
     neomacs_display_protocol::NsColorEntry {
         name: entry.name,
-        xw_rgb16: entry.xw_rgb16,
-        defined_rgb16: entry.defined_rgb16,
+        xw_rgb16: neomacs_display_protocol::RGB16 {
+            r: entry.xw_rgb16.0,
+            g: entry.xw_rgb16.1,
+            b: entry.xw_rgb16.2,
+        },
+        defined_rgb16: neomacs_display_protocol::RGB16 {
+            r: entry.defined_rgb16.0,
+            g: entry.defined_rgb16.1,
+            b: entry.defined_rgb16.2,
+        },
     }
 }
 
@@ -251,9 +266,14 @@ impl Context {
 
     /// Query platform logical system colors once per connection open, directly
     /// on main or over the hop from a hosted worker.
-    pub fn platform_logical_colors(&mut self) -> Result<Vec<(String, (u8, u8, u8))>, Flow> {
+    pub fn platform_logical_colors(
+        &mut self,
+    ) -> Result<Vec<(String, neomacs_display_protocol::RGB8)>, Flow> {
         match self.platform_host(PlatformHostRequest::PlatformLogicalColors)? {
-            PlatformHostOutcome::Ran(PlatformHostReply::LogicalColors(entries)) => Ok(entries),
+            PlatformHostOutcome::Ran(PlatformHostReply::LogicalColors(entries)) => Ok(entries
+                .into_iter()
+                .map(|(name, (r, g, b))| (name, neomacs_display_protocol::RGB8 { r, g, b }))
+                .collect()),
             PlatformHostOutcome::NoHost => Ok(Vec::new()),
             PlatformHostOutcome::Ran(_) => Err(signal(
                 "error",

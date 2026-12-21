@@ -102,7 +102,7 @@ fn resource_lookup_validates_optional_pairs_before_querying_host() {
 
 struct WindowsLogicalColorHost {
     calls: Arc<std::sync::atomic::AtomicUsize>,
-    colors: Vec<(String, (u8, u8, u8))>,
+    colors: Vec<(String, neomacs_display_protocol::RGB8)>,
 }
 
 impl DisplayHost for WindowsLogicalColorHost {
@@ -121,7 +121,7 @@ impl DisplayHost for WindowsLogicalColorHost {
         }
     }
 
-    fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+    fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.colors.clone()
     }
@@ -162,14 +162,15 @@ fn windows_logical_system_colors_feed_all_color_queries_and_face_realization() {
         .set_window_system(Some(Value::symbol("neo")));
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rgb8 = |r, g, b| neomacs_display_protocol::RGB8 { r, g, b };
     eval.set_display_host(Box::new(WindowsLogicalColorHost {
         calls: Arc::clone(&calls),
         colors: vec![
-            ("SystemWindowText".into(), (12, 34, 56)),
-            ("SystemWindow".into(), (240, 245, 250)),
-            ("SystemButtonFace".into(), (200, 190, 180)),
-            ("SystemMenuText".into(), (10, 20, 30)),
-            ("SystemInfoText".into(), (64, 64, 64)),
+            ("SystemWindowText".into(), rgb8(12, 34, 56)),
+            ("SystemWindow".into(), rgb8(240, 245, 250)),
+            ("SystemButtonFace".into(), rgb8(200, 190, 180)),
+            ("SystemMenuText".into(), rgb8(10, 20, 30)),
+            ("SystemInfoText".into(), rgb8(64, 64, 64)),
         ],
     }));
 
@@ -446,22 +447,23 @@ fn x11_open_connection_skips_platform_logical_color_host_roundtrip_and_invalidat
             }
         }
 
-        fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+        fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Vec::new()
         }
 
         fn ns_color_list_entries(&self) -> Vec<neomacs_display_protocol::NsColorEntry> {
+            let rgb16 = |r, g, b| neomacs_display_protocol::RGB16 { r, g, b };
             vec![
                 neomacs_display_protocol::NsColorEntry {
                     name: "Red".into(),
-                    xw_rgb16: (65535, 9773, 0),
-                    defined_rgb16: (65535, 9773, 0),
+                    xw_rgb16: rgb16(65535, 9773, 0),
+                    defined_rgb16: rgb16(65535, 9773, 0),
                 },
                 neomacs_display_protocol::NsColorEntry {
                     name: "light blue".into(),
-                    xw_rgb16: (44461, 55512, 59110),
-                    defined_rgb16: (44460, 55511, 59109),
+                    xw_rgb16: rgb16(44461, 55512, 59110),
+                    defined_rgb16: rgb16(44460, 55511, 59109),
                 },
             ]
         }
@@ -550,22 +552,23 @@ fn cocoa_open_connection_selects_ns_color_policy_without_logical_color_roundtrip
             }
         }
 
-        fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
+        fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Vec::new()
         }
 
         fn ns_color_list_entries(&self) -> Vec<neomacs_display_protocol::NsColorEntry> {
+            let rgb16 = |r, g, b| neomacs_display_protocol::RGB16 { r, g, b };
             vec![
                 neomacs_display_protocol::NsColorEntry {
                     name: "Red".into(),
-                    xw_rgb16: (65535, 9773, 0),
-                    defined_rgb16: (65535, 9773, 0),
+                    xw_rgb16: rgb16(65535, 9773, 0),
+                    defined_rgb16: rgb16(65535, 9773, 0),
                 },
                 neomacs_display_protocol::NsColorEntry {
                     name: "light blue".into(),
-                    xw_rgb16: (44461, 55512, 59110),
-                    defined_rgb16: (44460, 55511, 59109),
+                    xw_rgb16: rgb16(44461, 55512, 59110),
+                    defined_rgb16: rgb16(44460, 55511, 59109),
                 },
             ]
         }
@@ -691,17 +694,18 @@ fn parse_w32_rgb_txt_bytes_matches_gnu_x_load_color_file_format() {
     input.extend_from_slice(b"7 8 9 cut\0tail\n");
 
     let parsed = parse_w32_rgb_txt_bytes(&input);
+    let rgb8 = |r, g, b| neomacs_display_protocol::RGB8 { r, g, b };
     assert_eq!(
         parsed,
         vec![
-            (b"light blue".to_vec(), (173, 216, 230)),
-            (b"wrapped".to_vec(), (0, 1, 255)),
-            (b"".to_vec(), (10, 20, 30)),
-            (b"".to_vec(), (40, 50, 60)),
-            (b"red".to_vec(), (255, 0, 0)),
-            (b"signed".to_vec(), (255, 2, 3)),
-            (b"caf\xe9".to_vec(), (11, 22, 33)),
-            (b"cut".to_vec(), (7, 8, 9)),
+            (b"light blue".to_vec(), rgb8(173, 216, 230)),
+            (b"wrapped".to_vec(), rgb8(0, 1, 255)),
+            (b"".to_vec(), rgb8(10, 20, 30)),
+            (b"".to_vec(), rgb8(40, 50, 60)),
+            (b"red".to_vec(), rgb8(255, 0, 0)),
+            (b"signed".to_vec(), rgb8(255, 2, 3)),
+            (b"caf\xe9".to_vec(), rgb8(11, 22, 33)),
+            (b"cut".to_vec(), rgb8(7, 8, 9)),
         ]
     );
     // Non-UTF-8 name becomes a unibyte Lisp string preserving all bytes
@@ -735,8 +739,11 @@ fn windows_empty_home_rgb_txt_falls_back_to_w32_default_color_map() {
                 Some(other) => Err(format!("unexpected display {other}")),
             }
         }
-        fn platform_logical_colors(&self) -> Vec<(String, (u8, u8, u8))> {
-            vec![("SystemWindow".into(), (1, 2, 3))]
+        fn platform_logical_colors(&self) -> Vec<(String, neomacs_display_protocol::RGB8)> {
+            vec![(
+                "SystemWindow".into(),
+                neomacs_display_protocol::RGB8 { r: 1, g: 2, b: 3 },
+            )]
         }
         fn realize_gui_frame(&mut self, _: GuiFrameHostRequest) -> Result<(), String> {
             Ok(())
@@ -865,9 +872,30 @@ fn windows_display_supports_face_attributes_and_remapping_resolve_platform_color
         .expect("selected frame")
         .set_window_system(Some(Value::symbol("neo")));
     eval.set_platform_colors(neomacs_display_protocol::PlatformColorMap::win32(vec![
-        ("SystemWindowText".to_string(), (10, 20, 30)),
-        ("SystemWindow".to_string(), (240, 241, 242)),
-        ("SystemHighlight".to_string(), (0, 120, 215)),
+        (
+            "SystemWindowText".to_string(),
+            neomacs_display_protocol::RGB8 {
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+        ),
+        (
+            "SystemWindow".to_string(),
+            neomacs_display_protocol::RGB8 {
+                r: 240,
+                g: 241,
+                b: 242,
+            },
+        ),
+        (
+            "SystemHighlight".to_string(),
+            neomacs_display_protocol::RGB8 {
+                r: 0,
+                g: 120,
+                b: 215,
+            },
+        ),
     ]));
 
     assert!(eval.set_face_attribute(
@@ -1049,6 +1077,182 @@ fn windows_display_supports_face_attributes_and_remapping_resolve_platform_color
     assert_eq!(img_req.colors.background().rgb24(), 0x445566);
     assert_eq!(
         img_req.platform_colors.resolve_rgb8("LiveCustomFg"),
-        Some((0x11, 0x22, 0x33))
+        Some(neomacs_display_protocol::RGB8 {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33,
+        })
+    );
+}
+
+#[test]
+fn win32_live_platform_colors_reads_in_place_mutations_and_cycles_without_rgb_txt_fallback() {
+    use neomacs_display_protocol::{PlatformColorLookup, RGB8};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    eval.set_platform_colors(neomacs_display_protocol::PlatformColorMap::win32(vec![(
+        "SystemWindow".to_string(),
+        RGB8 { r: 1, g: 2, b: 3 },
+    )]));
+
+    eval.eval_str(r#"(setq w32-color-map (list (cons (copy-sequence "CustomA") #x332211)))"#)
+        .unwrap();
+
+    // 通过 `&dyn PlatformColorLookup` 原地直读实时 alist（含尾部数字剥离，不回退 rgb.txt）
+    {
+        let live = eval.live_platform_colors();
+        let dyn_lookup: &dyn PlatformColorLookup = &live;
+        assert_eq!(
+            dyn_lookup.resolve_rgb8("CustomA"),
+            Some(RGB8 {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            })
+        );
+        assert_eq!(
+            dyn_lookup.resolve_rgb8("customa7"),
+            Some(RGB8 {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            })
+        );
+        assert_eq!(dyn_lookup.resolve_rgb8("red"), None);
+    }
+
+    // 就地 `setcdr` 改色值应立即反映，无需重建快照
+    eval.eval_str(r#"(setcdr (car w32-color-map) #x665544)"#)
+        .unwrap();
+    assert_eq!(
+        eval.live_platform_colors().resolve_rgb8("CustomA"),
+        Some(RGB8 {
+            r: 0x44,
+            g: 0x55,
+            b: 0x66
+        })
+    );
+
+    // 就地 `aset` 改字符串键内容也应立即反映
+    eval.eval_str(r#"(aset (car (car w32-color-map)) 6 ?B)"#)
+        .unwrap();
+    assert_eq!(eval.live_platform_colors().resolve_rgb8("CustomA"), None);
+    assert_eq!(
+        eval.live_platform_colors().resolve_rgb8("CustomB"),
+        Some(RGB8 {
+            r: 0x44,
+            g: 0x55,
+            b: 0x66
+        })
+    );
+
+    // 循环 alist 必须经 Floyd 环检测安全终止
+    eval.eval_str(r#"(setcdr w32-color-map w32-color-map)"#)
+        .unwrap();
+    assert_eq!(
+        eval.live_platform_colors().resolve_rgb8("CustomB"),
+        Some(RGB8 {
+            r: 0x44,
+            g: 0x55,
+            b: 0x66
+        })
+    );
+    assert_eq!(
+        eval.live_platform_colors().resolve_rgb8("MissingCyclicColor"),
+        None
+    );
+
+    // 显式置 `nil` 时仍不回退 `etc/rgb.txt`，仅保留数值字面量解析
+    eval.eval_str(r#"(setq w32-color-map nil)"#).unwrap();
+    assert_eq!(eval.live_platform_colors().resolve_rgb8("red"), None);
+    assert_eq!(
+        eval.live_platform_colors().resolve_rgb8("#010203"),
+        Some(RGB8 { r: 1, g: 2, b: 3 })
+    );
+}
+
+#[test]
+fn win32_sync_runtime_faces_and_live_arc_reuse_snapshot_when_unchanged_and_invalidate_on_mutation()
+{
+    use neomacs_display_protocol::RGB8;
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    let frame_id = crate::emacs_core::window_cmds::ensure_selected_frame_id(&mut eval);
+    eval.frame_manager_mut()
+        .get_mut(frame_id)
+        .expect("selected frame")
+        .set_window_system(Some(Value::symbol("neo")));
+    eval.set_platform_colors(neomacs_display_protocol::PlatformColorMap::win32(vec![(
+        "SystemWindow".to_string(),
+        RGB8 { r: 1, g: 2, b: 3 },
+    )]));
+    eval.eval_str(
+        r#"(setq w32-color-map (list (cons (copy-sequence "AlphaColor") #x332211)
+                                     (cons (copy-sequence "BetaColor")  #x665544)))"#,
+    )
+    .unwrap();
+
+    // 首次同步：将 Win32Overlay 切换为扁平 Win32LiveAlist 快照
+    assert!(eval.sync_runtime_faces_for_frame(frame_id));
+    let arc1 = eval.platform_colors_arc();
+    assert!(arc1.win32_live_entries().is_some());
+    assert_eq!(
+        arc1.resolve_rgb8("AlphaColor"),
+        Some(RGB8 {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33
+        })
+    );
+
+    // 二次同步（未改 `w32-color-map`）：零分配原地比对命中，直接复用同一 Arc 且不重刷 face
+    assert!(!eval.sync_runtime_faces_for_frame(frame_id));
+    assert!(Arc::ptr_eq(&arc1, &eval.platform_colors_arc()));
+    assert!(Arc::ptr_eq(&arc1, &eval.live_platform_colors_arc()));
+
+    // 就地 `setcdr` 修改颜色值：live_platform_colors_arc 与 sync_runtime_faces_for_frame 均检测到变化
+    eval.eval_str(r#"(setcdr (car w32-color-map) #x998877)"#)
+        .unwrap();
+    let live_after_setcdr = eval.live_platform_colors_arc();
+    assert!(!Arc::ptr_eq(&arc1, &live_after_setcdr));
+    assert_eq!(
+        live_after_setcdr.resolve_rgb8("AlphaColor"),
+        Some(RGB8 {
+            r: 0x77,
+            g: 0x88,
+            b: 0x99
+        })
+    );
+
+    assert!(eval.sync_runtime_faces_for_frame(frame_id));
+    let arc2 = eval.platform_colors_arc();
+    assert!(!Arc::ptr_eq(&arc1, &arc2));
+    assert_eq!(
+        arc2.resolve_rgb8("AlphaColor"),
+        Some(RGB8 {
+            r: 0x77,
+            g: 0x88,
+            b: 0x99
+        })
+    );
+    assert!(!eval.sync_runtime_faces_for_frame(frame_id));
+    assert!(Arc::ptr_eq(&arc2, &eval.platform_colors_arc()));
+
+    // 就地 `aset` 修改字符串键字节：同样必须触发快照刷新
+    eval.eval_str(r#"(aset (car (car w32-color-map)) 0 ?Z)"#)
+        .unwrap();
+    assert!(eval.sync_runtime_faces_for_frame(frame_id));
+    let arc3 = eval.platform_colors_arc();
+    assert!(!Arc::ptr_eq(&arc2, &arc3));
+    assert_eq!(arc3.resolve_rgb8("AlphaColor"), None);
+    assert_eq!(
+        arc3.resolve_rgb8("ZlphaColor"),
+        Some(RGB8 {
+            r: 0x77,
+            g: 0x88,
+            b: 0x99
+        })
     );
 }

@@ -1388,8 +1388,22 @@ fn test_gui_frame_cursor_color_keeps_contrasting_parameter_like_gnu() {
 fn test_frame_parameters_resolve_platform_logical_colors() {
     let mut evaluator = neovm_core::emacs_core::eval_hook_installers::new_context();
     evaluator.set_platform_colors(neomacs_display_protocol::PlatformColorMap::new(vec![
-        ("SystemWindow".into(), (0x12, 0x34, 0x56)),
-        ("SystemWindowText".into(), (0xab, 0xcd, 0xef)),
+        (
+            "SystemWindow".into(),
+            neomacs_display_protocol::RGB8 {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            },
+        ),
+        (
+            "SystemWindowText".into(),
+            neomacs_display_protocol::RGB8 {
+                r: 0xab,
+                g: 0xcd,
+                b: 0xef,
+            },
+        ),
     ]));
     let buf_id = evaluator
         .buffer_manager_mut()
