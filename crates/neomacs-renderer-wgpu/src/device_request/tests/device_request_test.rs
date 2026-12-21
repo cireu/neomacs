@@ -1,4 +1,4 @@
-use super::requested_limits;
+use super::{requested_limits, requested_memory_hints};
 
 /// Representative downlevel OpenGL limits. The zero compute fields model
 /// #648; the uniform count exercises another below-WebGPU limit without
@@ -55,4 +55,14 @@ fn requested_limits_keep_adapter_resolution_and_stricter_alignment() {
 fn requested_limits_are_the_defaults_on_a_capable_adapter() {
     let allowed = wgpu::Limits::default();
     assert_eq!(requested_limits(&allowed), wgpu::Limits::default());
+}
+
+#[test]
+fn requested_memory_hints_prefers_low_memory_usage_by_default() {
+    if std::env::var_os("NEOMACS_WGPU_MEMORY_HINTS").is_none() {
+        assert!(matches!(
+            requested_memory_hints(),
+            wgpu::MemoryHints::MemoryUsage
+        ));
+    }
 }

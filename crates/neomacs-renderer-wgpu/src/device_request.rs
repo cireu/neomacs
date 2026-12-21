@@ -74,6 +74,23 @@ fn requested_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
         .or_worse_values_from(adapter_limits)
 }
 
+/// 选择向 `wgpu` 底层 `gpu-allocator`（DX12 / Vulkan）声明的内存池策略。
+///
+/// `wgpu::MemoryHints::default()` 为 `Performance`，在 `wgpu-hal 30` 下会将每个显存堆的
+/// 初始子分配块拉大到 128 MiB（device）/ 64 MiB（host），导致桌面编辑器刚启动就常驻数百 MiB
+/// 几乎全零的 Write-Combine 内存；改用 `MemoryUsage` 可将初始块缩小 16 倍至 8 MiB / 4 MiB。
+/// 如需做基准对比，可通过 `NEOMACS_WGPU_MEMORY_HINTS=performance` 切回。
+pub(crate) fn requested_memory_hints() -> wgpu::MemoryHints {
+    match std::env::var("NEOMACS_WGPU_MEMORY_HINTS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some(v) if v.eq_ignore_ascii_case("performance") => wgpu::MemoryHints::Performance,
+        _ => wgpu::MemoryHints::MemoryUsage,
+    }
+}
+
 /// Create the renderer's device and queue with platform interop enabled when
 /// the selected adapter can support it.
 ///
@@ -91,7 +108,7 @@ pub async fn request_renderer_device(
         // 8192 cap, so texture dimensions come from the adapter; everything
         // else is the WebGPU defaults clamped to the adapter.
         required_limits: requested_limits(&adapter.limits()),
-        memory_hints: Default::default(),
+        memory_hints: requested_memory_hints(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         trace: wgpu::Trace::Off,
     };

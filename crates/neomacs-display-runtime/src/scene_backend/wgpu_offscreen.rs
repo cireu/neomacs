@@ -452,7 +452,7 @@ fn create_headless_wgpu_device(
         label: Some("Neomacs Offscreen Scene Device"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
-        memory_hints: Default::default(),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         trace: wgpu::Trace::Off,
     }))
