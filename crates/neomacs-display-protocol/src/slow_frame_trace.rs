@@ -193,7 +193,6 @@ struct FrameSlot {
     prepare: Option<PrepareFrameTiming>,
 }
 
-#[derive(Default)]
 struct TraceState {
     slots: [FrameSlot; RING_CAP],
     next_slot: usize,
@@ -220,6 +219,38 @@ struct TraceState {
     total_draw_calls: u64,
     total_atlas_misses: u64,
     total_layout_retries: u64,
+}
+
+impl Default for TraceState {
+    fn default() -> Self {
+        Self {
+            slots: [FrameSlot::default(); RING_CAP],
+            next_slot: 0,
+            total_samples_us: BoundedSamples::default(),
+            e2e_samples_us: BoundedSamples::default(),
+            layout_samples_us: BoundedSamples::default(),
+            layout_other_samples_us: BoundedSamples::default(),
+            gui_chrome_samples_us: BoundedSamples::default(),
+            fonts_pre_samples_us: BoundedSamples::default(),
+            phase_a_samples_us: BoundedSamples::default(),
+            fontify_samples_us: BoundedSamples::default(),
+            display_when_samples_us: BoundedSamples::default(),
+            motion_hook_samples_us: BoundedSamples::default(),
+            finish_fonts_samples_us: BoundedSamples::default(),
+            commit_samples_us: BoundedSamples::default(),
+            nested_query_samples_us: BoundedSamples::default(),
+            prep_samples_us: BoundedSamples::default(),
+            render_samples_us: BoundedSamples::default(),
+            acquire_samples_us: BoundedSamples::default(),
+            compile_samples_us: BoundedSamples::default(),
+            atlas_samples_us: BoundedSamples::default(),
+            present_samples_us: BoundedSamples::default(),
+            total_frames: 0,
+            total_draw_calls: 0,
+            total_atlas_misses: 0,
+            total_layout_retries: 0,
+        }
+    }
 }
 
 impl TraceState {
