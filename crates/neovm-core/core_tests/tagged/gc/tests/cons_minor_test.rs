@@ -31,12 +31,18 @@ fn free_indices(block: &SweepBlockHarness, mut next: *mut ConsCell) -> BTreeSet<
             SweepBlockHarness::block_base_for_ptr(next),
             block.base_addr()
         );
+        let (len_bytes, after) = unsafe { ConsCell::decode_free_interval(next) };
         assert!(
-            indices.insert(SweepBlockHarness::index_of_ptr(next)),
-            "free-list cycle"
+            len_bytes >= size_of::<ConsCell>() && len_bytes.is_multiple_of(size_of::<ConsCell>())
         );
-        assert!(unsafe { (*next).car() }.is_dead());
-        next = unsafe { (*next).free_next() };
+        let start = SweepBlockHarness::index_of_ptr(next);
+        let len_cells = len_bytes / size_of::<ConsCell>();
+        for offset in 0..len_cells {
+            assert!(indices.insert(start + offset), "free-interval cycle/overlap");
+            let cell = unsafe { next.add(offset) };
+            assert!(unsafe { (*cell).car() }.is_dead());
+        }
+        next = after;
     }
     indices
 }

@@ -335,7 +335,11 @@ impl<'ast> Visit<'ast> for ConsSealVisitor<'_> {
                     self.rel
                 ));
             }
-            if last == "link_free_list" && !matches_any_suffix(self.rel, ALLOWED_FREE_LIST_FILES) {
+            if matches!(
+                last.as_str(),
+                "link_free_list" | "link_free_interval" | "poison_reclaimed_cell"
+            ) && !matches_any_suffix(self.rel, ALLOWED_FREE_LIST_FILES)
+            {
                 self.violations.push(format!(
                     "{}: references free-list capability `{joined}` outside audited GC sweep modules",
                     self.rel

@@ -275,15 +275,15 @@ fn cons_inventory(
     cons.trailer_and_tail_bytes = cons
         .blocks
         .saturating_mul(CONS_BLOCK_BYTES - CONS_CELLS_BYTES);
+    let mut free_bits = [0u64; CONS_MARK_WORDS];
     for block in &heap.cons_blocks {
         let bumped = block.next_index();
         let mut occupied = 0usize;
-        // The free-list poison is the allocated/free discriminator here;
-        // mark bits cannot distinguish newly allocated white cells from free
-        // cells, and walking car never interprets the free cdr union as Value.
+        // 通过区间链表展开精确空闲位图（无需依赖每个死格的 `DEAD` 毒化，Release 下同样准确）。
+        heap.cons_allocator
+            .fill_free_bitmap(ConsBlockBase::of(block), &mut free_bits);
         for index in 0..bumped {
-            let cell = unsafe { &*block.cells_ptr().add(index) };
-            if unsafe { cell.load_car() }.is_dead() {
+            if (free_bits[index / 64] & (1u64 << (index % 64))) != 0 {
                 cons.free_cells += 1;
                 continue;
             }

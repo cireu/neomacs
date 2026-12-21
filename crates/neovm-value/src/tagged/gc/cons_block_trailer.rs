@@ -309,11 +309,34 @@ impl ConsBlockTrailer {
     /// Full GC 开始前清空本块所有 Cons 的 Riptide 状态为 `DEFINITELY_WHITE`。
     pub(super) fn clear_riptide_states(&self, len: usize) {
         let bound = len.min(CONS_BLOCK_SIZE);
-        for i in 0..bound {
-            self.age[i].store(
-                crate::tagged::riptide::DEFINITELY_WHITE,
-                Ordering::Relaxed,
-            );
+        self.clear_riptide_states_range(0, bound);
+    }
+
+    /// 批量清零死区间 `[start, end)` 内所有 cell 的 Riptide 状态为 `DEFINITELY_WHITE`（0）。
+    /// 对 8 字节对齐的完整 lane 使用 64 位整字写入（一次清 8 格），且绝不触碰区间外的任何活格字节。
+    #[inline]
+    pub(super) fn clear_riptide_states_range(&self, start: usize, end: usize) {
+        debug_assert!(start <= end && end <= CONS_BLOCK_SIZE);
+        let mut i = start;
+        // 对齐到 8 格（u64 lane）边界
+        let aligned_start = (start + (AGE_LANE_CELLS - 1)) & !(AGE_LANE_CELLS - 1);
+        let head_end = aligned_start.min(end);
+        while i < head_end {
+            self.age[i].store(crate::tagged::riptide::DEFINITELY_WHITE, Ordering::Relaxed);
+            i += 1;
+        }
+        // 整 8 格批写 0u64（DEFINITELY_WHITE == 0）
+        const _: () = assert!(crate::tagged::riptide::DEFINITELY_WHITE == 0);
+        while i + AGE_LANE_CELLS <= end {
+            let word_index = i / CONS_MARK_BITS_PER_WORD;
+            let lane = (i % CONS_MARK_BITS_PER_WORD) / AGE_LANE_CELLS;
+            self.age_lane(word_index, lane).store(0, Ordering::Relaxed);
+            i += AGE_LANE_CELLS;
+        }
+        // 处理尾部剩余零头
+        while i < end {
+            self.age[i].store(crate::tagged::riptide::DEFINITELY_WHITE, Ordering::Relaxed);
+            i += 1;
         }
     }
 

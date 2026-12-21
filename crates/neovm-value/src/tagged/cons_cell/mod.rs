@@ -14,12 +14,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) mod permit;
 pub(crate) mod sink;
 
-/// A cons cell word's cdr/next-free union.
+/// A cons cell word's cdr/next-free/free-interval union.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub union ConsCdrOrNext {
     pub cdr: TaggedValue,
     pub(crate) next_free: *mut ConsCell,
+    /// 空闲区间链表头（WebKit JSC `FreeCell` 风格）：
+    /// - 高 32 位：`len_bytes: u32`（当前连续空闲区间的字节长度，`>= 16` 且为 16 的倍数）；
+    /// - 低 32 位：`offset_to_next: i32`（到下一段同块空闲区间头的有符号字节偏移，16 的倍数；`0` 表示尾哨兵）。
+    ///
+    /// 因偏移量必为 16 的倍数（含 `0`），低 3 位恒为 `0b000`（`TAG_SYMBOL`），
+    /// 既保证与历史空槽检查兼容，又让 JIT 两级内联分配只需一次 64 位读取即可完成跳转。
+    pub(crate) free_interval: u64,
 }
 
 /// One cons cell word: an interior-mutable, atomically writable place.
@@ -164,6 +171,16 @@ impl ConsCdrWord {
         unsafe { (*self.0.get()).next_free }
     }
 
+    /// 读取空闲区间头中的 64 位压缩编码词（`len_bytes << 32 | offset_to_next_i32`）。
+    ///
+    /// # Safety
+    /// `self` 必须是位于空闲区间链表中的区间头格，当前活跃 union 字段为 `free_interval`。
+    #[inline(always)]
+    pub(crate) unsafe fn free_interval_word(&self) -> u64 {
+        // SAFETY: 调用方保证该格为有效空闲区间头。
+        unsafe { (*self.0.get()).free_interval }
+    }
+
     /// Private plain overwrite of the whole union word for a reclaimed cell.
     #[inline(always)]
     fn set_plain_private(&mut self, word: ConsCdrOrNext) {
@@ -265,6 +282,74 @@ impl ConsCell {
         unsafe { self.cdr_or_next.free_next() }
     }
 
+    /// 将空闲区间头编码为 64 位压缩字：`((len_bytes as u64) << 32) | (offset_to_next as u32 as u64)`。
+    #[inline(always)]
+    fn pack_free_interval(head: *const ConsCell, cell_count: usize, next: *mut ConsCell) -> u64 {
+        debug_assert!(cell_count >= 1, "空闲区间至少包含 1 个 ConsCell");
+        let len_bytes = cell_count
+            .checked_mul(std::mem::size_of::<ConsCell>())
+            .and_then(|b| u32::try_from(b).ok())
+            .expect("空闲区间字节长度超出 64 KiB 块范围");
+        let offset_to_next: i32 = if next.is_null() {
+            0
+        } else {
+            let diff = (next as isize) - (head as isize);
+            debug_assert!(
+                diff != 0 && diff % (std::mem::size_of::<ConsCell>() as isize) == 0,
+                "同块空闲区间偏移必须非零且按 ConsCell 对齐: diff={diff}"
+            );
+            i32::try_from(diff).expect("同块空闲区间偏移超出 i32 范围")
+        };
+        ((len_bytes as u64) << 32) | (offset_to_next as u32 as u64)
+    }
+
+    /// 解码空闲区间头，返回 `(区间字节长度, 下一段空闲区间头指针或 null)`。
+    ///
+    /// # Safety
+    /// `head` 必须指向同块内一个合法且独占持有的空闲区间头格。
+    #[inline(always)]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) unsafe fn decode_free_interval(head: *const ConsCell) -> (usize, *mut ConsCell) {
+        debug_assert!(!head.is_null());
+        // SAFETY: 调用方保证 `head` 为有效区间头。
+        let word = unsafe { (*head).cdr_or_next.free_interval_word() };
+        let len_bytes = (word >> 32) as usize;
+        let off = (word as u32) as i32 as isize;
+        let next = if off == 0 {
+            std::ptr::null_mut()
+        } else {
+            // 与 `head` 同属一个 64 KiB `ConsBlock` 的有效指针算术，保留 provenance。
+            unsafe { (head as *mut u8).offset(off).cast::<ConsCell>() }
+        };
+        (len_bytes, next)
+    }
+
+    /// 将被回收区间的首格写入空闲区间头（`car = DEAD`，`cdr_or_next = packed_interval`）。
+    /// Release 构建下清扫/归还只需写区间首格 16 字节，实现 O(区间数) 写开销。
+    #[inline(always)]
+    pub(in crate::tagged) fn link_free_interval(
+        slot: ReclaimedConsSlot<'_>,
+        cell_count: usize,
+        next: *mut ConsCell,
+    ) {
+        let head_ptr = slot.cell as *const ConsCell;
+        let packed = Self::pack_free_interval(head_ptr, cell_count, next);
+        slot.cell.car.set_plain_private(TaggedValue::DEAD);
+        slot.cell
+            .cdr_or_next
+            .set_plain_private(ConsCdrOrNext { free_interval: packed });
+    }
+
+    /// 调试/测试构建下毒化空闲区间内部非首格，使任意越界 UAF 检查依然读到 `car == DEAD` 且 `cdr` 保持 `TAG_SYMBOL` 对齐。
+    #[cfg(any(debug_assertions, test, feature = "test-support"))]
+    #[inline(always)]
+    pub(in crate::tagged) fn poison_reclaimed_cell(slot: ReclaimedConsSlot<'_>) {
+        slot.cell.car.set_plain_private(TaggedValue::DEAD);
+        slot.cell
+            .cdr_or_next
+            .set_plain_private(ConsCdrOrNext { free_interval: 0 });
+    }
+
     /// Initialize an unpublished freshly allocated cons cell using Release stores
     /// (preserving `TaggedHeap::alloc_cons` / `list_from_slice` ordering).
     #[inline(always)]
@@ -303,13 +388,10 @@ impl ConsCell {
         }
     }
 
-    /// Convert a reclaimed cons cell into a free-list node (GNU `sweep_conses`).
+    /// Convert a single reclaimed cons cell into a 1-cell free-interval node (GNU `sweep_conses`).
     #[inline(always)]
     pub(in crate::tagged) fn link_free_list(slot: ReclaimedConsSlot<'_>, next: *mut ConsCell) {
-        slot.cell.car.set_plain_private(TaggedValue::DEAD);
-        slot.cell
-            .cdr_or_next
-            .set_plain_private(ConsCdrOrNext { next_free: next });
+        Self::link_free_interval(slot, 1, next);
     }
 
     /// Test-only constructor for standalone synthetic `ConsCell` fixtures.

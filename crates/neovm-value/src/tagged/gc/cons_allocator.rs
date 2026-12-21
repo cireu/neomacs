@@ -31,6 +31,20 @@ pub(super) enum ConsCarveAge {
     MayHaveOldOwners,
 }
 
+/// 从单个 `ConsBlock` 的空闲区间链表中一次性借出的一串同块空闲区间（总格数 <= `want`），
+/// 供 `TaggedHeap` 与 JIT 两级内联分配器在块内跨过活对象空洞连续分配而无需回落慢路径。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReservedConsIntervals {
+    /// 第一段连续空闲区间的首格指针。
+    pub(super) first: *mut ConsCell,
+    /// 第一段连续空闲区间的 cell 数量（>= 1）。
+    pub(super) first_len: usize,
+    /// 紧随其后的待跳区间链表头指针（`null` 表示本次仅包含第一段区间）。
+    pub(super) next_interval: *mut ConsCell,
+    /// 本次借出的所有区间包含的总 cell 数（`first_len <= total_cells <= want`）。
+    pub(super) total_cells: usize,
+}
+
 impl ConsCarveAge {
     #[inline]
     pub(super) fn no_old_owners(self) -> bool {
@@ -381,6 +395,24 @@ impl ConsAllocatorOwner {
         }
     }
 
+    /// 从同一个就绪块的空闲区间链表中一次性借出最多 `want` 格的一串同块空闲区间。
+    ///
+    /// # Safety
+    /// 同 [`Self::reserve_run`]。
+    #[inline]
+    pub(super) unsafe fn reserve_intervals(
+        &mut self,
+        want: usize,
+    ) -> Option<ReservedConsIntervals> {
+        // SAFETY: 透传调用方的已注册存储与独占区间契约。
+        unsafe {
+            self.0
+                .as_deref_mut()
+                .expect("allocator owner is initialized")
+                .reserve_intervals(want)
+        }
+    }
+
     /// # Safety
     /// The range consists of unhanded cells of one still-live registered block,
     /// owned exclusively by the caller and absent from every free list. Its
@@ -395,6 +427,29 @@ impl ConsAllocatorOwner {
                 .as_deref_mut()
                 .expect("allocator owner is initialized")
                 .return_unused(first, unused)
+        }
+    }
+
+    /// 将一个未耗尽多区间 region 的当前尾部 `[first, first + first_len)` 及后续未消费的
+    /// 区间链表 `next_interval` 一次性归还回所属块的空闲区间链表。
+    ///
+    /// # Safety
+    /// 同 [`Self::return_unused`]，且 `first`（当 `first_len > 0`）与 `next_interval` 链上的
+    /// 全部区间同属一个存活已注册块、互不重叠、mark/age 均已清零，总格数等于 `total_cells`。
+    #[inline]
+    pub(super) unsafe fn return_unused_intervals(
+        &mut self,
+        first: *mut ConsCell,
+        first_len: usize,
+        next_interval: *mut ConsCell,
+        total_cells: usize,
+    ) {
+        // SAFETY: 透传调用方的独占归还契约。
+        unsafe {
+            self.0
+                .as_deref_mut()
+                .expect("allocator owner is initialized")
+                .return_unused_intervals(first, first_len, next_interval, total_cells)
         }
     }
 
@@ -1021,23 +1076,160 @@ impl AllocatorState {
         debug_assert_eq!(block.availability, BlockAvailability::Ready);
         let first = block.head as *mut ConsCell;
         debug_assert!(!first.is_null());
-        let mut count = 1;
-        // SAFETY: caller guarantees live exclusive free nodes; the sole-owner
-        // borrow or shared mutex serializes list access until handout.
-        let mut next = unsafe { (*first).free_next() };
-        while count < want && next as usize == first as usize + count * size_of::<ConsCell>() {
-            debug_assert_eq!(ConsBlockBase::of_cell(next), base);
-            count += 1;
-            // SAFETY: the next adjacent cell is a node of this locked list.
-            next = unsafe { (*next).free_next() };
-        }
-        block.head = next as usize;
+        debug_assert_eq!(ConsBlockBase::of_cell(first), base);
+        // SAFETY: `first` 是本块独占空闲区间链表头，O(1) 读取长度与下一区间指针。
+        let (first_bytes, first_next) = unsafe { ConsCell::decode_free_interval(first) };
+        let first_len = first_bytes / size_of::<ConsCell>();
+        debug_assert!(first_len >= 1);
+        let (count, new_head) = if first_len <= want {
+            (first_len, first_next)
+        } else {
+            // O(1) 拆分：切走前 `want` 格，后段 `first_len - want` 格重写 1 个区间头留在块内。
+            // SAFETY: `want < first_len`，`first.add(want)` 位于同区间内有效槽位。
+            let rem_head = unsafe { first.add(want) };
+            let rem_slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(rem_head) };
+            ConsCell::link_free_interval(rem_slot, first_len - want, first_next);
+            (want, rem_head)
+        };
+        block.head = new_head as usize;
         block.count -= count;
-        debug_assert_eq!(block.count == 0, next.is_null());
-        if next.is_null() {
+        debug_assert_eq!(block.count == 0, new_head.is_null());
+        if new_head.is_null() {
             state.detach(slot);
         }
         Some((first, count))
+    }
+
+    /// 从一个就绪块中一次性借出最多 `want` 个 cell 的一串同块空闲区间（支持碎片块跨活格内联跳段）。
+    ///
+    /// # Safety
+    /// 同 [`Self::reserve_run`]。
+    #[inline(always)]
+    pub(super) unsafe fn reserve_intervals(
+        &mut self,
+        want: usize,
+    ) -> Option<ReservedConsIntervals> {
+        debug_assert_ne!(want, 0);
+        let state = self;
+        let slot = *state.blocks_with_free.last()?;
+        let block = state.block_mut(slot);
+        let base = block.base;
+        debug_assert_eq!(block.availability, BlockAvailability::Ready);
+        let first = block.head as *mut ConsCell;
+        debug_assert!(!first.is_null());
+        debug_assert_eq!(ConsBlockBase::of_cell(first), base);
+        // SAFETY: `first` 为当前块的有效空闲区间头。
+        let (first_bytes, first_next) = unsafe { ConsCell::decode_free_interval(first) };
+        let first_len = first_bytes / size_of::<ConsCell>();
+        debug_assert!(first_len >= 1);
+
+        // 常见热路径：第一段区间已经满足 `want`（全空块或大空洞），单区间直接返回。
+        if first_len >= want {
+            let new_head = if first_len > want {
+                // SAFETY: `want < first_len`，拆分余段仍在同一块内。
+                let rem_head = unsafe { first.add(want) };
+                let rem_slot =
+                    unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(rem_head) };
+                ConsCell::link_free_interval(rem_slot, first_len - want, first_next);
+                rem_head
+            } else {
+                first_next
+            };
+            block.head = new_head as usize;
+            block.count -= want;
+            debug_assert_eq!(block.count == 0, new_head.is_null());
+            if new_head.is_null() {
+                state.detach(slot);
+            }
+            return Some(ReservedConsIntervals {
+                first,
+                first_len: want,
+                next_interval: std::ptr::null_mut(),
+                total_cells: want,
+            });
+        }
+
+        // 第一段区间不足 `want`：贪心吞并同块后续空闲区间直至凑满 `want` 或整块取空。
+        if first_next.is_null() {
+            block.head = 0;
+            block.count -= first_len;
+            debug_assert_eq!(block.count, 0);
+            state.detach(slot);
+            return Some(ReservedConsIntervals {
+                first,
+                first_len,
+                next_interval: std::ptr::null_mut(),
+                total_cells: first_len,
+            });
+        }
+
+        let mut total = first_len;
+        let mut cursor = first_next;
+        let mut prev: *mut ConsCell = std::ptr::null_mut();
+        let mut prev_len: usize = 0;
+        let mut block_remaining_head: *mut ConsCell = std::ptr::null_mut();
+
+        while !cursor.is_null() && total < want {
+            debug_assert_eq!(ConsBlockBase::of_cell(cursor), base);
+            // SAFETY: `cursor` 指向同块后续空闲区间头。
+            let (iv_bytes, iv_next) = unsafe { ConsCell::decode_free_interval(cursor) };
+            let iv_len = iv_bytes / size_of::<ConsCell>();
+            debug_assert!(iv_len >= 1);
+            let rem_want = want - total;
+            if iv_len <= rem_want {
+                total += iv_len;
+                prev = cursor;
+                prev_len = iv_len;
+                cursor = iv_next;
+                block_remaining_head = iv_next;
+            } else {
+                // 本段区间超过剩余配额：前 `rem_want` 格封尾归本次借出，后段留在块内。
+                // SAFETY: `rem_want < iv_len`，`cursor.add(rem_want)` 位于该区间内。
+                let split_rem = unsafe { cursor.add(rem_want) };
+                let split_slot =
+                    unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(split_rem) };
+                ConsCell::link_free_interval(split_slot, iv_len - rem_want, iv_next);
+                let tail_slot =
+                    unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cursor) };
+                ConsCell::link_free_interval(tail_slot, rem_want, std::ptr::null_mut());
+                total += rem_want;
+                prev = std::ptr::null_mut();
+                block_remaining_head = split_rem;
+                break;
+            }
+        }
+
+        // 若恰好在某整段边界凑满 `want` 且块内还有剩余区间，将借出链尾封口为 null 哨兵。
+        if !prev.is_null() && !block_remaining_head.is_null() {
+            // SAFETY: `prev` 为本次借出区间的最后一个首格。
+            let tail_slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(prev) };
+            ConsCell::link_free_interval(tail_slot, prev_len, std::ptr::null_mut());
+        }
+
+        block.head = block_remaining_head as usize;
+        block.count -= total;
+        debug_assert_eq!(block.count == 0, block_remaining_head.is_null());
+        if block_remaining_head.is_null() {
+            state.detach(slot);
+        }
+        Some(ReservedConsIntervals {
+            first,
+            first_len,
+            next_interval: first_next,
+            total_cells: total,
+        })
+    }
+
+    /// 调试/测试构建下毒化刚归还的区间内部非首格（Release 下为空操作）。
+    #[inline(always)]
+    unsafe fn poison_returned_interior(_first: *mut ConsCell, _unused: usize) {
+        #[cfg(any(debug_assertions, test, feature = "test-support"))]
+        for index in 1.._unused {
+            // SAFETY: 调用方独占 `[first, first + unused)` 全部未用槽位。
+            let cell = unsafe { _first.add(index) };
+            let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
+            ConsCell::poison_reclaimed_cell(slot);
+        }
     }
 
     /// # Safety
@@ -1054,19 +1246,164 @@ impl AllocatorState {
         let state = self;
         let slot = state.slot(base);
         let block = state.block_mut(slot);
-        for index in (0..unused).rev() {
-            // SAFETY: the caller owns the entire unused range exclusively.
-            let cell = unsafe { first.add(index) };
-            debug_assert_eq!(ConsBlockBase::of_cell(cell), base);
-            // SAFETY: linking exclusive unused storage to this block's list is
-            // serialized with every reservation and list publication.
-            // SAFETY: `cell` is reclaimed/unused and being linked into the free list.
-            let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
-            ConsCell::link_free_list(slot, block.head as *mut ConsCell);
-            block.head = cell as usize;
-        }
+        let old_head = block.head as *mut ConsCell;
+        // 若归还区间尾端恰好紧邻当前 `block.head`，O(1) 合并为一段更大连续区间。
+        let (merged_len, merged_next) = if !old_head.is_null()
+            && unsafe { first.add(unused) } == old_head
+        {
+            debug_assert_eq!(ConsBlockBase::of_cell(old_head), base);
+            let (old_bytes, old_next) = unsafe { ConsCell::decode_free_interval(old_head) };
+            // 调试/测试下旧头格已被合并为内部格，清零其 cdr 保持统一毒化格式。
+            #[cfg(any(debug_assertions, test, feature = "test-support"))]
+            {
+                let old_slot =
+                    unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(old_head) };
+                ConsCell::poison_reclaimed_cell(old_slot);
+            }
+            (unused + old_bytes / size_of::<ConsCell>(), old_next)
+        } else {
+            (unused, old_head)
+        };
+        // SAFETY: 独占归还的未用槽位，先毒化新还回部分的内部格（仅 debug/test），再写区间头。
+        unsafe { Self::poison_returned_interior(first, unused) };
+        let head_slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(first) };
+        ConsCell::link_free_interval(head_slot, merged_len, merged_next);
+        block.head = first as usize;
         block.count += unused;
         state.attach_if_ready(slot);
+    }
+
+    /// 将当前未用尾部 `[first, first + first_len)` 与剩余未消费区间链 `next_interval`
+    /// 一次性归还回所属块（全程 O(剩余区间数)，绝不逐格重链）。
+    ///
+    /// # Safety
+    /// 同 [`Self::return_unused`]，所有归还区间同属一块、互不重叠且总格数 == `total_cells`。
+    #[inline]
+    pub(super) unsafe fn return_unused_intervals(
+        &mut self,
+        first: *mut ConsCell,
+        first_len: usize,
+        next_interval: *mut ConsCell,
+        total_cells: usize,
+    ) {
+        if total_cells == 0 {
+            return;
+        }
+        if next_interval.is_null() {
+            debug_assert_eq!(first_len, total_cells);
+            // SAFETY: 单区间退化为普通 `return_unused`。
+            unsafe { self.return_unused(first, first_len) };
+            return;
+        }
+
+        let base = if first_len > 0 {
+            ConsBlockBase::of_cell(first)
+        } else {
+            ConsBlockBase::of_cell(next_interval)
+        };
+        let state = self;
+        let slot = state.slot(base);
+        let block = state.block_mut(slot);
+        let old_head = block.head as *mut ConsCell;
+
+        // 走到 `next_interval` 链表的尾节点，把旧 `block.head` 接到其后（紧邻则 O(1) 合并）。
+        let mut cursor = next_interval;
+        let mut last = cursor;
+        let mut last_len = 0usize;
+        let mut chain_cells = 0usize;
+        while !cursor.is_null() {
+            debug_assert_eq!(ConsBlockBase::of_cell(cursor), base);
+            let (iv_bytes, iv_next) = unsafe { ConsCell::decode_free_interval(cursor) };
+            let iv_len = iv_bytes / size_of::<ConsCell>();
+            debug_assert!(iv_len >= 1);
+            chain_cells += iv_len;
+            last = cursor;
+            last_len = iv_len;
+            cursor = iv_next;
+        }
+        debug_assert_eq!(first_len + chain_cells, total_cells);
+
+        if !old_head.is_null() {
+            let (tail_len, tail_next) = if unsafe { last.add(last_len) } == old_head {
+                let (old_bytes, old_next) = unsafe { ConsCell::decode_free_interval(old_head) };
+                #[cfg(any(debug_assertions, test, feature = "test-support"))]
+                {
+                    let old_slot =
+                        unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(old_head) };
+                    ConsCell::poison_reclaimed_cell(old_slot);
+                }
+                (last_len + old_bytes / size_of::<ConsCell>(), old_next)
+            } else {
+                (last_len, old_head)
+            };
+            let last_slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(last) };
+            ConsCell::link_free_interval(last_slot, tail_len, tail_next);
+        }
+
+        let new_head = if first_len > 0 {
+            debug_assert_eq!(ConsBlockBase::of_cell(first), base);
+            let (head_len, head_next) = if unsafe { first.add(first_len) } == next_interval {
+                let (ni_bytes, ni_next) = unsafe { ConsCell::decode_free_interval(next_interval) };
+                #[cfg(any(debug_assertions, test, feature = "test-support"))]
+                {
+                    let ni_slot = unsafe {
+                        crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(next_interval)
+                    };
+                    ConsCell::poison_reclaimed_cell(ni_slot);
+                }
+                (first_len + ni_bytes / size_of::<ConsCell>(), ni_next)
+            } else {
+                (first_len, next_interval)
+            };
+            unsafe { Self::poison_returned_interior(first, first_len) };
+            let first_slot =
+                unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(first) };
+            ConsCell::link_free_interval(first_slot, head_len, head_next);
+            first
+        } else {
+            next_interval
+        };
+
+        block.head = new_head as usize;
+        block.count += total_cells;
+        state.attach_if_ready(slot);
+    }
+
+    /// 将指定块当前全部空闲区间展开写入调用方提供的位图（每 bit 对应 1 个 cell），
+    /// 供 `verify_young_at_begin` 与 `memory_inventory` 在不依赖逐格 `DEAD` 毒化的前提下
+    /// 精确识别空闲槽位。
+    pub(super) fn fill_free_bitmap(
+        &self,
+        base: ConsBlockBase,
+        bits: &mut [u64; CONS_MARK_WORDS],
+    ) {
+        bits.fill(0);
+        let Some(&slot) = self.blocks.get(&base) else {
+            return;
+        };
+        let block = self.block(slot);
+        let mut cursor = block.head as *const ConsCell;
+        while !cursor.is_null() {
+            debug_assert_eq!(ConsBlockBase::of_cell(cursor), base);
+            // SAFETY: 持有元数据借用或互斥锁期间，块存储与区间链表均合法且只读。
+            let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(cursor) };
+            let start = ConsBlock::index_of_ptr(cursor);
+            let end = start + len_bytes / size_of::<ConsCell>();
+            debug_assert!(end <= CONS_BLOCK_SIZE);
+            let mut i = start;
+            while i < end {
+                let bit = i % 64;
+                let span = (64 - bit).min(end - i);
+                let mask = if span == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << span) - 1) << bit
+                };
+                bits[i / 64] |= mask;
+                i += span;
+            }
+            cursor = next;
+        }
     }
 
     /// # Safety
@@ -1185,18 +1522,30 @@ impl AllocatorState {
                     ConsBlock::ptr_is_cell_aligned(cursor),
                     "unaligned free node"
                 );
-                let index = ConsBlock::index_of_ptr(cursor);
-                assert!(index < used, "free node above high-water mark");
-                assert!(!seen[index], "duplicate free node");
+                // SAFETY: 区间头已经过基址与对齐校验，且调用方在发布前独占该链表。
+                let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(cursor) };
                 assert!(
-                    !block.trailer().is_old(index) && !block.trailer().is_marked(index),
-                    "live cell on free list"
+                    len_bytes >= size_of::<ConsCell>()
+                        && len_bytes.is_multiple_of(size_of::<ConsCell>()),
+                    "invalid free interval byte length {len_bytes}"
                 );
-                seen[index] = true;
-                count += 1;
-                // SAFETY: the node was range-checked above and caller owns
-                // the rebuilt list exclusively until final publication.
-                cursor = unsafe { (*cursor).free_next() };
+                let start = ConsBlock::index_of_ptr(cursor);
+                let len_cells = len_bytes / size_of::<ConsCell>();
+                assert!(
+                    start + len_cells <= used,
+                    "free interval {start}..+{} above high-water mark {used}",
+                    len_cells
+                );
+                for index in start..start + len_cells {
+                    assert!(!seen[index], "duplicate free node");
+                    assert!(
+                        !block.trailer().is_old(index) && !block.trailer().is_marked(index),
+                        "live cell on free list"
+                    );
+                    seen[index] = true;
+                    count += 1;
+                }
+                cursor = next;
             }
             assert_eq!(count, free_after, "free-count mismatch");
             for (index, &listed) in seen.iter().enumerate() {
@@ -1295,13 +1644,29 @@ impl AllocatorState {
             );
             let mut cursor = block.head as *mut ConsCell;
             let mut count = 0;
+            let mut seen = [0u64; CONS_MARK_WORDS];
             while !cursor.is_null() {
                 assert_eq!(ConsBlockBase::of_cell(cursor), *base);
-                count += 1;
-                assert!(count <= block.count, "duplicate/cyclic free node");
+                assert!(ConsBlock::ptr_is_cell_aligned(cursor));
                 // SAFETY: tests retain all registered blocks; mutex excludes
-                // list writers while this verification follows free links.
-                cursor = unsafe { (*cursor).free_next() };
+                // list writers while this verification follows free-interval links.
+                let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(cursor) };
+                assert!(
+                    len_bytes >= size_of::<ConsCell>()
+                        && len_bytes.is_multiple_of(size_of::<ConsCell>())
+                );
+                let start = ConsBlock::index_of_ptr(cursor);
+                let len_cells = len_bytes / size_of::<ConsCell>();
+                assert!(start + len_cells <= CONS_BLOCK_SIZE);
+                count += len_cells;
+                assert!(count <= block.count, "duplicate/cyclic free interval");
+                for idx in start..start + len_cells {
+                    let word = idx / 64;
+                    let mask = 1u64 << (idx % 64);
+                    assert_eq!(seen[word] & mask, 0, "overlapping free interval cell {idx}");
+                    seen[word] |= mask;
+                }
+                cursor = next;
             }
             assert_eq!(count, block.count);
         }
@@ -1639,6 +2004,34 @@ impl ConsAllocator {
         unsafe { state.reserve_run(want) }
     }
 
+    /// 从同一个就绪块的空闲区间链表中一次性借出最多 `want` 格的一串同块空闲区间。
+    ///
+    /// # Safety
+    /// 同 [`Self::reserve_run`]。
+    #[inline]
+    pub(super) unsafe fn reserve_intervals(
+        &mut self,
+        want: usize,
+    ) -> Option<ReservedConsIntervals> {
+        match &mut self.storage {
+            AllocatorStorage::Sole(state) => unsafe { state.reserve_intervals(want) },
+            AllocatorStorage::Admitted(mutex) => unsafe {
+                Self::reserve_intervals_admitted(mutex, want)
+            },
+            AllocatorStorage::Poisoned => panic!("cons allocator stopped-world state poisoned"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn reserve_intervals_admitted(
+        mutex: &Mutex<AllocatorState>,
+        want: usize,
+    ) -> Option<ReservedConsIntervals> {
+        let mut state = mutex.lock().expect("cons allocator mutex poisoned");
+        unsafe { state.reserve_intervals(want) }
+    }
+
     /// # Safety
     /// The range consists of unhanded cells of one still-live registered block,
     /// owned exclusively by the caller and absent from every free list. Its
@@ -1651,6 +2044,32 @@ impl ConsAllocator {
             // the registered storage and node-ownership contract above.
             unsafe { state.return_unused(first, unused) }
         })
+    }
+
+    /// 一次性归还当前未用尾部及剩余区间链表。
+    ///
+    /// # Safety
+    /// 同 [`Self::return_unused`]。
+    #[inline]
+    pub(super) unsafe fn return_unused_intervals(
+        &mut self,
+        first: *mut ConsCell,
+        first_len: usize,
+        next_interval: *mut ConsCell,
+        total_cells: usize,
+    ) {
+        self.with_state_mut(|state, _mode| unsafe {
+            state.return_unused_intervals(first, first_len, next_interval, total_cells)
+        })
+    }
+
+    /// 填充指定块当前所有空闲区间对应的位图（供内存库存与不变量验证使用）。
+    pub(super) fn fill_free_bitmap(
+        &self,
+        base: ConsBlockBase,
+        bits: &mut [u64; CONS_MARK_WORDS],
+    ) {
+        self.with_state(|state, _mode| state.fill_free_bitmap(base, bits))
     }
 
     /// # Safety
@@ -2390,13 +2809,16 @@ impl ConsStopAll<'_> {
     ) -> Result<(), YoungRegistryError> {
         self.verify_registry(logs)?;
         self.verify_stale_marks(blocks);
+        let mut free_bits = [0u64; CONS_MARK_WORDS];
         for block in blocks {
-            let metadata = self.state.block_for_base(ConsBlockBase::of(block));
+            let base = ConsBlockBase::of(block);
+            let metadata = self.state.block_for_base(base);
+            self.state.fill_free_bitmap(base, &mut free_bits);
             for index in 0..block.next_index() {
-                // SAFETY: this guard proves stopped mutators/closed regions,
-                // and its caller retains every listed block's storage.
-                let cell = unsafe { &*block.cells_ptr().add(index) };
-                if !cell.car().is_dead() && !block.trailer().is_old(index) {
+                if (free_bits[index / 64] & (1u64 << (index % 64))) != 0 {
+                    continue;
+                }
+                if !block.trailer().is_old(index) {
                     assert!(
                         metadata.young.load(Ordering::Relaxed),
                         "allocated young cell missing flag"

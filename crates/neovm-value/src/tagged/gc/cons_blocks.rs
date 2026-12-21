@@ -274,34 +274,143 @@ impl ConsBlock {
             .promote_marked_world_stopped(self.next_index as usize)
     }
 
+    /// 内部通用清扫内核：按 64-bit 位图字扫描 `0..next_index`，将每段连续死槽合并为 1 个
+    /// WebKit JSC 风格 `FreeInterval`（升序链接），写开销由 O(死 cell 数) 降为 O(空闲区间数)。
+    /// - `GENERATIONAL == true`：活位为 `old | mark`（Minor/分代清扫）；
+    /// - `GENERATIONAL == false`：活位为 `mark`（全量清扫）。
+    fn sweep_intervals<const GENERATIONAL: bool>(&mut self, free_list: &mut *mut ConsCell) -> usize {
+        let used = self.next_index as usize;
+        clear_cons_observed_dead(self.base_addr(), self.trailer(), used, GENERATIONAL);
+        if used == 0 {
+            return 0;
+        }
+
+        let cells_ptr = self.cells_ptr();
+        let trailer = self.trailer();
+        let word_count = cons_mark_words(used);
+        let mut live = 0usize;
+
+        let mut head: *mut ConsCell = std::ptr::null_mut();
+        let mut prev_head: *mut ConsCell = std::ptr::null_mut();
+        let mut prev_len: usize = 0;
+
+        let mut open_start: usize = 0;
+        let mut open_len: usize = 0;
+
+        // 封口一个完整的连续空闲区间 `[seg_start, seg_start + seg_len)` 并接到升序链表尾部。
+        let mut flush_interval = |seg_start: usize, seg_len: usize| {
+            // SAFETY: `[seg_start, seg_start + seg_len)` 全部是本块已确认死亡且独占的槽位。
+            let seg_ptr = unsafe { cells_ptr.add(seg_start) };
+            // 调试/测试构建下毒化区间内部非首格，维持 UAF 检测（Release 构建编译为空操作）。
+            #[cfg(any(debug_assertions, test, feature = "test-support"))]
+            for offset in 1..seg_len {
+                // SAFETY: 区间内死槽位独占归本次清扫所有。
+                let inner_slot = unsafe {
+                    crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(seg_ptr.add(offset))
+                };
+                ConsCell::poison_reclaimed_cell(inner_slot);
+            }
+            if head.is_null() {
+                head = seg_ptr;
+            } else {
+                // 将前一段区间头链接指向当前新区间首格。
+                // SAFETY: `prev_head` 为先前已确认的死区间首格。
+                let prev_slot =
+                    unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(prev_head) };
+                ConsCell::link_free_interval(prev_slot, prev_len, seg_ptr);
+            }
+            prev_head = seg_ptr;
+            prev_len = seg_len;
+        };
+
+        for w in 0..word_count {
+            let word_base = w * CONS_MARK_BITS_PER_WORD;
+            let valid_bits = (used - word_base).min(CONS_MARK_BITS_PER_WORD);
+            let valid_mask: u64 = if valid_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << valid_bits) - 1
+            };
+            let marked = trailer.mark_word(w).load(Ordering::Relaxed) as u64;
+            let live_bits = if GENERATIONAL {
+                (trailer.old_word(w) | marked) & valid_mask
+            } else {
+                marked & valid_mask
+            };
+            live += live_bits.count_ones() as usize;
+            let dead_bits = (!live_bits) & valid_mask;
+
+            if dead_bits == 0 {
+                // 整 64 格全活：如有未封口死区间，立刻提交。
+                if open_len > 0 {
+                    flush_interval(open_start, open_len);
+                    open_len = 0;
+                }
+                continue;
+            }
+
+            if dead_bits == valid_mask {
+                // 整字全死快捷路径：批量 64 位清零 Riptide 状态，并直接向右延伸当前开放区间。
+                trailer.clear_riptide_states_range(word_base, word_base + valid_bits);
+                if open_len > 0 && open_start + open_len == word_base {
+                    open_len += valid_bits;
+                } else {
+                    if open_len > 0 {
+                        flush_interval(open_start, open_len);
+                    }
+                    open_start = word_base;
+                    open_len = valid_bits;
+                }
+                continue;
+            }
+
+            // 一般路径：利用硬件 TZCNT/trailing_ones 逐段切出连续死位区间。
+            let mut rem = dead_bits;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                let run_len = (rem >> tz).trailing_ones() as usize;
+                let seg_start = word_base + tz;
+                let seg_end = seg_start + run_len;
+                trailer.clear_riptide_states_range(seg_start, seg_end);
+
+                if open_len > 0 && open_start + open_len == seg_start {
+                    open_len += run_len;
+                } else {
+                    if open_len > 0 {
+                        flush_interval(open_start, open_len);
+                    }
+                    open_start = seg_start;
+                    open_len = run_len;
+                }
+
+                if tz + run_len >= 64 {
+                    break;
+                }
+                rem &= !(((1u64 << run_len) - 1) << tz);
+            }
+        }
+
+        if open_len > 0 {
+            flush_interval(open_start, open_len);
+        }
+
+        if !prev_head.is_null() {
+            // 尾区间连接到调用方传入的既有链表头（通常为 null 尾哨兵）。
+            // SAFETY: `prev_head` 为最后一个死区间首格。
+            let last_slot =
+                unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(prev_head) };
+            ConsCell::link_free_interval(last_slot, prev_len, *free_list);
+            *free_list = head;
+        }
+
+        live
+    }
+
     /// A minor may reclaim only an unmarked young cell. Runs on the mutator
     /// with allocation regions closed and no concurrent marker; old cells
     /// stay intact in a minor; major promotion first replaces old with mark.
     pub(super) fn sweep_generational(&mut self, free_list: &mut *mut ConsCell) -> usize {
-        clear_cons_observed_dead(
-            self.base_addr(),
-            self.trailer(),
-            self.next_index as usize,
-            true,
-        );
-        let mut live = 0usize;
-        for i in (0..self.next_index as usize).rev() {
-            let cell = unsafe { self.cells_ptr().add(i) };
-            if self.trailer().is_live_generational(i) {
-                live += 1;
-            } else {
-                // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
-                self.trailer().riptide_state(i).store(
-                    crate::tagged::riptide::DEFINITELY_WHITE,
-                    Ordering::Relaxed,
-                );
-                // SAFETY: `cell` is unreachable and reclaimed during sweep.
-                let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
-                ConsCell::link_free_list(slot, *free_list);
-                *free_list = cell;
-            }
-        }
-        live
+        self.sweep_intervals::<true>(free_list)
     }
 
     /// Replace old age with current major liveness at the stop-all boundary.
@@ -315,37 +424,10 @@ impl ConsBlock {
         self.trailer().count_old(self.next_index as usize)
     }
 
-    /// Sweep: thread reclaimed cells into this block's intrusive free list and
+    /// Sweep: thread reclaimed cells into this block's intrusive interval free list and
     /// return the number of live cells in this block.
     pub(super) fn sweep(&mut self, free_list: &mut *mut ConsCell) -> usize {
-        clear_cons_observed_dead(
-            self.base_addr(),
-            self.trailer(),
-            self.next_index as usize,
-            false,
-        );
-        let mut live = 0;
-
-        // Match GNU alloc.c: reclaimed conses are linked through the dead
-        // cells themselves instead of rebuilding an external index vector.
-        for i in (0..self.next_index as usize).rev() {
-            let cell = unsafe { self.cells_ptr().add(i) };
-            if self.trailer().is_marked(i) {
-                live += 1;
-            } else {
-                // 归还死槽位时同步清零 Riptide 状态，维持“空闲槽位恒为 DEFINITELY_WHITE”不变量。
-                self.trailer().riptide_state(i).store(
-                    crate::tagged::riptide::DEFINITELY_WHITE,
-                    Ordering::Relaxed,
-                );
-                // SAFETY: `cell` is unreachable and reclaimed during sweep.
-                let slot = unsafe { crate::tagged::cons_cell::ReclaimedConsSlot::from_raw(cell) };
-                ConsCell::link_free_list(slot, *free_list);
-                *free_list = cell;
-            }
-        }
-
-        live
+        self.sweep_intervals::<false>(free_list)
     }
 }
 
