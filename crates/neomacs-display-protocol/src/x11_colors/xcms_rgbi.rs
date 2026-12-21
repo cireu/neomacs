@@ -795,15 +795,15 @@ fn xcms_table_search(intensity: f64, table: &[IntensityRec]) -> u16 {
 /// Parse and convert a non-lowercase `RGBI:` / `Rgbi:` color spec under
 /// `ColorResolutionPolicy::X11` using libX11's default `XcmsRGBiToRGB`
 /// characterization (`libX11-1.8.13/src/xcms/LRGB.c:1642-1714`).
-pub(super) fn parse_x11_xcms_rgbi_16bit(spec: &str) -> Option<(u16, u16, u16)> {
+pub(super) fn parse_x11_xcms_rgbi_16bit(spec: &str) -> Option<rgb::RGB16> {
     let bytes = spec.as_bytes();
     if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"rgbi:") {
         return None;
     }
     let (r, g, b) = parse_rgbi_triple(&bytes[5..])?;
-    Some((
-        xcms_table_search(r, &DEFAULT_RGB_RED_TUPLES),
-        xcms_table_search(g, &DEFAULT_RGB_GREEN_TUPLES),
-        xcms_table_search(b, &DEFAULT_RGB_BLUE_TUPLES),
-    ))
+    Some(rgb::RGB16 {
+        r: xcms_table_search(r, &DEFAULT_RGB_RED_TUPLES),
+        g: xcms_table_search(g, &DEFAULT_RGB_GREEN_TUPLES),
+        b: xcms_table_search(b, &DEFAULT_RGB_BLUE_TUPLES),
+    })
 }

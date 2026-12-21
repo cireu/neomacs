@@ -1,19 +1,27 @@
 use super::*;
 
+const fn rgb8(r: u8, g: u8, b: u8) -> RGB8 {
+    RGB8 { r, g, b }
+}
+
+const fn rgb16(r: u16, g: u16, b: u16) -> RGB16 {
+    RGB16 { r, g, b }
+}
+
 /// The values GNU reports for these names on a graphic frame (`(color-values
 /// NAME)`), i.e. `etc/rgb.txt` itself. The left column is the issue #545
 /// report's color list.
 #[test]
 fn database_names_answer_the_gnu_rgb_txt_values() {
     for (name, expected) in [
-        ("gray14", (36, 36, 36)),
-        ("gray50", (127, 127, 127)),
-        ("gray75", (191, 191, 191)),
-        ("green", (0, 255, 0)),
-        ("maroon", (176, 48, 96)),
-        ("purple", (160, 32, 240)),
-        ("gray", (190, 190, 190)),
-        ("light blue", (173, 216, 230)),
+        ("gray14", rgb8(36, 36, 36)),
+        ("gray50", rgb8(127, 127, 127)),
+        ("gray75", rgb8(191, 191, 191)),
+        ("green", rgb8(0, 255, 0)),
+        ("maroon", rgb8(176, 48, 96)),
+        ("purple", rgb8(160, 32, 240)),
+        ("gray", rgb8(190, 190, 190)),
+        ("light blue", rgb8(173, 216, 230)),
     ] {
         assert_eq!(x11_color_lookup(name), Some(expected), "{name}");
     }
@@ -23,8 +31,8 @@ fn database_names_answer_the_gnu_rgb_txt_values() {
 /// (`lstrcmpi`, `src/w32fns.c:867`).
 #[test]
 fn database_names_match_case_insensitively() {
-    assert_eq!(x11_color_lookup("GRAY14"), Some((36, 36, 36)));
-    assert_eq!(x11_color_lookup("Light Blue"), Some((173, 216, 230)));
+    assert_eq!(x11_color_lookup("GRAY14"), Some(rgb8(36, 36, 36)));
+    assert_eq!(x11_color_lookup("Light Blue"), Some(rgb8(173, 216, 230)));
 }
 
 /// The names the X11R6 database GNU ships does not define stay unresolved, so
@@ -45,14 +53,14 @@ fn names_absent_from_the_database_resolve_to_nothing() {
 #[test]
 fn hex_forms_scale_every_channel_width() {
     for (spec, expected) in [
-        ("#f00", (255, 0, 0)),
-        ("#abc", (170, 187, 204)),
-        ("#aabbcc", (170, 187, 204)),
-        ("#fff000000", (255, 0, 0)),
-        ("#000fff000", (0, 255, 0)),
-        ("#ffff00000000", (255, 0, 0)),
-        ("#ffffffffffff", (255, 255, 255)),
-        ("#F0F0F0", (240, 240, 240)),
+        ("#f00", rgb8(255, 0, 0)),
+        ("#abc", rgb8(170, 187, 204)),
+        ("#aabbcc", rgb8(170, 187, 204)),
+        ("#fff000000", rgb8(255, 0, 0)),
+        ("#000fff000", rgb8(0, 255, 0)),
+        ("#ffff00000000", rgb8(255, 0, 0)),
+        ("#ffffffffffff", rgb8(255, 255, 255)),
+        ("#F0F0F0", rgb8(240, 240, 240)),
     ] {
         assert_eq!(x11_hex_color(spec), Some(expected), "{spec}");
     }
@@ -64,16 +72,28 @@ fn hex_forms_scale_every_channel_width() {
 /// through the builtin.
 #[test]
 fn numeric_specs_answer_gnu_sixteen_bit_channels() {
-    assert_eq!(x11_color_spec_16bit(b"#fff"), Some((65535, 65535, 65535)));
-    assert_eq!(x11_color_spec_16bit(b"#f00"), Some((65535, 0, 0)));
-    assert_eq!(x11_color_spec_16bit(b"#abc"), Some((43690, 48059, 52428)));
-    assert_eq!(x11_color_spec_16bit(b"rgb:f/0/0"), Some((65535, 0, 0)));
+    assert_eq!(
+        x11_color_spec_16bit(b"#fff"),
+        Some(rgb16(65535, 65535, 65535))
+    );
+    assert_eq!(x11_color_spec_16bit(b"#f00"), Some(rgb16(65535, 0, 0)));
+    assert_eq!(
+        x11_color_spec_16bit(b"#abc"),
+        Some(rgb16(43690, 48059, 52428))
+    );
+    assert_eq!(x11_color_spec_16bit(b"rgb:f/0/0"), Some(rgb16(65535, 0, 0)));
     assert_eq!(
         x11_color_spec_16bit(b"rgb:abc/def/012"),
-        Some((43978, 57085, 288))
+        Some(rgb16(43978, 57085, 288))
     );
-    assert_eq!(x11_color_spec_16bit(b"rgbi:1/0/0"), Some((65535, 0, 0)));
-    assert_eq!(x11_color_spec_16bit(b"rgbi:0.5/0/0"), Some((32768, 0, 0)));
+    assert_eq!(
+        x11_color_spec_16bit(b"rgbi:1/0/0"),
+        Some(rgb16(65535, 0, 0))
+    );
+    assert_eq!(
+        x11_color_spec_16bit(b"rgbi:0.5/0/0"),
+        Some(rgb16(32768, 0, 0))
+    );
     // Rejected forms, as GNU rejects them.
     assert_eq!(x11_color_spec_16bit(b"#abcd"), None);
     assert_eq!(x11_color_spec_16bit(b"rgb:ff/00"), None);
@@ -97,8 +117,8 @@ fn malformed_hex_resolves_to_nothing() {
 
 #[test]
 fn values_resolve_as_hex_or_name() {
-    assert_eq!(x11_color_value("#00ff00"), Some((0, 255, 0)));
-    assert_eq!(x11_color_value("light blue"), Some((173, 216, 230)));
+    assert_eq!(x11_color_value("#00ff00"), Some(rgb8(0, 255, 0)));
+    assert_eq!(x11_color_value("light blue"), Some(rgb8(173, 216, 230)));
     assert_eq!(x11_color_value("aqua"), None);
 }
 
@@ -132,14 +152,14 @@ fn compiled_table_matches_every_rgb_txt_entry() {
         entries += 1;
         assert_eq!(
             x11_color_lookup(&name),
-            Some((red, green, blue)),
+            Some(rgb8(red, green, blue)),
             "{name} from {}",
             path.display()
         );
         let collapsed = name.replace(' ', "");
         assert_eq!(
             x11_color_lookup(&collapsed),
-            Some((red, green, blue)),
+            Some(rgb8(red, green, blue)),
             "collapsed spelling of {name}"
         );
     }
@@ -158,50 +178,65 @@ fn platform_color_map_resolves_x11_ns_and_win32_policies_matching_gnu_contracts(
     // case-insensitive `rgb:` and `rgbi:` prefixes, full 16-bit numeric precision,
     // no decimal triples, no trailing-digit approximation.
     assert_eq!(x11.policy(), ColorResolutionPolicy::X11);
-    assert_eq!(x11.resolve_16bit("rgb:ff/00/00"), Some((65535, 0, 0)));
-    assert_eq!(x11.resolve_16bit("RGB:ff/00/00"), Some((65535, 0, 0)));
-    assert_eq!(x11.resolve_16bit("rgbi:1/0/0"), Some((65535, 0, 0)));
+    assert_eq!(x11.resolve_16bit("rgb:ff/00/00"), Some(rgb16(65535, 0, 0)));
+    assert_eq!(x11.resolve_16bit("RGB:ff/00/00"), Some(rgb16(65535, 0, 0)));
+    assert_eq!(x11.resolve_16bit("rgbi:1/0/0"), Some(rgb16(65535, 0, 0)));
     assert_eq!(
         x11.resolve_16bit("rgbi:0.5/0.25/0"),
-        Some((32768, 16384, 0))
+        Some(rgb16(32768, 16384, 0))
     );
     // Non-lowercase `RGBI:` / `Rgbi:` hit libX11-1.8.13 `XcmsRGBiToRGB`
     // (`src/xcms/LRGB.c:225-414, 1103-1226, 1642-1714`) with the default
     // Tektronix CRT LUT and `MASK[8] = 0xff00`.
-    assert_eq!(x11.resolve_16bit("RGBI:1/0/0"), Some((65280, 0, 0)));
-    assert_eq!(x11.resolve_16bit("Rgbi:0/1/0"), Some((0, 65280, 0)));
+    assert_eq!(x11.resolve_16bit("RGBI:1/0/0"), Some(rgb16(65280, 0, 0)));
+    assert_eq!(x11.resolve_16bit("Rgbi:0/1/0"), Some(rgb16(0, 65280, 0)));
     assert_eq!(
         x11.resolve_16bit("RGBI:0.5/0.25/0"),
-        Some((49408, 36096, 0))
+        Some(rgb16(49408, 36096, 0))
     );
     assert_eq!(
         x11.resolve_16bit("Rgbi:0.25/0.5/0.75"),
-        Some((37632, 47872, 57088))
+        Some(rgb16(37632, 47872, 57088))
     );
     assert_eq!(
         x11.resolve_16bit("RGBI:0.1/0.2/0.3"),
-        Some((26368, 33024, 38912))
+        Some(rgb16(26368, 33024, 38912))
     );
-    assert_eq!(x11.resolve_16bit("RGBI:0/0/0"), Some((0, 0, 0)));
-    assert_eq!(x11.resolve_16bit("RGBI:1/1/1"), Some((65280, 65280, 65280)));
+    assert_eq!(x11.resolve_16bit("RGBI:0/0/0"), Some(rgb16(0, 0, 0)));
+    assert_eq!(
+        x11.resolve_16bit("RGBI:1/1/1"),
+        Some(rgb16(65280, 65280, 65280))
+    );
     assert_eq!(x11.resolve_16bit("RGBI:0.5/0.25/0extra"), None);
     assert_eq!(
         x11.resolve_16bit("RGBI:0.5/0.25/0z"),
-        Some((49408, 36096, 0))
+        Some(rgb16(49408, 36096, 0))
     );
     assert_eq!(
         x11.resolve_16bit("RGBI:0,5/0,25/0"),
-        Some((49408, 36096, 0))
+        Some(rgb16(49408, 36096, 0))
     );
-    assert_eq!(x11.resolve_16bit("Red"), Some((65535, 0, 0)));
+    assert_eq!(x11.resolve_16bit("Red"), Some(rgb16(65535, 0, 0)));
     assert_eq!(x11.resolve_16bit(" red"), None);
     assert_eq!(x11.resolve_16bit("red "), None);
-    assert_eq!(x11.resolve_16bit("#000100020003"), Some((1, 2, 3)));
-    assert_eq!(x11.resolve_16bit("#fff"), Some((65535, 65535, 65535)));
+    assert_eq!(x11.resolve_16bit("#000100020003"), Some(rgb16(1, 2, 3)));
+    assert_eq!(
+        x11.resolve_16bit("#fff"),
+        Some(rgb16(65535, 65535, 65535))
+    );
     assert_eq!(x11.resolve_16bit(""), None);
-    assert_eq!(x11.resolve_16bit("Grey50"), Some((32639, 32639, 32639)));
-    assert_eq!(x11.resolve_16bit("light blue"), Some((44461, 55512, 59110)));
-    assert_eq!(x11.resolve_16bit("LightBlue"), Some((44461, 55512, 59110)));
+    assert_eq!(
+        x11.resolve_16bit("Grey50"),
+        Some(rgb16(32639, 32639, 32639))
+    );
+    assert_eq!(
+        x11.resolve_16bit("light blue"),
+        Some(rgb16(44461, 55512, 59110))
+    );
+    assert_eq!(
+        x11.resolve_16bit("LightBlue"),
+        Some(rgb16(44461, 55512, 59110))
+    );
     assert_eq!(x11.resolve_16bit("1 0 0"), None);
     assert_eq!(x11.resolve_16bit(".5 .5 .5"), None);
     assert_eq!(x11.resolve_16bit("red7"), None);
@@ -211,33 +246,36 @@ fn platform_color_map_resolves_x11_ns_and_win32_policies_matching_gnu_contracts(
     // `'0' | '1' | '.'`, and `etc/rgb.txt` fallback.
     let ns = PlatformColorMap::ns();
     assert_eq!(ns.policy(), ColorResolutionPolicy::Ns);
-    assert_eq!(ns.resolve_16bit("rgb:ff/00/00"), Some((65535, 0, 0)));
+    assert_eq!(ns.resolve_16bit("rgb:ff/00/00"), Some(rgb16(65535, 0, 0)));
     assert_eq!(ns.resolve_16bit("RGB:ff/00/00"), None);
-    assert_eq!(ns.resolve_16bit("rgbi:1/0/0"), Some((65535, 0, 0)));
+    assert_eq!(ns.resolve_16bit("rgbi:1/0/0"), Some(rgb16(65535, 0, 0)));
     assert_eq!(ns.resolve_16bit("RGBI:1/0/0"), None);
     assert_eq!(ns.resolve_16bit("Rgbi:0/1/0"), None);
-    assert_eq!(ns.resolve_16bit("#000100020003"), Some((1, 2, 3)));
-    assert_eq!(ns.resolve_16bit("#fff"), Some((65535, 65535, 65535)));
+    assert_eq!(ns.resolve_16bit("#000100020003"), Some(rgb16(1, 2, 3)));
+    assert_eq!(ns.resolve_16bit("#fff"), Some(rgb16(65535, 65535, 65535)));
     assert_eq!(ns.resolve_16bit(""), None);
-    assert_eq!(ns.resolve_16bit("1 0 0"), Some((65535, 0, 0)));
-    assert_eq!(ns.resolve_16bit(".5 .5 .5"), Some((32768, 32768, 32768)));
-    assert_eq!(ns.resolve_16bit("0 0.5 1"), Some((0, 32768, 65535)));
-    assert_eq!(ns.resolve_16bit("1 0 0 extra"), Some((65535, 0, 0)));
+    assert_eq!(ns.resolve_16bit("1 0 0"), Some(rgb16(65535, 0, 0)));
+    assert_eq!(
+        ns.resolve_16bit(".5 .5 .5"),
+        Some(rgb16(32768, 32768, 32768))
+    );
+    assert_eq!(ns.resolve_16bit("0 0.5 1"), Some(rgb16(0, 32768, 65535)));
+    assert_eq!(ns.resolve_16bit("1 0 0 extra"), Some(rgb16(65535, 0, 0)));
     assert_eq!(
         ns.resolve_16bit("0.25 0.5 0.75"),
-        Some((16384, 32768, 49151))
+        Some(rgb16(16384, 32768, 49151))
     );
     assert_eq!(
         ns.resolve_16bit("0.5e0 0.5 0.5"),
-        Some((32768, 32768, 32768))
+        Some(rgb16(32768, 32768, 32768))
     );
     assert_eq!(
         ns.resolve_16bit("0.5 0.5 0.5e-1"),
-        Some((32768, 32768, 3277))
+        Some(rgb16(32768, 32768, 3277))
     );
-    assert_eq!(ns.resolve_16bit("00 01 .5"), Some((0, 65535, 32768)));
-    assert_eq!(ns.resolve_16bit("1. 0. 0."), Some((65535, 0, 0)));
-    assert_eq!(ns.resolve_16bit("1\t0\n0"), Some((65535, 0, 0)));
+    assert_eq!(ns.resolve_16bit("00 01 .5"), Some(rgb16(0, 65535, 32768)));
+    assert_eq!(ns.resolve_16bit("1. 0. 0."), Some(rgb16(65535, 0, 0)));
+    assert_eq!(ns.resolve_16bit("1\t0\n0"), Some(rgb16(65535, 0, 0)));
     assert_eq!(ns.resolve_16bit("1 0"), None);
     assert_eq!(ns.resolve_16bit("2 0 0"), None);
     assert_eq!(ns.resolve_16bit("-0.5 0 0"), None);
@@ -245,90 +283,148 @@ fn platform_color_map_resolves_x11_ns_and_win32_policies_matching_gnu_contracts(
     assert_eq!(ns.resolve_16bit("0.5,0.5,0.5"), None);
     assert_eq!(ns.resolve_16bit(". . ."), None);
     assert_eq!(ns.resolve_16bit("0.5abc 0 0"), None);
-    assert_eq!(ns.resolve_16bit("Grey50"), Some((32639, 32639, 32639)));
-    assert_eq!(ns.resolve_16bit("light blue"), Some((44461, 55512, 59110)));
-    assert_eq!(ns.resolve_16bit("LightBlue"), Some((44461, 55512, 59110)));
+    assert_eq!(
+        ns.resolve_16bit("Grey50"),
+        Some(rgb16(32639, 32639, 32639))
+    );
+    assert_eq!(
+        ns.resolve_16bit("light blue"),
+        Some(rgb16(44461, 55512, 59110))
+    );
+    assert_eq!(
+        ns.resolve_16bit("LightBlue"),
+        Some(rgb16(44461, 55512, 59110))
+    );
     // GNU `ns_defined_color` -> `ns_query_color` (`src/nsterm.m:2324-2326`)
     // truncates `(unsigned short)(c * 65535)`, whereas `Fxw_color_values`
     // (`src/nsfns.m:2642-2643`) rounds with `lrint`.
     assert_eq!(
         ns.resolve_defined_16bit(".5 .5 .5"),
-        Some((32767, 32767, 32767))
+        Some(rgb16(32767, 32767, 32767))
     );
     assert_eq!(
         ns.resolve_defined_16bit("0.25 0.5 0.75"),
-        Some((16383, 32767, 49151))
+        Some(rgb16(16383, 32767, 49151))
     );
-    assert_eq!(ns.resolve_defined_16bit("0 0.5 1"), Some((0, 32767, 65535)));
+    assert_eq!(
+        ns.resolve_defined_16bit("0 0.5 1"),
+        Some(rgb16(0, 32767, 65535))
+    );
     assert_eq!(
         ns.resolve_defined_16bit("rgbi:0.5/0.25/0"),
-        Some((32768, 16384, 0))
+        Some(rgb16(32768, 16384, 0))
     );
     let ns_list = PlatformColorMap::ns_with_entries(vec![
         NsColorEntry {
             name: "Red".into(),
-            xw_rgb16: (65535, 9773, 0),
-            defined_rgb16: (65535, 9773, 0),
+            xw_rgb16: rgb16(65535, 9773, 0),
+            defined_rgb16: rgb16(65535, 9773, 0),
         },
         NsColorEntry {
             name: "light blue".into(),
-            xw_rgb16: (44461, 55512, 59110),
-            defined_rgb16: (44460, 55511, 59109),
+            xw_rgb16: rgb16(44461, 55512, 59110),
+            defined_rgb16: rgb16(44460, 55511, 59109),
         },
     ]);
-    assert_eq!(ns_list.resolve_16bit("Red"), Some((65535, 9773, 0)));
-    assert_eq!(ns_list.resolve_defined_16bit("red"), Some((65535, 9773, 0)));
+    assert_eq!(ns_list.resolve_16bit("Red"), Some(rgb16(65535, 9773, 0)));
+    assert_eq!(
+        ns_list.resolve_defined_16bit("red"),
+        Some(rgb16(65535, 9773, 0))
+    );
     assert_eq!(
         ns_list.resolve_16bit("Light Blue"),
-        Some((44461, 55512, 59110))
+        Some(rgb16(44461, 55512, 59110))
     );
     assert_eq!(
         ns_list.resolve_defined_16bit("light blue"),
-        Some((44460, 55511, 59109))
+        Some(rgb16(44460, 55511, 59109))
     );
     // Names absent from `ns_entries` still fall back to `etc/rgb.txt`.
-    assert_eq!(ns_list.resolve_16bit("Grey50"), Some((32639, 32639, 32639)));
+    assert_eq!(
+        ns_list.resolve_16bit("Grey50"),
+        Some(rgb16(32639, 32639, 32639))
+    );
 
     // Win32 (`x_to_w32_color` / `Fxw_color_values`, `src/w32fns.c:931-973, 6726-6729`,
     // UNATTESTED against a Windows GNU Emacs 31.1 binary):
     // logical entries searched in reverse enumeration order (GNU conses onto front),
     // 8-bit truncation of numeric specs, trailing-digit stripping, no trimming.
     let win32 = PlatformColorMap::win32(vec![
-        ("SystemWindowText".into(), (1, 2, 3)),
-        ("SystemWindowText".into(), (12, 34, 56)),
-        ("SystemWindow".into(), (255, 250, 240)),
-        ("red".into(), (1, 2, 3)),
+        ("SystemWindowText".into(), rgb8(1, 2, 3)),
+        ("SystemWindowText".into(), rgb8(12, 34, 56)),
+        ("SystemWindow".into(), rgb8(255, 250, 240)),
+        ("red".into(), rgb8(1, 2, 3)),
     ]);
 
     assert_eq!(
         win32.resolve_16bit("SystemWindowText"),
-        Some((12 * 257, 34 * 257, 56 * 257))
+        Some(rgb16(12 * 257, 34 * 257, 56 * 257))
     );
     assert_eq!(
         win32.resolve_16bit("systemwindowtext"),
-        Some((12 * 257, 34 * 257, 56 * 257))
+        Some(rgb16(12 * 257, 34 * 257, 56 * 257))
     );
     assert_eq!(
         win32.resolve_16bit("SYSTEMWINDOW"),
-        Some((255 * 257, 250 * 257, 240 * 257))
+        Some(rgb16(255 * 257, 250 * 257, 240 * 257))
     );
-    assert_eq!(win32.resolve_rgb8("systemwindowtext"), Some((12, 34, 56)));
+    assert_eq!(
+        win32.resolve_rgb8("systemwindowtext"),
+        Some(rgb8(12, 34, 56))
+    );
     // Logical entries precede rgb.txt, matching GNU `add_system_logical_colors_to_map`.
-    assert_eq!(win32.resolve_rgb8("red"), Some((1, 2, 3)));
+    assert_eq!(win32.resolve_rgb8("red"), Some(rgb8(1, 2, 3)));
     // Numeric specs precede named lookup and truncate to 8-bit on W32.
-    assert_eq!(win32.resolve_16bit("#00ff00"), Some((0, 65535, 0)));
-    assert_eq!(win32.resolve_16bit("#000100020003"), Some((0, 0, 0)));
-    assert_eq!(win32.resolve_16bit("rgb:ff/00/00"), Some((65535, 0, 0)));
+    assert_eq!(win32.resolve_16bit("#00ff00"), Some(rgb16(0, 65535, 0)));
+    assert_eq!(win32.resolve_16bit("#000100020003"), Some(rgb16(0, 0, 0)));
+    assert_eq!(
+        win32.resolve_16bit("rgb:ff/00/00"),
+        Some(rgb16(65535, 0, 0))
+    );
     assert_eq!(win32.resolve_16bit("RGB:ff/00/00"), None);
     assert_eq!(win32.resolve_16bit("RGBI:1/0/0"), None);
     assert_eq!(win32.resolve_16bit("1 0 0"), None);
     // Trailing-digit stripping fallback (`src/w32fns.c:954-969`), exact match still wins.
-    assert_eq!(win32.resolve_rgb8("red7"), Some((1, 2, 3)));
-    assert_eq!(win32.resolve_rgb8("SystemWindow2"), Some((255, 250, 240)));
-    assert_eq!(win32.resolve_rgb8("gray50"), Some((127, 127, 127)));
+    assert_eq!(win32.resolve_rgb8("red7"), Some(rgb8(1, 2, 3)));
+    assert_eq!(
+        win32.resolve_rgb8("SystemWindow2"),
+        Some(rgb8(255, 250, 240))
+    );
+    assert_eq!(win32.resolve_rgb8("gray50"), Some(rgb8(127, 127, 127)));
     // No leading/trailing whitespace trimming.
     assert_eq!(win32.resolve_16bit(" red"), None);
     assert_eq!(win32.resolve_16bit("red "), None);
-    assert_eq!(win32.resolve_rgb8("light blue"), Some((173, 216, 230)));
+    assert_eq!(win32.resolve_rgb8("light blue"), Some(rgb8(173, 216, 230)));
     assert_eq!(win32.resolve_16bit("SystemNoSuchColor"), None);
+}
+
+#[test]
+fn platform_color_lookup_trait_object_and_flat_win32_live_builder_work() {
+    // 校验 `Win32LiveColorMapBuilder` 扁平存储、零拷贝视图、首匹配优先且不回退 rgb.txt
+    let mut builder = Win32LiveColorMapBuilder::with_capacity(3, 32);
+    builder.push(b"SystemWindow", rgb8(10, 20, 30));
+    builder.push(b"systemwindow", rgb8(99, 99, 99));
+    builder.push(b"Accent", rgb8(0x11, 0x22, 0x33));
+    let live_map = builder.build();
+
+    let view = live_map.win32_live_entries().expect("Win32LiveAlist view");
+    assert_eq!(view.len(), 3);
+    assert_eq!(view.get(0), Some((b"SystemWindow".as_slice(), rgb8(10, 20, 30))));
+    assert_eq!(view.get(1), Some((b"systemwindow".as_slice(), rgb8(99, 99, 99))));
+    assert_eq!(view.get(2), Some((b"Accent".as_slice(), rgb8(0x11, 0x22, 0x33))));
+    assert_eq!(view.get(3), None);
+
+    // 验证通过 `&dyn PlatformColorLookup` 动态派发的结果与静态方法一致
+    let dyn_lookup: &dyn PlatformColorLookup = &live_map;
+    assert_eq!(dyn_lookup.resolve_rgb8("SYSTEMWINDOW"), Some(rgb8(10, 20, 30)));
+    assert_eq!(dyn_lookup.resolve_rgb8("Accent42"), Some(rgb8(0x11, 0x22, 0x33)));
+    // Win32LiveAlist 不回退 etc/rgb.txt
+    assert_eq!(dyn_lookup.resolve_rgb8("red"), None);
+    assert_eq!(dyn_lookup.resolve_16bit("#010203"), Some(rgb8_to_rgb16(rgb8(1, 2, 3))));
+
+    // 验证 `rgb8_from_win32_colorref` 正确剥离高字节标志位（如 PALETTERGB 0x0200_0000）
+    assert_eq!(
+        rgb8_from_win32_colorref(0x0200_0000 | (0x33 << 16) | (0x22 << 8) | 0x11),
+        rgb8(0x11, 0x22, 0x33)
+    );
 }

@@ -27,7 +27,129 @@ mod w32_default_colors;
 #[path = "x11_colors/xcms_rgbi.rs"]
 mod xcms_rgbi;
 
+pub use rgb::{RGB8, RGB16};
 pub use w32_default_colors::W32_DEFAULT_COLOR_ENTRIES;
+
+/// 将 8 位 sRGB 通道按 GNU Emacs 约定扩展为 16 位（`v * 257`，即 `(v << 8) | v`）。
+#[inline]
+#[must_use]
+pub const fn rgb8_to_rgb16(rgb: RGB8) -> RGB16 {
+    RGB16 {
+        r: (rgb.r as u16) * 257,
+        g: (rgb.g as u16) * 257,
+        b: (rgb.b as u16) * 257,
+    }
+}
+
+/// 将 16 位通道截取高 8 位（对应 GNU `lookup_rgb_color`，`src/image.c:6884-6892`）。
+#[inline]
+#[must_use]
+pub const fn rgb16_to_rgb8(rgb: RGB16) -> RGB8 {
+    RGB8 {
+        r: (rgb.r >> 8) as u8,
+        g: (rgb.g >> 8) as u8,
+        b: (rgb.b >> 8) as u8,
+    }
+}
+
+/// 从 Win32 `COLORREF` / `PALETTERGB` 整数解析 8 位 RGB（低字节依次为 R、G、B）。
+#[inline]
+#[must_use]
+pub const fn rgb8_from_win32_colorref(colorref: i64) -> RGB8 {
+    RGB8 {
+        r: (colorref & 0xff) as u8,
+        g: ((colorref >> 8) & 0xff) as u8,
+        b: ((colorref >> 16) & 0xff) as u8,
+    }
+}
+
+/// 平台颜色查询 trait（对象安全，保持 `neomacs-display-protocol` 不依赖 Lisp 运行时）。
+///
+/// 各平台后端与实时 Lisp 适配器各自封装其解析与回退策略，外部消费方只依赖查询结果，
+/// 不必感知底层是否来自离线快照、`etc/rgb.txt` 或实时 `w32-color-map` alist。
+pub trait PlatformColorLookup {
+    /// 解析颜色字符串为 16 位 RGB 通道（对应 `xw-color-values` / `color-values`）。
+    fn resolve_16bit(&self, spec: &str) -> Option<RGB16>;
+
+    /// 解析颜色字符串为 16 位 RGB 通道（对应 `FRAME_TERMINAL(f)->defined_color_hook`，
+    /// 用于 `color-distance`、`color-gray-p` 与 face 实现化）。
+    fn resolve_defined_16bit(&self, spec: &str) -> Option<RGB16> {
+        self.resolve_16bit(spec)
+    }
+
+    /// 解析颜色字符串为 8 位 RGB（与 [`Self::resolve_defined_16bit`] 同源）。
+    fn resolve_rgb8(&self, spec: &str) -> Option<RGB8> {
+        self.resolve_defined_16bit(spec).map(rgb16_to_rgb8)
+    }
+}
+
+impl<T: PlatformColorLookup + ?Sized> PlatformColorLookup for &T {
+    #[inline]
+    fn resolve_16bit(&self, spec: &str) -> Option<RGB16> {
+        (**self).resolve_16bit(spec)
+    }
+
+    #[inline]
+    fn resolve_defined_16bit(&self, spec: &str) -> Option<RGB16> {
+        (**self).resolve_defined_16bit(spec)
+    }
+
+    #[inline]
+    fn resolve_rgb8(&self, spec: &str) -> Option<RGB8> {
+        (**self).resolve_rgb8(spec)
+    }
+}
+
+impl<T: PlatformColorLookup + ?Sized> PlatformColorLookup for std::sync::Arc<T> {
+    #[inline]
+    fn resolve_16bit(&self, spec: &str) -> Option<RGB16> {
+        (**self).resolve_16bit(spec)
+    }
+
+    #[inline]
+    fn resolve_defined_16bit(&self, spec: &str) -> Option<RGB16> {
+        (**self).resolve_defined_16bit(spec)
+    }
+
+    #[inline]
+    fn resolve_rgb8(&self, spec: &str) -> Option<RGB8> {
+        (**self).resolve_rgb8(spec)
+    }
+}
+
+/// Win32 颜色解析的纯逻辑核心（对应 GNU `x_to_w32_color` / `Fxw_color_values`，
+/// `src/w32fns.c:931-973, 6726-6729`，Windows 真机未认证，源码契约取自 `a360712c9d`）。
+///
+/// 供离线快照 [`PlatformColorMap`] 与主线程实时直读 `w32-color-map` 适配器共用，
+/// 避免两处维护相同的 8 位截断与尾部数字剥离逻辑。
+#[must_use]
+pub fn resolve_win32_16bit_with<F>(spec: &str, mut lookup_name: F) -> Option<RGB16>
+where
+    F: FnMut(&str) -> Option<RGB8>,
+{
+    // 1. 严格小写 parse_color_spec，截断到 8 位 COLORREF 再扩展回 16 位
+    if let Some(rgb16) = x11_color_spec_16bit(spec.as_bytes()) {
+        return Some(rgb8_to_rgb16(rgb16_to_rgb8(rgb16)));
+    }
+    // 2. 按平台表精确（ASCII 大小写不敏感）查找
+    if let Some(rgb8) = lookup_name(spec) {
+        return Some(rgb8_to_rgb16(rgb8));
+    }
+    // 3. 若以 ASCII 数字结尾，剥离尾部数字（至少保留 1 字节）后重试
+    let bytes = spec.as_bytes();
+    if let Some(&last) = bytes.last()
+        && last.is_ascii_digit()
+    {
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1].is_ascii_digit() {
+            end -= 1;
+        }
+        if let Some(approx) = spec.get(..end) {
+            return lookup_name(approx).map(rgb8_to_rgb16);
+        }
+    }
+    None
+}
 
 /// The `#`-hex form alone, reduced to 8-bit channels.
 ///
@@ -37,11 +159,11 @@ pub use w32_default_colors::W32_DEFAULT_COLOR_ENTRIES;
 /// most significant 8 bits, which is what GNU does to the same 16-bit value
 /// when it makes the pixel (`lookup_rgb_color`, `src/image.c:6884-6892`).
 #[must_use]
-pub fn x11_hex_color(spec: &str) -> Option<(u8, u8, u8)> {
+pub fn x11_hex_color(spec: &str) -> Option<RGB8> {
     if !spec.starts_with('#') {
         return None;
     }
-    x11_color_spec_16bit(spec.as_bytes()).map(reduce_to_8_bits)
+    x11_color_spec_16bit(spec.as_bytes()).map(rgb16_to_rgb8)
 }
 
 /// Resolve one color *value* the way GNU hands it to its color hook: a numeric
@@ -50,29 +172,23 @@ pub fn x11_hex_color(spec: &str) -> Option<(u8, u8, u8)> {
 /// `None` (the XPM transparency keyword) is the caller's to recognize, because
 /// GNU checks it before the hook is ever consulted (`src/image.c:6505`).
 #[must_use]
-pub fn x11_color_value(value: &str) -> Option<(u8, u8, u8)> {
+pub fn x11_color_value(value: &str) -> Option<RGB8> {
     x11_color_spec_16bit(value.as_bytes())
-        .map(reduce_to_8_bits)
+        .map(rgb16_to_rgb8)
         .or_else(|| x11_color_lookup(value))
-}
-
-/// GNU `lookup_rgb_color` (`src/image.c:6884-6892`) at the only point that
-/// matters to us: the hook's 16-bit channels become their high bytes.
-fn reduce_to_8_bits((red, green, blue): (u16, u16, u16)) -> (u8, u8, u8) {
-    ((red >> 8) as u8, (green >> 8) as u8, (blue >> 8) as u8)
 }
 
 /// `#`-prefixed hex payload split into three equal-length components:
 /// GNU's `(len - 1) % 3 == 0` arm of `parse_color_spec` (src/xfaces.c:984).
-fn parse_hex_color_payload(payload: &[u8]) -> Option<(u16, u16, u16)> {
+fn parse_hex_color_payload(payload: &[u8]) -> Option<RGB16> {
     if payload.is_empty() || !payload.len().is_multiple_of(3) {
         return None;
     }
     let component_len = payload.len() / 3;
-    let red = parse_hex_color_comp(&payload[..component_len])?;
-    let green = parse_hex_color_comp(&payload[component_len..2 * component_len])?;
-    let blue = parse_hex_color_comp(&payload[2 * component_len..])?;
-    Some((red, green, blue))
+    let r = parse_hex_color_comp(&payload[..component_len])?;
+    let g = parse_hex_color_comp(&payload[component_len..2 * component_len])?;
+    let b = parse_hex_color_comp(&payload[2 * component_len..])?;
+    Some(RGB16 { r, g, b })
 }
 
 /// One hex color component of 1-4 digits, normalized so the maximum value for
@@ -140,25 +256,25 @@ fn parse_float_color_comp(component: &[u8]) -> Option<u16> {
 /// is what GNU does to the same 16-bit value when it makes the pixel
 /// (`lookup_rgb_color`, `src/image.c:6884-6892`).
 #[must_use]
-pub fn x11_color_spec_16bit(spec: &[u8]) -> Option<(u16, u16, u16)> {
+pub fn x11_color_spec_16bit(spec: &[u8]) -> Option<RGB16> {
     if let Some(payload) = spec.strip_prefix(b"#") {
         return parse_hex_color_payload(payload);
     }
     if let Some(rest) = spec.strip_prefix(b"rgb:") {
         let mut components = rest.splitn(3, |&byte| byte == b'/');
-        let red = parse_hex_color_comp(components.next()?)?;
-        let green = parse_hex_color_comp(components.next()?)?;
+        let r = parse_hex_color_comp(components.next()?)?;
+        let g = parse_hex_color_comp(components.next()?)?;
         // GNU measures the last component to the end of the string, so a
         // further '/' stays inside it and fails the hex validation.
-        let blue = parse_hex_color_comp(components.next()?)?;
-        return Some((red, green, blue));
+        let b = parse_hex_color_comp(components.next()?)?;
+        return Some(RGB16 { r, g, b });
     }
     if let Some(rest) = spec.strip_prefix(b"rgbi:") {
         let mut components = rest.splitn(3, |&byte| byte == b'/');
-        let red = parse_float_color_comp(components.next()?)?;
-        let green = parse_float_color_comp(components.next()?)?;
-        let blue = parse_float_color_comp(components.next()?)?;
-        return Some((red, green, blue));
+        let r = parse_float_color_comp(components.next()?)?;
+        let g = parse_float_color_comp(components.next()?)?;
+        let b = parse_float_color_comp(components.next()?)?;
+        return Some(RGB16 { r, g, b });
     }
     None
 }
@@ -230,19 +346,27 @@ fn parse_ns_decimal_triple_raw(spec: &str) -> Option<(f32, f32, f32)> {
 
 /// Convert GNU `ns_get_color` decimal triple to 16-bit channels for
 /// `Fxw_color_values` (`src/nsfns.m:2642-2643`, `lrint(c * 65535)`).
-fn parse_ns_decimal_triple_rounded(spec: &str) -> Option<(u16, u16, u16)> {
+fn parse_ns_decimal_triple_rounded(spec: &str) -> Option<RGB16> {
     let (r, g, b) = parse_ns_decimal_triple_raw(spec)?;
     let to_u16 = |c: f32| (f64::from(c) * 65535.0).round_ties_even() as u16;
-    Some((to_u16(r), to_u16(g), to_u16(b)))
+    Some(RGB16 {
+        r: to_u16(r),
+        g: to_u16(g),
+        b: to_u16(b),
+    })
 }
 
 /// Convert GNU `ns_get_color` decimal triple to 16-bit channels for
 /// `ns_defined_color` -> `ns_query_color` (`src/nsterm.m:2324-2326`,
 /// `unsigned short = c * 65535`, truncating toward zero).
-fn parse_ns_decimal_triple_truncated(spec: &str) -> Option<(u16, u16, u16)> {
+fn parse_ns_decimal_triple_truncated(spec: &str) -> Option<RGB16> {
     let (r, g, b) = parse_ns_decimal_triple_raw(spec)?;
     let to_u16 = |c: f32| (f64::from(c) * 65535.0) as u16;
-    Some((to_u16(r), to_u16(g), to_u16(b)))
+    Some(RGB16 {
+        r: to_u16(r),
+        g: to_u16(g),
+        b: to_u16(b),
+    })
 }
 
 /// One named entry from macOS `[NSColorList availableColorLists]`
@@ -255,8 +379,8 @@ fn parse_ns_decimal_triple_truncated(spec: &str) -> Option<(u16, u16, u16)> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NsColorEntry {
     pub name: String,
-    pub xw_rgb16: (u16, u16, u16),
-    pub defined_rgb16: (u16, u16, u16),
+    pub xw_rgb16: RGB16,
+    pub defined_rgb16: RGB16,
 }
 
 /// Backend color-resolution policy for [`PlatformColorMap`].
@@ -300,7 +424,7 @@ pub enum ColorResolutionPolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum PlatformColorData {
     X11 {
-        entries: Vec<(String, (u8, u8, u8))>,
+        entries: Vec<(String, RGB8)>,
     },
     Ns {
         entries: Vec<NsColorEntry>,
@@ -308,13 +432,90 @@ enum PlatformColorData {
     /// Win32 `Control Panel\Colors` overlay paired with `etc/rgb.txt` fallback
     /// (used when `w32-color-map` is not bound in Lisp).
     Win32Overlay {
-        entries: Vec<(String, (u8, u8, u8))>,
+        entries: Vec<(String, RGB8)>,
     },
     /// Live `w32-color-map` alist snapshot in forward alist order (first match
     /// wins, no `etc/rgb.txt` fallback, raw bytes for non-UTF-8 entries).
+    /// 使用连续字节缓冲 + `(offset, len, rgb)` 索引表扁平存储，避免数百次独立堆分配与指针追逐。
     Win32LiveAlist {
-        entries: Vec<(Vec<u8>, (u8, u8, u8))>,
+        name_bytes: Vec<u8>,
+        entries: Vec<(u32, u32, RGB8)>,
     },
+}
+
+/// 只读视图：零拷贝遍历扁平存储的 `Win32LiveAlist` 快照条目，供主线程原地比对实时 alist。
+#[derive(Clone, Copy, Debug)]
+pub struct Win32LiveEntries<'a> {
+    name_bytes: &'a [u8],
+    entries: &'a [(u32, u32, RGB8)],
+}
+
+impl<'a> Win32LiveEntries<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<(&'a [u8], RGB8)> {
+        let &(start, len, rgb) = self.entries.get(index)?;
+        let start = start as usize;
+        let end = start.checked_add(len as usize)?;
+        Some((self.name_bytes.get(start..end)?, rgb))
+    }
+}
+
+/// 扁平化 `Win32LiveAlist` 快照构建器（仅两次连续内存分配，无逐条 `Vec<u8>` 堆分配）。
+#[derive(Clone, Debug, Default)]
+pub struct Win32LiveColorMapBuilder {
+    name_bytes: Vec<u8>,
+    entries: Vec<(u32, u32, RGB8)>,
+}
+
+impl Win32LiveColorMapBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_capacity(entry_cap: usize, byte_cap: usize) -> Self {
+        Self {
+            name_bytes: Vec::with_capacity(byte_cap),
+            entries: Vec::with_capacity(entry_cap),
+        }
+    }
+
+    pub fn push(&mut self, name: &[u8], rgb: RGB8) {
+        let Some(end) = self.name_bytes.len().checked_add(name.len()) else {
+            return;
+        };
+        if u32::try_from(end).is_err() {
+            return;
+        }
+        let start = self.name_bytes.len() as u32;
+        let len = name.len() as u32;
+        self.name_bytes.extend_from_slice(name);
+        self.entries.push((start, len, rgb));
+    }
+
+    #[must_use]
+    pub fn build(self) -> PlatformColorMap {
+        PlatformColorMap {
+            data: PlatformColorData::Win32LiveAlist {
+                name_bytes: self.name_bytes,
+                entries: self.entries,
+            },
+        }
+    }
 }
 
 impl Default for PlatformColorData {
@@ -361,7 +562,7 @@ impl PlatformColorMap {
 
     /// Construct a logical color map with [`ColorResolutionPolicy::X11`].
     #[must_use]
-    pub fn new(entries: Vec<(String, (u8, u8, u8))>) -> Self {
+    pub fn new(entries: Vec<(String, RGB8)>) -> Self {
         Self {
             data: PlatformColorData::X11 { entries },
         }
@@ -391,7 +592,7 @@ impl PlatformColorMap {
     /// Construct a Win32 logical color map (`Control Panel\Colors` entries in
     /// enumeration order) with [`ColorResolutionPolicy::Win32`].
     #[must_use]
-    pub fn win32(entries: Vec<(String, (u8, u8, u8))>) -> Self {
+    pub fn win32(entries: Vec<(String, RGB8)>) -> Self {
         Self {
             data: PlatformColorData::Win32Overlay { entries },
         }
@@ -400,9 +601,28 @@ impl PlatformColorMap {
     /// Construct a Win32 color map directly from a live `w32-color-map` alist
     /// in forward alist order (first match wins, no `etc/rgb.txt` fallback).
     #[must_use]
-    pub fn win32_live(entries: Vec<(Vec<u8>, (u8, u8, u8))>) -> Self {
-        Self {
-            data: PlatformColorData::Win32LiveAlist { entries },
+    pub fn win32_live(entries: Vec<(Vec<u8>, RGB8)>) -> Self {
+        let total_bytes: usize = entries.iter().map(|(name, _)| name.len()).sum();
+        let mut builder = Win32LiveColorMapBuilder::with_capacity(entries.len(), total_bytes);
+        for (name, rgb) in entries {
+            builder.push(&name, rgb);
+        }
+        builder.build()
+    }
+
+    /// 若当前为 `Win32LiveAlist` 快照，返回其零拷贝顺序视图；其余变体返回 `None`。
+    #[inline]
+    #[must_use]
+    pub fn win32_live_entries(&self) -> Option<Win32LiveEntries<'_>> {
+        match &self.data {
+            PlatformColorData::Win32LiveAlist {
+                name_bytes,
+                entries,
+            } => Some(Win32LiveEntries {
+                name_bytes,
+                entries,
+            }),
+            _ => None,
         }
     }
 
@@ -437,12 +657,12 @@ impl PlatformColorMap {
                 entries.is_empty()
             }
             PlatformColorData::Ns { entries } => entries.is_empty(),
-            PlatformColorData::Win32LiveAlist { entries } => entries.is_empty(),
+            PlatformColorData::Win32LiveAlist { entries, .. } => entries.is_empty(),
         }
     }
 
     #[must_use]
-    pub fn entries(&self) -> &[(String, (u8, u8, u8))] {
+    pub fn entries(&self) -> &[(String, RGB8)] {
         match &self.data {
             PlatformColorData::X11 { entries } | PlatformColorData::Win32Overlay { entries } => {
                 entries
@@ -460,7 +680,7 @@ impl PlatformColorMap {
     /// value onto the front of `Vw32_color_map`. For `Win32LiveAlist`,
     /// searches in forward alist order (first match wins).
     #[must_use]
-    pub fn lookup_logical(&self, name: &str) -> Option<(u8, u8, u8)> {
+    pub fn lookup_logical(&self, name: &str) -> Option<RGB8> {
         match &self.data {
             PlatformColorData::X11 { entries } | PlatformColorData::Win32Overlay { entries } => {
                 entries
@@ -469,14 +689,23 @@ impl PlatformColorMap {
                     .find(|(entry_name, _)| entry_name.eq_ignore_ascii_case(name))
                     .map(|(_, rgb)| *rgb)
             }
-            PlatformColorData::Win32LiveAlist { entries } => entries
+            PlatformColorData::Win32LiveAlist {
+                name_bytes,
+                entries,
+            } => entries
                 .iter()
-                .find(|(entry_name, _)| entry_name.eq_ignore_ascii_case(name.as_bytes()))
-                .map(|(_, rgb)| *rgb),
+                .find(|&&(start, len, _)| {
+                    let start = start as usize;
+                    start
+                        .checked_add(len as usize)
+                        .and_then(|end| name_bytes.get(start..end))
+                        .is_some_and(|entry_name| entry_name.eq_ignore_ascii_case(name.as_bytes()))
+                })
+                .map(|&(_, _, rgb)| rgb),
             PlatformColorData::Ns { entries } => entries
                 .iter()
                 .find(|entry| entry.name.eq_ignore_ascii_case(name))
-                .map(|entry| reduce_to_8_bits(entry.defined_rgb16)),
+                .map(|entry| rgb16_to_rgb8(entry.defined_rgb16)),
         }
     }
 
@@ -484,47 +713,18 @@ impl PlatformColorMap {
     /// (except `Win32LiveAlist`, where `w32-color-map` is the sole named table
     /// per GNU `w32_color_map_lookup`, `src/w32fns.c:852-879`).
     #[must_use]
-    pub fn lookup_name(&self, name: &str) -> Option<(u8, u8, u8)> {
+    pub fn lookup_name(&self, name: &str) -> Option<RGB8> {
         match &self.data {
             PlatformColorData::Win32LiveAlist { .. } => self.lookup_logical(name),
             _ => self.lookup_logical(name).or_else(|| x11_color_lookup(name)),
         }
     }
 
-    fn resolve_win32_16bit(&self, spec: &str) -> Option<(u16, u16, u16)> {
-        let expand_8bit =
-            |(r, g, b): (u8, u8, u8)| (u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257);
-        // GNU `x_to_w32_color` (`src/w32fns.c:938-943`, **UNATTESTED** on
-        // Windows) calls `parse_color_spec` directly and truncates to 8-bit
-        // `COLORREF`; `Fxw_color_values` (`src/w32fns.c:6727-6729`) re-expands
-        // via `(v << 8) | v`.
-        if let Some(rgb16) = x11_color_spec_16bit(spec.as_bytes()) {
-            return Some(expand_8bit(reduce_to_8_bits(rgb16)));
-        }
-        if let Some(rgb8) = self.lookup_name(spec) {
-            return Some(expand_8bit(rgb8));
-        }
-        // GNU `x_to_w32_color` (`src/w32fns.c:954-969`, **UNATTESTED** on
-        // Windows): if a lookup fails and the name ends in ASCII digits, strip
-        // trailing digits (leaving at least one byte) and retry.
-        let bytes = spec.as_bytes();
-        if let Some(&last) = bytes.last()
-            && last.is_ascii_digit()
-        {
-            let mut end = bytes.len();
-            while end > 1 && bytes[end - 1].is_ascii_digit() {
-                end -= 1;
-            }
-            if let Some(approx) = spec.get(..end) {
-                return self.lookup_name(approx).map(expand_8bit);
-            }
-        }
-        None
+    fn resolve_win32_16bit(&self, spec: &str) -> Option<RGB16> {
+        resolve_win32_16bit_with(spec, |name| self.lookup_name(name))
     }
 
-    fn resolve_x11_16bit(&self, spec: &str) -> Option<(u16, u16, u16)> {
-        let expand_8bit =
-            |(r, g, b): (u8, u8, u8)| (u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257);
+    fn resolve_x11_16bit(&self, spec: &str) -> Option<RGB16> {
         // GNU `x_parse_color` (`src/xterm.c:9281`): lowercase `parse_color_spec`
         // (`#hex`, `rgb:`, `rgbi:`) runs before `XParseColor`.
         if let Some(rgb) = x11_color_spec_16bit(spec.as_bytes()) {
@@ -549,10 +749,10 @@ impl PlatformColorMap {
         if let Some(rgb) = xcms_rgbi::parse_x11_xcms_rgbi_16bit(spec) {
             return Some(rgb);
         }
-        self.lookup_name(spec).map(expand_8bit)
+        self.lookup_name(spec).map(rgb8_to_rgb16)
     }
 
-    /// Resolve any color string into 16-bit `(R, G, B)` channels for Lisp color
+    /// Resolve any color string into 16-bit RGB channels for Lisp color
     /// value queries (`xw-color-values` / `color-values`) without trimming
     /// leading or trailing whitespace.
     ///
@@ -561,9 +761,7 @@ impl PlatformColorMap {
     /// callers (`color-distance`, `color-gray-p`, face realization), use
     /// [`Self::resolve_defined_16bit`].
     #[must_use]
-    pub fn resolve_16bit(&self, spec: &str) -> Option<(u16, u16, u16)> {
-        let expand_8bit =
-            |(r, g, b): (u8, u8, u8)| (u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257);
+    pub fn resolve_16bit(&self, spec: &str) -> Option<RGB16> {
         match &self.data {
             PlatformColorData::X11 { .. } => self.resolve_x11_16bit(spec),
             PlatformColorData::Ns { entries } => {
@@ -579,7 +777,7 @@ impl PlatformColorMap {
                 {
                     return Some(entry.xw_rgb16);
                 }
-                x11_color_lookup(spec).map(expand_8bit)
+                x11_color_lookup(spec).map(rgb8_to_rgb16)
             }
             PlatformColorData::Win32Overlay { .. } | PlatformColorData::Win32LiveAlist { .. } => {
                 self.resolve_win32_16bit(spec)
@@ -587,7 +785,7 @@ impl PlatformColorMap {
         }
     }
 
-    /// Resolve any color string into 16-bit `(R, G, B)` channels for GNU's
+    /// Resolve any color string into 16-bit RGB channels for GNU's
     /// `FRAME_TERMINAL(f)->defined_color_hook` (`color-distance`,
     /// `color-gray-p`, face realization).
     ///
@@ -596,9 +794,7 @@ impl PlatformColorMap {
     /// (`src/nsterm.m:2324-2326`), which truncates `(unsigned short)(c * 65535)`
     /// rather than calling `lrint`.
     #[must_use]
-    pub fn resolve_defined_16bit(&self, spec: &str) -> Option<(u16, u16, u16)> {
-        let expand_8bit =
-            |(r, g, b): (u8, u8, u8)| (u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257);
+    pub fn resolve_defined_16bit(&self, spec: &str) -> Option<RGB16> {
         match &self.data {
             PlatformColorData::X11 { .. } => self.resolve_x11_16bit(spec),
             PlatformColorData::Ns { entries } => {
@@ -614,7 +810,7 @@ impl PlatformColorMap {
                 {
                     return Some(entry.defined_rgb16);
                 }
-                x11_color_lookup(spec).map(expand_8bit)
+                x11_color_lookup(spec).map(rgb8_to_rgb16)
             }
             PlatformColorData::Win32Overlay { .. } | PlatformColorData::Win32LiveAlist { .. } => {
                 self.resolve_win32_16bit(spec)
@@ -622,11 +818,28 @@ impl PlatformColorMap {
         }
     }
 
-    /// Resolve any color string into 8-bit `(R, G, B)` channels using the same
+    /// Resolve any color string into 8-bit RGB channels using the same
     /// authority as [`Self::resolve_defined_16bit`].
     #[must_use]
-    pub fn resolve_rgb8(&self, spec: &str) -> Option<(u8, u8, u8)> {
-        self.resolve_defined_16bit(spec).map(reduce_to_8_bits)
+    pub fn resolve_rgb8(&self, spec: &str) -> Option<RGB8> {
+        self.resolve_defined_16bit(spec).map(rgb16_to_rgb8)
+    }
+}
+
+impl PlatformColorLookup for PlatformColorMap {
+    #[inline]
+    fn resolve_16bit(&self, spec: &str) -> Option<RGB16> {
+        PlatformColorMap::resolve_16bit(self, spec)
+    }
+
+    #[inline]
+    fn resolve_defined_16bit(&self, spec: &str) -> Option<RGB16> {
+        PlatformColorMap::resolve_defined_16bit(self, spec)
+    }
+
+    #[inline]
+    fn resolve_rgb8(&self, spec: &str) -> Option<RGB8> {
+        PlatformColorMap::resolve_rgb8(self, spec)
     }
 }
 

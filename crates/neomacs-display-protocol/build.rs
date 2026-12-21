@@ -76,9 +76,11 @@ fn main() {
     code.push_str("///\n");
     code.push_str("/// Generated at build time from `etc/rgb.txt` -- do not edit;\n");
     code.push_str("/// see `crates/neomacs-display-protocol/build.rs`.\n");
-    code.push_str("pub const X11_COLOR_ENTRIES: &[(&str, (u8, u8, u8))] = &[\n");
+    code.push_str("pub const X11_COLOR_ENTRIES: &[(&str, rgb::RGB8)] = &[\n");
     for (name, (red, green, blue)) in &raw_entries {
-        code.push_str(&format!("    ({name:?}, ({red}, {green}, {blue})),\n"));
+        code.push_str(&format!(
+            "    ({name:?}, rgb::RGB8 {{ r: {red}, g: {green}, b: {blue} }}),\n"
+        ));
     }
     code.push_str("];\n\n");
     code.push_str("/// Look up one X11 color name, case-insensitively.\n");
@@ -86,11 +88,11 @@ fn main() {
     code.push_str("/// Generated at build time from `etc/rgb.txt` -- do not edit;\n");
     code.push_str("/// see `crates/neomacs-display-protocol/build.rs`.\n");
     code.push_str("#[must_use]\n");
-    code.push_str("pub fn x11_color_lookup(name: &str) -> Option<(u8, u8, u8)> {\n");
+    code.push_str("pub fn x11_color_lookup(name: &str) -> Option<rgb::RGB8> {\n");
     code.push_str("    match name.to_lowercase().as_str() {\n");
     for (name, (red, green, blue)) in &colors {
         code.push_str(&format!(
-            "        {name:?} => Some(({red}, {green}, {blue})),\n"
+            "        {name:?} => Some(rgb::RGB8 {{ r: {red}, g: {green}, b: {blue} }}),\n"
         ));
     }
     code.push_str("        _ => None,\n");

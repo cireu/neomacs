@@ -102,8 +102,10 @@ pub use types::*;
 pub use ui_types::*;
 pub use visual_config::*;
 pub use x11_colors::{
-    ColorResolutionPolicy, NsColorEntry, PlatformColorMap, W32_DEFAULT_COLOR_ENTRIES,
-    X11_COLOR_ENTRIES, x11_color_lookup, x11_color_spec_16bit, x11_color_value, x11_hex_color,
+    ColorResolutionPolicy, NsColorEntry, PlatformColorLookup, PlatformColorMap, RGB8, RGB16,
+    W32_DEFAULT_COLOR_ENTRIES, Win32LiveColorMapBuilder, Win32LiveEntries, X11_COLOR_ENTRIES,
+    resolve_win32_16bit_with, rgb8_from_win32_colorref, rgb8_to_rgb16, rgb16_to_rgb8,
+    x11_color_lookup, x11_color_spec_16bit, x11_color_value, x11_hex_color,
 };
 pub use xterm_palette::xterm_256_rgb;
 pub use xwidget_extent::*;
