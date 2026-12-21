@@ -121,6 +121,147 @@ impl DualViewMapping {
     }
 }
 
+/// 跨平台只读文件内存映射句柄（Windows `CreateFileMappingW(PAGE_READONLY)` +
+/// `MapViewOfFileEx(FILE_MAP_READ)` / \*nix `mmap(PROT_READ, MAP_PRIVATE)`）。
+///
+/// 用于大型不可变磁盘只读资产（如 10–30 MiB CJK `.ttf`/`.otf`/`.ttc` 字体文件）：
+/// - 计入 OS `MEM_MAPPED RO`，**0 字节 `MEM_PRIVATE` Commit**，不消耗页文件额度；
+/// - 由内核按需缺页换入实际访问的表页（通常仅几百 KiB～数 MiB），OS 内存紧张时可直接丢弃干净页；
+/// - `Drop` 时自动 `UnmapViewOfFile` / `munmap` 归还地址空间与内核段引用。
+#[derive(Debug)]
+pub struct ReadOnlyFileMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: 映射视图只读且生命周期由本句柄唯一拥有，跨线程只读共享安全。
+unsafe impl Send for ReadOnlyFileMapping {}
+unsafe impl Sync for ReadOnlyFileMapping {}
+
+impl ReadOnlyFileMapping {
+    /// 将已打开只读文件的前 `len` 字节映射为只读共享视图。
+    ///
+    /// # Safety / 调用契约
+    /// 调用方应确保目标文件为只读不可变资产（例如系统/用户安装字体目录），避免并发截断导致页错误。
+    pub fn map_file(file: &std::fs::File, len: usize) -> io::Result<Self> {
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot map empty file",
+            ));
+        }
+        map_readonly_file_impl(file, len)
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: 映射成功保证了 `[ptr, ptr + len)` 在 Drop 前有效且只读。
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for ReadOnlyFileMapping {
+    fn drop(&mut self) {
+        unmap_readonly_file_impl(self.ptr, self.len);
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+fn map_readonly_file_impl(file: &std::fs::File, len: usize) -> io::Result<ReadOnlyFileMapping> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFileEx, PAGE_READONLY,
+    };
+
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: 传入有效只读文件句柄，dwMaximumSizeHigh/Low 均为 0 表示映射当前完整文件大小。
+    let section = unsafe {
+        CreateFileMappingW(
+            handle,
+            std::ptr::null(),
+            PAGE_READONLY,
+            0,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if section.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `section` 有效且只读，映射前 `len` 字节并立即关闭 section 句柄（视图本身持有内核引用）。
+    let view = unsafe { MapViewOfFileEx(section, FILE_MAP_READ, 0, 0, len, std::ptr::null()) };
+    unsafe { CloseHandle(section) };
+    let ptr = NonNull::new(view.Value.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
+    Ok(ReadOnlyFileMapping { ptr, len })
+}
+
+#[cfg(all(windows, not(miri)))]
+fn unmap_readonly_file_impl(ptr: NonNull<u8>, _len: usize) {
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+    // SAFETY: `ptr` 由 `MapViewOfFileEx` 返回且仅释放一次。
+    unsafe {
+        let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: ptr.as_ptr().cast(),
+        });
+    }
+}
+
+#[cfg(all(unix, not(miri)))]
+fn map_readonly_file_impl(file: &std::fs::File, len: usize) -> io::Result<ReadOnlyFileMapping> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file.as_raw_fd()` 为有效打开的文件描述符，只读私有映射不修改磁盘文件。
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(io::Error::last_os_error)?;
+    Ok(ReadOnlyFileMapping { ptr, len })
+}
+
+#[cfg(all(unix, not(miri)))]
+fn unmap_readonly_file_impl(ptr: NonNull<u8>, len: usize) {
+    // SAFETY: `(ptr, len)` 由 `mmap` 返回且仅释放一次。
+    unsafe {
+        let _ = libc::munmap(ptr.as_ptr().cast(), len);
+    }
+}
+
+#[cfg(any(miri, not(any(windows, unix))))]
+fn map_readonly_file_impl(_file: &std::fs::File, _len: usize) -> io::Result<ReadOnlyFileMapping> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "readonly file mapping unsupported on this target",
+    ))
+}
+
+#[cfg(any(miri, not(any(windows, unix))))]
+fn unmap_readonly_file_impl(_ptr: NonNull<u8>, _len: usize) {}
+
 /// 跨平台虚拟内存后端 trait。
 ///
 /// 刻意对齐 Windows `VirtualAlloc` 与 \*nix `mmap`/`mprotect`/`madvise` 两大原语族，

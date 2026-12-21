@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::os_vm::{OsVmBackend, PageAccess, VmBackend, VmReservation};
+use crate::os_vm::{OsVmBackend, PageAccess, ReadOnlyFileMapping, VmBackend, VmReservation};
 use crate::pool::{DataPageSharingPool, PoolConfig, ScavengeGate};
 use crate::segment::{DEFAULT_PAGE_BYTES, PageOwnerKind, SegmentRegistry};
 use crate::telemetry::{AssetClassStats, AtomicDomainStats, DomainStats};
@@ -282,6 +282,7 @@ pub struct AssetHeap<B: VmBackend = OsVmBackend> {
     pool: Arc<DataPageSharingPool<B>>,
     stats: AtomicDomainStats,
     class_live_bytes: [AtomicUsize; AssetMemoryClass::COUNT],
+    mapped_file_bytes: AtomicUsize,
     hot_cache_bytes: AtomicUsize,
     hot_cache_hits: AtomicU64,
     quota_rejections: AtomicU64,
@@ -325,6 +326,7 @@ impl<B: VmBackend> AssetHeap<B> {
             pool,
             stats: AtomicDomainStats::new(),
             class_live_bytes: std::array::from_fn(|_| AtomicUsize::new(0)),
+            mapped_file_bytes: AtomicUsize::new(0),
             hot_cache_bytes: AtomicUsize::new(0),
             hot_cache_hits: AtomicU64::new(0),
             quota_rejections: AtomicU64::new(0),
@@ -393,10 +395,45 @@ impl<B: VmBackend> AssetHeap<B> {
         self.stats.snapshot().live_bytes
     }
 
-    /// O(1) 读取指定资产类别当前活跃字节数。
+    /// O(1) 读取指定资产类别当前活跃字节数（含私有提交与只读文件映射）。
     #[inline]
     pub fn live_bytes_for(&self, class: AssetMemoryClass) -> usize {
         self.class_live_bytes[class.as_index()].load(Ordering::Relaxed)
+    }
+
+    /// O(1) 读取当前活跃的只读文件映射字节数（`MEM_MAPPED RO`，0 字节私有 Commit）。
+    #[inline]
+    pub fn mapped_file_bytes(&self) -> usize {
+        self.mapped_file_bytes.load(Ordering::Relaxed)
+    }
+
+    /// 以只读共享文件映射（`MEM_MAPPED RO`）方式将已打开磁盘文件接入 `AssetBytes`。
+    ///
+    /// - 计入 `mapped_file_bytes` 与 `class_live_bytes[class]`，但**不消耗私有 `committed_bytes` 与页文件额度**；
+    /// - 内核仅在访问表/字形时按需缺页，并在句柄释放时 `UnmapViewOfFile`/`munmap`。
+    pub fn map_readonly_file(
+        self: &Arc<Self>,
+        file: &File,
+        len: usize,
+        class: AssetMemoryClass,
+    ) -> Result<AssetBytes<B>, AssetAllocError> {
+        if len == 0 {
+            return Ok(AssetBytes {
+                heap: Arc::clone(self),
+                backing: AssetAllocation::Empty,
+                len: 0,
+                class,
+            });
+        }
+        let mapping = ReadOnlyFileMapping::map_file(file, len)?;
+        self.mapped_file_bytes.fetch_add(len, Ordering::Relaxed);
+        self.class_live_bytes[class.as_index()].fetch_add(len, Ordering::Relaxed);
+        Ok(AssetBytes {
+            heap: Arc::clone(self),
+            backing: AssetAllocation::MappedFile(mapping),
+            len,
+            class,
+        })
     }
 
     /// 分配一段可写资产缓冲，填充完毕后调用 [`AssetBytesMut::freeze`] 转为不可变 [`AssetBytes`]。
@@ -849,6 +886,7 @@ enum AssetAllocation {
         capacity: usize,
         readonly: bool,
     },
+    MappedFile(ReadOnlyFileMapping),
 }
 
 // SAFETY: `AssetAllocation` 独占其底层虚拟内存区间，且释放时通过线程安全的 `AssetHeap` 归还。
@@ -865,6 +903,7 @@ impl AssetAllocation {
             Self::Large { resv, .. } => resv
                 .as_ref()
                 .map_or(NonNull::dangling().as_ptr(), |r| r.aligned_base.as_ptr()),
+            Self::MappedFile(mapping) => mapping.as_ptr(),
         }
     }
 
@@ -876,6 +915,7 @@ impl AssetAllocation {
             Self::Large { resv, .. } => resv
                 .as_ref()
                 .map_or(NonNull::dangling().as_ptr(), |r| r.aligned_base.as_ptr()),
+            Self::MappedFile(_) => unreachable!("MappedFile is read-only and never held by AssetBytesMut"),
         }
     }
 
@@ -884,7 +924,13 @@ impl AssetAllocation {
         match self {
             Self::Empty => 0,
             Self::Bitfit { capacity, .. } | Self::Large { capacity, .. } => *capacity,
+            Self::MappedFile(mapping) => mapping.len(),
         }
+    }
+
+    #[inline]
+    fn is_file_mapped(&self) -> bool {
+        matches!(self, Self::MappedFile(_))
     }
 
     fn release<B: VmBackend>(&mut self, heap: &AssetHeap<B>, class: AssetMemoryClass) {
@@ -899,6 +945,12 @@ impl AssetAllocation {
                 if let Some(r) = resv.take() {
                     heap.free_large(r, capacity, readonly, class);
                 }
+            }
+            Self::MappedFile(mapping) => {
+                let len = mapping.len();
+                drop(mapping);
+                heap.mapped_file_bytes.fetch_sub(len, Ordering::Relaxed);
+                heap.class_live_bytes[class.as_index()].fetch_sub(len, Ordering::Relaxed);
             }
         }
     }
@@ -1029,6 +1081,12 @@ impl<B: VmBackend> AssetBytes<B> {
     #[inline]
     pub fn memory_class(&self) -> AssetMemoryClass {
         self.class
+    }
+
+    /// 是否由只读文件内存映射（`MEM_MAPPED RO`）承载，0 字节私有 Commit。
+    #[inline]
+    pub fn is_file_mapped(&self) -> bool {
+        self.backing.is_file_mapped()
     }
 }
 
@@ -1235,5 +1293,36 @@ mod tests {
             "AssetHeap 分配绝不可增加 AuxiliaryHeap 的 GC 分配压力计数"
         );
         assert_eq!(heap.live_bytes_for(AssetMemoryClass::FontFileBytes), 512 * 1024);
+    }
+
+    #[test]
+    #[cfg(all(any(windows, unix), not(miri)))]
+    fn map_readonly_file_has_zero_private_commit_and_unmaps_cleanly() {
+        let heap = Arc::new(AssetHeap::new(AssetHeapConfig::default()));
+        let tmp_path = std::env::temp_dir().join(format!(
+            "neovm_valloc_asset_mmap_test_{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&tmp_path, &payload).expect("write temp file");
+
+        {
+            let file = File::open(&tmp_path).expect("open temp file");
+            let mapped = heap
+                .map_readonly_file(&file, payload.len(), AssetMemoryClass::FontFileBytes)
+                .expect("map readonly file");
+            assert!(mapped.is_file_mapped());
+            assert_eq!(mapped.as_slice(), payload.as_slice());
+            assert_eq!(heap.mapped_file_bytes(), payload.len());
+            assert_eq!(heap.live_bytes_for(AssetMemoryClass::FontFileBytes), payload.len());
+            // 只读文件映射绝不消耗任何私有 MEM_PRIVATE Commit！
+            assert_eq!(heap.stats().committed_bytes, 0);
+            assert_eq!(heap.total_live_bytes(), 0);
+        }
+
+        // Drop 后已 UnmapViewOfFile/munmap，Windows 下可立刻无冲突删除文件且统计归零。
+        assert_eq!(heap.mapped_file_bytes(), 0);
+        assert_eq!(heap.live_bytes_for(AssetMemoryClass::FontFileBytes), 0);
+        std::fs::remove_file(&tmp_path).expect("remove unmapped file on Windows");
     }
 }

@@ -801,6 +801,54 @@ impl std::fmt::Debug for FontAssetManager {
 
 static GLOBAL_FONT_ASSET_MANAGER: OnceLock<FontAssetManager> = OnceLock::new();
 
+/// 启用只读文件内存映射（`MEM_MAPPED RO`）的最小磁盘字体尺寸阈值（256 KiB）。
+///
+/// 小于该阈值的字体直接走域 4 Bitfit/热缓存几乎零开销；大型字体（如 10–30 MiB 的 CJK TTF/TTC）
+/// 走只读文件映射可做到 0 字节 `MEM_PRIVATE` Commit 并由内核按需缺页，显著降低物理内存基线。
+const FONT_MMAP_MIN_BYTES: usize = 256 * 1024;
+
+fn font_mmap_enabled() -> bool {
+    !matches!(
+        std::env::var("NEOMACS_FONT_MMAP").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "FALSE" | "off" | "OFF")
+    )
+}
+
+/// 判断该磁盘字体路径是否适合采用只读文件内存映射：
+/// - 必须达到大字体阈值（`>= 256 KiB`）且未通过 `NEOMACS_FONT_MMAP=0` 关闭；
+/// - 排除落在 `std::env::temp_dir()` 下的临时目录文件，避免 Windows 下活跃映射视图
+///   阻止单元测试临时文件删除（`ERROR_SHARING_VIOLATION`）或被并发截断。
+fn should_mmap_font_file(path: &Path, len: usize) -> bool {
+    if len < FONT_MMAP_MIN_BYTES || !font_mmap_enabled() {
+        return false;
+    }
+    let temp_dir = std::env::temp_dir();
+    if path.starts_with(&temp_dir) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // Windows 路径大小写不敏感且可能含短名/反斜杠差异，统一小写前缀比对 temp_dir。
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase()
+        };
+        let p_str = norm(path);
+        let t_str = norm(&temp_dir);
+        let t_prefix = if t_str.ends_with('\\') {
+            t_str
+        } else {
+            format!("{t_str}\\")
+        };
+        if p_str.starts_with(&t_prefix) {
+            return false;
+        }
+    }
+    true
+}
+
 impl FontAssetManager {
     /// 返回进程全局 `FontAssetManager` 单例（共享 `AssetHeap::global_arc()`）。
     pub fn global() -> &'static Self {
@@ -1457,6 +1505,16 @@ impl FontAssetManager {
                 .map_err(|err| map_asset_alloc_error(path_str, err));
         }
 
+        // 大型不可变磁盘字体文件优先走只读文件映射（MEM_MAPPED RO，0 字节私有 Commit、按需缺页）；
+        // 若目标文件系统不支持映射则自动回退到私有读盘路径。
+        if should_mmap_font_file(path, expected_len)
+            && let Ok(mapped) =
+                self.heap
+                    .map_readonly_file(file, expected_len, AssetMemoryClass::FontFileBytes)
+        {
+            return Ok(mapped);
+        }
+
         let mut buf = self
             .heap
             .alloc_bytes_mut(expected_len, AssetMemoryClass::FontFileBytes)
@@ -1732,5 +1790,32 @@ mod tests {
             manager.open_file_face(&path, 2),
             Err(FontDbSourceError::MissingFace { face_index: 2, .. })
         ));
+    }
+
+    #[test]
+    #[cfg(all(any(windows, unix), not(miri)))]
+    fn large_fixture_font_uses_readonly_file_mapping_with_zero_private_commit() {
+        // 1. 临时目录内的大文件必须被守卫跳过映射，避免 Windows TempDir 删除冲突。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_font = dir.path().join("big_temp.ttf");
+        assert!(!should_mmap_font_file(&temp_font, FONT_MMAP_MIN_BYTES * 2));
+
+        // 2. 非临时目录且达到阈值的大字体 fixture 走只读文件映射（0 字节私有 Commit）。
+        let path = neomacs_test_fonts::mplus_1_code_thin();
+        let file_len = std::fs::metadata(&path).expect("fixture metadata").len() as usize;
+        if file_len >= FONT_MMAP_MIN_BYTES && font_mmap_enabled() && should_mmap_font_file(&path, file_len) {
+            let manager = make_isolated_manager();
+            let record = manager.open_file_face(&path, 0).expect("open large fixture");
+            assert_eq!(manager.heap().mapped_file_bytes(), file_len);
+            assert_eq!(
+                manager.heap().stats().committed_bytes,
+                0,
+                "大字体只读文件映射不应产生 MEM_PRIVATE 私有提交"
+            );
+            assert_eq!(manager.stats().heap_font_file_bytes, file_len);
+            drop(record);
+            let _ = manager.release_critical();
+            assert_eq!(manager.heap().mapped_file_bytes(), 0);
+        }
     }
 }

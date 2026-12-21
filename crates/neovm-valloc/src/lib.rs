@@ -38,8 +38,8 @@ pub use jit_heap::{
     JitCodeHeap, JitHeapConfig, JitWxMode,
 };
 pub use os_vm::{
-    DualViewMapping, FallbackVmBackend, OsPageResidency, OsVmBackend, PageAccess, VmBackend,
-    VmReservation,
+    DualViewMapping, FallbackVmBackend, OsPageResidency, OsVmBackend, PageAccess,
+    ReadOnlyFileMapping, VmBackend, VmReservation,
 };
 pub use pool::{DataPageSharingPool, PoolConfig, ScavengeGate, ScavengeReport};
 pub use segment::{
