@@ -11,6 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
+use serde::Deserialize;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::{Stream, StreamExt};
 
@@ -98,6 +99,8 @@ pub fn router(
         .route("/report", get(report))
         .route("/captures", get(captures_list))
         .route("/diff", get(diff))
+        .route("/logs/filter", get(logs_filter_get).post(logs_filter_post))
+        .route("/logs/recent", get(logs_recent))
         .with_state(state)
 }
 
@@ -118,6 +121,8 @@ async fn index() -> Json<serde_json::Value> {
             "/profile/native.pprof?secs=N": "native CPU as pprof protobuf (go tool pprof)",
             "/report?secs=N&top=K&sort=self|total": "ranked top-K CPU hotspots (JSON)",
             "/captures": "list stored captures (id, samples, age) for /diff",
+            "/logs/filter": "GET current log filter/presets/targets; POST ?spec=EXPR to hot-reload filter",
+            "/logs/recent": "GET ?limit=N&level=warn|error&target=PREFIX recent in-memory blackbox log ring",
             "/diff?before=A&after=B&top=K": "ranked self% change between two captures (JSON)"
         }
     }))
@@ -410,6 +415,73 @@ async fn diff(State(state): State<AppState>, Query(p): Query<CaptureParams>) -> 
         "diff": report,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LogFilterQuery {
+    spec: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LogRecentQuery {
+    limit: Option<usize>,
+    level: Option<String>,
+    target: Option<String>,
+}
+
+/// 查询当前日志过滤器、输出格式、预设清单与已注册 Target 列表。
+async fn logs_filter_get() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "filter": neomacs_logging::current_filter_spec(),
+        "format": neomacs_logging::current_log_format().as_str(),
+        "ring_capacity": neomacs_logging::recent_logs_capacity(),
+        "presets": neomacs_logging::targets::PRESETS,
+        "targets": neomacs_logging::targets::REGISTERED_TARGETS,
+    }))
+}
+
+/// 运行期热更新全局日志过滤器：`POST /logs/filter?spec=@frame`（或标准 `EnvFilter` 表达式）。
+async fn logs_filter_post(Query(q): Query<LogFilterQuery>) -> Response {
+    let Some(spec) = q.spec.filter(|s| !s.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "missing required query parameter `spec`, e.g. ?spec=@frame or ?spec=warn,neovm::gc=debug"
+            })),
+        )
+            .into_response();
+    };
+    match neomacs_logging::reload_filter(&spec) {
+        Ok(effective) => Json(serde_json::json!({
+            "status": "ok",
+            "requested": spec,
+            "effective": effective,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "status": "error",
+                "error": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// 导出进程内有界环形黑匣子中最近的日志事件（默认包含全仓 `WARN`/`ERROR`）。
+async fn logs_recent(Query(q): Query<LogRecentQuery>) -> Json<serde_json::Value> {
+    let limit = q.limit.unwrap_or(100).min(8192);
+    let records = neomacs_logging::snapshot_recent_logs(
+        limit,
+        q.level.as_deref(),
+        q.target.as_deref(),
+    );
+    Json(serde_json::json!({
+        "capacity": neomacs_logging::recent_logs_capacity(),
+        "count": records.len(),
+        "records": records,
+    }))
 }
 
 /// Configuration for the diagnostics server.

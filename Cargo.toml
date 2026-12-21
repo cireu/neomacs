@@ -4,6 +4,7 @@ members = [
     "crates/neomacs-terminfo",
     "crates/neomacs-allocator",
     "crates/neomacs-diagnostics",
+    "crates/neomacs-logging",
     "crates/neomacs-display-protocol",
     "crates/neomacs-display-runtime",
     "crates/neomacs-font-materializer",
@@ -119,6 +120,7 @@ neomacs-webview = { path = "crates/neomacs-webview", default-features = false }
 neomacs-renderer-cpu = { path = "crates/neomacs-renderer-cpu", default-features = false }
 neomacs-renderer-wgpu = { path = "crates/neomacs-renderer-wgpu", default-features = false }
 neomacs-diagnostics = { path = "crates/neomacs-diagnostics", default-features = false }
+neomacs-logging = { path = "crates/neomacs-logging" }
 neomacs-perf = { path = "crates/neomacs-perf", default-features = false }
 neomacs-test-env = { path = "crates/neomacs-test-env" }
 neomacs-test-oracle = { path = "crates/neomacs-test-oracle" }

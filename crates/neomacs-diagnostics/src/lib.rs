@@ -6,6 +6,8 @@
 //! the provider closure. This keeps the Lisp VM synchronous and confines tokio
 //! to this crate (the "IO-reactor edge").
 
+#![cfg_attr(not(test), warn(clippy::print_stderr, clippy::print_stdout))]
+
 mod capture_store;
 pub mod flamegraph;
 pub mod metrics;

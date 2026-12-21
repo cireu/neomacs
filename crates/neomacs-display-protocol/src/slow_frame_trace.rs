@@ -1,42 +1,39 @@
-//! 全链路分段耗时追踪（统一服务 `NEOMACS_RENDER_DEBUG=log/hud` 与 `NEOMACS_SLOW_FRAME_MS`）。
+//! 全链路分段耗时追踪（统一融入 `neomacs::render::frame` 日志管道，同时服务 HUD 与 `timeline_profiler`）。
 //!
 //! 将主线程（Layout）、准备线程（Prepare / Scene IR 构建）与渲染线程（Acquire / Scene IR 编译与打包上传 /
 //! RenderPass 提交 / Chrome 覆盖 / Present）的微秒耗时按 `PresentationId` 聚合对齐：
-//! - 未开启时通过 `OnceLock` 零开销短路；
-//! - 支持持久 `BufWriter<File>` 写入独立日志文件（`NEOMACS_RENDER_DEBUG_LOG` / `NEOMACS_SLOW_FRAME_LOG`），
-//!   避免 Windows 下逐帧开关文件引入 I/O 抖动；未指定文件时自动适配 `tracing`（`NEOMACS_LOG_FILE`）或 `stderr`；
-//! - 进程退出时输出 P50 / P95 / P99 / Max 汇总统计；
-//! - 同时提供无损 `peek_pre_render` 供视觉调试 HUD 在 `queue.present` 前实时展示本帧 Layout / Prepare 耗时。
+//! - 开关与路由完全交给统一 `tracing` 体系（target = [`neomacs_logging::targets::RENDER_FRAME`]）：
+//!   - `WARN`：仅输出超过慢帧阈值的慢帧（默认 16ms，可用 `NEOMACS_SLOW_FRAME_MS` 覆盖）；
+//!   - `INFO`：进程退出时输出 P50 / P95 / P99 / Max 统计汇总；
+//!   - `DEBUG`：输出每帧轻量汇总（支持运行期通过 `/logs/filter?spec=@frame` 热开）；
+//!   - `TRACE`：输出每帧全子阶段微秒明细（支持 `/logs/filter?spec=@frame-detail` 热开）；
+//! - 彻底移除渲染线程同步 `BufWriter::flush()` 写盘，全部经 `tracing_appender::non_blocking` 异步落盘；
+//! - 统计样本采用有界环形窗口（上限 [`MAX_SUMMARY_SAMPLES`] 帧），长期开启亦不泄漏内存；
+//! - 保留无损 [`peek_pre_render`] 供视觉调试 HUD 在 `queue.present` 前实时展示上游耗时。
 
 use crate::frame_chrome::PresentationId;
-use std::io::Write as _;
+use neomacs_logging::targets;
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 const RING_CAP: usize = 64;
+/// 统计分位数的有界滑动窗口容量，防止常驻热开时内存无限增长。
+const MAX_SUMMARY_SAMPLES: usize = 4096;
+/// 未设置 `NEOMACS_SLOW_FRAME_MS` 时的默认慢帧判定阈值（16ms，一帧 60Hz 预算）。
+const DEFAULT_SLOW_THRESHOLD_US: u64 = 16_000;
 
-/// 日志输出目标策略（进程期只判定一次）。
-enum LogSinkKind {
-    /// 写入独立持久缓冲文件（优先 `NEOMACS_RENDER_DEBUG_LOG`，其次 `NEOMACS_SLOW_FRAME_LOG`）。
-    File(std::path::PathBuf),
-    /// 写入 `tracing`（检测到 `NEOMACS_LOG_FILE` / `NEOMACS_LOG_TO_FILE` 时自动合流至主日志）。
-    Tracing,
-    /// 直接输出到 `stderr`。
-    Stderr,
+/// 分段采集阈值配置（仅在进程启动时读取一次环境变量，热开关由 `tracing` interest cache 控制）。
+struct ThresholdConfig {
+    /// 触发 `WARN` 慢帧事件的最小总 CPU 耗时（微秒）。
+    slow_threshold_us: u64,
+    /// HUD 视觉调试屏是否需要无损采集上游耗时。
+    hud_enabled: bool,
+    /// 是否由旧变量 `NEOMACS_RENDER_DEBUG=log` 显式要求全子阶段格式。
+    legacy_detailed_format: bool,
 }
 
-/// 分段采集配置（进程期只读环境变量一次）。
-struct TraceConfig {
-    /// 是否需要输出每帧日志行与退出汇总。
-    emit_log: bool,
-    /// 触发日志行的最小总 CPU 耗时（微秒）；`0` 表示每帧均输出。
-    threshold_us: u64,
-    /// 是否输出新版 `[render-debug]` 细粒度子阶段格式。
-    detailed_format: bool,
-    sink: LogSinkKind,
-}
-
-static TRACE_CONFIG: OnceLock<Option<TraceConfig>> = OnceLock::new();
+static THRESHOLD_CONFIG: OnceLock<ThresholdConfig> = OnceLock::new();
 static TRACE_STATE: OnceLock<Mutex<TraceState>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -155,6 +152,40 @@ pub struct FrameTimingSummary {
     pub e2e_us: u64,
 }
 
+/// 固定上限环形样本队列，避免常驻开启帧日志时无界增长。
+#[derive(Default)]
+struct BoundedSamples {
+    values: VecDeque<u64>,
+}
+
+impl BoundedSamples {
+    fn push(&mut self, value: u64) {
+        if self.values.len() >= MAX_SUMMARY_SAMPLES {
+            self.values.pop_front();
+        }
+        self.values.push_back(value);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    /// 导出排序副本用于计算分位数（仅在退出汇总时调用一次）。
+    fn sorted_vec(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self.values.iter().copied().collect();
+        out.sort_unstable();
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameSlot {
     pres_raw: u64,
@@ -162,66 +193,33 @@ struct FrameSlot {
     prepare: Option<PrepareFrameTiming>,
 }
 
+#[derive(Default)]
 struct TraceState {
     slots: [FrameSlot; RING_CAP],
     next_slot: usize,
-    file_writer: Option<std::io::BufWriter<std::fs::File>>,
-    file_open_failed: bool,
-    total_samples_us: Vec<u64>,
-    e2e_samples_us: Vec<u64>,
-    layout_samples_us: Vec<u64>,
-    layout_other_samples_us: Vec<u64>,
-    gui_chrome_samples_us: Vec<u64>,
-    fonts_pre_samples_us: Vec<u64>,
-    phase_a_samples_us: Vec<u64>,
-    fontify_samples_us: Vec<u64>,
-    display_when_samples_us: Vec<u64>,
-    motion_hook_samples_us: Vec<u64>,
-    finish_fonts_samples_us: Vec<u64>,
-    commit_samples_us: Vec<u64>,
-    nested_query_samples_us: Vec<u64>,
-    prep_samples_us: Vec<u64>,
-    render_samples_us: Vec<u64>,
-    acquire_samples_us: Vec<u64>,
-    compile_samples_us: Vec<u64>,
-    atlas_samples_us: Vec<u64>,
-    present_samples_us: Vec<u64>,
+    total_samples_us: BoundedSamples,
+    e2e_samples_us: BoundedSamples,
+    layout_samples_us: BoundedSamples,
+    layout_other_samples_us: BoundedSamples,
+    gui_chrome_samples_us: BoundedSamples,
+    fonts_pre_samples_us: BoundedSamples,
+    phase_a_samples_us: BoundedSamples,
+    fontify_samples_us: BoundedSamples,
+    display_when_samples_us: BoundedSamples,
+    motion_hook_samples_us: BoundedSamples,
+    finish_fonts_samples_us: BoundedSamples,
+    commit_samples_us: BoundedSamples,
+    nested_query_samples_us: BoundedSamples,
+    prep_samples_us: BoundedSamples,
+    render_samples_us: BoundedSamples,
+    acquire_samples_us: BoundedSamples,
+    compile_samples_us: BoundedSamples,
+    atlas_samples_us: BoundedSamples,
+    present_samples_us: BoundedSamples,
+    total_frames: u64,
     total_draw_calls: u64,
     total_atlas_misses: u64,
     total_layout_retries: u64,
-}
-
-impl Default for TraceState {
-    fn default() -> Self {
-        Self {
-            slots: [FrameSlot::default(); RING_CAP],
-            next_slot: 0,
-            file_writer: None,
-            file_open_failed: false,
-            total_samples_us: Vec::new(),
-            e2e_samples_us: Vec::new(),
-            layout_samples_us: Vec::new(),
-            layout_other_samples_us: Vec::new(),
-            gui_chrome_samples_us: Vec::new(),
-            fonts_pre_samples_us: Vec::new(),
-            phase_a_samples_us: Vec::new(),
-            fontify_samples_us: Vec::new(),
-            display_when_samples_us: Vec::new(),
-            motion_hook_samples_us: Vec::new(),
-            finish_fonts_samples_us: Vec::new(),
-            commit_samples_us: Vec::new(),
-            nested_query_samples_us: Vec::new(),
-            prep_samples_us: Vec::new(),
-            render_samples_us: Vec::new(),
-            acquire_samples_us: Vec::new(),
-            compile_samples_us: Vec::new(),
-            atlas_samples_us: Vec::new(),
-            present_samples_us: Vec::new(),
-            total_draw_calls: 0,
-            total_atlas_misses: 0,
-            total_layout_retries: 0,
-        }
-    }
 }
 
 impl TraceState {
@@ -258,104 +256,73 @@ impl TraceState {
         Some(slot)
     }
 
-    fn write_to_file(&mut self, path: &std::path::Path, line: &str) -> bool {
-        if self.file_open_failed {
-            return false;
-        }
-        if self.file_writer.is_none() {
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                Ok(file) => {
-                    self.file_writer = Some(std::io::BufWriter::with_capacity(16 * 1024, file));
-                }
-                Err(_) => {
-                    self.file_open_failed = true;
-                    return false;
-                }
-            }
-        }
-        if let Some(writer) = self.file_writer.as_mut() {
-            let _ = writeln!(writer, "{line}");
-            let _ = writer.flush();
-            return true;
-        }
-        false
+    fn clear_samples(&mut self) {
+        self.total_samples_us.clear();
+        self.e2e_samples_us.clear();
+        self.layout_samples_us.clear();
+        self.layout_other_samples_us.clear();
+        self.gui_chrome_samples_us.clear();
+        self.fonts_pre_samples_us.clear();
+        self.phase_a_samples_us.clear();
+        self.fontify_samples_us.clear();
+        self.display_when_samples_us.clear();
+        self.motion_hook_samples_us.clear();
+        self.finish_fonts_samples_us.clear();
+        self.commit_samples_us.clear();
+        self.nested_query_samples_us.clear();
+        self.prep_samples_us.clear();
+        self.render_samples_us.clear();
+        self.acquire_samples_us.clear();
+        self.compile_samples_us.clear();
+        self.atlas_samples_us.clear();
+        self.present_samples_us.clear();
+        self.total_frames = 0;
+        self.total_draw_calls = 0;
+        self.total_atlas_misses = 0;
+        self.total_layout_retries = 0;
     }
 }
 
-fn config() -> Option<&'static TraceConfig> {
-    TRACE_CONFIG
-        .get_or_init(|| {
-            let dbg = crate::render_debug::config();
-            let slow_ms = std::env::var("NEOMACS_SLOW_FRAME_MS")
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u64>().ok());
+fn threshold_config() -> &'static ThresholdConfig {
+    THRESHOLD_CONFIG.get_or_init(|| {
+        let dbg = crate::render_debug::config();
+        let slow_ms = std::env::var("NEOMACS_SLOW_FRAME_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
 
-            let emit_log = dbg.log_timing || slow_ms.is_some();
-            if !emit_log && !dbg.show_hud {
-                return None;
+        let slow_threshold_us = match (dbg.log_timing, slow_ms) {
+            (true, Some(s)) => dbg.log_min_ms.min(s).saturating_mul(1000),
+            (true, None) => {
+                if dbg.log_min_ms > 0 {
+                    dbg.log_min_ms.saturating_mul(1000)
+                } else {
+                    DEFAULT_SLOW_THRESHOLD_US
+                }
             }
+            (false, Some(s)) => s.saturating_mul(1000),
+            (false, None) => DEFAULT_SLOW_THRESHOLD_US,
+        };
 
-            let threshold_ms = match (dbg.log_timing, slow_ms) {
-                (true, Some(s)) => dbg.log_min_ms.min(s),
-                (true, None) => dbg.log_min_ms,
-                (false, Some(s)) => s,
-                (false, None) => u64::MAX,
-            };
-
-            let log_path = std::env::var_os("NEOMACS_RENDER_DEBUG_LOG")
-                .filter(|v| !v.is_empty())
-                .or_else(|| std::env::var_os("NEOMACS_SLOW_FRAME_LOG").filter(|v| !v.is_empty()))
-                .map(std::path::PathBuf::from);
-
-            let sink = if let Some(path) = log_path {
-                LogSinkKind::File(path)
-            } else if dbg.log_timing
-                && (std::env::var_os("NEOMACS_LOG_FILE").is_some_and(|v| !v.is_empty())
-                    || std::env::var_os("NEOMACS_LOG_TO_FILE").is_some_and(|v| !v.is_empty()))
-            {
-                LogSinkKind::Tracing
-            } else {
-                LogSinkKind::Stderr
-            };
-
-            Some(TraceConfig {
-                emit_log,
-                threshold_us: threshold_ms.saturating_mul(1000),
-                detailed_format: dbg.log_timing,
-                sink,
-            })
-        })
-        .as_ref()
+        ThresholdConfig {
+            slow_threshold_us,
+            hud_enabled: dbg.show_hud,
+            legacy_detailed_format: dbg.log_timing,
+        }
+    })
 }
 
-/// 零开销检查是否启用全链路耗时打点（`NEOMACS_RENDER_DEBUG=log/hud` 或 `NEOMACS_SLOW_FRAME_MS`）。
+/// 零开销检查是否需要为 `neomacs::render::frame` 采集耗时：
+/// 只要 `tracing` 过滤器开启了 `WARN`（含慢帧/默认 `warn` 或热更新 `@frame` / `@frame-detail`），
+/// 或开启了视觉 HUD / `timeline_profiler`，即自动激活。
 #[inline(always)]
 pub fn is_enabled() -> bool {
-    config().is_some() || crate::timeline_profiler::is_enabled()
+    tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::WARN)
+        || threshold_config().hud_enabled
+        || crate::timeline_profiler::is_enabled()
 }
 
 fn state() -> &'static Mutex<TraceState> {
     TRACE_STATE.get_or_init(|| Mutex::new(TraceState::default()))
-}
-
-fn emit_line_with_state(cfg: &TraceConfig, st: &mut TraceState, line: &str) {
-    match &cfg.sink {
-        LogSinkKind::File(path) => {
-            if !st.write_to_file(path, line) {
-                eprintln!("{line}");
-            }
-        }
-        LogSinkKind::Tracing => {
-            tracing::info!(target: "neomacs::render_debug", "{line}");
-        }
-        LogSinkKind::Stderr => {
-            eprintln!("{line}");
-        }
-    }
 }
 
 fn percentile_us(sorted: &[u64], pct: usize) -> u64 {
@@ -512,133 +479,204 @@ pub fn format_detailed_frame_line(
     )
 }
 
-/// 汇总已采集帧的统计摘要（在渲染线程退出或 Benchmark 结束时调用）。
+/// 汇总已采集帧的统计摘要并经统一 `tracing` 管道输出（在渲染线程退出或 Benchmark 结束时调用）。
 pub fn flush_summary() {
-    let Some(cfg) = config() else {
-        return;
-    };
-    if !cfg.emit_log {
+    if !tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::INFO) {
         return;
     }
-    let Ok(mut st) = state().lock() else {
-        return;
-    };
-    if st.total_samples_us.is_empty() {
-        return;
-    }
-    st.total_samples_us.sort_unstable();
-    st.e2e_samples_us.sort_unstable();
-    st.layout_samples_us.sort_unstable();
-    st.layout_other_samples_us.sort_unstable();
-    st.gui_chrome_samples_us.sort_unstable();
-    st.fonts_pre_samples_us.sort_unstable();
-    st.phase_a_samples_us.sort_unstable();
-    st.fontify_samples_us.sort_unstable();
-    st.display_when_samples_us.sort_unstable();
-    st.motion_hook_samples_us.sort_unstable();
-    st.finish_fonts_samples_us.sort_unstable();
-    st.commit_samples_us.sort_unstable();
-    st.nested_query_samples_us.sort_unstable();
-    st.prep_samples_us.sort_unstable();
-    st.render_samples_us.sort_unstable();
-    st.acquire_samples_us.sort_unstable();
-    st.compile_samples_us.sort_unstable();
-    st.atlas_samples_us.sort_unstable();
-    st.present_samples_us.sort_unstable();
-    let n = st.total_samples_us.len();
-    let other_summary = if cfg.detailed_format {
-        Some(format!(
-            "[render-debug-layout-other] layout_frames={} other_p95={:.2}ms other_max={:.2}ms | gchr={:.2}/{:.2} fpre={:.2}/{:.2} pha={:.2}/{:.2} fnt={:.2}/{:.2} dwh={:.2}/{:.2} mot={:.2}/{:.2} ffin={:.2}/{:.2} cmt={:.2}/{:.2} nq={:.2}/{:.2} (p95/max ms)",
-            st.layout_other_samples_us.len(),
-            percentile_us(&st.layout_other_samples_us, 95) as f64 / 1000.0,
-            *st.layout_other_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.gui_chrome_samples_us, 95) as f64 / 1000.0,
-            *st.gui_chrome_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.fonts_pre_samples_us, 95) as f64 / 1000.0,
-            *st.fonts_pre_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.phase_a_samples_us, 95) as f64 / 1000.0,
-            *st.phase_a_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.fontify_samples_us, 95) as f64 / 1000.0,
-            *st.fontify_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.display_when_samples_us, 95) as f64 / 1000.0,
-            *st.display_when_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.motion_hook_samples_us, 95) as f64 / 1000.0,
-            *st.motion_hook_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.finish_fonts_samples_us, 95) as f64 / 1000.0,
-            *st.finish_fonts_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.commit_samples_us, 95) as f64 / 1000.0,
-            *st.commit_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.nested_query_samples_us, 95) as f64 / 1000.0,
-            *st.nested_query_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-        ))
-    } else {
-        None
-    };
-    let line = if cfg.detailed_format {
-        format!(
-            "[render-debug-summary] frames={n} cpu_p50={:.2}ms cpu_p95={:.2}ms cpu_p99={:.2}ms cpu_max={:.2}ms e2e_p95={:.2}ms | layout_p95={:.2}ms layout_max={:.2}ms retries={} | prep_p95={:.2}ms | render_p95={:.2}ms render_max={:.2}ms acq_p95={:.2}ms cmp_p95={:.2}ms | atlas_p95={:.2}ms misses={} | present_p95={:.2}ms avg_draws={:.1}",
-            percentile_us(&st.total_samples_us, 50) as f64 / 1000.0,
-            percentile_us(&st.total_samples_us, 95) as f64 / 1000.0,
-            percentile_us(&st.total_samples_us, 99) as f64 / 1000.0,
-            *st.total_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.e2e_samples_us, 95) as f64 / 1000.0,
-            percentile_us(&st.layout_samples_us, 95) as f64 / 1000.0,
-            *st.layout_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            st.total_layout_retries,
-            percentile_us(&st.prep_samples_us, 95) as f64 / 1000.0,
-            percentile_us(&st.render_samples_us, 95) as f64 / 1000.0,
-            *st.render_samples_us.last().unwrap_or(&0) as f64 / 1000.0,
-            percentile_us(&st.acquire_samples_us, 95) as f64 / 1000.0,
-            percentile_us(&st.compile_samples_us, 95) as f64 / 1000.0,
-            percentile_us(&st.atlas_samples_us, 95) as f64 / 1000.0,
-            st.total_atlas_misses,
-            percentile_us(&st.present_samples_us, 95) as f64 / 1000.0,
-            st.total_draw_calls as f64 / n as f64,
-        )
-    } else {
-        format!(
-            "[slow-frame-summary] frames={n} total_p50_us={} total_p95_us={} total_p99_us={} total_max_us={} | layout_p95_us={} layout_max_us={} layout_retries={} | prep_p95_us={} | render_p95_us={} render_max_us={} | atlas_p95_us={} atlas_misses={} | present_p95_us={} avg_draws={:.1}",
-            percentile_us(&st.total_samples_us, 50),
-            percentile_us(&st.total_samples_us, 95),
-            percentile_us(&st.total_samples_us, 99),
-            *st.total_samples_us.last().unwrap_or(&0),
-            percentile_us(&st.layout_samples_us, 95),
-            *st.layout_samples_us.last().unwrap_or(&0),
-            st.total_layout_retries,
-            percentile_us(&st.prep_samples_us, 95),
-            percentile_us(&st.render_samples_us, 95),
-            *st.render_samples_us.last().unwrap_or(&0),
-            percentile_us(&st.atlas_samples_us, 95),
-            st.total_atlas_misses,
-            percentile_us(&st.present_samples_us, 95),
-            st.total_draw_calls as f64 / n as f64,
+    let summary_data = {
+        let Ok(mut st) = state().lock() else {
+            return;
+        };
+        if st.total_samples_us.is_empty() {
+            return;
+        }
+        let total = st.total_samples_us.sorted_vec();
+        let e2e = st.e2e_samples_us.sorted_vec();
+        let layout = st.layout_samples_us.sorted_vec();
+        let layout_other = st.layout_other_samples_us.sorted_vec();
+        let gui_chrome = st.gui_chrome_samples_us.sorted_vec();
+        let fonts_pre = st.fonts_pre_samples_us.sorted_vec();
+        let phase_a = st.phase_a_samples_us.sorted_vec();
+        let fontify = st.fontify_samples_us.sorted_vec();
+        let display_when = st.display_when_samples_us.sorted_vec();
+        let motion_hook = st.motion_hook_samples_us.sorted_vec();
+        let finish_fonts = st.finish_fonts_samples_us.sorted_vec();
+        let commit = st.commit_samples_us.sorted_vec();
+        let nested_query = st.nested_query_samples_us.sorted_vec();
+        let prep = st.prep_samples_us.sorted_vec();
+        let render = st.render_samples_us.sorted_vec();
+        let acquire = st.acquire_samples_us.sorted_vec();
+        let compile = st.compile_samples_us.sorted_vec();
+        let atlas = st.atlas_samples_us.sorted_vec();
+        let present = st.present_samples_us.sorted_vec();
+
+        let frames = st.total_frames.max(total.len() as u64);
+        let window_frames = total.len();
+        let total_draws = st.total_draw_calls;
+        let total_misses = st.total_atlas_misses;
+        let total_retries = st.total_layout_retries;
+        let layout_frames = st.layout_other_samples_us.len();
+
+        st.clear_samples();
+
+        (
+            frames,
+            window_frames,
+            total,
+            e2e,
+            layout,
+            layout_other,
+            gui_chrome,
+            fonts_pre,
+            phase_a,
+            fontify,
+            display_when,
+            motion_hook,
+            finish_fonts,
+            commit,
+            nested_query,
+            prep,
+            render,
+            acquire,
+            compile,
+            atlas,
+            present,
+            total_draws,
+            total_misses,
+            total_retries,
+            layout_frames,
         )
     };
-    st.total_samples_us.clear();
-    st.e2e_samples_us.clear();
-    st.layout_samples_us.clear();
-    st.layout_other_samples_us.clear();
-    st.gui_chrome_samples_us.clear();
-    st.fonts_pre_samples_us.clear();
-    st.phase_a_samples_us.clear();
-    st.fontify_samples_us.clear();
-    st.display_when_samples_us.clear();
-    st.motion_hook_samples_us.clear();
-    st.finish_fonts_samples_us.clear();
-    st.commit_samples_us.clear();
-    st.nested_query_samples_us.clear();
-    st.prep_samples_us.clear();
-    st.render_samples_us.clear();
-    st.acquire_samples_us.clear();
-    st.compile_samples_us.clear();
-    st.atlas_samples_us.clear();
-    st.present_samples_us.clear();
-    st.total_draw_calls = 0;
-    st.total_atlas_misses = 0;
-    st.total_layout_retries = 0;
-    emit_line_with_state(cfg, &mut st, &line);
-    if let Some(other_line) = other_summary {
-        emit_line_with_state(cfg, &mut st, &other_line);
+
+    let (
+        frames,
+        window_frames,
+        total,
+        e2e,
+        layout,
+        layout_other,
+        gui_chrome,
+        fonts_pre,
+        phase_a,
+        fontify,
+        display_when,
+        motion_hook,
+        finish_fonts,
+        commit,
+        nested_query,
+        prep,
+        render,
+        acquire,
+        compile,
+        atlas,
+        present,
+        total_draws,
+        total_misses,
+        total_retries,
+        layout_frames,
+    ) = summary_data;
+
+    let cpu_p50_us = percentile_us(&total, 50);
+    let cpu_p95_us = percentile_us(&total, 95);
+    let cpu_p99_us = percentile_us(&total, 99);
+    let cpu_max_us = *total.last().unwrap_or(&0);
+    let e2e_p95_us = percentile_us(&e2e, 95);
+    let layout_p95_us = percentile_us(&layout, 95);
+    let layout_max_us = *layout.last().unwrap_or(&0);
+    let prep_p95_us = percentile_us(&prep, 95);
+    let render_p95_us = percentile_us(&render, 95);
+    let render_max_us = *render.last().unwrap_or(&0);
+    let acquire_p95_us = percentile_us(&acquire, 95);
+    let compile_p95_us = percentile_us(&compile, 95);
+    let atlas_p95_us = percentile_us(&atlas, 95);
+    let present_p95_us = percentile_us(&present, 95);
+    let avg_draws = if frames > 0 {
+        total_draws as f64 / frames as f64
+    } else {
+        0.0
+    };
+
+    tracing::info!(
+        target: targets::RENDER_FRAME,
+        kind = "summary",
+        frames,
+        window_frames,
+        cpu_p50_us,
+        cpu_p95_us,
+        cpu_p99_us,
+        cpu_max_us,
+        e2e_p95_us,
+        layout_p95_us,
+        layout_max_us,
+        retries = total_retries,
+        prep_p95_us,
+        render_p95_us,
+        render_max_us,
+        acquire_p95_us,
+        compile_p95_us,
+        atlas_p95_us,
+        atlas_misses = total_misses,
+        present_p95_us,
+        avg_draws,
+        "[render-debug-summary] frames={frames} cpu_p50={:.2}ms cpu_p95={:.2}ms cpu_p99={:.2}ms cpu_max={:.2}ms e2e_p95={:.2}ms | layout_p95={:.2}ms layout_max={:.2}ms retries={total_retries} | prep_p95={:.2}ms | render_p95={:.2}ms render_max={:.2}ms acq_p95={:.2}ms cmp_p95={:.2}ms | atlas_p95={:.2}ms misses={total_misses} | present_p95={:.2}ms avg_draws={avg_draws:.1}",
+        cpu_p50_us as f64 / 1000.0,
+        cpu_p95_us as f64 / 1000.0,
+        cpu_p99_us as f64 / 1000.0,
+        cpu_max_us as f64 / 1000.0,
+        e2e_p95_us as f64 / 1000.0,
+        layout_p95_us as f64 / 1000.0,
+        layout_max_us as f64 / 1000.0,
+        prep_p95_us as f64 / 1000.0,
+        render_p95_us as f64 / 1000.0,
+        render_max_us as f64 / 1000.0,
+        acquire_p95_us as f64 / 1000.0,
+        compile_p95_us as f64 / 1000.0,
+        atlas_p95_us as f64 / 1000.0,
+        present_p95_us as f64 / 1000.0,
+    );
+
+    if (threshold_config().legacy_detailed_format
+        || tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::TRACE))
+        && layout_frames > 0
+    {
+        tracing::info!(
+            target: targets::RENDER_FRAME,
+            kind = "layout_other_summary",
+            layout_frames,
+            other_p95_us = percentile_us(&layout_other, 95),
+            other_max_us = *layout_other.last().unwrap_or(&0),
+            gui_chrome_p95_us = percentile_us(&gui_chrome, 95),
+            fonts_pre_p95_us = percentile_us(&fonts_pre, 95),
+            phase_a_p95_us = percentile_us(&phase_a, 95),
+            fontify_p95_us = percentile_us(&fontify, 95),
+            display_when_p95_us = percentile_us(&display_when, 95),
+            motion_hook_p95_us = percentile_us(&motion_hook, 95),
+            finish_fonts_p95_us = percentile_us(&finish_fonts, 95),
+            commit_p95_us = percentile_us(&commit, 95),
+            nested_query_p95_us = percentile_us(&nested_query, 95),
+            "[render-debug-layout-other] layout_frames={layout_frames} other_p95={:.2}ms other_max={:.2}ms | gchr={:.2}/{:.2} fpre={:.2}/{:.2} pha={:.2}/{:.2} fnt={:.2}/{:.2} dwh={:.2}/{:.2} mot={:.2}/{:.2} ffin={:.2}/{:.2} cmt={:.2}/{:.2} nq={:.2}/{:.2} (p95/max ms)",
+            percentile_us(&layout_other, 95) as f64 / 1000.0,
+            *layout_other.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&gui_chrome, 95) as f64 / 1000.0,
+            *gui_chrome.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&fonts_pre, 95) as f64 / 1000.0,
+            *fonts_pre.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&phase_a, 95) as f64 / 1000.0,
+            *phase_a.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&fontify, 95) as f64 / 1000.0,
+            *fontify.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&display_when, 95) as f64 / 1000.0,
+            *display_when.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&motion_hook, 95) as f64 / 1000.0,
+            *motion_hook.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&finish_fonts, 95) as f64 / 1000.0,
+            *finish_fonts.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&commit, 95) as f64 / 1000.0,
+            *commit.last().unwrap_or(&0) as f64 / 1000.0,
+            percentile_us(&nested_query, 95) as f64 / 1000.0,
+            *nested_query.last().unwrap_or(&0) as f64 / 1000.0,
+        );
     }
 }
 
@@ -683,17 +721,24 @@ pub fn peek_pre_render(pres: PresentationId) -> PreRenderTimingSnapshot {
 
 #[inline]
 pub fn record_render(pres: PresentationId, timing: RenderFrameTiming) -> Option<FrameTimingSummary> {
-    let cfg_opt = config();
+    let warn_on = tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::WARN);
+    let info_on = tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::INFO);
+    let debug_on = tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::DEBUG);
+    let trace_on = tracing::enabled!(target: targets::RENDER_FRAME, tracing::Level::TRACE);
+    let cfg = threshold_config();
     let prof_on = crate::timeline_profiler::is_enabled();
-    if cfg_opt.is_none() && !prof_on {
+
+    if !warn_on && !cfg.hud_enabled && !prof_on {
         return None;
     }
+
     let slot = {
         let Ok(mut st) = state().lock() else {
             return None;
         };
         st.take_slot(pres.get()).unwrap_or_default()
     };
+
     if prof_on {
         crate::timeline_profiler::record_aligned_frame(
             pres.get(),
@@ -702,99 +747,150 @@ pub fn record_render(pres: PresentationId, timing: RenderFrameTiming) -> Option<
             &timing,
         );
     }
-    let cfg = cfg_opt?;
+
     if timing.suppress_log {
         return None;
     }
-    let Ok(mut st) = state().lock() else {
-        return None;
-    };
+
     let summary = compute_timing_summary(slot.layout, slot.prepare, &timing);
     let l = slot.layout.unwrap_or_default();
     let p = slot.prepare.unwrap_or_default();
 
-    if !cfg.emit_log {
-        return Some(summary);
+    // 仅在启用汇总或逐帧日志时累加有界分位数窗口。
+    if info_on
+        && let Ok(mut st) = state().lock()
+    {
+        st.total_frames = st.total_frames.saturating_add(1);
+        st.total_samples_us.push(summary.total_cpu_us);
+        st.e2e_samples_us.push(summary.e2e_us);
+        st.layout_samples_us.push(l.layout_us);
+        if l.layout_us > 0 {
+            let other_us = l
+                .layout_us
+                .saturating_sub(l.snap_us)
+                .saturating_sub(l.comp_us)
+                .saturating_sub(l.walk_us);
+            st.layout_other_samples_us.push(other_us);
+            st.gui_chrome_samples_us.push(l.gui_chrome_us);
+            st.fonts_pre_samples_us.push(l.fonts_pre_us);
+            st.phase_a_samples_us.push(l.phase_a_us);
+            st.fontify_samples_us.push(l.fontify_us);
+            st.display_when_samples_us.push(l.display_when_us);
+            st.motion_hook_samples_us.push(l.motion_hook_us);
+            st.finish_fonts_samples_us.push(l.finish_fonts_us);
+            st.commit_samples_us.push(l.commit_us);
+            st.nested_query_samples_us.push(l.nested_query_us);
+        }
+        st.prep_samples_us.push(p.prep_us);
+        st.render_samples_us.push(summary.render_cpu_us);
+        st.acquire_samples_us.push(timing.acquire_us);
+        st.compile_samples_us.push(timing.compile_us);
+        st.atlas_samples_us
+            .push(timing.atlas_raster_us.saturating_add(timing.atlas_upload_us));
+        st.present_samples_us.push(timing.present_us);
+        st.total_draw_calls = st.total_draw_calls.saturating_add(timing.draw_calls as u64);
+        st.total_atlas_misses = st
+            .total_atlas_misses
+            .saturating_add(timing.atlas_misses as u64);
+        st.total_layout_retries = st.total_layout_retries.saturating_add(l.retries as u64);
     }
 
-    let legacy_total_us = l
-        .layout_us
-        .saturating_add(p.prep_us)
-        .saturating_add(timing.render_us)
-        .saturating_add(timing.present_us);
-    let sample_total_us = if cfg.detailed_format {
-        summary.total_cpu_us
+    let is_slow = summary.total_cpu_us >= cfg.slow_threshold_us;
+    let why = if timing.reasons.is_empty() {
+        "-"
     } else {
-        legacy_total_us
+        timing.reasons.as_str()
     };
+    let atlas_us = timing.atlas_raster_us.saturating_add(timing.atlas_upload_us);
 
-    st.total_samples_us.push(sample_total_us);
-    st.e2e_samples_us.push(summary.e2e_us);
-    st.layout_samples_us.push(l.layout_us);
-    if l.layout_us > 0 {
-        let other_us = l
-            .layout_us
-            .saturating_sub(l.snap_us)
-            .saturating_sub(l.comp_us)
-            .saturating_sub(l.walk_us);
-        st.layout_other_samples_us.push(other_us);
-        st.gui_chrome_samples_us.push(l.gui_chrome_us);
-        st.fonts_pre_samples_us.push(l.fonts_pre_us);
-        st.phase_a_samples_us.push(l.phase_a_us);
-        st.fontify_samples_us.push(l.fontify_us);
-        st.display_when_samples_us.push(l.display_when_us);
-        st.motion_hook_samples_us.push(l.motion_hook_us);
-        st.finish_fonts_samples_us.push(l.finish_fonts_us);
-        st.commit_samples_us.push(l.commit_us);
-        st.nested_query_samples_us.push(l.nested_query_us);
-    }
-    st.prep_samples_us.push(p.prep_us);
-    st.render_samples_us.push(if cfg.detailed_format {
-        summary.render_cpu_us
-    } else {
-        timing.render_us
-    });
-    st.acquire_samples_us.push(timing.acquire_us);
-    st.compile_samples_us.push(timing.compile_us);
-    st.atlas_samples_us
-        .push(timing.atlas_raster_us.saturating_add(timing.atlas_upload_us));
-    st.present_samples_us.push(timing.present_us);
-    st.total_draw_calls = st.total_draw_calls.saturating_add(timing.draw_calls as u64);
-    st.total_atlas_misses = st
-        .total_atlas_misses
-        .saturating_add(timing.atlas_misses as u64);
-    st.total_layout_retries = st.total_layout_retries.saturating_add(l.retries as u64);
-
-    if sample_total_us >= cfg.threshold_us {
-        let line = if cfg.detailed_format {
-            format_detailed_frame_line(pres, &l, &p, &timing, &summary)
-        } else {
-            format!(
-                "[slow-frame] mode={} pres={} total_ms={:.3} | layout_us={} full_win={} rows={}/{} retries={} ov_full={} cow={} | prep_us={} skip={} scene_rows={}/{} | render_us={} atlas_miss={} atlas_us={} upload_us={} upload_calls={} draws={} present_us={}",
-                timing.mode,
-                pres.get(),
-                legacy_total_us as f64 / 1000.0,
-                l.layout_us,
-                l.full_windows,
-                l.relaid_rows,
-                l.reused_rows,
-                l.retries,
-                l.overlay_full_retries,
-                l.cow_copies,
-                p.prep_us,
-                u8::from(p.skipped_predecessor),
-                p.scene_rows,
-                p.scene_reused_rows,
-                timing.render_us,
-                timing.atlas_misses,
-                timing.atlas_raster_us,
-                timing.atlas_upload_us,
-                timing.atlas_upload_calls,
-                timing.draw_calls,
-                timing.present_us,
-            )
-        };
-        emit_line_with_state(cfg, &mut st, &line);
+    // 在锁外发射结构化事件，避免持锁重入自定义 Subscriber Layer。
+    if is_slow && warn_on {
+        let line = format_detailed_frame_line(pres, &l, &p, &timing, &summary);
+        tracing::warn!(
+            target: targets::RENDER_FRAME,
+            kind = "slow_frame",
+            pres = pres.get(),
+            mode = timing.mode,
+            why,
+            total_cpu_us = summary.total_cpu_us,
+            e2e_us = summary.e2e_us,
+            layout_us = summary.layout_us,
+            prep_us = summary.prep_us,
+            render_cpu_us = summary.render_cpu_us,
+            acquire_us = summary.acquire_us,
+            compile_us = summary.compile_us,
+            present_us = summary.present_us,
+            atlas_us,
+            atlas_misses = timing.atlas_misses,
+            draws = timing.draw_calls,
+            retries = l.retries,
+            "{line}"
+        );
+    } else if trace_on {
+        let line = format_detailed_frame_line(pres, &l, &p, &timing, &summary);
+        tracing::trace!(
+            target: targets::RENDER_FRAME,
+            kind = "frame_detail",
+            pres = pres.get(),
+            mode = timing.mode,
+            why,
+            total_cpu_us = summary.total_cpu_us,
+            e2e_us = summary.e2e_us,
+            layout_us = summary.layout_us,
+            gui_chrome_us = l.gui_chrome_us,
+            fonts_pre_us = l.fonts_pre_us,
+            phase_a_us = l.phase_a_us,
+            fontify_us = l.fontify_us,
+            display_when_us = l.display_when_us,
+            motion_hook_us = l.motion_hook_us,
+            finish_fonts_us = l.finish_fonts_us,
+            commit_us = l.commit_us,
+            nested_query_us = l.nested_query_us,
+            nested_query_count = l.nested_query_count,
+            q_lp_us = summary.q_lp_us,
+            prep_us = summary.prep_us,
+            q_pr_us = summary.q_pr_us,
+            render_cpu_us = summary.render_cpu_us,
+            acquire_us = summary.acquire_us,
+            compile_us = summary.compile_us,
+            pack_upload_us = summary.pack_upload_us,
+            encode_submit_us = summary.encode_submit_us,
+            chrome_us = summary.chrome_us,
+            present_us = summary.present_us,
+            atlas_us,
+            atlas_misses = timing.atlas_misses,
+            draws = timing.draw_calls,
+            retries = l.retries,
+            "{line}"
+        );
+    } else if debug_on {
+        tracing::debug!(
+            target: targets::RENDER_FRAME,
+            kind = "frame",
+            pres = pres.get(),
+            mode = timing.mode,
+            why,
+            total_cpu_us = summary.total_cpu_us,
+            e2e_us = summary.e2e_us,
+            layout_us = summary.layout_us,
+            prep_us = summary.prep_us,
+            render_cpu_us = summary.render_cpu_us,
+            acquire_us = summary.acquire_us,
+            present_us = summary.present_us,
+            draws = timing.draw_calls,
+            atlas_misses = timing.atlas_misses,
+            retries = l.retries,
+            "frame pres={} cpu={:.2}ms e2e={:.2}ms layout={:.2}ms prep={:.2}ms render={:.2}ms acq={:.2}ms present={:.2}ms draws={}",
+            pres.get(),
+            summary.total_cpu_us as f64 / 1000.0,
+            summary.e2e_us as f64 / 1000.0,
+            summary.layout_us as f64 / 1000.0,
+            summary.prep_us as f64 / 1000.0,
+            summary.render_cpu_us as f64 / 1000.0,
+            summary.acquire_us as f64 / 1000.0,
+            summary.present_us as f64 / 1000.0,
+            timing.draw_calls,
+        );
     }
 
     Some(summary)
@@ -867,5 +963,17 @@ mod tests {
         assert!(line.contains("[render-debug] pres=42 path=scene-ir why=redisplay"));
         assert!(line.contains("layout=0.60ms(snap=0.12 comp=0.04 walk=0.38 other=0.06[gchr=0.00 fpre=0.00 pha=0.00 fnt=0.03 dwh=0.00 mot=0.00 ffin=0.01 cmt=0.01 rem=0.01 nq=0.00/0]"));
         assert!(line.contains("render=0.50ms(acq=12.00 cmp=0.15 pack=0.10 enc=0.18 chr=0.07"));
+    }
+
+    #[test]
+    fn bounded_samples_caps_memory_at_window_size() {
+        let mut samples = BoundedSamples::default();
+        for i in 0..(MAX_SUMMARY_SAMPLES as u64 + 500) {
+            samples.push(i);
+        }
+        assert_eq!(samples.len(), MAX_SUMMARY_SAMPLES);
+        let sorted = samples.sorted_vec();
+        assert_eq!(sorted.first().copied(), Some(500));
+        assert_eq!(sorted.last().copied(), Some(MAX_SUMMARY_SAMPLES as u64 + 499));
     }
 }
