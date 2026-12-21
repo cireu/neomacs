@@ -288,6 +288,8 @@ const _: () = {
                 + (align_of::<TaggedHeap>() - size_of::<std::cell::Cell<u8>>())
                 + size_of::<crate::tagged::riptide::RiptideState>()
                 + size_of::<super::string_props::StringPropSideTable>()
+                + size_of::<std::cell::Cell<usize>>()
+                + size_of::<Vec<(usize, usize)>>()
     );
     assert!(align_of::<TaggedHeap>() == 8);
     assert!(offset_of!(TaggedHeap, mutator_gc) == 24);

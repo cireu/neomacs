@@ -143,6 +143,46 @@ impl TaggedHeap {
         }
     }
 
+    /// 并发标记期关闭多区间黑分配 cons region：依据关闭瞬间的 `(cur, next_iv_addr)`
+    /// 精确切分已消耗区间并逐段写入 `black_born_regions`，绝不跨越中间既有活对象。
+    #[cold]
+    #[inline(never)]
+    pub(super) fn close_black_cons_intervals(&mut self, cur: usize, next_iv_addr: usize) {
+        debug_assert!(self.current_mutator_gc().black_cons_region_start.is_none());
+        let intervals = std::mem::take(&mut self.open_black_cons_intervals);
+        if intervals.is_empty() {
+            return;
+        }
+        // 找到正在消费（或刚消费完）的当前区间下标：
+        // - `next_iv_addr == 0`：已推进到最后一段区间；
+        // - `next_iv_addr != 0`：队列下一段的首地址为 `intervals[k].0`，当前段即 `k - 1`。
+        let current_idx = if next_iv_addr == 0 {
+            intervals.len() - 1
+        } else {
+            let next_idx = intervals
+                .iter()
+                .position(|&(start, _)| start == next_iv_addr)
+                .expect("open_black_cons_intervals 必须包含 cons_next_interval");
+            debug_assert!(next_idx >= 1, "第一段区间在打开时已弹入 cur/lim");
+            next_idx - 1
+        };
+        let regions = &mut self.current_mutator_gc_mut().black_born_regions;
+        for &(iv_start, iv_end) in &intervals[..current_idx] {
+            if let Some(region) = BlackBornRegion::new_cons(iv_start, iv_end) {
+                regions.push(region);
+            }
+        }
+        let (cur_start, cur_end) = intervals[current_idx];
+        debug_assert!(cur >= cur_start && cur <= cur_end);
+        if let Some(region) = BlackBornRegion::new_cons(cur_start, cur) {
+            regions.push(region);
+        }
+        // 归还空 Vec 的容量以便下次并发期复用，避免反复堆分配。
+        let mut reuse = intervals;
+        reuse.clear();
+        self.open_black_cons_intervals = reuse;
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn close_black_float_region(&mut self, cur: usize) {

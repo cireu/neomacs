@@ -954,6 +954,9 @@ impl PublishedGcImage {
     pub(in crate::tagged::gc) unsafe fn from_legacy(
         heap: &mut TaggedHeap,
     ) -> Result<Self, ImageError> {
+        if heap.cons_next_interval.get() != 0 || !heap.open_black_cons_intervals.is_empty() {
+            return Err(ImageError::RegionsOpen);
+        }
         validate_closed(
             heap.current_mutator_gc(),
             heap.current_mutator_satb(),
@@ -988,13 +991,19 @@ impl PublishedGcImage {
         self,
         heap: &mut TaggedHeap,
     ) -> Result<(), RestoreImageFailure> {
-        let result = validate_closed(
-            heap.current_mutator_gc(),
-            heap.current_mutator_satb(),
-            &heap.jit,
-            &heap.region_book,
-            &OwnerAllocRegion::new(),
-        )
+        let result = if heap.cons_next_interval.get() != 0
+            || !heap.open_black_cons_intervals.is_empty()
+        {
+            Err(ImageError::RegionsOpen)
+        } else {
+            validate_closed(
+                heap.current_mutator_gc(),
+                heap.current_mutator_satb(),
+                &heap.jit,
+                &heap.region_book,
+                &OwnerAllocRegion::new(),
+            )
+        }
         .and_then(|()| {
             if !self.facts.roots.is_empty() {
                 Err(ImageError::ExecutionRoots)
@@ -1071,13 +1080,19 @@ impl PublishedGcImage {
             // SAFETY: upheld by caller contract.
             return unsafe { self.restore_legacy(heap) };
         }
-        let result = validate_closed(
-            heap.current_mutator_gc(),
-            heap.current_mutator_satb(),
-            &heap.jit,
-            &heap.region_book,
-            &OwnerAllocRegion::new(),
-        )
+        let result = if heap.cons_next_interval.get() != 0
+            || !heap.open_black_cons_intervals.is_empty()
+        {
+            Err(ImageError::RegionsOpen)
+        } else {
+            validate_closed(
+                heap.current_mutator_gc(),
+                heap.current_mutator_satb(),
+                &heap.jit,
+                &heap.region_book,
+                &OwnerAllocRegion::new(),
+            )
+        }
         .and_then(|()| {
             if !self.facts.roots.is_empty() {
                 Err(ImageError::ExecutionRoots)

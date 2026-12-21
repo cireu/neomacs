@@ -32,8 +32,12 @@ fn free_list(heap: &TaggedHeap) -> Vec<usize> {
     let mut out = Vec::new();
     for mut cell in heap.cons_allocator.free_heads() {
         while !cell.is_null() {
-            out.push(cell as usize);
-            cell = unsafe { (*cell).free_next() };
+            let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(cell) };
+            let len_cells = len_bytes / size_of::<ConsCell>();
+            for offset in 0..len_cells {
+                out.push(cell as usize + offset * size_of::<ConsCell>());
+            }
+            cell = next;
         }
     }
     out
@@ -99,8 +103,9 @@ fn a_full_block_rolls_over_into_a_fresh_block() {
     );
 }
 
-/// Free-list regions: the head plus every cell after it at the next address,
-/// stopping at the first gap; the rest of the list stays.
+/// Interval-based free-list regions: a single refill claims the head interval
+/// plus subsequent same-block intervals up to the budget; exhausting the first
+/// interval hops inline across live-cell gaps without another refill.
 #[test]
 fn a_free_list_region_is_one_adjacent_run() {
     let mut heap = TaggedHeap::new();
@@ -122,24 +127,37 @@ fn a_free_list_region_is_one_adjacent_run() {
     assert_eq!(list[0], cell_addr(cells[10]), "lowest dead cell first");
     assert_eq!(list.len(), 10 + 19, "every dead cell, nothing else");
 
+    let refills_before = heap.region_stats.cons_refills();
     let got = cons(&mut heap, 100);
     assert_eq!(cell_addr(got), cell_addr(cells[10]));
     assert_eq!(heap.region_book.cons, ConsRegionSource::FreeListRun);
+    assert_eq!(heap.region_stats.cons_refills(), refills_before + 1);
     let (cur, lim) = heap.cons_region_for_test();
     assert_eq!(cur, cell_addr(cells[11]));
-    assert_eq!(lim, cell_addr(cells[20]), "the run stops at the gap at 20");
+    assert_eq!(lim, cell_addr(cells[20]), "the active interval stops at the gap at 20");
     assert_eq!(
-        heap.cons_allocator.free_heads()[0] as usize,
-        cell_addr(cells[21])
+        heap.cons_next_interval_for_test(),
+        cell_addr(cells[21]),
+        "the subsequent interval after gap 20 is queued inline for zero-refill hopping"
     );
-    // Use the run up; the next region is the next run.
+    assert!(
+        heap.cons_allocator.free_heads().is_empty(),
+        "both intervals (29 cells <= 128 budget) were claimed in one grant"
+    );
+    // Exhaust the first interval; crossing gap 20 hops inline with zero additional refill.
     for i in 11..20 {
         assert_eq!(cell_addr(cons(&mut heap, i)), cell_addr(cells[i as usize]));
     }
     let next = cons(&mut heap, 21);
     assert_eq!(cell_addr(next), cell_addr(cells[21]));
+    assert_eq!(
+        heap.region_stats.cons_refills(),
+        refills_before + 1,
+        "hopping to [21..40) must not trigger a slow-path refill"
+    );
     let (_, lim) = heap.cons_region_for_test();
     assert_eq!(lim, cell_addr(cells[40]));
+    assert_eq!(heap.cons_next_interval_for_test(), 0);
 }
 
 /// Closing gives back exactly the unused cells: a block tail rewinds its
@@ -652,6 +670,238 @@ fn promotion_does_not_tenure_a_regions_reserved_slots() {
         assert!(
             !page.is_allocated(index),
             "reserved slot {index} was freed, not tenured"
+        );
+    }
+}
+
+/// 区间链表清扫：全死（除单哨兵）的大段连续死槽合并为单个区间头，写头开销 O(1)。
+#[test]
+fn interval_freelist_sweep_coalesces_contiguous_dead_cells_into_one_interval() {
+    let mut block = ConsBlock::new();
+    let (first, granted) = block.reserve_tail(CONS_BLOCK_SIZE);
+    assert_eq!((first, granted), (0, CONS_BLOCK_SIZE));
+    let mut head = std::ptr::null_mut();
+    let live = block.sweep(&mut head);
+    assert_eq!(live, 0);
+    assert_eq!(head, block.cells_ptr());
+    let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(head) };
+    assert_eq!(len_bytes, CONS_BLOCK_SIZE * size_of::<ConsCell>());
+    assert!(next.is_null(), "整块连续死槽应合并为单个尾区间");
+}
+
+/// 棋盘格碎片块：64 个 1-cell 碎洞被 64 个活对象隔开，单次 refill 即可跨洞内联消费完，
+/// 且全程精确记账视图（`counts`）一步不差。
+#[test]
+fn interval_freelist_checkerboard_hops_without_refills_and_keeps_exact_counts() {
+    let mut heap = TaggedHeap::new();
+    // 128 格：偶数位保留活对象，奇数位全部死亡（64 个 1-cell 孤立碎洞）。
+    let cells: Vec<TaggedValue> = (0..128).map(|i| cons(&mut heap, i)).collect();
+    let kept: Vec<TaggedValue> = cells
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, c)| *c)
+        .collect();
+    heap.collect_rooted(kept.iter().copied());
+
+    let refills_before = heap.region_stats.cons_refills();
+    let base_counts = counts(&heap);
+    for step in 0..64usize {
+        let got = cons(&mut heap, 1000 + step as i64);
+        assert_eq!(
+            cell_addr(got),
+            cell_addr(cells[step * 2 + 1]),
+            "第 {step} 次分配应精确落入奇数碎洞 {}",
+            step * 2 + 1
+        );
+        assert_eq!(
+            heap.region_stats.cons_refills(),
+            refills_before + 1,
+            "跨过第 {step} 个活对象空洞不得触发额外 refill"
+        );
+        let expected = (
+            base_counts.0 + (step + 1) as u64,
+            base_counts.1 + step + 1,
+            base_counts.2 + (step + 1) * size_of::<ConsCell>(),
+            base_counts.3 + step + 1,
+        );
+        assert_eq!(counts(&heap), expected, "step {step} 精确记账视图必须一致");
+    }
+    assert_eq!(heap.cons_next_interval_for_test(), 0);
+    // 校验 64 个活对象丝毫未损。
+    for (idx, val) in kept.iter().enumerate() {
+        assert_eq!(
+            unsafe { (*val.as_cons_ptr().unwrap()).car() },
+            TaggedValue::fixnum((idx * 2) as i64)
+        );
+    }
+}
+
+/// 多区间 region 在区间中段以及恰好在区间边界（`tail_unused == 0 && next_iv != 0`）关闭后，
+/// 正确退款、归还全部剩余区间，并在重开后按序无重无漏继续分配。
+#[test]
+fn interval_freelist_partial_and_boundary_close_returns_all_remaining_intervals() {
+    let mut heap = TaggedHeap::new();
+    // 构造 3 段空洞：[2..5) (3格), [6..10) (4格), [12..17) (5格) -> 共 12 个空闲格。
+    let cells: Vec<TaggedValue> = (0..20).map(|i| cons(&mut heap, i)).collect();
+    let kept: Vec<TaggedValue> = cells
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !((2..5).contains(i) || (6..10).contains(i) || (12..17).contains(i)))
+        .map(|(_, c)| *c)
+        .collect();
+    heap.collect_rooted(kept.iter().copied());
+
+    // 1. 消费第 1 段中的 2 格（2, 3），在区间中段（剩余 4 + [6..10) + [12..17)）关闭。
+    let c0 = cons(&mut heap, 100);
+    let c1 = cons(&mut heap, 101);
+    assert_eq!(cell_addr(c0), cell_addr(cells[2]));
+    assert_eq!(cell_addr(c1), cell_addr(cells[3]));
+    let expected_after_2 = counts(&heap);
+    heap.close_alloc_regions();
+    assert_eq!(heap.cons_region_for_test(), (0, 0));
+    assert_eq!(heap.cons_next_interval_for_test(), 0);
+    assert_eq!(counts(&heap), expected_after_2);
+    assert_eq!(free_list(&heap).len(), 10);
+    heap.cons_allocator.verify();
+
+    // 2. 重开并恰好消耗完第 1 段残余的最后 1 格（cell 4），在 `cur == lim && next_iv != 0` 边界关闭。
+    let c2 = cons(&mut heap, 102);
+    assert_eq!(cell_addr(c2), cell_addr(cells[4]));
+    let (cur, lim) = heap.cons_region_for_test();
+    assert_eq!(cur, lim, "第一段已用尽，处于区间边界");
+    assert_eq!(heap.cons_next_interval_for_test(), cell_addr(cells[6]));
+    let expected_after_3 = counts(&heap);
+    heap.close_alloc_regions();
+    assert_eq!(heap.cons_region_for_test(), (0, 0));
+    assert_eq!(heap.cons_next_interval_for_test(), 0);
+    assert_eq!(counts(&heap), expected_after_3);
+    assert_eq!(free_list(&heap).len(), 9);
+    heap.cons_allocator.verify();
+
+    // 3. 重开消耗剩余全部 9 格（[6..10) 与 [12..17)），验证顺序与唯一性。
+    let expected_slots = [6usize, 7, 8, 9, 12, 13, 14, 15, 16];
+    let refills_before = heap.region_stats.cons_refills();
+    for (idx, slot) in expected_slots.iter().enumerate() {
+        let got = cons(&mut heap, 200 + idx as i64);
+        assert_eq!(cell_addr(got), cell_addr(cells[*slot]));
+    }
+    assert_eq!(heap.region_stats.cons_refills(), refills_before + 1);
+    heap.close_alloc_regions();
+    heap.cons_allocator.verify();
+}
+
+/// 延迟清扫期（`sweep_in_progress`）借出多区间黑分配 region：
+/// 中途关闭后，已发出格保持 marked，未发尾部与未消费后续区间全部反标黑，中间活格不受影响。
+#[test]
+fn interval_freelist_deferred_sweep_premarks_and_unmarks_unused_intervals() {
+    let mut heap = TaggedHeap::new();
+    let cells: Vec<TaggedValue> = (0..32).map(|i| cons(&mut heap, i)).collect();
+    // 保留 0..4, 10, 20..32；死洞：[4..10) 与 [11..20)。
+    let kept: Vec<TaggedValue> = cells
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i < 4 || *i == 10 || *i >= 20)
+        .map(|(_, c)| *c)
+        .collect();
+    heap.collect_rooted(kept.iter().copied());
+
+    // 模拟处于延迟清扫期（所有死槽此时 unmarked，活槽 10 是 old 但先确保其 mark 位为 0 以检测误写）。
+    heap.cons_blocks[0].clear_marks();
+    heap.set_sweep_in_progress_for_test(true);
+
+    // 消耗第 1 段前 2 格（4, 5），此时 [6..10) 与 [11..20) 都应被预标黑，而活格 10 绝不可被误标！
+    let a = cons(&mut heap, 500);
+    let b = cons(&mut heap, 501);
+    assert_eq!(cell_addr(a), cell_addr(cells[4]));
+    assert_eq!(cell_addr(b), cell_addr(cells[5]));
+    assert!(is_black(&heap, a) && is_black(&heap, b));
+    assert!(
+        !addr_marked(&heap, cell_addr(cells[10])),
+        "多区间预标黑绝不能越界标黑中间的活对象 10"
+    );
+    for idx in (6..10).chain(11..20) {
+        assert!(addr_marked(&heap, cell_addr(cells[idx])), "预留槽 {idx} 应已预标黑");
+    }
+
+    // 结束延迟清扫关闭 region：已发 4, 5 保持 marked，未用 [6..10) 与 [11..20) 全部反标黑。
+    heap.set_sweep_in_progress_for_test(false);
+    assert!(is_black(&heap, a) && is_black(&heap, b));
+    for idx in (6..10).chain(11..20) {
+        assert!(!addr_marked(&heap, cell_addr(cells[idx])), "归还槽 {idx} 必须已反标黑");
+    }
+    heap.cons_allocator.verify();
+}
+
+/// 并发标记期（`concurrent_mark_running`）在碎片块跨多个活格分配并引用白色子对象：
+/// 经过完整并发标记收口与清扫后，跨区间新分配的 cons 及其子引用全部存活，中间既有活对象完好。
+#[test]
+fn interval_freelist_concurrent_black_mark_preserves_children_across_hopped_intervals() {
+    let mut heap = TaggedHeap::new();
+    set_tagged_heap(&mut heap);
+    // 构造 64 格棋盘格碎片（32 个活对象、32 个 1-cell 孤立空洞）。
+    let cells: Vec<TaggedValue> = (0..64).map(|i| cons(&mut heap, i)).collect();
+    let kept: Vec<TaggedValue> = cells
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 0)
+        .map(|(_, c)| *c)
+        .collect();
+    heap.collect_rooted(kept.iter().copied());
+
+    // 启动并发标记，把 kept 设为根。
+    heap.concurrent_begin();
+    for &k in &kept {
+        heap.seed_root(k);
+    }
+    heap.launch_concurrent_mark();
+
+    // 在并发窗口内从棋盘格碎片块跨过 20 个活格连续分配 20 个黑 cons，每个携带一个白色堆字符串子引用。
+    let refills_before = heap.region_stats.cons_refills();
+    let mut newborn_list = TaggedValue::NIL;
+    for i in 0..20usize {
+        let s = heap.alloc_string(crate::heap_types::LispString::from_utf8(&format!(
+            "iv-black-{i}"
+        )));
+        newborn_list = heap.alloc_cons(s, newborn_list);
+    }
+    assert_eq!(
+        heap.region_stats.cons_refills(),
+        refills_before + 1,
+        "并发标记期跨 20 个碎洞分配也应仅触发 1 次 refill"
+    );
+
+    while !heap.concurrent_mark_done() {
+        std::thread::yield_now();
+    }
+    heap.join_concurrent_mark();
+    heap.reseed_runtime_and_remembered_roots();
+    for &k in &kept {
+        heap.seed_root(k);
+    }
+    heap.seed_root(newborn_list);
+    heap.incremental_drain_all();
+    let bytes_before = heap.live_bytes();
+    heap.incremental_finish_for_test(bytes_before, std::time::Instant::now());
+    while heap.sweep_in_progress() {
+        heap.incremental_sweep_slice_for_test(4);
+    }
+
+    // 验证所有新生 cons 及其引用的字符串全部存活且内容完整。
+    let mut cur = newborn_list;
+    for i in (0..20usize).rev() {
+        let ptr = cur.as_cons_ptr().expect("newborn cons must survive");
+        let car = unsafe { (*ptr).car() };
+        assert!(!car.is_dead());
+        assert_eq!(car.as_utf8_str(), Some(format!("iv-black-{i}").as_str()));
+        cur = unsafe { (*ptr).cdr() };
+    }
+    assert!(cur.is_nil());
+    // 验证所有旧活格丝毫未损。
+    for (idx, val) in kept.iter().enumerate() {
+        assert_eq!(
+            unsafe { (*val.as_cons_ptr().unwrap()).car() },
+            TaggedValue::fixnum((idx * 2) as i64)
         );
     }
 }

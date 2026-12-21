@@ -36,7 +36,7 @@
 //! and walker closes them first. An open free-list region whose reserved
 //! cells were swept would hand them out twice.
 
-use super::cons_allocator::ConsCarveAge;
+use super::cons_allocator::{ConsCarveAge, ReservedConsIntervals};
 use super::*;
 
 const CONS_RECORDING_INACTIVE: usize = 2;
@@ -223,7 +223,8 @@ pub struct RegionStats {
 }
 
 impl TaggedHeap {
-    /// A cell for a new cons: the open region's next cell, else a refill.
+    /// A cell for a new cons: first bump inside the active interval `[cons_cur, cons_lim)`,
+    /// else hop inline to `cons_next_interval` (same block, across live-cell gaps), else refill.
     /// The only cons source; `alloc_cons` and `list_from_slice` write car
     /// and cdr. Nothing is charged or marked per cell (the region was).
     #[inline(always)]
@@ -231,7 +232,35 @@ impl TaggedHeap {
         if let Some(cur) = self.jit.take_cons_cell() {
             return cur as *mut ConsCell;
         }
+        if let Some(cur) = self.take_cons_cell_next_interval() {
+            return cur;
+        }
         self.refill_cons_region()
+    }
+
+    /// 第二级内联分配：当前连续空闲区间耗尽时，若同 region 还挂有下一段空闲区间
+    /// （`cons_next_interval != 0`），直接解码跳入下一段区间并切出首格，避免回落 `refill_cons_region`。
+    #[inline]
+    fn take_cons_cell_next_interval(&mut self) -> Option<*mut ConsCell> {
+        let head_addr = self.cons_next_interval.get();
+        if head_addr == 0 {
+            return None;
+        }
+        let head = head_addr as *mut ConsCell;
+        // SAFETY: `head` 是当前打开的 cons 分配区域独占持有的同块空闲区间头，
+        // 在 `close_cons_region` 前始终存活且无并发访问。
+        let (len_bytes, next_ptr) = unsafe { ConsCell::decode_free_interval(head) };
+        debug_assert!(
+            len_bytes >= size_of::<ConsCell>()
+                && len_bytes.is_multiple_of(size_of::<ConsCell>())
+        );
+        // SAFETY: `[head + 16, head + len_bytes)` 为本次独占区间余部。
+        unsafe {
+            self.jit
+                .install_cons_region(head_addr + size_of::<ConsCell>(), head_addr + len_bytes);
+        }
+        self.cons_next_interval.set(next_ptr as usize);
+        Some(head)
     }
 
     /// The open region is exhausted (or none is open): close it, grant a new
@@ -247,8 +276,14 @@ impl TaggedHeap {
         let previous_recording = self.region_book.cons_block_and_color;
         self.close_cons_region();
         let want = self.region_budget(size_of::<ConsCell>(), CONS_REGION_MAX_CELLS);
-        let (first, n, source) = self.reserve_cons_run(want);
-        debug_assert!(n >= 1 && n <= want);
+        let (reserved, source) = self.reserve_cons_run(want);
+        let ReservedConsIntervals {
+            first,
+            first_len,
+            next_interval,
+            total_cells,
+        } = reserved;
+        debug_assert!(first_len >= 1 && total_cells >= first_len && total_cells <= want);
         let recorded_block = {
             // All three sources prove retained, registered storage before
             // returning a run. Record it before initializing/publishing cells,
@@ -285,10 +320,15 @@ impl TaggedHeap {
                 Err(error) => {
                     // No cell was initialized, marked, charged or handed out.
                     // SAFETY: reserve_cons_run gave us this entire exclusive,
-                    // unmarked/young range in a still-owned registered block.
-                    // Returning it to the private free list also handles a fresh
-                    // or bump-tail grant without leaving untracked used cells.
-                    unsafe { self.cons_allocator.return_unused(first, n) };
+                    // unmarked/young interval chain in a still-owned registered block.
+                    unsafe {
+                        self.cons_allocator.return_unused_intervals(
+                            first,
+                            first_len,
+                            next_interval,
+                            total_cells,
+                        )
+                    };
                     panic!("canonical young recording refused an unhanded cons grant: {error:?}");
                 }
             }
@@ -296,52 +336,84 @@ impl TaggedHeap {
         let color = if self.allocates_black() {
             let base = ConsBlock::block_base_for_ptr(first);
             let set_riptide_black = self.concurrent_mark_running();
-            // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
+            // SAFETY: `base` is an owned live `ConsBlock` and every reserved interval lies within its payload cells.
             unsafe {
                 ConsBlock::mark_run_at(
                     base,
                     ConsBlock::index_of_ptr(first),
-                    n,
+                    first_len,
                     true,
                     set_riptide_black,
-                )
-            };
-            self.note_black_cons_region_start(first);
+                );
+            }
+            if next_interval.is_null() {
+                self.note_black_cons_region_start(first);
+            } else {
+                if set_riptide_black {
+                    debug_assert!(self.open_black_cons_intervals.is_empty());
+                    self.open_black_cons_intervals.push((
+                        first as usize,
+                        first as usize + first_len * size_of::<ConsCell>(),
+                    ));
+                }
+                let mut cursor = next_interval;
+                while !cursor.is_null() {
+                    // SAFETY: `cursor` 为本次独占借出的同块空闲区间头。
+                    let (iv_bytes, iv_next) = unsafe { ConsCell::decode_free_interval(cursor) };
+                    let iv_len = iv_bytes / size_of::<ConsCell>();
+                    unsafe {
+                        ConsBlock::mark_run_at(
+                            base,
+                            ConsBlock::index_of_ptr(cursor),
+                            iv_len,
+                            true,
+                            set_riptide_black,
+                        );
+                    }
+                    if set_riptide_black {
+                        self.open_black_cons_intervals
+                            .push((cursor as usize, cursor as usize + iv_bytes));
+                    }
+                    cursor = iv_next;
+                }
+            }
             RegionColor::Black
         } else {
             RegionColor::White
         };
-        self.charge_conses(n);
+        self.charge_conses(total_cells);
         self.region_book.cons = source;
         let stats = &mut self.region_stats;
         stats.cons_refills += 1;
-        stats.cons_cells_granted += n as u64;
-        stats.cons_short_runs += u64::from(n < 8);
+        stats.cons_cells_granted += total_cells as u64;
+        stats.cons_short_runs += u64::from(total_cells < 8);
         let first_addr = first as usize;
         self.region_book
             .set_cons_recording_and_color(recorded_block, color);
-        // SAFETY: `reserve_cons_run` granted `[first, first + n)` exclusively in
-        // a live owned cons block; `first` is handed out now and the remainder
-        // is closed via `close_cons_region` before any collector phase change.
+        // SAFETY: `reserve_cons_run` granted `[first, first + first_len)` plus
+        // `next_interval` exclusively in a live owned cons block; `first` is handed
+        // out now and the remainder is closed via `close_cons_region` before any
+        // collector phase change.
         unsafe {
             self.jit.install_cons_region(
                 first_addr + size_of::<ConsCell>(),
-                first_addr + n * size_of::<ConsCell>(),
+                first_addr + first_len * size_of::<ConsCell>(),
             );
         }
+        self.cons_next_interval.set(next_interval as usize);
         first
     }
 
-    /// One run of up to `want` (at least one) cells, in GNU `Fcons`'s
-    /// source order: the free list's head and the address-adjacent cells
-    /// after it, else the newest block's bump tail, else a fresh block.
-    fn reserve_cons_run(&mut self, want: usize) -> (*mut ConsCell, usize, ConsRegionSource) {
+    /// One grant of up to `want` (at least one) cells, in GNU `Fcons`'s
+    /// source order: one or more free intervals from the head ready block,
+    /// else the newest block's bump tail, else a fresh block.
+    fn reserve_cons_run(&mut self, want: usize) -> (ReservedConsIntervals, ConsRegionSource) {
         // SAFETY: this heap retains every registered block and owns all
         // allocation regions. Sole access or the admitted-mode mutex reserves
-        // an exclusive run for us.
-        if let Some((head, n)) = unsafe { self.cons_allocator.reserve_run(want) } {
+        // an exclusive interval chain for us.
+        if let Some(reserved) = unsafe { self.cons_allocator.reserve_intervals(want) } {
             self.region_stats.cons_from_free_list += 1;
-            return (head, n, ConsRegionSource::FreeListRun);
+            return (reserved, ConsRegionSource::FreeListRun);
         }
         if let Some(block) = self.cons_blocks.len().checked_sub(1)
             && self
@@ -353,11 +425,28 @@ impl TaggedHeap {
                 self.region_stats.cons_from_block_tail += 1;
                 // SAFETY: `first` is below the block's cell count.
                 let cell = unsafe { self.cons_blocks[block].cells_ptr().add(first) };
-                return (cell, n, ConsRegionSource::BlockTail { block });
+                return (
+                    ReservedConsIntervals {
+                        first: cell,
+                        first_len: n,
+                        next_interval: std::ptr::null_mut(),
+                        total_cells: n,
+                    },
+                    ConsRegionSource::BlockTail { block },
+                );
             }
         }
         self.region_stats.cons_from_fresh_block += 1;
-        self.reserve_cons_run_in_fresh_block(want)
+        let (cell, n, source) = self.reserve_cons_run_in_fresh_block(want);
+        (
+            ReservedConsIntervals {
+                first: cell,
+                first_len: n,
+                next_interval: std::ptr::null_mut(),
+                total_cells: n,
+            },
+            source,
+        )
     }
 
     /// Every block is full and nothing was reclaimed: open a fresh block
@@ -418,10 +507,40 @@ impl TaggedHeap {
         }
     }
 
-    /// Cells of the open cons region not handed out yet (0 when closed).
+    /// Cells of the open cons region not handed out yet (0 when closed),
+    /// including both the active interval `[cons_cur, cons_lim)` and any
+    /// queued intervals in `cons_next_interval`.
     #[inline]
     pub(super) fn open_cons_unused(&self) -> usize {
-        (self.jit.cons_lim() - self.jit.cons_cur()) / size_of::<ConsCell>()
+        let mut unused = (self.jit.cons_lim() - self.jit.cons_cur()) / size_of::<ConsCell>();
+        let mut next = self.cons_next_interval.get() as *const ConsCell;
+        while !next.is_null() {
+            // SAFETY: `next` 指向当前打开 region 独占持有的区间链表头。
+            let (len_bytes, after) = unsafe { ConsCell::decode_free_interval(next) };
+            unused += len_bytes / size_of::<ConsCell>();
+            next = after;
+        }
+        unused
+    }
+
+    /// 检查地址 `addr` 是否落在当前打开 cons region 尚未发出的任何空闲槽位内
+    /// （当前活跃区间 `[cons_cur, cons_lim)` 或待跳区间链表 `cons_next_interval`）。
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn open_cons_contains_unused(&self, addr: usize) -> bool {
+        if (self.jit.cons_cur()..self.jit.cons_lim()).contains(&addr) {
+            return true;
+        }
+        let mut next = self.cons_next_interval.get() as *const ConsCell;
+        while !next.is_null() {
+            // SAFETY: `next` 指向当前打开 region 独占持有的区间链表头。
+            let (len_bytes, after) = unsafe { ConsCell::decode_free_interval(next) };
+            let start = next as usize;
+            if (start..start + len_bytes).contains(&addr) {
+                return true;
+            }
+            next = after;
+        }
+        false
     }
 
     /// Slots of the open float region not handed out yet (0 when closed).
@@ -561,21 +680,28 @@ impl TaggedHeap {
     }
 
     /// Close the cons region (see [`Self::close_alloc_regions`]). The unused
-    /// cells `[cur, lim)` go back where they came from: a block tail still
-    /// ending at `lim` rewinds its bump cursor (after the un-mark, keeping
-    /// "bits at or above `next_index` are never set"); anything else is
-    /// linked back to that block's free list, in ascending order within the
-    /// returned range, with every cell's car `DEAD` again. Other mutators may
-    /// return separate runs in any order; reservation simply stops at a gap.
+    /// cells — both the active interval tail `[cur, lim)` and any queued
+    /// intervals in `cons_next_interval` — go back where they came from: a
+    /// single-interval block tail still ending at `lim` rewinds its bump
+    /// cursor (after un-marking); anything else is linked back to that block's
+    /// interval free list in O(remaining intervals) without cell-by-cell relinking.
     #[inline(never)]
     fn close_cons_region(&mut self) {
         let source = self.region_book.cons;
         let (cur, lim) = self.jit.clear_cons_region();
-        self.close_black_cons_region(cur);
+        let next_iv_addr = self.cons_next_interval.replace(0);
+        if !self.open_black_cons_intervals.is_empty() {
+            self.close_black_cons_intervals(cur, next_iv_addr);
+        } else {
+            self.close_black_cons_region(cur);
+        }
         self.region_book.clear_cons_block();
         self.region_book.cons = ConsRegionSource::Closed;
         if source == ConsRegionSource::Closed {
-            debug_assert!(cur == 0 && lim == 0, "a closed region has no cursor");
+            debug_assert!(
+                cur == 0 && lim == 0 && next_iv_addr == 0,
+                "a closed region has no cursor or queued interval"
+            );
             return;
         }
         debug_assert_eq!(
@@ -587,32 +713,63 @@ impl TaggedHeap {
             },
             "a cons region outlived the collector phase it was granted in"
         );
-        let unused = (lim - cur) / size_of::<ConsCell>();
-        if unused == 0 {
+        let tail_unused = (lim - cur) / size_of::<ConsCell>();
+        let next_iv_ptr = next_iv_addr as *mut ConsCell;
+        let is_black = self.region_book.cons_color() == RegionColor::Black;
+        let mut next_unused = 0usize;
+        if !next_iv_ptr.is_null() {
+            let base = ConsBlock::block_base_for_ptr(next_iv_ptr);
+            let mut cursor = next_iv_ptr;
+            while !cursor.is_null() {
+                // SAFETY: `cursor` 为当前关闭 region 独占持有的剩余未消费区间头。
+                let (iv_bytes, iv_next) = unsafe { ConsCell::decode_free_interval(cursor) };
+                let iv_len = iv_bytes / size_of::<ConsCell>();
+                next_unused += iv_len;
+                if is_black {
+                    // SAFETY: `base` 为本堆存活 ConsBlock，反标黑未消费区间的 mark/riptide 位。
+                    unsafe {
+                        ConsBlock::mark_run_at(
+                            base,
+                            ConsBlock::index_of_ptr(cursor),
+                            iv_len,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                cursor = iv_next;
+            }
+        }
+        let total_unused = tail_unused + next_unused;
+        if total_unused == 0 {
             return;
         }
         self.region_stats.cons_tail_closes += 1;
-        self.refund_conses(unused);
+        self.refund_conses(total_unused);
         let first = cur as *mut ConsCell;
-        let base = ConsBlock::block_base_for_ptr(first);
-        let start = ConsBlock::index_of_ptr(first);
-        if self.region_book.cons_color() == RegionColor::Black {
-            // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
-            unsafe { ConsBlock::mark_run_at(base, start, unused, false, false) };
+        if tail_unused > 0 {
+            let base = ConsBlock::block_base_for_ptr(first);
+            let start = ConsBlock::index_of_ptr(first);
+            if is_black {
+                // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
+                unsafe { ConsBlock::mark_run_at(base, start, tail_unused, false, false) };
+            }
+            if next_iv_ptr.is_null()
+                && let ConsRegionSource::BlockTail { block } = source
+                && let Some(owner) = self.cons_blocks.get_mut(block)
+                && owner.base_addr() == base
+                && owner.next_index() == start + tail_unused
+            {
+                owner.rewind_tail(start);
+                return;
+            }
         }
-        if let ConsRegionSource::BlockTail { block } = source
-            && let Some(owner) = self.cons_blocks.get_mut(block)
-            && owner.base_addr() == base
-            && owner.next_index() == start + unused
-        {
-            owner.rewind_tail(start);
-            return;
+        // SAFETY: 所有剩余区间均属同一存活已注册块且未发出，mark/age 已清零，
+        // 关闭动作先于清扫发生。
+        unsafe {
+            self.cons_allocator
+                .return_unused_intervals(first, tail_unused, next_iv_ptr, total_unused);
         }
-        // Another mutator may have extended a bump tail before its owner
-        // closed it. Such a range returns to this block's list too.
-        // SAFETY: these are our unhanded, unmarked cells in a live block;
-        // region close precedes sweep, and the mutex serializes list writes.
-        unsafe { self.cons_allocator.return_unused(first, unused) };
     }
 
     /// Trace and reset the refill statistics (once per finished collection).
@@ -672,6 +829,13 @@ impl TaggedHeap {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn cons_region_for_test(&self) -> (usize, usize) {
         (self.jit.cons_cur(), self.jit.cons_lim())
+    }
+
+    /// Test hook: the open cons region's queued next free-interval head (0 when none).
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    pub(crate) fn cons_next_interval_for_test(&self) -> usize {
+        self.cons_next_interval.get()
     }
 
     /// Test hook: the open float region, `(cursor, limit)` (zeros when

@@ -2613,12 +2613,14 @@ impl TaggedHeap {
             };
             // The geometric oracle covers the whole block, including cells
             // never reserved from its bump tail and the open region's unused
-            // tail. Neither is an initialized, handed-out cons.
+            // cells (active interval tail + queued next intervals). Neither is
+            // an initialized, handed-out cons.
             if ConsBlock::index_of_ptr(ptr) >= block.next_index()
-                || (self.jit.cons_cur()..self.jit.cons_lim()).contains(&(ptr as usize))
+                || self.open_cons_contains_unused(ptr as usize)
             {
                 return false;
             }
+            let ptr_addr = ptr as usize;
             let mut free = self
                 .cons_allocator
                 .free_heads()
@@ -2626,11 +2628,13 @@ impl TaggedHeap {
                 .find(|head| ConsBlock::block_base_for_ptr(*head) == base)
                 .unwrap_or(std::ptr::null_mut());
             while !free.is_null() {
-                if std::ptr::eq(free, ptr) {
+                // SAFETY: `free` 指向本块合法空闲区间链表头。
+                let (len_bytes, next) = unsafe { ConsCell::decode_free_interval(free) };
+                let iv_start = free as usize;
+                if (iv_start..iv_start + len_bytes).contains(&ptr_addr) {
                     return false;
                 }
-                // Only free-list nodes expose the next_free union field.
-                free = unsafe { (*free).free_next() };
+                free = next;
             }
             return true;
         }

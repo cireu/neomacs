@@ -1147,6 +1147,12 @@ pub struct TaggedHeap {
     pub(crate) riptide: crate::tagged::riptide::RiptideState,
     /// ParkingLot 风格字符串文本属性侧表（置于尾部保持前段固定偏移不变）。
     pub(crate) string_props: string_props::StringPropSideTable,
+    /// 当前打开 cons 分配区域的下一段待跳空闲区间头指针（`0` 表示无后续区间），
+    /// 供 Rust 与 JIT 两级内联分配共享（置于尾部保持前段冻结布局偏移不变）。
+    cons_next_interval: Cell<usize>,
+    /// 并发标记期（`concurrent_mark_running`）打开的多段黑分配 cons 区间快照
+    /// `(start_addr, end_addr)`，用于关闭 region 时精确记录 `BlackBornRegion`（平时为空）。
+    open_black_cons_intervals: Vec<(usize, usize)>,
 }
 
 impl Default for TaggedHeap {
@@ -1430,6 +1436,8 @@ impl TaggedHeap {
             active_reclaim_mark_cycle: None,
             riptide: crate::tagged::riptide::RiptideState::new(),
             string_props: string_props::StringPropSideTable::new(),
+            cons_next_interval: Cell::new(0),
+            open_black_cons_intervals: Vec::new(),
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
@@ -2796,7 +2804,8 @@ pub use era_cons_pool::{STOP_FREE_BATCH_CAP, StopFreeRefillOutcome};
 #[doc(hidden)]
 pub use jit_state::{
     FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
-    HEAP_JIT_CONS_LIM, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, JitHeapState,
+    HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM,
+    JitHeapState,
 };
 #[doc(hidden)]
 pub use owner_alloc_region::{ClosedBook, ConsTailRefund, OwnerAllocRegion, OwnerRegionRefund};

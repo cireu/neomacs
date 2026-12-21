@@ -222,6 +222,12 @@ pub const HEAP_JIT_CONS_CUR: usize =
 #[doc(hidden)]
 pub const HEAP_JIT_CONS_LIM: usize =
     std::mem::offset_of!(TaggedHeap, jit) + std::mem::offset_of!(JitHeapState, cons_lim);
+/// Byte offset, from a `*const TaggedHeap`, of the open cons region's queued
+/// next free-interval header pointer (`0` when no subsequent interval is queued).
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+#[doc(hidden)]
+pub const HEAP_JIT_CONS_NEXT_INTERVAL: usize =
+    std::mem::offset_of!(TaggedHeap, cons_next_interval);
 /// Byte offset, from a `*const TaggedHeap`, of the open float region's
 /// cursor.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
