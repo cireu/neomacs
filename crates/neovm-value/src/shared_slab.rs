@@ -5,9 +5,9 @@
 //! Riptide GC 内存压力账本：
 //! 1. **16 字节 `#[repr(C, align(8))]` 前置头**：`{ refcount: AtomicUsize, cap_and_flags: u64 }`，
 //!    后接精确长度载荷与 `alloc_usable` 提供的对齐尾余量（无强制末尾 `'\0'`）；
-//! 2. **40B `LispString` 负容量编码互通**：`storage_capacity = -(16 + slice_start)`，
-//!    使得 `LispString.data` 直指切片首字节（JIT `aref` 零间接跳转），`Drop` / `aset` 仅需
-//!    `data - (-cap)` 即可 $O(1)$ 定位 Slab 头读写 `refcount`；
+//! 2. **24B `LispString` 零拷贝互通**：`LispStringNonSso` 存储 `(data, byte_len, char_len, slice_start, meta_flags)`，
+//!    使 `data` 直指切片首字节（JIT `aref` 零间接跳转），`Drop` / 慢路径仅需 `data - (16 + slice_start)`
+//!    （32B 扩展头为 `data - 32`）即可 $O(1)$ 定位 Slab 头读写 `refcount`，热写路径凭 `META_EXCLUSIVE` 免追 Slab 头；
 //! 3. **双向零拷贝 CoW 状态机**：`SharedSlabSlice` ↔ `UniqueSlabBuf` 在独占（`rc == 1`）时
 //!    零分配原地切换，共享（`rc > 1`）时仅按当前有效窗口 `detach`；
 //! 4. **防内存钉死（SubBinary Pinning）**：大块按 **64 KiB 封顶分页**；切出的短切片
@@ -23,8 +23,6 @@ use std::sync::atomic::{AtomicUsize, Ordering, fence};
 pub const SHARED_SLAB_HEADER_BYTES: usize = 16;
 /// 扩展前置头固定字节数（用于 `>= 4 GiB` 或超大 `GnuDeclaredCharacterCount` 字符串）。
 pub const SHARED_SLAB_EXTENDED_HEADER_BYTES: usize = 32;
-/// `refcount` 字段在 [`SharedByteSlabHeader`] 中的偏移（供 JIT 内联 `aset` 检查 `rc == 1`）。
-pub const SHARED_SLAB_REFCOUNT_OFFSET: usize = 0;
 /// 单块 Slab 分页上限（64 KiB），防止 50 MB 大文件整块被局部子串钉死。
 pub const SHARED_SLAB_MAX_BYTES: usize = 64 * 1024;
 /// 子切片防钉死阈值：低于此字节数且原块 `>= 4 KiB` 时自动拷贝脱钩。
@@ -51,8 +49,7 @@ struct SharedByteSlabHeader {
 
 const _: () = assert!(std::mem::size_of::<SharedByteSlabHeader>() == SHARED_SLAB_HEADER_BYTES);
 const _: () = assert!(std::mem::align_of::<SharedByteSlabHeader>() == 8);
-const _: () =
-    assert!(std::mem::offset_of!(SharedByteSlabHeader, refcount) == SHARED_SLAB_REFCOUNT_OFFSET);
+const _: () = assert!(std::mem::offset_of!(SharedByteSlabHeader, refcount) == 0);
 
 /// 32 字节扩展前置头（`base` 位于偏移 0，故 `release_header` 与 `refcount` 寻址与 16B 常规头兼容；
 /// 载荷紧随其后始于 `header + 32`）。
@@ -314,170 +311,6 @@ impl SharedByteSlab {
         let mut buf = UniqueSlabBuf::with_capacity(target_cap);
         buf.extend_from_slice(self.as_bytes());
         buf
-    }
-
-    /// 消费当前持有权，导出嵌入 40B `LispString` 所需的 `(slice_data_ptr, negative_storage_capacity)`。
-    ///
-    /// 调用方必须最终通过 [`Self::release_raw_cow`]（或 [`Self::take_raw_cow_as_unique_buf`]）归还该次引用计数。
-    #[inline]
-    pub fn into_raw_cow_parts(self, slice_start: usize) -> (*const u8, i64) {
-        debug_assert!(slice_start <= self.len);
-        let data = unsafe { self.data_ptr().add(slice_start) };
-        let offset_from_header = SHARED_SLAB_HEADER_BYTES + slice_start;
-        let encoded_cap = -(offset_from_header as i64);
-        debug_assert!(encoded_cap < 0);
-        std::mem::forget(self);
-        (data, encoded_cap)
-    }
-
-    /// 从 `LispString` 的 `(data, encoded_neg_cap)` 还原 Slab 头并递增引用计数（O(1) 零拷贝克隆）。
-    ///
-    /// # Safety
-    /// `(data, encoded_neg_cap)` 必须来自仍存活的 [`Self::into_raw_cow_parts`] 或此前一次 `retain_raw_cow`。
-    #[inline]
-    pub unsafe fn retain_raw_cow(data: *const u8, encoded_neg_cap: i64) {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let header = unsafe { data.sub(back).cast::<SharedByteSlabHeader>() };
-        unsafe {
-            (*header).refcount.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// 检查裸 CoW 句柄是否为唯一持有者（`Acquire` 内存序，供原地修改快路径判断）。
-    ///
-    /// # Safety
-    /// `(data, encoded_neg_cap)` 必须指向存活的 `SharedByteSlab`。
-    #[inline]
-    pub unsafe fn is_unique_raw_cow(data: *const u8, encoded_neg_cap: i64) -> bool {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let header = unsafe { data.sub(back).cast::<SharedByteSlabHeader>() };
-        unsafe { (*header).refcount.load(Ordering::Acquire) == 1 }
-    }
-
-    /// 查询裸 CoW 句柄底层物理载荷容量（不含 16B 头）。
-    ///
-    /// # Safety
-    /// `(data, encoded_neg_cap)` 必须指向存活的 `SharedByteSlab`。
-    #[inline]
-    pub unsafe fn raw_cow_capacity(data: *const u8, encoded_neg_cap: i64) -> usize {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let header = unsafe { data.sub(back).cast::<SharedByteSlabHeader>() };
-        unsafe { (*header).payload_cap() }
-    }
-
-    /// 查询裸 CoW 句柄切片起点之后可用容量（`payload_cap - slice_start`）。
-    ///
-    /// # Safety
-    /// `(data, encoded_neg_cap)` 必须指向存活的 `SharedByteSlab`。
-    #[inline]
-    pub unsafe fn raw_cow_tail_capacity(data: *const u8, encoded_neg_cap: i64) -> usize {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let slice_start = back - SHARED_SLAB_HEADER_BYTES;
-        let header = unsafe { data.sub(back).cast::<SharedByteSlabHeader>() };
-        unsafe { (*header).payload_cap().saturating_sub(slice_start) }
-    }
-
-    /// 在确认 `is_unique_raw_cow` 后清除只读提示标志（准备原地写）。
-    ///
-    /// # Safety
-    /// 调用方必须持有唯一活跃引用（`refcount == 1` 且无并发读者）。
-    #[inline]
-    pub unsafe fn clear_raw_cow_mutated_hints(data: *const u8, encoded_neg_cap: i64) {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let header = unsafe { data.sub(back) as *mut SharedByteSlabHeader };
-        unsafe {
-            (*header).clear_mutated_hints();
-        }
-    }
-
-    /// 从 `LispString` 的 `(data, encoded_neg_cap, slice_len)` 借用构建一个新的安全
-    /// [`SharedByteSlab`] 句柄（递增引用计数），严格限定已初始化长度 `slice_start + slice_len`。
-    ///
-    /// # Safety
-    /// `(data, encoded_neg_cap)` 必须指向存活的 `SharedByteSlab`，且 `data[..slice_len]` 全部已初始化。
-    #[inline]
-    pub unsafe fn clone_from_raw_cow(
-        data: *const u8,
-        encoded_neg_cap: i64,
-        slice_len: usize,
-    ) -> (Self, usize) {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let slice_start = back - SHARED_SLAB_HEADER_BYTES;
-        let header_ptr = unsafe { data.sub(back) as *mut SharedByteSlabHeader };
-        unsafe {
-            (*header_ptr).refcount.fetch_add(1, Ordering::Relaxed);
-            let total_len = slice_start + slice_len;
-            debug_assert!(total_len <= (*header_ptr).payload_cap());
-            (
-                Self {
-                    header: NonNull::new_unchecked(header_ptr),
-                    len: total_len,
-                },
-                slice_start,
-            )
-        }
-    }
-
-    /// 消费一份裸 CoW 句柄并转为独占 [`UniqueSlabBuf`]：
-    /// 若 `refcount == 1` 则零分配就地接管（必要时 `memmove` 至偏移 0），否则拷贝有效切片并释放旧引用。
-    ///
-    /// # Safety
-    /// 调用方将所有权移交本函数，返回后不得再使用旧 `(data, encoded_neg_cap)`。
-    pub unsafe fn take_raw_cow_as_unique_buf(
-        data: *const u8,
-        encoded_neg_cap: i64,
-        slice_len: usize,
-        min_cap: usize,
-    ) -> UniqueSlabBuf {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let slice_start = back - SHARED_SLAB_HEADER_BYTES;
-        let header_ptr = unsafe { data.sub(back) as *mut SharedByteSlabHeader };
-        let cap = unsafe { (*header_ptr).payload_cap() };
-        if unsafe { (*header_ptr).refcount.load(Ordering::Acquire) } == 1 && cap >= min_cap {
-            unsafe {
-                (*header_ptr).clear_mutated_hints();
-                let payload_base = header_ptr.cast::<u8>().add(SHARED_SLAB_HEADER_BYTES);
-                if slice_start > 0 && slice_len > 0 {
-                    std::ptr::copy(data, payload_base, slice_len);
-                }
-                return UniqueSlabBuf {
-                    header: NonNull::new_unchecked(header_ptr),
-                    len: slice_len,
-                    cap,
-                };
-            }
-        }
-        let target_cap = min_cap.max(slice_len);
-        let mut buf = UniqueSlabBuf::with_capacity(target_cap);
-        if slice_len > 0 {
-            let src = unsafe { std::slice::from_raw_parts(data, slice_len) };
-            buf.extend_from_slice(src);
-        }
-        unsafe {
-            release_header(header_ptr);
-        }
-        buf
-    }
-
-    /// 释放一份由 [`Self::into_raw_cow_parts`] / [`Self::retain_raw_cow`] 持有的引用计数；归零时归还 `AuxiliaryHeap`。
-    ///
-    /// # Safety
-    /// 必须与 `into_raw_cow_parts` / `retain_raw_cow` 一一配对，释放后不得再访问 `data`。
-    #[inline]
-    pub unsafe fn release_raw_cow(data: *const u8, encoded_neg_cap: i64) {
-        debug_assert!(encoded_neg_cap <= -(SHARED_SLAB_HEADER_BYTES as i64));
-        let back = (-encoded_neg_cap) as usize;
-        let header = unsafe { data.sub(back) as *mut SharedByteSlabHeader };
-        unsafe {
-            release_header(header);
-        }
     }
 
     // -- 24B `LispString` 裸 CoW (`slice_start: u32` + 扩展长度头) 桥接原语 ----------
@@ -829,12 +662,6 @@ impl SharedSlabSlice {
         buf
     }
 
-    /// 消费当前切片，导出嵌入 40B `LispString` 所需的 `(data_ptr, encoded_neg_cap)`。
-    #[inline]
-    pub fn into_raw_cow_parts(self) -> (*const u8, i64) {
-        self.slab.into_raw_cow_parts(self.start as usize)
-    }
-
     /// 消费当前切片，导出嵌入 24B `LispString` 所需的 `(data_ptr, slice_start)`。
     #[inline]
     pub fn into_raw_data_ptr(self) -> (*const u8, u32) {
@@ -1083,12 +910,6 @@ impl UniqueSlabBuf {
         let len = self.len;
         SharedSlabSlice::from_slab(self.freeze_to_slab(), 0, len)
     }
-
-    /// 零拷贝导出为 `LispString` 裸 CoW `(data_ptr, -16)` 载荷。
-    #[inline]
-    pub fn into_raw_cow_parts(self) -> (*const u8, i64) {
-        self.freeze_to_slab().into_raw_cow_parts(0)
-    }
 }
 
 impl Clone for UniqueSlabBuf {
@@ -1127,33 +948,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_byte_slab_cow_refcount_raw_roundtrip_and_anti_pinning() {
+    fn shared_slab_slice_anti_pinning() {
         let big = vec![b'x'; 8192];
         let slab = SharedByteSlab::from_bytes(&big);
         assert_eq!(slab.refcount(), 1);
         assert!(slab.capacity() >= big.len());
         assert_eq!(slab.as_bytes(), big.as_slice());
 
-        // 1. 导出裸 CoW 指针并模拟 LispString 克隆、查询容量与释放
-        let (ptr, neg_cap) = slab.clone().into_raw_cow_parts(100);
-        assert_eq!(slab.refcount(), 2);
-        assert_eq!(neg_cap, -(116i64));
-        unsafe {
-            assert!(!SharedByteSlab::is_unique_raw_cow(ptr, neg_cap));
-            assert!(SharedByteSlab::raw_cow_capacity(ptr, neg_cap) >= 8192);
-            SharedByteSlab::retain_raw_cow(ptr, neg_cap);
-            assert_eq!(slab.refcount(), 3);
-            let (cloned, off) = SharedByteSlab::clone_from_raw_cow(ptr, neg_cap, 500);
-            assert_eq!(off, 100);
-            assert_eq!(cloned.len(), 600);
-            assert_eq!(slab.refcount(), 4);
-            drop(cloned);
-            SharedByteSlab::release_raw_cow(ptr, neg_cap);
-            SharedByteSlab::release_raw_cow(ptr, neg_cap);
-        }
-        assert_eq!(slab.refcount(), 1);
-
-        // 2. 子切片防钉死：大窗口零拷贝共享，短窗口(< 512B)自动脱钩
+        // 子切片防钉死：大窗口零拷贝共享，短窗口(< 512B)自动脱钩
         let slice = SharedSlabSlice::from_slab(slab.clone(), 0, slab.len());
         let big_sub = slice.subslice(1000, 2048);
         assert_eq!(slab.refcount(), 3);
