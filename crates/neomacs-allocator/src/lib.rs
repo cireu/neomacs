@@ -339,6 +339,59 @@ pub use imp::{
     set_alloc_sample_hook, thread_alloc_snapshot,
 };
 
+#[cfg(not(target_os = "linux"))]
+mod mimalloc_tuning {
+    use std::ffi::{c_int, c_long};
+
+    // 与 libmimalloc-sys 0.1.49 (mimalloc v2/v3) `mi_option_e` 严格一致的选项编号：
+    const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
+    const MI_OPTION_PURGE_DECOMMITS: c_int = 5;
+    const MI_OPTION_PURGE_DELAY: c_int = 15;
+    const MI_OPTION_ARENA_PURGE_MULT: c_int = 24;
+
+    unsafe extern "C" {
+        fn mi_option_set(option: c_int, value: c_long);
+        fn mi_collect(force: bool);
+    }
+
+    #[inline]
+    fn set_if_env_unset(env_key: &str, option: c_int, value: c_long) {
+        if std::env::var_os(env_key).is_none() {
+            // SAFETY: 仅应在进程启动单线程阶段调用；mimalloc 选项编号与类型经头文件核对一致。
+            unsafe { mi_option_set(option, value) };
+        }
+    }
+
+    pub(super) fn configure_allocator_defaults() {
+        // 禁止提前整块提交 1 GiB arena；开启真正 MEM_DECOMMIT 并缩短 arena 归还延迟（500ms * 2 = 1s）。
+        // 用户显式设置的 MIMALLOC_* 环境变量始终保留最高优先级。
+        set_if_env_unset("MIMALLOC_ARENA_EAGER_COMMIT", MI_OPTION_ARENA_EAGER_COMMIT, 0);
+        set_if_env_unset("MIMALLOC_PURGE_DECOMMITS", MI_OPTION_PURGE_DECOMMITS, 1);
+        set_if_env_unset("MIMALLOC_PURGE_DELAY", MI_OPTION_PURGE_DELAY, 500);
+        set_if_env_unset("MIMALLOC_ARENA_PURGE_MULT", MI_OPTION_ARENA_PURGE_MULT, 2);
+    }
+
+    pub(super) fn collect_idle(force: bool) {
+        // SAFETY: `mi_collect` 线程安全，可由任意线程在 GC 收尾或内存压力回调时调用。
+        unsafe { mi_collect(force) };
+    }
+}
+
+/// 在进程入口单线程期配置平台默认分配器的低基线回收参数（非 Linux 侧配置 `mimalloc`；
+/// 任何用户显式传入的 `MIMALLOC_*` 环境变量仍优先覆盖）。
+pub fn configure_allocator_defaults() {
+    #[cfg(not(target_os = "linux"))]
+    mimalloc_tuning::configure_allocator_defaults();
+}
+
+/// 触发平台全局分配器归还闲置提交页（非 Linux 侧调用 `mi_collect(force)`）。
+pub fn collect_idle(force: bool) {
+    #[cfg(not(target_os = "linux"))]
+    mimalloc_tuning::collect_idle(force);
+    #[cfg(target_os = "linux")]
+    let _ = force;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +414,14 @@ mod tests {
         assert_eq!(gross, 1500);
         assert_eq!(net, -200);
         assert_eq!(count, 8);
+    }
+
+    #[test]
+    fn configure_defaults_and_collect_idle_work_without_error() {
+        configure_allocator_defaults();
+        let buf = vec![0x5Au8; 256 * 1024];
+        drop(buf);
+        collect_idle(false);
+        collect_idle(true);
     }
 }

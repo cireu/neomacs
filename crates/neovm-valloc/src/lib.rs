@@ -49,6 +49,28 @@ pub use segment::{
 };
 pub use telemetry::{AssetClassStats, DomainStats, VallocTelemetry};
 
+/// 系统全局分配器（如 Windows/macOS 上的 `mimalloc`）的闲置页回收钩子。
+///
+/// 由顶层入口（`neomacs`）在进程启动时注册 `neomacs_allocator::collect_idle`，
+/// 供下层 `MemoryPressureCoordinator` 与 `(garbage-collect)` 零耦合触发 `mi_collect`。
+static SYSTEM_ALLOCATOR_COLLECT_HOOK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// 注册进程级全局分配器回收回调（`fn(force: bool)`）。
+pub fn register_system_allocator_collect_hook(hook: fn(bool)) {
+    SYSTEM_ALLOCATOR_COLLECT_HOOK.store(hook as *mut (), std::sync::atomic::Ordering::Release);
+}
+
+/// 触发已注册的全局分配器回收（例如 `mi_collect(force)`）；未注册时无操作。
+pub fn collect_system_allocator(force: bool) {
+    let raw = SYSTEM_ALLOCATOR_COLLECT_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if !raw.is_null() {
+        // SAFETY: `raw` 仅由 `register_system_allocator_collect_hook` 写入有效 `fn(bool)` 函数指针。
+        let hook: fn(bool) = unsafe { std::mem::transmute(raw) };
+        hook(force);
+    }
+}
+
 /// 采集当前进程默认全局域的遥测快照。
 pub fn global_telemetry() -> VallocTelemetry {
     let (asset_domain, asset_classes) = match AssetHeap::try_global() {

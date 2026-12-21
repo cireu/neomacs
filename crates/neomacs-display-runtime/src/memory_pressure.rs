@@ -35,6 +35,11 @@ pub struct MemoryPressureReport {
 /// 进程级资产内存压力协调器。
 pub struct MemoryPressureCoordinator;
 
+/// 向底层 `neovm-valloc` 注册全局系统分配器（如 `mimalloc`）的闲置回收回调。
+pub fn register_system_allocator_collect_hook(hook: fn(bool)) {
+    neovm_valloc::register_system_allocator_collect_hook(hook);
+}
+
 impl MemoryPressureCoordinator {
     /// 触发全局资产层（字体 + 图片编码 + `AssetHeap` + `Critical` 下的 `AuxiliaryHeap`）泄压。
     ///
@@ -66,6 +71,8 @@ impl MemoryPressureCoordinator {
             };
 
         let asset_live_bytes_after = heap.total_live_bytes();
+        // 联动触发全局系统分配器（如 Windows/macOS 上的 mimalloc）归还闲置提交页。
+        neovm_valloc::collect_system_allocator(matches!(level, MemoryPressureLevel::Critical));
         tracing::info!(
             target: "memory_pressure",
             ?level,

@@ -7086,9 +7086,44 @@ fn init_timeline_profiler() {
     neovm_core::emacs_core::jit::stats::set_jit_symbol_hook(timeline_profiler::register_jit_code);
 }
 
+fn configure_process_allocator() {
+    #[cfg(feature = "platform-allocator")]
+    {
+        neomacs_allocator::configure_allocator_defaults();
+        neomacs_display_runtime::memory_pressure::register_system_allocator_collect_hook(
+            neomacs_allocator::collect_idle,
+        );
+    }
+    #[cfg(feature = "mimalloc")]
+    {
+        fn collect_mimalloc(force: bool) {
+            // SAFETY: `mi_collect` 线程安全。
+            unsafe { libmimalloc_sys::mi_collect(force) };
+        }
+        unsafe {
+            if std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_none() {
+                libmimalloc_sys::mi_option_set(4, 0);
+            }
+            if std::env::var_os("MIMALLOC_PURGE_DECOMMITS").is_none() {
+                libmimalloc_sys::mi_option_set(5, 1);
+            }
+            if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+                libmimalloc_sys::mi_option_set(15, 500);
+            }
+            if std::env::var_os("MIMALLOC_ARENA_PURGE_MULT").is_none() {
+                libmimalloc_sys::mi_option_set(24, 2);
+            }
+        }
+        neomacs_display_runtime::memory_pressure::register_system_allocator_collect_hook(
+            collect_mimalloc,
+        );
+    }
+}
+
 fn main() {
     // SAFETY: first statement at process entry before any runtime threads are
-    // spawned (required by `std::env::set_var` in macOS bundle init).
+    // spawned (required by `mi_option_set` and `std::env::set_var` in macOS bundle init).
+    configure_process_allocator();
     unsafe {
         neomacs_display_runtime::macos_bundle_runtime::configure_before_threads();
     }

@@ -2298,6 +2298,12 @@ impl Context {
         // single drain point for `TaggedHeap::pending_surface_destroys`.
         self.drain_pending_surface_destroys();
         self.drain_pending_video_destroys();
+        // 完整 GC 周期收尾：清理域 4 AssetHeap 超时大块热缓存，并推动系统分配器归还闲置提交页
+        //（自动 GC 周期走轻量非强制回收，显式 `(garbage-collect)` 走强制回收）。
+        if let Some(asset_heap) = neovm_valloc::AssetHeap::try_global() {
+            let _ = asset_heap.scavenge_idle();
+        }
+        neovm_valloc::collect_system_allocator(force_complete);
         // GNU `garbage_collect` runs the doomed finalizers before
         // `post-gc-hook`.  A collection that completes while the cconv memo
         // observes a Lisp run leaves both to the end of that run.
@@ -2339,6 +2345,11 @@ impl Context {
         self.tagged_heap.drain_pending_native_destroys();
         self.drain_pending_surface_destroys();
         self.drain_pending_video_destroys();
+        // 完整 Major GC 周期收尾：清理域 4 AssetHeap 超时大块热缓存，并推动系统分配器归还闲置提交页。
+        if let Some(asset_heap) = neovm_valloc::AssetHeap::try_global() {
+            let _ = asset_heap.scavenge_idle();
+        }
+        neovm_valloc::collect_system_allocator(false);
         if !self.cconv_memo_defers_gc_hooks() {
             self.run_doomed_finalizers()?;
             self.run_post_gc_hook();
