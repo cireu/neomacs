@@ -89,7 +89,15 @@
                   body (cdr body)))
            (t
             (setq scanning nil))))))
-    (make-interpreted-closure arglist body env doc iform)))
+    ;; 对齐 GNU src/eval.c:614-615：剥离 header 后空函数体必须补为 (nil)，
+    ;; 否则 make-interpreted-closure 的 CHECK_CONS 会抛出 (wrong-type-argument consp nil)。
+    (when (null body)
+      (setq body (list nil)))
+    (if (and env
+             (boundp 'internal-make-interpreted-closure-function)
+             internal-make-interpreted-closure-function)
+        (funcall internal-make-interpreted-closure-function arglist body env doc iform)
+      (make-interpreted-closure arglist body env doc iform))))
 
 (defun neovm--strip-lambda-header (body)
   "跳过直接执行原始 `(lambda ...)' 列表体前的 docstring、`declare' 与 `interactive'。"
@@ -106,27 +114,34 @@
             (setq scanning nil)))))
     cur))
 
-;;; 错误条件匹配（对齐 GNU `condition-case' 语义）
+;;; 原生条件栈辅助（对齐 GNU `condition-case' 与 `debug-on-error' 语义）
 
-(defun neovm--condition-match-p (err-sym handler-cond)
-  "判断异常符号 ERR-SYM 是否匹配 `condition-case' 的条件说明 HANDLER-COND。"
-  (cond
-   ((eq handler-cond t) t)
-   ((null handler-cond) nil)
-   ((symbolp handler-cond)
-    (or (eq err-sym handler-cond)
-        (and (memq handler-cond (get err-sym 'error-conditions)) t)))
-   ((consp handler-cond)
-    (let ((conds (or (get err-sym 'error-conditions) (list err-sym)))
-          (cur handler-cond)
-          (matched nil))
-      (while (and (consp cur) (not matched))
-        (let ((c (car cur)))
-          (when (or (eq c t) (eq c err-sym) (memq c conds))
-            (setq matched t)))
-        (setq cur (cdr cur)))
-      matched))
-   (t nil)))
+(defconst neovm--cc-caught-tag (make-symbol "neovm--cc-caught")
+  "内部私有未驻留标记，用于区分被 `neovm--try-condition-case' 捕获的异常与普通返回值。")
+
+(defconst neovm--try-condition-case
+  ;; 参数签名 (TAG PATTERN CLAUSE-BODY THUNK)，词法形参掩码 #x0404 (4 必选参)。
+  ;; 字节码对应原生 `Op::PushConditionCaseRaw'（opcode 49），将运行时动态 PATTERN 直接压入
+  ;; 内核 `condition_stack'：
+  ;;   0: stack-ref 2            ; 压入 PATTERN
+  ;;   1: pushconditioncase -> 8 ; 弹出 PATTERN，注册原生 ConditionCase 帧
+  ;;   4: stack-ref 0            ; 压入 THUNK
+  ;;   5: call 0                 ; 调用 (funcall THUNK)
+  ;;   6: pophandler             ; 正常返回时弹出帧
+  ;;   7: return                 ; 返回 THUNK 的原始结果（热路径零分配）
+  ;;   8: (handler)              ; 异常命中且内核已完成 debug 判定后退栈至此，栈顶为 ERR
+  ;;      stack-ref 4            ; 压入 TAG
+  ;;      stack-ref 3            ; 压入 CLAUSE-BODY
+  ;;      stack-ref 2            ; 压入 ERR
+  ;;      cons                   ; (CLAUSE-BODY . ERR)
+  ;;      cons                   ; (TAG CLAUSE-BODY . ERR)
+  ;;      return
+  (make-byte-code
+   #x0404
+   (unibyte-string 2 49 8 0 0 32 48 135 4 3 2 66 66 135)
+   []
+   8)
+  "通过原生 `pushconditioncase' 将动态条件 PATTERN 注册到内核异常栈执行 THUNK。")
 
 ;;; 核心求值器辅助函数
 
@@ -239,59 +254,54 @@
     val))
 
 (defun neovm--eval-condition-case (tail env)
-  "在 ENV 中按 GNU 语义求值 `(condition-case VAR BODYFORM . HANDLERS)'。"
-  (let ((var (car tail))
-        (bodyform (cadr tail))
-        (handlers (cddr tail))
-        (caught nil)
-        (caught-err nil)
-        (body-val nil))
-    (condition-case err
-        (setq body-val (neovm--eval bodyform env))
-      (t
-       (setq caught t
-             caught-err err)))
-    (if (not caught)
-        ;; 支持 Emacs 28+ 的 `(:success . BODY)' 成功子句。
-        (let ((cur handlers)
-              (success-body nil)
-              (has-success nil))
-          (while (and (consp cur) (not has-success))
-            (when (and (consp (car cur)) (eq (caar cur) :success))
-              (setq has-success t
-                    success-body (cdar cur)))
-            (setq cur (cdr cur)))
-          (if has-success
-              (if var
-                  (if (neovm--dynamic-var-p var env)
-                      (neovm--with-specbinds
-                       (list (cons var body-val))
-                       (lambda () (neovm--eval-progn success-body env)))
-                    (neovm--eval-progn success-body (cons (cons var body-val) env)))
-                (neovm--eval-progn success-body env))
-            body-val))
-      ;; 异常路径：按顺序查找首个匹配的 handler 子句。
-      (let ((err-sym (car caught-err))
-            (cur handlers)
-            (matched-body nil)
-            (matched nil))
-        (while (and (consp cur) (not matched))
-          (let ((clause (car cur)))
-            (when (and (consp clause)
-                       (not (eq (car clause) :success))
-                       (neovm--condition-match-p err-sym (car clause)))
-              (setq matched t
-                    matched-body (cdr clause))))
-          (setq cur (cdr cur)))
-        (if (not matched)
-            (signal (car caught-err) (cdr caught-err))
-          (if var
-              (if (neovm--dynamic-var-p var env)
-                  (neovm--with-specbinds
-                   (list (cons var caught-err))
-                   (lambda () (neovm--eval-progn matched-body env)))
-                (neovm--eval-progn matched-body (cons (cons var caught-err) env)))
-            (neovm--eval-progn matched-body env)))))))
+  "在 ENV 中按 GNU 语义求值 `(condition-case VAR BODYFORM . HANDLERS)'。
+每个非 `:success' 子句经由原生 `pushconditioncase' 逐层注册（首子句最内层），
+确保内核在退栈前以原始调用栈判定 `(debug ...)' 与 `debug-on-error'，
+未匹配异常直接透传不截断栈帧，命中子句体在全部 handler 弹出后执行。"
+  (let* ((var (car tail))
+         (bodyform (cadr tail))
+         (handlers (cddr tail))
+         (success-body nil)
+         (has-success nil)
+         (thunk (lambda () (neovm--eval bodyform env))))
+    ;; 顺序遍历 handlers：首个子句最先包裹 bodyform（位于最内层，最先匹配），
+    ;; 后续子句逐层包在外侧；命中后返回私有标记对象，使全部外层 handler 正常弹出。
+    (let ((cur handlers))
+      (while (consp cur)
+        (let ((clause (car cur)))
+          (when (consp clause)
+            (if (eq (car clause) :success)
+                (unless has-success
+                  (setq has-success t
+                        success-body (cdr clause)))
+              (let ((pat (car clause))
+                    (hbody (cdr clause))
+                    (inner thunk))
+                (setq thunk
+                      (lambda ()
+                        (funcall neovm--try-condition-case
+                                 neovm--cc-caught-tag pat hbody inner)))))))
+        (setq cur (cdr cur))))
+    (let ((res (funcall thunk)))
+      (if (and (consp res) (eq (car res) neovm--cc-caught-tag))
+          (let ((matched-body (cadr res))
+                (caught-err (cddr res)))
+            (if var
+                (if (neovm--dynamic-var-p var env)
+                    (neovm--with-specbinds
+                     (list (cons var caught-err))
+                     (lambda () (neovm--eval-progn matched-body env)))
+                  (neovm--eval-progn matched-body (cons (cons var caught-err) env)))
+              (neovm--eval-progn matched-body env)))
+        (if has-success
+            (if var
+                (if (neovm--dynamic-var-p var env)
+                    (neovm--with-specbinds
+                     (list (cons var res))
+                     (lambda () (neovm--eval-progn success-body env)))
+                  (neovm--eval-progn success-body (cons (cons var res) env)))
+              (neovm--eval-progn success-body env))
+          res)))))
 
 ;;; 解释型闭包形参绑定与调用（VM 扁平化入口 `neovm--apply-interpreted'）
 
@@ -543,15 +553,21 @@
                 (signal 'wrong-type-argument (list 'symbolp sym)))
               (if (null (cdr tail))
                   (internal--define-uninitialized-variable sym)
-                (let ((doc (nth 2 tail)))
-                  (if (default-boundp sym)
-                      (if doc
-                          (internal--define-uninitialized-variable sym doc)
-                        (internal--define-uninitialized-variable sym))
-                    (let ((init-val (neovm--eval (cadr tail) env)))
-                      (if doc
-                          (defvar-1 sym init-val doc)
-                        (defvar-1 sym init-val))))))
+                (when (cdddr tail)
+                  (error "Too many arguments"))
+                ;; 对齐 GNU src/eval.c:919-943：穿透 specpdl 检查顶层绑定而非 default-boundp，
+                ;; 并先声明 special 与 docstring，顶层未绑定时再求值并写入顶层默认槽。
+                (let ((init-form (cadr tail))
+                      (doc (nth 2 tail))
+                      (toplevel-bound
+                       (condition-case nil
+                           (progn (default-toplevel-value sym) t)
+                         (void-variable nil))))
+                  (if doc
+                      (internal--define-uninitialized-variable sym doc)
+                    (internal--define-uninitialized-variable sym))
+                  (unless toplevel-bound
+                    (set-default-toplevel-value sym (neovm--eval init-form env)))))
               (setq result sym
                     done t)))
 
