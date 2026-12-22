@@ -33,7 +33,7 @@ use eligibility::{HYBRID_LOOP_SCAN_CAP, ItuBindingMode, is_empty_lexical_env};
 use frame_map::{ItuActiveFrame, ItuFrameMap, ItuInlinedFault};
 use neovm_value::error::{EvalResult, LispCondition, signal};
 use neovm_value::intern::{SymId, intern};
-use neovm_value::tagged::value::TAG_MASK;
+use neovm_value::tagged::gc::WatchSignal;
 use neovm_value::value::Value;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -419,7 +419,9 @@ impl Context {
     #[doc(hidden)]
     pub fn itu_stats_for_test(&self) -> ItuStats {
         let mut stats = self.itu.stats;
-        stats.cons_invalidations = self.obarray.itu_write_state().cons_invalidations();
+        // 尚滞留在缓存中、等待下一次 `get_compiled_mut` 惰性清理的已脏条目也计入 `cons_invalidations`，
+        // 确保 Green 线程启动后（`itu_runtime_inhibited()` 为真）也能即时观测到 cons 写失效。
+        stats.cons_invalidations += self.itu.cache.dirty_compiled_count() as u64;
         stats
     }
 
@@ -432,22 +434,15 @@ impl Context {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn itu_compiled_count_for_test(&self) -> usize {
-        self.itu
-            .cache
-            .live_compiled_count(self.obarray.itu_write_state())
+        self.itu.cache.live_compiled_count()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn clear_itu_cache_for_test(&mut self) {
-        let world_itu = self.obarray.itu_write_state();
-        self.itu.cache.clear(world_itu);
-        world_itu.reset_stats_for_test();
+        self.itu.cache.clear();
+        self.obarray.itu_write_state().reset_stats_for_test();
         self.itu.stats = ItuStats::default();
-        if self.itu.active_frames_is_empty() {
-            // SAFETY: exclusive World-turn authority; zero watches remain.
-            let _ = unsafe { self.tagged_heap.set_itu_cons_engaged(false) };
-        }
     }
 
     /// Runtime entry guards (§3.2). Note: intentionally does NOT gate on
@@ -585,11 +580,10 @@ impl Context {
         let gc_collections = crate::emacs_core::gc_stats::snapshot().collections;
 
         // 1. Fast path: compiled cache hit.
-        let world_itu = self.obarray.itu_write_state();
         match self
             .itu
             .cache
-            .get_compiled_mut(world_itu, &key, function_epoch, special_var_epoch)
+            .get_compiled_mut(&key, function_epoch, special_var_epoch)
         {
             Ok(Some(entry)) => {
                 self.itu.stats.cache_hits += 1;
@@ -619,8 +613,7 @@ impl Context {
                 self.itu.stats.epoch_invalidations += 1;
             }
             Err(CompiledInvalidation::Cons) => {
-                // WorldItuWriteState::premark already incremented the World
-                // cons_invalidations counter when the live mutation fired.
+                self.itu.stats.cons_invalidations += 1;
             }
             Ok(None) => {}
         }
@@ -689,26 +682,28 @@ impl Context {
             }
         };
 
-        // Verify every watched code cons cell belongs to this World's heap
-        // (AM2 §2 / L6) before engaging or publishing watches.
-        let mut watched_addrs = Vec::with_capacity(plan.source_conses.len());
+        // 校验全部源 AST cons 属于当前 World 堆，并直接挂入堆内 `WatchParkingLot`。
+        // 彻底不再调用 `set_itu_cons_engaged(true)`，未监听 cons 保持零全局 `BarrierWindow::ALL` 退化。
         for &cons in &plan.source_conses {
             if self.tagged_heap.verify_cons_affinity(cons).is_err() {
                 self.itu.stats.refused += 1;
                 return None;
             }
-            watched_addrs.push(cons.bits() & !TAG_MASK);
         }
-
-        // Engage per-heap ITU cons-write tracking (updating ENGAGED_ITU_HEAPS,
-        // StoreWindows.itu_engaged, and the compiled-only BarrierWindow::ALL)
-        // strictly BEFORE the first watch becomes observable in WorldItuWriteState.
-        if !self.tagged_heap.is_itu_cons_engaged() {
-            // SAFETY: `Context` holds exclusive World-turn authority over
-            // `self.tagged_heap`, and `World.itu_write_state` outlives `tagged_heap`.
-            if unsafe { self.tagged_heap.set_itu_cons_engaged(true) }.is_err() {
-                self.itu.stats.refused += 1;
-                return None;
+        let watch_signal = WatchSignal::new();
+        {
+            let watch_lot = self.tagged_heap.watch_lot();
+            for &cons in &plan.source_conses {
+                if let Some(ptr) = cons.as_cons_ptr() {
+                    // SAFETY: `cons` 已通过 `verify_cons_affinity` 校验为本堆存活有头 `ConsCell`。
+                    unsafe {
+                        watch_lot.watch_heap_object(
+                            ptr as usize,
+                            &(*ptr).header,
+                            watch_signal.handle(),
+                        );
+                    }
+                }
             }
         }
 
@@ -717,9 +712,6 @@ impl Context {
         let max_args = plan.params.max_args();
         let uses_unwind_protect = plan.uses_unwind_protect;
         let frame_map = compiled.frame_map;
-
-        let world_itu = self.obarray.itu_write_state();
-        let proto = world_itu.register_proto(watched_addrs);
 
         let entry = CompiledEntry {
             hidden_bc_value: hidden_bc,
@@ -732,11 +724,11 @@ impl Context {
             function_epoch,
             special_var_epoch,
             frame_map: Arc::clone(&frame_map),
-            proto,
+            watch_signal,
             pin_vm: false,
             last_used: 0,
         };
-        let evicted = self.itu.cache.insert_compiled(world_itu, key, entry);
+        let evicted = self.itu.cache.insert_compiled(key, entry);
         self.itu.stats.compiled += 1;
         if evicted {
             self.itu.stats.evictions += 1;

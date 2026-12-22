@@ -535,22 +535,20 @@ fn quoted_spine_mutation_invalidates_via_world_sink() {
     assert_eq!(before_sink.active_reservations, 0);
 
     // Mutate the `(quote ...)` spine cell `(cdr qform)` itself: this changes
-    // what literal object the compiled code returns and MUST invalidate via the
-    // World-owned ConsWriteSink.
+    // what literal object the compiled code returns and MUST invalidate via
+    // `WatchParkingLot` (`WATCH_HAS_LOT` -> `WatchSignal`) without widening
+    // `BarrierWindow::ALL` or engaging the legacy sink.
     eval_str(
         &mut ctx,
         r#"(let* ((body (aref (symbol-function 'itu-quote-spine) 1))
                   (qform (car body)))
              (setcar (cdr qform) '(replaced)))"#,
     );
-    let after_mut_sink = ctx.itu_sink_stats_for_test();
-    assert!(after_mut_sink.prepared_reserved >= 1);
-    assert!(after_mut_sink.premarked >= 1);
-    assert!(after_mut_sink.published >= 1);
-    assert!(after_mut_sink.cons_invalidations >= 1);
-    assert_eq!(after_mut_sink.active_reservations, 0);
+    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
+    assert_eq!(ctx.itu_compiled_count_for_test(), 0);
 
     assert_eq!(eval_str(&mut ctx, "(itu-quote-spine)"), "(replaced)");
+    assert!(ctx.itu_stats_for_test().cons_invalidations >= 1);
     assert!(ctx.itu_stats_for_test().compiled > before_stats.compiled);
 }
 
@@ -713,7 +711,8 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
         assert_eq!(b_out, "(x . y)");
         b2.wait();
 
-        // Phase 3: engage World B as well and compile a function in World B.
+        // Phase 3: enable ITU in World B as well and compile a function in World B.
+        // Under `WatchParkingLot`, neither World widens `BarrierWindow::ALL`.
         ctx_b.set_itu_mode_for_test(Some(ItuMode::Verify));
         eval_str(
             &mut ctx_b,
@@ -721,15 +720,16 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
         );
         ctx_b.clear_itu_cache_for_test();
         assert_eq!(eval_str(&mut ctx_b, "(itu-iso-b)"), "22");
-        assert!(ctx_b.tagged_heap.is_itu_cons_engaged());
+        assert!(!ctx_b.tagged_heap.is_itu_cons_engaged());
+        assert_eq!(ctx_b.itu_compiled_count_for_test(), 1);
         let b_hits_before = ctx_b.itu_stats_for_test().cache_hits;
         b3.wait();
 
-        // Phase 4: after World A mutates its own watched cell, World B's sink
-        // and cache must remain completely untouched.
+        // Phase 4: after World A mutates its own watched cell, World B's
+        // `WatchParkingLot` and cache must remain completely untouched.
         b4.wait();
-        assert_eq!(ctx_b.itu_sink_stats_for_test().cons_invalidations, 0);
-        assert_eq!(ctx_b.itu_sink_stats_for_test().prepared_reserved, 0);
+        assert_eq!(ctx_b.itu_compiled_count_for_test(), 1);
+        assert_eq!(ctx_b.itu_stats_for_test().cons_invalidations, 0);
         assert_eq!(eval_str(&mut ctx_b, "(itu-iso-b)"), "22");
         assert_eq!(ctx_b.itu_stats_for_test().cache_hits, b_hits_before + 1);
     });
@@ -741,27 +741,28 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
     );
     ctx_a.clear_itu_cache_for_test();
     assert_eq!(eval_str(&mut ctx_a, "(itu-iso-a)"), "11");
-    assert!(ctx_a.tagged_heap.is_itu_cons_engaged());
+    assert!(!ctx_a.tagged_heap.is_itu_cons_engaged());
+    assert_eq!(ctx_a.itu_compiled_count_for_test(), 1);
     phase1_a_engaged.wait();
 
-    // Wait for World B's unengaged mutations; World A's sink must stay quiet.
+    // Wait for World B's mutations; World A's `WatchParkingLot` must stay quiet.
     phase2_b_unengaged_done.wait();
-    assert_eq!(ctx_a.itu_sink_stats_for_test().prepared_reserved, 0);
-    assert_eq!(ctx_a.itu_sink_stats_for_test().cons_invalidations, 0);
-    assert_eq!(ctx_a.itu_sink_stats_for_test().active_reservations, 0);
+    assert_eq!(ctx_a.itu_compiled_count_for_test(), 1);
+    assert_eq!(ctx_a.itu_stats_for_test().cons_invalidations, 0);
     let a_hits_before = ctx_a.itu_stats_for_test().cache_hits;
     assert_eq!(eval_str(&mut ctx_a, "(itu-iso-a)"), "11");
     assert_eq!(ctx_a.itu_stats_for_test().cache_hits, a_hits_before + 1);
 
-    // Wait for World B to engage, then mutate World A's watched body cons.
+    // Wait for World B to compile, then mutate World A's watched body cons.
     phase3_b_engaged.wait();
     eval_str(
         &mut ctx_a,
         r#"(let ((body (aref (symbol-function 'itu-iso-a) 1)))
              (setcar (cdr (cdr (nth 2 (car body)))) 100))"#,
     );
-    assert!(ctx_a.itu_sink_stats_for_test().cons_invalidations >= 1);
+    assert_eq!(ctx_a.itu_compiled_count_for_test(), 0);
     assert_eq!(eval_str(&mut ctx_a, "(itu-iso-a)"), "101");
+    assert!(ctx_a.itu_stats_for_test().cons_invalidations >= 1);
     phase4_a_mutated.wait();
 
     thread_b.join().expect("World B thread succeeded");
@@ -878,7 +879,8 @@ fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
         );
         ctx.clear_itu_cache_for_test();
         assert_eq!(eval_str(&mut ctx, "(itu-green-fn)"), "11");
-        assert!(ctx.tagged_heap.is_itu_cons_engaged());
+        assert!(!ctx.tagged_heap.is_itu_cons_engaged());
+        assert_eq!(ctx.itu_compiled_count_for_test(), 1);
 
         let main_probe = eval_str(&mut ctx, "(itu-green-heap-probe)");
         let worker_probe = eval_str(
@@ -889,8 +891,7 @@ fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
                      (let ((info (itu-green-heap-probe))
                            (body (aref (symbol-function 'itu-green-fn) 1)))
                        ;; Mutate a watched cons from the Green worker thread:
-                       ;; shares World's TaggedHeap and notifies the same sink
-                       ;; without ForeignHeap.
+                       ;; shares World's TaggedHeap and wakes its `WatchParkingLot`.
                        (setcar (cdr (cdr (nth 2 (car body)))) 200)
                        info))))"#,
         );
@@ -898,9 +899,9 @@ fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
             worker_probe, main_probe,
             "Green worker Context must share World's HeapIdentity, TaggedHeap pointer, and WorldItuWriteState"
         );
-        assert!(ctx.itu_sink_stats_for_test().cons_invalidations >= 1);
-        assert_eq!(ctx.itu_sink_stats_for_test().active_reservations, 0);
+        assert_eq!(ctx.itu_compiled_count_for_test(), 0);
         assert_eq!(eval_str(&mut ctx, "(itu-green-fn)"), "201");
+        assert!(ctx.itu_stats_for_test().cons_invalidations >= 1);
     })
     .join()
     .expect("C3-1 Green thread test succeeded");
@@ -940,12 +941,11 @@ fn c3_2_lisp_reachable_cons_mutations_under_itu_never_hit_foreign_heap_and_match
                 (get 'itu-c3-plist-sym 'k1))))"#;
 
     let neo = eval_str(&mut ctx, form);
-    assert!(ctx.tagged_heap.is_itu_cons_engaged());
+    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
     assert_eq!(
         neo,
         "((a2 . b2) (1 22 33) (q1-mut q2-mut) t 3 102 30 1020 v1-mut)"
     );
-    assert_eq!(ctx.itu_sink_stats_for_test().active_reservations, 0);
 
     let mode = neomacs_test_oracle::gnu::OracleMode::from_env()
         .expect("valid explicit oracle mode for C3-2 comparison");
@@ -1237,7 +1237,8 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
         "Off warm call must remain native"
     );
 
-    // 2. Engage ITU and verify HEAP_JIT_BARRIER widens to BarrierWindow::ALL.
+    // 2. Enable ITU and verify it uses `WatchParkingLot` WITHOUT engaging
+    //    `set_itu_cons_engaged` or widening `HEAP_JIT_BARRIER` to `BarrierWindow::ALL`.
     ctx.set_itu_mode_for_test(Some(ItuMode::Verify));
     eval_str(
         &mut ctx,
@@ -1245,14 +1246,16 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
              (fset 'itu-p10-engage (eval '(function (lambda () (+ 1 2))) t))
              (itu-p10-engage))"#,
     );
-    assert!(ctx.tagged_heap.is_itu_cons_engaged());
-    assert_eq!(
+    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
+    assert_ne!(
         ctx.tagged_heap.jit_barrier_window_for_test(),
         BarrierWindow::ALL
     );
 
-    // 3. Watch `itu-p10-cell` and `itu-p10-blv`'s BLV valcell + defcell in
-    //    WorldItuWriteState so every JIT cons store to them MUST notify the sink.
+    // 3. Watch `itu-p10-cell` and `itu-p10-blv`'s BLV valcell + defcell via
+    //    `WatchParkingLot` (`WATCH_HAS_LOT` in each ConsCell's inline `GcHeader`)
+    //    so every already-JIT-compiled native cons store wakes its `WatchSignal`,
+    //    even for proven fixnum stores and BLV varset / varbind / unbind!
     let target_cell = ctx.eval_str("itu-p10-cell").expect("read itu-p10-cell");
     assert!(target_cell.is_cons());
     let blv_sym = intern("itu-p10-blv");
@@ -1266,62 +1269,89 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
     assert!(blv_valcell.is_cons());
     assert!(blv_defcell.is_cons());
 
-    let _watch_handle = ctx.world_lease().itu_write_state().register_proto(vec![
-        target_cell.bits() & !TAG_MASK,
-        blv_valcell.bits() & !TAG_MASK,
-        blv_defcell.bits() & !TAG_MASK,
-    ]);
+    let arm_watch = |ctx: &Context, cell: Value| -> neovm_value::tagged::gc::WatchSignal {
+        let sig = neovm_value::tagged::gc::WatchSignal::new();
+        let ptr = cell.xcons_ptr();
+        unsafe {
+            ctx.tagged_heap
+                .watch_lot()
+                .watch_heap_object(ptr as usize, &(*ptr).header, sig.handle());
+        }
+        sig
+    };
+
+    // Unwatched dummy cell stays fast and never disturbs a watch on `target_cell`.
+    let sig_quiet = arm_watch(&ctx, target_cell);
+    assert_eq!(
+        eval_str(&mut ctx, "(p10-bc-setcar-fixnum itu-p10-dummy)"),
+        "42"
+    );
+    assert!(!sig_quiet.is_dirty());
 
     // 4. Verify every already-JIT-compiled native cons store reaches the shim
-    //    and notifies the World sink (including proven fixnum stores and BLV
+    //    and wakes `WatchSignal` (including proven fixnum stores and BLV
     //    varset / varbind / unbind).
-    let before = ctx.itu_sink_stats_for_test().published;
     assert_eq!(
         eval_str(&mut ctx, "(p10-bc-setcar itu-p10-cell 'sym1)"),
         "sym1"
     );
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 1);
+    assert!(sig_quiet.is_dirty(), "p10-bc-setcar must wake WatchSignal");
 
+    let sig = arm_watch(&ctx, target_cell);
     assert_eq!(
         eval_str(&mut ctx, "(p10-bc-setcar-fixnum itu-p10-cell)"),
         "42"
     );
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 2);
+    assert!(
+        sig.is_dirty(),
+        "p10-bc-setcar-fixnum must wake WatchSignal on WATCH_HAS_LOT"
+    );
 
+    let sig = arm_watch(&ctx, target_cell);
     assert_eq!(
         eval_str(&mut ctx, "(p10-bc-setcdr itu-p10-cell 'sym2)"),
         "sym2"
     );
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 3);
+    assert!(sig.is_dirty(), "p10-bc-setcdr must wake WatchSignal");
 
+    let sig = arm_watch(&ctx, target_cell);
     assert_eq!(
         eval_str(&mut ctx, "(p10-bc-setcdr-fixnum itu-p10-cell)"),
         "99"
     );
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 4);
+    assert!(
+        sig.is_dirty(),
+        "p10-bc-setcdr-fixnum must wake WatchSignal on WATCH_HAS_LOT"
+    );
 
+    let sig_val = arm_watch(&ctx, blv_valcell);
+    let sig_def = arm_watch(&ctx, blv_defcell);
     assert_eq!(eval_str(&mut ctx, "(p10-bc-blv-set 123)"), "123");
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 5);
+    assert!(
+        sig_val.is_dirty() || sig_def.is_dirty(),
+        "p10-bc-blv-set must wake WatchSignal on BLV cell"
+    );
 
-    // `let` binds (1 store) and unbinds (1 store) the BLV valcell.
+    let sig_val = arm_watch(&ctx, blv_valcell);
+    let sig_def = arm_watch(&ctx, blv_defcell);
     assert_eq!(eval_str(&mut ctx, "(p10-bc-blv-let 456)"), "456");
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before + 7);
+    assert!(
+        sig_val.is_dirty() || sig_def.is_dirty(),
+        "p10-bc-blv-let must wake WatchSignal on BLV cell"
+    );
     assert_eq!(eval_str(&mut ctx, "itu-p10-blv"), "123");
 
     // The already-compiled exact Opt fixture must enter this same native leaf
-    // under ALL routing. Success obtained by deopt/interpreter fallback does
-    // not qualify, even if it happens to notify the sink and return 77.
-    let proof_published = ctx.itu_sink_stats_for_test().published;
+    // and catch the `WATCH_HAS_LOT` bit in its inline header barrier without deopt.
+    let sig_opt = arm_watch(&ctx, target_cell);
     let proof_entries_before = proof_entries.get();
     let proof_exits_before = proof_exits();
     assert_eq!(
         eval_str(&mut ctx, &format!("({proof_name} itu-p10-cell)")),
         "77"
     );
-    // No other Lisp evaluation may intervene before these native counters.
     let proof_entries_after = proof_entries.get();
     let proof_exits_after = proof_exits();
-    let proof_sink_after = ctx.itu_sink_stats_for_test();
     assert!(
         proof_entries_after > proof_entries_before,
         "the retained exact Opt leaf must actually enter native code"
@@ -1330,32 +1360,79 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
         proof_exits_after, proof_exits_before,
         "native entry followed by deopt/rerun/chain/signal is not M3 evidence"
     );
-    assert_eq!(proof_sink_after.published, proof_published + 1);
-    assert_eq!(proof_sink_after.active_reservations, 0);
-    eprintln!(
-        "M3 fixture={fixture:?} native Off(entries={warm_entries}->{warm_entries_after},exits={warm_exits:?}->{warm_exits_after:?}); engaged(entries={proof_entries_before}->{proof_entries_after},exits={proof_exits_before:?}->{proof_exits_after:?},published={proof_published}->{},active_reservations={})",
-        proof_sink_after.published, proof_sink_after.active_reservations,
+    assert!(
+        sig_opt.is_dirty(),
+        "exact Opt native leaf must wake WatchSignal on WATCH_HAS_LOT"
     );
     assert_eq!(eval_str(&mut ctx, "(car itu-p10-cell)"), "77");
 
-    // Retain the looping hot-JIT publication control under engagement.
-    // Reset the cdr to nil so it visits exactly `itu-p10-cell`.
+    // Retain the looping hot-JIT control.
     eval_str(&mut ctx, "(setcdr itu-p10-cell nil)");
-    let before_opt = ctx.itu_sink_stats_for_test().published;
+    let sig_loop = arm_watch(&ctx, target_cell);
     assert_eq!(
         eval_str(&mut ctx, "(p10-bc-opt-guarded-setcar itu-p10-cell)"),
         "nil"
     );
     assert_eq!(eval_str(&mut ctx, "(car itu-p10-cell)"), "77");
-    assert_eq!(ctx.itu_sink_stats_for_test().published, before_opt + 1);
-    assert_eq!(ctx.itu_sink_stats_for_test().active_reservations, 0);
-
-    // 5. L-b: `neovm_jit_unobserved_collection_owner` must return 0 and never
-    //    re-narrow `HEAP_JIT_BARRIER` away from `BarrierWindow::ALL` while engaged.
-    let refined = unsafe { neovm_jit_unobserved_collection_owner(target_cell.bits() as i64) };
-    assert_eq!(refined, 0);
-    assert_eq!(
-        ctx.tagged_heap.jit_barrier_window_for_test(),
-        BarrierWindow::ALL
+    assert!(
+        sig_loop.is_dirty(),
+        "looping hot-JIT setcar must wake WatchSignal"
     );
+    let _ = (neovm_jit_unobserved_collection_owner, TAG_MASK);
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn symbol_watch_val_forces_already_jit_compiled_setq_to_wake_signal() {
+    use crate::emacs_core::bytecode::ByteCodeFunctionExt;
+    use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
+    use crate::emacs_core::jit::RuntimeStateTieringExt;
+    use neovm_value::intern::intern;
+    use neovm_value::tagged::gc::WatchSignal;
+
+    let mut ctx = new_itu_ctx(ItuMode::Off, ItuTrigger::Call1);
+    eval_str(
+        &mut ctx,
+        r#"(progn
+             (defvar p2-watch-val-var 0)
+             ;; 1-arg (v): dup, varset p2-watch-val-var, return
+             (fset 'p2-bc-setq (make-byte-code 257 (unibyte-string 137 16 135) [p2-watch-val-var] 4)))"#,
+    );
+    {
+        let func = ctx
+            .obarray
+            .symbol_function("p2-bc-setq")
+            .expect("registered bytecode");
+        func.get_bytecode_data()
+            .expect("bytecode")
+            .jit_runtime()
+            .set_hot_for_test();
+    }
+    for _ in 0..200 {
+        eval_str(&mut ctx, "(p2-bc-setq 1)");
+        if ctx.jit_function_compiled_for_test("p2-bc-setq") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        ctx.jit_function_compiled_for_test("p2-bc-setq"),
+        "p2-bc-setq must be Cranelift JIT-compiled before arming SYM_WATCH_VAL"
+    );
+
+    let sym = intern("p2-watch-val-var");
+    let sig_val = WatchSignal::new();
+    let sig_fn = WatchSignal::new();
+    assert!(ctx.obarray.watch_symbol_fn(sym, sig_fn.handle()));
+    assert!(ctx.obarray.watch_symbol_val(sym, sig_val.handle()));
+
+    // 已经编译好的内联 JIT `setq` 命中 `SYMCELL_INLINE_WRITE_MASK` 中的 `SYM_WATCH_VAL`
+    // 自动退回慢路径并唤醒 `sig_val`，绝不误伤 `sig_fn`。
+    assert_eq!(eval_str(&mut ctx, "(p2-bc-setq 42)"), "42");
+    assert_eq!(eval_str(&mut ctx, "p2-watch-val-var"), "42");
+    assert!(
+        sig_val.is_dirty(),
+        "already-JIT-compiled setq must fall back and wake SYM_WATCH_VAL"
+    );
+    assert!(!sig_fn.is_dirty(), "SYM_WATCH_VAL write must not wake SYM_WATCH_FN");
 }

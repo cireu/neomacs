@@ -9,13 +9,14 @@
 //!   validated against GC cycle + function/special-var epochs to prevent ABA.
 //! - Compiled table: GC-rooted (`hidden_bc_value`, `body_root`, `arglist_root`),
 //!   capped at [`MAX_COMPILED_ENTRIES`] (4,096) with LRU eviction.
-//! - Live cons-mutation guard: World-owned watch tables and per-prototype
-//!   `Pending` words in [`WorldItuWriteState`], triggered via the per-heap
-//!   sealed `ConsWriteSink` on every live cons store.
+//! - Live cons-mutation guard: per-entry [`WatchSignal`] armed into the heap's
+//!   256-bucket [`WatchParkingLot`] via each watched `ConsCell`'s inline
+//!   `GcHeader::watch_mask` (`WATCH_HAS_LOT`). Zero global `BarrierWindow::ALL`
+//!   penalty and zero unregister overhead on LRU eviction.
 
 use super::eligibility::{ItuBindingMode, ItuRefusalReason};
 use super::frame_map::ItuFrameMap;
-use super::write_state::{ProtoHandle, WorldItuWriteState};
+use neovm_value::tagged::gc::WatchSignal;
 use neovm_value::value::Value;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -42,7 +43,7 @@ pub(crate) struct RefusedEntry {
 }
 
 /// Cached compiled hidden bytecode entry.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct CompiledEntry {
     /// GC-rooted hidden `ByteCodeFunction` heap object. Never exposed to Lisp!
     pub(crate) hidden_bc_value: Value,
@@ -63,8 +64,8 @@ pub(crate) struct CompiledEntry {
     pub(crate) special_var_epoch: u64,
     /// Immutable frame reconstruction side table.
     pub(crate) frame_map: Arc<ItuFrameMap>,
-    /// World-owned prototype watch handle (`Pending` word + overflow gen + watched addrs).
-    pub(crate) proto: ProtoHandle,
+    /// `WatchParkingLot` 精确失效信号（Drop 自动令弱柄失效，LRU 淘汰零反注册）。
+    pub(crate) watch_signal: WatchSignal,
     /// Set to true if any callee ever inspected a backtrace while this entry was
     /// active, pinning future calls to Tier-0 VM so exact PC/locals stay available.
     pub(crate) pin_vm: bool,
@@ -100,10 +101,18 @@ impl ItuCache {
     }
 
     #[inline]
-    pub(crate) fn live_compiled_count(&self, world: &WorldItuWriteState) -> usize {
+    pub(crate) fn live_compiled_count(&self) -> usize {
         self.compiled
             .values()
-            .filter(|entry| !world.is_proto_invalidated(&entry.proto))
+            .filter(|entry| !entry.watch_signal.is_dirty())
+            .count()
+    }
+
+    #[inline]
+    pub(crate) fn dirty_compiled_count(&self) -> usize {
+        self.compiled
+            .values()
+            .filter(|entry| entry.watch_signal.is_dirty())
             .count()
     }
 
@@ -165,10 +174,9 @@ impl ItuCache {
     }
 
     /// Look up a compiled entry; returns `Ok(Some(_))` if present, epochs match,
-    /// and its World-owned `Pending`/overflow state is clean.
+    /// and its `WatchSignal` has not been woken by a watched cons mutation.
     pub(crate) fn get_compiled_mut(
         &mut self,
-        world: &WorldItuWriteState,
         key: &ItuKey,
         function_epoch: u64,
         special_var_epoch: u64,
@@ -176,7 +184,7 @@ impl ItuCache {
         let invalidation = match self.compiled.get(key) {
             None => return Ok(None),
             Some(entry) => {
-                if world.is_proto_invalidated(&entry.proto) {
+                if entry.watch_signal.is_dirty() {
                     Some(CompiledInvalidation::Cons)
                 } else if entry.special_var_epoch != special_var_epoch
                     || entry.function_epoch != function_epoch
@@ -188,7 +196,7 @@ impl ItuCache {
             }
         };
         if let Some(kind) = invalidation {
-            self.remove_compiled(world, key);
+            self.remove_compiled(key);
             return Err(kind);
         }
         self.lru_clock = self.lru_clock.wrapping_add(1);
@@ -208,15 +216,10 @@ impl ItuCache {
 
     /// Insert a compiled entry, evicting the LRU entry if at capacity.
     /// Returns `true` if an eviction occurred.
-    pub(crate) fn insert_compiled(
-        &mut self,
-        world: &WorldItuWriteState,
-        key: ItuKey,
-        mut entry: CompiledEntry,
-    ) -> bool {
+    pub(crate) fn insert_compiled(&mut self, key: ItuKey, mut entry: CompiledEntry) -> bool {
         let mut evicted = false;
         if self.compiled.contains_key(&key) {
-            self.remove_compiled(world, &key);
+            self.remove_compiled(&key);
         } else if self.compiled.len() >= MAX_COMPILED_ENTRIES {
             if let Some(lru_key) = self
                 .compiled
@@ -224,7 +227,7 @@ impl ItuCache {
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(&k, _)| k)
             {
-                self.remove_compiled(world, &lru_key);
+                self.remove_compiled(&lru_key);
                 evicted = true;
             }
         }
@@ -236,20 +239,16 @@ impl ItuCache {
         evicted
     }
 
-    pub(crate) fn remove_compiled(&mut self, world: &WorldItuWriteState, key: &ItuKey) -> bool {
-        let Some(entry) = self.compiled.remove(key) else {
-            return false;
-        };
-        world.unregister_proto(entry.proto.id);
-        true
+    pub(crate) fn remove_compiled(&mut self, key: &ItuKey) -> bool {
+        // Drop `CompiledEntry` 直接丢弃其 `WatchSignal`，所有弱柄自动作废，无需反注册。
+        self.compiled.remove(key).is_some()
     }
 
-    /// Clear all cached entries and unregister their World-owned watches.
-    pub(crate) fn clear(&mut self, world: &WorldItuWriteState) {
+    /// Clear all cached entries (dropping every `WatchSignal` automatically invalidates handles).
+    pub(crate) fn clear(&mut self) {
         self.heat.clear();
         self.refused.clear();
         self.compiled.clear();
-        world.clear_all_watches();
     }
 
     /// Trace all GC roots owned by compiled entries in the cache.
