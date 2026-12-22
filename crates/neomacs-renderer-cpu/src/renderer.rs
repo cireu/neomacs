@@ -20,8 +20,8 @@ use crate::simd_ops::{
 };
 use neomacs_display_protocol::scene_graph::{
     BackdropFilter, BackdropNode, BlendMode, CacheKey, CanvasId, FilterOp, NodeId,
-    OffscreenRequirement, SceneGraph, SceneNode, SubScene, TextureFilter, TextureNode,
-    TextureRepeat, TextureSource, Transform2D,
+    OffscreenRequirement, ResourceScopeId, SceneGraph, SceneNode, SubScene, TextureFilter,
+    TextureNode, TextureRepeat, TextureSource, Transform2D,
 };
 use neomacs_display_protocol::scene_ir::SceneTextGlyph;
 use neomacs_display_protocol::types::{AnimatedCursor, Color, ImageId, Rect};
@@ -590,6 +590,7 @@ impl SceneCpuRenderer {
         self.walk_node(
             graph,
             graph.root,
+            ResourceScopeId(0),
             &mut target,
             Transform2D::IDENTITY,
             full_clip,
@@ -620,6 +621,7 @@ impl SceneCpuRenderer {
         &mut self,
         graph: &SceneGraph,
         id: NodeId,
+        active_scope: ResourceScopeId,
         target: &mut Pixmap,
         xf: Transform2D,
         clip_world: Rect,
@@ -638,10 +640,12 @@ impl SceneCpuRenderer {
         };
         match node {
             SceneNode::Group(g) => {
+                let next_scope = g.resource_scope.unwrap_or(active_scope);
                 for &child in graph.children_of(g) {
                     self.walk_node(
                         graph,
                         child,
+                        next_scope,
                         target,
                         xf,
                         clip_world,
@@ -663,6 +667,7 @@ impl SceneCpuRenderer {
                 self.walk_node(
                     graph,
                     t.child,
+                    active_scope,
                     target,
                     next_xf,
                     clip_world,
@@ -690,6 +695,7 @@ impl SceneCpuRenderer {
                 self.walk_node(
                     graph,
                     c.child,
+                    active_scope,
                     target,
                     xf,
                     next_clip,
@@ -707,6 +713,7 @@ impl SceneCpuRenderer {
                     self.walk_node(
                         graph,
                         eff.child,
+                        active_scope,
                         target,
                         xf,
                         clip_world,
@@ -754,6 +761,7 @@ impl SceneCpuRenderer {
                     self.walk_node(
                         graph,
                         eff.child,
+                        active_scope,
                         &mut offscreen,
                         sub_xf,
                         Rect::new(0.0, 0.0, vis.width, vis.height),
@@ -827,6 +835,7 @@ impl SceneCpuRenderer {
                         if let Some(mut row_pm) = Pixmap::new(pw, ph) {
                             self.walk_subscene(
                                 graph,
+                                active_scope,
                                 &c.payload,
                                 c.payload.root,
                                 &mut row_pm,
@@ -872,6 +881,7 @@ impl SceneCpuRenderer {
                 stats.compiled_rows += 1;
                 self.walk_subscene(
                     graph,
+                    active_scope,
                     &c.payload,
                     c.payload.root,
                     target,
@@ -895,6 +905,7 @@ impl SceneCpuRenderer {
             SceneNode::GlyphRun(gr) => {
                 self.draw_glyph_run(
                     graph,
+                    active_scope,
                     &gr.glyphs,
                     target,
                     xf,
@@ -907,7 +918,7 @@ impl SceneCpuRenderer {
                 );
             }
             SceneNode::Texture(tex) => {
-                self.draw_texture_node(graph, tex, target, xf, clip_mask, opacity, sf);
+                self.draw_texture_node(graph, active_scope, tex, target, xf, clip_mask, opacity, sf);
             }
             SceneNode::Canvas(cv) => {
                 let eff_scale = (sf * xf.effective_scale()).clamp(0.5, 8.0);
@@ -963,6 +974,7 @@ impl SceneCpuRenderer {
     fn walk_subscene(
         &mut self,
         graph: &SceneGraph,
+        active_scope: ResourceScopeId,
         sub: &SubScene,
         id: NodeId,
         target: &mut Pixmap,
@@ -979,9 +991,20 @@ impl SceneCpuRenderer {
         };
         match node {
             SceneNode::Group(g) => {
+                let next_scope = g.resource_scope.unwrap_or(active_scope);
                 for &ch in sub.children_of(g) {
                     self.walk_subscene(
-                        graph, sub, ch, target, xf, clip_world, clip_mask, opacity, sf, frame_seq,
+                        graph,
+                        next_scope,
+                        sub,
+                        ch,
+                        target,
+                        xf,
+                        clip_world,
+                        clip_mask,
+                        opacity,
+                        sf,
+                        frame_seq,
                         stats,
                     );
                 }
@@ -997,6 +1020,7 @@ impl SceneCpuRenderer {
             SceneNode::GlyphRun(gr) => {
                 self.draw_glyph_run(
                     graph,
+                    active_scope,
                     &gr.glyphs,
                     target,
                     xf,
@@ -1009,7 +1033,7 @@ impl SceneCpuRenderer {
                 );
             }
             SceneNode::Texture(tex) => {
-                self.draw_texture_node(graph, tex, target, xf, clip_mask, opacity, sf);
+                self.draw_texture_node(graph, active_scope, tex, target, xf, clip_mask, opacity, sf);
             }
             _ => {}
         }
@@ -1096,6 +1120,7 @@ impl SceneCpuRenderer {
     fn draw_glyph_run(
         &mut self,
         graph: &SceneGraph,
+        active_scope: ResourceScopeId,
         glyphs: &[SceneTextGlyph],
         target: &mut Pixmap,
         xf: Transform2D,
@@ -1106,6 +1131,7 @@ impl SceneCpuRenderer {
         frame_seq: u64,
         stats: &mut CpuRenderStats,
     ) {
+        let resources = graph.resource_table(active_scope);
         let tw = target.width() as i32;
         let th = target.height() as i32;
         let clip_x0 = ((clip_world.x * sf).floor() as i32).clamp(0, tw);
@@ -1115,7 +1141,7 @@ impl SceneCpuRenderer {
         let eff_sf = (sf * xf.effective_scale()).clamp(0.5, 8.0);
 
         for tg in glyphs {
-            let face = graph.resources.faces.get(&tg.face_id);
+            let face = resources.faces.get(&tg.face_id);
             let Some(bmp) = self.glyph_cache.get_or_rasterize(
                 tg.ch,
                 tg.composed.as_deref(),
@@ -1209,6 +1235,7 @@ impl SceneCpuRenderer {
     fn draw_texture_node(
         &self,
         graph: &SceneGraph,
+        active_scope: ResourceScopeId,
         tex: &TextureNode,
         target: &mut Pixmap,
         xf: Transform2D,
@@ -1220,6 +1247,7 @@ impl SceneCpuRenderer {
         if eff_opacity <= 0.001 || tex.dst_rect.width <= 0.0 || tex.dst_rect.height <= 0.0 {
             return;
         }
+        let resources = graph.resource_table(active_scope);
         let sk_xf = to_skia_transform(xf, sf);
         match tex.source {
             TextureSource::Mask1Bit {
@@ -1228,7 +1256,7 @@ impl SceneCpuRenderer {
                 bg,
                 ..
             } => {
-                let Some(bmp) = graph.resources.fringe_bitmaps.get(&bitmap_index) else {
+                let Some(bmp) = resources.fringe_bitmaps.get(&bitmap_index) else {
                     return;
                 };
                 if bg.a * eff_opacity > 0.001

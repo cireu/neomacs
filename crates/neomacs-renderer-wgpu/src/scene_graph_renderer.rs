@@ -32,11 +32,11 @@ use crate::vertex::GlyphVertex;
 use neomacs_display_protocol::frame_glyphs::{FringeBitmapKind, FringeSide, GlyphRowRole};
 use neomacs_display_protocol::scene_graph::{
     BackdropFilter, BackdropNode, CacheKey, ClipShape, FilterOp, NodeId, OffscreenRequirement,
-    SceneGraph, SceneNode, SubScene, TextureNode, TextureRepeat, TextureSource, Transform2D,
-    TransformId,
+    ResourceScopeId, SceneGraph, SceneNode, SubScene, TextureNode, TextureRepeat, TextureSource,
+    Transform2D, TransformId,
 };
 use neomacs_display_protocol::scene_ir::{
-    ExternalSurfaceKey, ExternalTexturePrimitive, ImagePrimitive, RowSceneId,
+    ExternalSurfaceKey, ExternalTexturePrimitive, FrameSceneResources, ImagePrimitive, RowSceneId,
 };
 use neomacs_display_protocol::types::{
     AnimatedCursor, Color, DisplayWindowId, FaceId, ImageId, Rect,
@@ -367,10 +367,28 @@ fn cache_key_to_row_id(key: CacheKey) -> Option<RowSceneId> {
     })
 }
 
+/// 将指定作用域的帧级字体/Face/字符映射绑定安装到 `WgpuGlyphAtlas`。
+fn bind_resource_scope(
+    graph: &SceneGraph,
+    scope: ResourceScopeId,
+    glyph_atlas: &mut WgpuGlyphAtlas,
+) {
+    let res = graph.resource_table(scope);
+    let font_bindings = neomacs_display_protocol::font::FrameFontBindings {
+        catalog_generation: graph.font_catalog_generation,
+        desktop_font_render_options: graph.desktop_font_render_options,
+        faces: &res.faces,
+        fonts: &res.fonts,
+        char_fonts: &res.char_fonts,
+        shaped_clusters: &res.shaped_clusters,
+    };
+    glyph_atlas.set_current_frame_fonts(font_bindings);
+}
+
 /// 将 1-bit 位图掩码（Fringe / XBM / `:stipple` 平铺）编码为局部坐标 `QuadInstance` 序列（零纹理切换快路径）。
 #[allow(clippy::too_many_arguments)]
 fn emit_mask1bit_quads(
-    graph: &SceneGraph,
+    resources: &FrameSceneResources,
     dst_rect: Rect,
     clip_rect: Option<Rect>,
     repeat: TextureRepeat,
@@ -383,7 +401,7 @@ fn emit_mask1bit_quads(
     opacity: f32,
     out: &mut Vec<QuadInstance>,
 ) {
-    let Some(bitmap) = graph.resources.fringe_bitmaps.get(&bitmap_index) else {
+    let Some(bitmap) = resources.fringe_bitmaps.get(&bitmap_index) else {
         return;
     };
     if repeat == TextureRepeat::Clamp {
@@ -480,7 +498,7 @@ fn emit_mask1bit_quads(
 /// 将 `CacheNode` 持有的局部坐标 [`SubScene`] 编译为可跨帧零克隆复用的 `Arc<CompiledRowChunk>`。
 #[allow(clippy::too_many_arguments)]
 fn compile_subscene_chunk(
-    graph: &SceneGraph,
+    resources: &FrameSceneResources,
     sub: &SubScene,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -530,7 +548,7 @@ fn compile_subscene_chunk(
                 let subpx = enable_subpixel && gr.allow_subpixel;
                 compile_glyph_slice_into_buckets(
                     &gr.glyphs,
-                    &graph.resources.faces,
+                    &resources.faces,
                     device,
                     queue,
                     atlas,
@@ -549,7 +567,7 @@ fn compile_subscene_chunk(
                     kind,
                 } => {
                     emit_mask1bit_quads(
-                        graph,
+                        resources,
                         tex.dst_rect,
                         tex.clip_rect,
                         tex.repeat,
@@ -624,7 +642,10 @@ struct GraphCompileCtx<'a> {
     media_budget: &'a mut crate::media_budget::MediaBudget,
     glyph_atlas: &'a mut WgpuGlyphAtlas,
     sr: &'a mut SceneRendererState,
-    face_id_cache: FxHashMap<FaceId, CachedFaceFontIdentity>,
+    /// 当前遍历子树活跃的资源作用域（`0` 为根帧，`1..` 为各 Child Frame）。
+    active_resource_scope: ResourceScopeId,
+    /// 按资源作用域隔离的 `FaceId -> CachedFaceFontIdentity` 缓存，避免不同帧相同数字 `FaceId` 串台。
+    face_id_caches: Vec<FxHashMap<FaceId, CachedFaceFontIdentity>>,
     /// 本帧待上传到 GPU `StorageBuffer` 的世界变换表（槽位 0..graph.transforms.len() 跨帧稳定，
     /// 局部离屏子 Pass 使用的相对变换追加在尾部）。
     frame_transforms: Vec<Transform2D>,
@@ -672,8 +693,22 @@ impl<'a> GraphCompileCtx<'a> {
         };
         match node {
             SceneNode::Group(g) => {
+                let prev_scope = self.active_resource_scope;
+                let switched = if let Some(next_scope) = g.resource_scope
+                    && next_scope != prev_scope
+                {
+                    self.active_resource_scope = next_scope;
+                    bind_resource_scope(self.graph, next_scope, self.glyph_atlas);
+                    true
+                } else {
+                    false
+                };
                 for &child in self.graph.children_of(g) {
                     self.walk_node(child, pass, active_tid, xf, scissor, opacity, in_effect);
+                }
+                if switched {
+                    self.active_resource_scope = prev_scope;
+                    bind_resource_scope(self.graph, prev_scope, self.glyph_atlas);
                 }
             }
             SceneNode::Transform(t) => {
@@ -756,9 +791,11 @@ impl<'a> GraphCompileCtx<'a> {
                 self.stats.total_rows += 1;
                 let subpx_ok =
                     self.enable_subpixel && opacity >= 0.999 && !in_effect && xf.is_pure_translation();
+                let font_bindings_id = self.glyph_atlas.frame_font_bindings_identity();
                 let expected = CompiledRowKey {
                     content_hash: c.content_hash,
                     atlas_eviction_gen: self.eviction_gen,
+                    font_bindings_id,
                     scale_bits: self.scale_bits,
                     subpixel: subpx_ok,
                 };
@@ -775,15 +812,18 @@ impl<'a> GraphCompileCtx<'a> {
                     {
                         self.sr.last_compiled_rows.push(row_id);
                     }
+                    let resources = self.graph.resource_table(self.active_resource_scope);
+                    let cache_idx =
+                        (self.active_resource_scope.0 as usize).min(self.face_id_caches.len() - 1);
                     let chunk = compile_subscene_chunk(
-                        self.graph,
+                        resources,
                         &c.payload,
                         self.device,
                         self.queue,
                         self.glyph_atlas,
                         self.sf,
                         subpx_ok,
-                        &mut self.face_id_cache,
+                        &mut self.face_id_caches[cache_idx],
                     );
                     let final_gen = self.glyph_atlas.eviction_generation();
                     self.sr.node_cache.insert(
@@ -821,16 +861,19 @@ impl<'a> GraphCompileCtx<'a> {
                     && opacity >= 0.999
                     && !in_effect
                     && xf.is_pure_translation();
+                let resources = self.graph.resource_table(self.active_resource_scope);
+                let cache_idx =
+                    (self.active_resource_scope.0 as usize).min(self.face_id_caches.len() - 1);
                 let mut buckets: Vec<RowGlyphBucket> = Vec::new();
                 compile_glyph_slice_into_buckets(
                     &gr.glyphs,
-                    &self.graph.resources.faces,
+                    &resources.faces,
                     self.device,
                     self.queue,
                     self.glyph_atlas,
                     self.sf,
                     subpx_ok,
-                    &mut self.face_id_cache,
+                    &mut self.face_id_caches[cache_idx],
                     &mut buckets,
                 );
                 self.emit_glyph_buckets(&buckets, pass, active_tid, scissor, opacity);
@@ -1131,9 +1174,10 @@ impl<'a> GraphCompileCtx<'a> {
                 side,
                 kind,
             } => {
+                let resources = self.graph.resource_table(self.active_resource_scope);
                 let start = self.sr.quad_scratch.len() as u32;
                 emit_mask1bit_quads(
-                    self.graph,
+                    resources,
                     tex.dst_rect,
                     tex.clip_rect,
                     tex.repeat,
@@ -1502,15 +1546,8 @@ impl WgpuRenderer {
         }
 
         glyph_atlas.advance_generation();
-        let font_bindings = neomacs_display_protocol::font::FrameFontBindings {
-            catalog_generation: graph.font_catalog_generation,
-            desktop_font_render_options: graph.desktop_font_render_options,
-            faces: &graph.resources.faces,
-            fonts: &graph.resources.fonts,
-            char_fonts: &graph.resources.char_fonts,
-            shaped_clusters: &graph.resources.shaped_clusters,
-        };
-        glyph_atlas.set_current_frame_fonts(font_bindings);
+        bind_resource_scope(graph, ResourceScopeId(0), glyph_atlas);
+        let root_font_bindings_id = glyph_atlas.frame_font_bindings_identity();
 
         let timing_on = neomacs_display_protocol::slow_frame_trace::is_enabled();
         let record_compiled = neomacs_display_protocol::render_debug::overlay_enabled();
@@ -1532,6 +1569,7 @@ impl WgpuRenderer {
         let fast_replay_key = StaticFramePlanKey {
             static_signature: graph.static_signature,
             static_gen: graph.static_gen,
+            root_font_bindings_id,
             target_w,
             target_h,
             scale_bits,
@@ -1720,7 +1758,8 @@ impl WgpuRenderer {
                 media_budget: &mut self.media_budget,
                 glyph_atlas,
                 sr,
-                face_id_cache: FxHashMap::default(),
+                active_resource_scope: ResourceScopeId(0),
+                face_id_caches: vec![FxHashMap::default(); graph.resource_tables.len().max(1)],
                 frame_transforms,
                 sf,
                 device_scale,
@@ -2390,6 +2429,7 @@ impl WgpuRenderer {
                         key: StaticFramePlanKey {
                             static_signature: graph.static_signature,
                             static_gen: graph.static_gen,
+                            root_font_bindings_id,
                             target_w,
                             target_h,
                             scale_bits,
@@ -2780,5 +2820,347 @@ mod tests {
         let s3 = renderer.render_scene_graph(&target_view, &g3, &mut atlas, mapping, true, None);
         assert!(!s3.transform_only_frame);
         assert!(s3.draw_calls >= 4);
+    }
+
+    #[test]
+    fn gpu_headless_child_frame_replays_own_cjk_char_fonts_without_fallback() {
+        use neomacs_display_protocol::face::{Face, FrameFaceMap};
+        use neomacs_display_protocol::font::{
+            CharFontTable, FaceCharFontMap, FontCatalogGeneration, FontFileAsset, FontOutlineAsset,
+            FontReplay, FontSlantKind, ResolvedCharGlyph, ResolvedFont, ResolvedFontId,
+            ResolvedFontIdentity, ResolvedFontTable, ResolvedGlyphId, ShapedClusterTable,
+        };
+        use neomacs_display_protocol::frame_chrome::PresentationId;
+        use neomacs_display_protocol::frame_glyphs::DisplaySlotId;
+        use neomacs_display_protocol::geometry::{GeometrySize, LogicalPixels};
+        use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+        use neomacs_display_protocol::present_mapping::{DrawableSurface, PresentationExtent};
+        use neomacs_display_protocol::scene_graph::{
+            ChildFrameCompositeSpec, SceneGraphBuilder, Volatility,
+        };
+        use neomacs_display_protocol::scene_ir::{
+            ActiveDynamicSurfaces, FrameScene, FrameSceneResources, RowPrimitives, RowSceneId,
+            RowSceneNode, SceneBuildStats, SceneTextGlyph, WindowSceneNode,
+        };
+        use neomacs_display_protocol::types::{DisplayFrameId, Point, Size};
+        use std::num::NonZeroU32;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+        });
+        let Ok(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let make_resolved_font = |id: u32, path: &std::path::Path, family: &str| {
+            let identity = ResolvedFontIdentity::from_file(path.to_str().unwrap(), 0, None);
+            ResolvedFont {
+                id: ResolvedFontId(id),
+                replay: FontReplay::Swash {
+                    asset: FontOutlineAsset::File(FontFileAsset::from_identity(&identity).unwrap()),
+                },
+                identity,
+                family: family.into(),
+                full_name: None,
+                postscript_name: None,
+                weight: 400,
+                slant: FontSlantKind::Normal,
+                width: 5,
+                pixel_size: 16.0,
+                ascent_px: 14.0,
+                descent_px: 4.0,
+                space_advance_px: 8.0,
+                glyph_advance: Default::default(),
+                spacing: None,
+            }
+        };
+
+        let root_font_path = neomacs_test_fonts::dejavu_2_37().sans_regular();
+        let cjk_font_path = neomacs_test_fonts::noto_sans_cjk_variable();
+        let cjk_bytes = std::fs::read(cjk_font_path).expect("read CJK fixture font");
+        let cjk_glyph_id = swash::FontRef::from_index(&cjk_bytes, 0)
+            .expect("parse CJK fixture font")
+            .charmap()
+            .map('错');
+        assert_ne!(cjk_glyph_id, 0, "CJK fixture font must cover U+9519 '错'");
+
+        let root_font = make_resolved_font(101, root_font_path, "DejaVu Sans");
+        let child_cjk_font = make_resolved_font(202, cjk_font_path, "Noto Sans CJK JP");
+
+        // 根帧：FaceId(0) 使用 DejaVu Sans，char_fonts 为空（不含任何汉字绑定）
+        let mut root_faces = FrameFaceMap::default();
+        let mut root_face = Face::new(FaceId::new(0));
+        root_face.font_family = "DejaVu Sans".into();
+        root_face.font_size = 16.0;
+        root_face.default_resolved_font_id = Some(root_font.id);
+        root_faces.insert(FaceId::new(0), root_face);
+        let mut root_fonts = ResolvedFontTable::default();
+        root_fonts.insert(root_font.id, root_font);
+
+        let w = 160u32;
+        let h = 80u32;
+        let root_scene = FrameScene {
+            presentation_id: PresentationId::new(1),
+            frame_id: DisplayFrameId::new(1),
+            size_px: Size::new(w as f32, h as f32),
+            char_width: 8.0,
+            char_height: 18.0,
+            font_pixel_size: 16.0,
+            background: Color::BLACK,
+            background_alpha: 1.0,
+            font_catalog_generation: FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
+            resources: Arc::new(FrameSceneResources {
+                faces: root_faces,
+                fonts: root_fonts,
+                char_fonts: CharFontTable::default(),
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            }),
+            background_quads: Vec::new(),
+            frame_chrome: Vec::new(),
+            windows: Vec::new(),
+            frame_borders: Vec::new(),
+            scroll_bars: Vec::new(),
+            cursors: Vec::new(),
+            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            build_stats: SceneBuildStats::default(),
+            input_checkpoint: Vec::new(),
+        };
+
+        // Child Frame：同样使用 FaceId(0)，绘制汉字 '错'，并在自身 char_fonts 中精确指向 CJK 字体
+        let mut child_faces = FrameFaceMap::default();
+        let mut child_face = Face::new(FaceId::new(0));
+        child_face.font_family = "DejaVu Sans".into();
+        child_face.font_size = 16.0;
+        child_face.default_resolved_font_id = Some(child_cjk_font.id);
+        child_faces.insert(FaceId::new(0), child_face);
+        let mut child_fonts = ResolvedFontTable::default();
+        child_fonts.insert(child_cjk_font.id, child_cjk_font.clone());
+        let mut child_by_char = FaceCharFontMap::default();
+        child_by_char.insert(
+            '错',
+            ResolvedCharGlyph {
+                resolved_font_id: child_cjk_font.id,
+                glyph_id: ResolvedGlyphId::new(u32::from(cjk_glyph_id)),
+                advance_px: 16.0,
+            },
+        );
+        let mut child_char_fonts = CharFontTable::default();
+        child_char_fonts.insert(FaceId::new(0), child_by_char);
+
+        let row_bounds = Rect::new(0.0, 0.0, 120.0, 20.0);
+        let mut child_prims = RowPrimitives::default();
+        child_prims.text_glyphs.push(SceneTextGlyph {
+            slot_id: DisplaySlotId {
+                window_id: DisplayWindowId::new(99),
+                row: 0,
+                col: 0,
+            },
+            ch: '错',
+            composed: None,
+            x: 4.0,
+            y: 0.0,
+            baseline: 15.0,
+            width: 16.0,
+            height: 20.0,
+            face_id: FaceId::new(0),
+            fg: Color::WHITE,
+            bg: Color::BLACK,
+            font_size: 16.0,
+            overstrike: false,
+            clip_rect: None,
+        });
+        let child_row = Arc::new(RowSceneNode::new(
+            RowSceneId {
+                window_id: DisplayWindowId::new(99),
+                role: GlyphRowRole::Text,
+                row_slot: 0,
+            },
+            0xC1D0_0001,
+            row_bounds,
+            None,
+            child_prims,
+        ));
+        let child_scene = FrameScene {
+            presentation_id: PresentationId::new(2),
+            frame_id: DisplayFrameId::new(2),
+            size_px: Size::new(120.0, 32.0),
+            char_width: 8.0,
+            char_height: 20.0,
+            font_pixel_size: 16.0,
+            background: Color::rgb(0.15, 0.15, 0.18),
+            background_alpha: 1.0,
+            font_catalog_generation: FontCatalogGeneration::default(),
+            desktop_font_render_options: None,
+            resources: Arc::new(FrameSceneResources {
+                faces: child_faces,
+                fonts: child_fonts,
+                char_fonts: child_char_fonts,
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            }),
+            background_quads: Vec::new(),
+            frame_chrome: Vec::new(),
+            windows: vec![WindowSceneNode {
+                window_id: DisplayWindowId::new(99),
+                outer_bounds: Rect::new(0.0, 0.0, 120.0, 32.0),
+                body_clip: Rect::new(0.0, 0.0, 120.0, 32.0),
+                scroll_offset_px: Point::ZERO,
+                is_selected: false,
+                body_rows: vec![child_row],
+                chrome_rows: Vec::new(),
+                native_views: Vec::new(),
+                layer_effect: None,
+            }],
+            frame_borders: Vec::new(),
+            scroll_bars: Vec::new(),
+            cursors: Vec::new(),
+            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            build_stats: SceneBuildStats::default(),
+            input_checkpoint: Vec::new(),
+        };
+
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer =
+            WgpuRenderer::with_device(Arc::new(device), Arc::new(queue), w, h, format, 1.0);
+        let mut atlas = WgpuGlyphAtlas::new(renderer.device());
+        let target_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("ChildFrame Font Isolation Target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let surface = DrawableSurface::new(
+            NonZeroU32::new(w).unwrap(),
+            NonZeroU32::new(h).unwrap(),
+            DeviceScale::ONE,
+        )
+        .unwrap();
+        let extent = PresentationExtent::new(
+            PresentationId::new(1),
+            GeometrySize::<LogicalPixels>::from_px(w as f32, h as f32).unwrap(),
+        );
+        let mapping = PresentMapping::top_left_clip(surface, extent);
+
+        let build_combined = |child: &FrameScene, static_gen: u64| {
+            let mut b = SceneGraphBuilder::new();
+            let root_node = b.emit_frame_scene_subtree(&root_scene, None, 0.0, false);
+            let child_node = b.emit_child_frame(ChildFrameCompositeSpec {
+                child_id: 2,
+                scene: child,
+                abs_origin: Point::new(10.0, 10.0),
+                clip_in_root: Rect::new(0.0, 0.0, w as f32, h as f32),
+                scale: 1.0,
+                opacity: 1.0,
+                corner_radius: 0.0,
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+                shadow_color: Color::TRANSPARENT,
+                shadow_blur_px: 0.0,
+                shadow_offset: Point::ZERO,
+                backdrop_blur_px: 0.0,
+                cursor_visible: false,
+            });
+            let top = b.group(
+                Rect::new(0.0, 0.0, w as f32, h as f32),
+                &[root_node, child_node],
+                Volatility::Static,
+            );
+            b.finish(&root_scene, top, static_gen)
+        };
+
+        let graph = build_combined(&child_scene, 1);
+        let stats = renderer.render_scene_graph(&target_view, &graph, &mut atlas, mapping, false, None);
+        assert!(
+            stats.glyph_instances >= 1,
+            "child frame CJK glyph must be emitted into GPU instances"
+        );
+        assert_eq!(
+            atlas.unresolved_face_text_total(),
+            0,
+            "child frame glyph must not trigger emergency font fallback"
+        );
+        assert_eq!(
+            atlas.fallback_shape_attempts_total(),
+            0,
+            "child frame CJK glyph must replay its own layout-resolved char_fonts without render-side fallback"
+        );
+        // 渲染完毕后 atlas 必须自动切回根帧字体绑定
+        let after_render_bindings = atlas.frame_font_bindings_identity();
+        bind_resource_scope(&graph, ResourceScopeId(0), &mut atlas);
+        assert_eq!(
+            after_render_bindings,
+            atlas.frame_font_bindings_identity(),
+            "glyph atlas font bindings must restore to root scope after child frame traversal"
+        );
+
+        // 第 2 帧：仅变更子帧 char_fonts（复用同一个 RowSceneNode 与 content_hash），
+        // node_cache 必须因 font_bindings_id 变化而重新编译，不复用陈旧字体块。
+        let mut child_scene_v2 = child_scene.clone();
+        child_scene_v2.presentation_id = PresentationId::new(3);
+        let alt_cjk_font = make_resolved_font(203, cjk_font_path, "Noto Sans CJK JP");
+        let mut child_faces_v2 = FrameFaceMap::default();
+        let mut child_face_v2 = Face::new(FaceId::new(0));
+        child_face_v2.font_family = "DejaVu Sans".into();
+        child_face_v2.font_size = 16.0;
+        child_face_v2.default_resolved_font_id = Some(alt_cjk_font.id);
+        child_faces_v2.insert(FaceId::new(0), child_face_v2);
+        let mut child_fonts_v2 = ResolvedFontTable::default();
+        child_fonts_v2.insert(alt_cjk_font.id, alt_cjk_font.clone());
+        let mut child_by_char_v2 = FaceCharFontMap::default();
+        child_by_char_v2.insert(
+            '错',
+            ResolvedCharGlyph {
+                resolved_font_id: alt_cjk_font.id,
+                glyph_id: ResolvedGlyphId::new(u32::from(cjk_glyph_id)),
+                advance_px: 16.0,
+            },
+        );
+        let mut child_char_fonts_v2 = CharFontTable::default();
+        child_char_fonts_v2.insert(FaceId::new(0), child_by_char_v2);
+        child_scene_v2.resources = Arc::new(FrameSceneResources {
+            faces: child_faces_v2,
+            fonts: child_fonts_v2,
+            char_fonts: child_char_fonts_v2,
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        });
+
+        let graph_v2 = build_combined(&child_scene_v2, 1);
+        let stats_v2 =
+            renderer.render_scene_graph(&target_view, &graph_v2, &mut atlas, mapping, false, None);
+        assert!(!stats_v2.transform_only_frame);
+        assert_eq!(
+            stats_v2.compiled_rows, 1,
+            "child frame row cache must recompile when child font bindings change"
+        );
+        assert_eq!(atlas.fallback_shape_attempts_total(), 0);
     }
 }

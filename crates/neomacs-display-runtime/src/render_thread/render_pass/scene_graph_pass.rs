@@ -79,6 +79,9 @@ fn build_unified_scene_graph(
                 let Some(ref child_scene) = dying_entry.entry.scene else {
                     continue;
                 };
+                if !child_font_environment_matches(&dying_entry.entry.frame, frame) {
+                    continue;
+                }
                 let progress = dying_entry.animation.motion.sample(sample);
                 if progress.finished {
                     continue;

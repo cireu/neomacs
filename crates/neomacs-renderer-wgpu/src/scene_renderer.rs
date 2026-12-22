@@ -488,6 +488,7 @@ pub struct CompiledRowChunk {
 pub(crate) struct CompiledRowKey {
     pub(crate) content_hash: u64,
     pub(crate) atlas_eviction_gen: u64,
+    pub(crate) font_bindings_id: crate::glyph_atlas::FrameFontBindingsIdentity,
     pub(crate) scale_bits: u32,
     pub(crate) subpixel: bool,
 }
@@ -929,6 +930,7 @@ struct WindowDrawPlan {
 pub(crate) struct StaticFramePlanKey {
     pub(crate) static_signature: u64,
     pub(crate) static_gen: u64,
+    pub(crate) root_font_bindings_id: crate::glyph_atlas::FrameFontBindingsIdentity,
     pub(crate) target_w: u32,
     pub(crate) target_h: u32,
     pub(crate) scale_bits: u32,
@@ -1371,6 +1373,7 @@ impl WgpuRenderer {
         let compile_t0 = timing_on.then(std::time::Instant::now);
         let mut stats = SceneRenderStats::default();
         let eviction_gen = glyph_atlas.eviction_generation();
+        let font_bindings_id = glyph_atlas.frame_font_bindings_identity();
         let scale_bits = sf.to_bits();
         let mut face_id_cache: FxHashMap<FaceId, CachedFaceFontIdentity> = FxHashMap::default();
 
@@ -1388,6 +1391,7 @@ impl WgpuRenderer {
                 let expected = CompiledRowKey {
                     content_hash: row.content_hash,
                     atlas_eviction_gen: eviction_gen,
+                    font_bindings_id,
                     scale_bits,
                     subpixel: enable_subpixel,
                 };

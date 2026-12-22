@@ -51,6 +51,13 @@ pub struct NodeId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct TransformId(pub u32);
 
+/// 扁平资源作用域句柄，指向 [`SceneGraph::resource_tables`] 中的 [`FrameSceneResources`]。
+///
+/// 约定：`ResourceScopeId(0)` 恒为根帧资源表；每个合成进来的 Child Frame 拥有独立作用域，
+/// 避免不同帧的本地 `FaceId`、`char_fonts`、`shaped_clusters` 与 `fringe_bitmaps` 互相串台或丢失。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct ResourceScopeId(pub u32);
+
 /// 矢量画布稳定标识（用于 GPU 纹理与 CPU Pixmap 跨帧缓存索引）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CanvasId(pub u64);
@@ -369,6 +376,9 @@ pub struct GroupNode {
     pub children: Range<u32>,
     /// 变化频率提示（仅影响缓冲分层策略，不改变绘制语义）。
     pub volatility: Volatility,
+    /// 可选资源作用域覆写：非 `None` 时，子树内所有 `GlyphRun`、`Cache` 与 `Mask1Bit`
+    /// 均切换至对应的 [`FrameSceneResources`]（用于 Child Frame 独立字体/Face/Fringe 隔离）。
+    pub resource_scope: Option<ResourceScopeId>,
 }
 
 /// 容器 #2：2D 仿射变换节点（携带跨帧稳定 `transform_id` 与局部变换矩阵）。
@@ -648,6 +658,7 @@ impl SubScene {
             bounds: local_bounds,
             children: start..end,
             volatility: Volatility::Static,
+            resource_scope: None,
         }));
 
         Arc::new(Self {
@@ -1367,7 +1378,10 @@ pub struct SceneGraph {
     pub child_lists: Vec<NodeId>,
     /// 已烘焙的世界变换表：直接作为 GPU `StorageBuffer` 上传，按 `TransformId` 索引。
     pub transforms: Vec<Transform2D>,
+    /// 根帧资源表（等同于 `resource_tables[0]`，保留以兼容既有单帧访问路径）。
     pub resources: Arc<FrameSceneResources>,
+    /// 全场景多帧资源作用域表：`[0]` 为根帧资源，`[1..]` 为各 Child Frame 独立资源。
+    pub resource_tables: Vec<Arc<FrameSceneResources>>,
     /// 帧级光标元数据（非渲染节点）。
     pub cursor_info: Vec<CursorInfo>,
     /// 帧级 Shader 动画调度表（已从 `ShaderPassSpec` 剥离）。
@@ -1400,6 +1414,15 @@ impl SceneGraph {
             .get(id.0 as usize)
             .copied()
             .unwrap_or(Transform2D::IDENTITY)
+    }
+
+    /// 按 [`ResourceScopeId`] 查询对应的帧级资源表，越界时安全回退到根帧资源表。
+    #[inline]
+    pub fn resource_table(&self, scope: ResourceScopeId) -> &FrameSceneResources {
+        self.resource_tables
+            .get(scope.0 as usize)
+            .map(Arc::as_ref)
+            .unwrap_or(&self.resources)
     }
 
     /// 评估单个容器节点是否需要借用局部 bbox 瞬态离屏纹理。
@@ -1710,6 +1733,7 @@ pub struct SceneGraphBuilder<'a> {
     transforms: Vec<Transform2D>,
     owned_allocator: TransformSlotAllocator,
     external_allocator: Option<&'a mut TransformSlotAllocator>,
+    extra_resources: Vec<Arc<FrameSceneResources>>,
     cursor_info: Vec<CursorInfo>,
     shader_schedules: Vec<ShaderSchedule>,
     active_dynamic: ActiveDynamicSurfaces,
@@ -1732,6 +1756,7 @@ impl SceneGraphBuilder<'static> {
             transforms,
             owned_allocator: TransformSlotAllocator::new(),
             external_allocator: None,
+            extra_resources: Vec::new(),
             cursor_info: Vec::new(),
             shader_schedules: Vec::new(),
             active_dynamic: ActiveDynamicSurfaces::default(),
@@ -1751,6 +1776,7 @@ impl<'a> SceneGraphBuilder<'a> {
             transforms,
             owned_allocator: TransformSlotAllocator::new(),
             external_allocator: Some(allocator),
+            extra_resources: Vec::new(),
             cursor_info: Vec::new(),
             shader_schedules: Vec::new(),
             active_dynamic: ActiveDynamicSurfaces::default(),
@@ -1790,7 +1816,43 @@ impl<'a> SceneGraphBuilder<'a> {
         id
     }
 
+    /// 为子帧注册独立的 [`FrameSceneResources`] 作用域，返回对应的 [`ResourceScopeId`]。
+    /// 若同一份 `Arc` 已登记过则直接复用其槽位，避免重复绑定切换。
+    pub fn register_resources(&mut self, resources: Arc<FrameSceneResources>) -> ResourceScopeId {
+        if let Some(idx) = self
+            .extra_resources
+            .iter()
+            .position(|existing| Arc::ptr_eq(existing, &resources))
+        {
+            return ResourceScopeId((idx + 1) as u32);
+        }
+        let id = ResourceScopeId((self.extra_resources.len() + 1) as u32);
+        self.extra_resources.push(resources);
+        id
+    }
+
     pub fn group(&mut self, bounds: Rect, children: &[NodeId], volatility: Volatility) -> NodeId {
+        self.group_inner(bounds, children, volatility, None)
+    }
+
+    /// 构造携带独立 [`ResourceScopeId`] 的有序子树容器（供 Child Frame 隔离字体与 Face 表）。
+    pub fn group_with_resource_scope(
+        &mut self,
+        bounds: Rect,
+        children: &[NodeId],
+        volatility: Volatility,
+        scope: ResourceScopeId,
+    ) -> NodeId {
+        self.group_inner(bounds, children, volatility, Some(scope))
+    }
+
+    fn group_inner(
+        &mut self,
+        bounds: Rect,
+        children: &[NodeId],
+        volatility: Volatility,
+        resource_scope: Option<ResourceScopeId>,
+    ) -> NodeId {
         let start = self.child_lists.len() as u32;
         self.child_lists.extend_from_slice(children);
         let end = self.child_lists.len() as u32;
@@ -1798,6 +1860,7 @@ impl<'a> SceneGraphBuilder<'a> {
             bounds,
             children: start..end,
             volatility,
+            resource_scope,
         }))
     }
 
@@ -2291,6 +2354,14 @@ impl<'a> SceneGraphBuilder<'a> {
             ));
         }
 
+        // 登记 Child Frame 独立的字体/Face/Fringe 资源表，并将子帧发布代数混入静态签名，
+        // 避免子帧字体变更被误判为纯变换复用帧，同时保证子帧未变时根帧 120Hz 快路径不受影响。
+        let child_resource_scope = self.register_resources(Arc::clone(&spec.scene.resources));
+        11u8.hash(&mut self.static_hasher);
+        spec.child_id.hash(&mut self.static_hasher);
+        spec.scene.presentation_id.get().hash(&mut self.static_hasher);
+        child_resource_scope.hash(&mut self.static_hasher);
+
         let mut inner_parts = Vec::with_capacity(2);
         inner_parts.push(self.quad(QuadNode::rounded_box(
             local_rect,
@@ -2311,7 +2382,12 @@ impl<'a> SceneGraphBuilder<'a> {
             spec.cursor_visible,
         ));
 
-        let clipped_content = self.group(local_rect, &inner_parts, Volatility::Static);
+        let clipped_content = self.group_with_resource_scope(
+            local_rect,
+            &inner_parts,
+            Volatility::Static,
+            child_resource_scope,
+        );
         let clipped_content = self.clip_rounded(local_rect, radii, clipped_content);
         parts.push(clipped_content);
 
@@ -2409,6 +2485,10 @@ impl<'a> SceneGraphBuilder<'a> {
             }
         }
         let static_signature = self.static_hasher.finish();
+        let root_resources = Arc::clone(&base.resources);
+        let mut resource_tables = Vec::with_capacity(1 + self.extra_resources.len());
+        resource_tables.push(Arc::clone(&root_resources));
+        resource_tables.extend(self.extra_resources);
         let mut graph = SceneGraph {
             presentation_id: base.presentation_id,
             frame_id: base.frame_id,
@@ -2423,7 +2503,8 @@ impl<'a> SceneGraphBuilder<'a> {
             nodes: self.nodes,
             child_lists: self.child_lists,
             transforms: self.transforms,
-            resources: Arc::clone(&base.resources),
+            resources: root_resources,
+            resource_tables,
             cursor_info: self.cursor_info,
             shader_schedules: self.shader_schedules,
             active_dynamic_surfaces: active_dynamic,
@@ -2819,5 +2900,120 @@ mod tests {
         assert!(matches!(g.node(c_node), Some(SceneNode::Canvas(_))));
         assert!(matches!(g.node(tex_node), Some(SceneNode::Texture(_))));
         assert!(matches!(g.node(deco_node), Some(SceneNode::Decoration(_))));
+    }
+
+    #[test]
+    fn child_frame_preserves_independent_resource_scope_and_invalidates_static_signature() {
+        use crate::face::Face;
+        use crate::font::{
+            FaceCharFontMap, ResolvedCharGlyph, ResolvedFontId, ResolvedGlyphId,
+        };
+        use crate::types::FaceId;
+
+        let mut root_scene = empty_frame_scene(800.0, 600.0);
+        let mut root_faces = FrameFaceMap::default();
+        let mut root_default = Face::new(FaceId::new(0));
+        root_default.default_resolved_font_id = Some(ResolvedFontId(1));
+        root_faces.insert(FaceId::new(0), root_default);
+        root_scene.resources = Arc::new(FrameSceneResources {
+            faces: root_faces,
+            fonts: ResolvedFontTable::default(),
+            char_fonts: CharFontTable::default(),
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        });
+
+        let mut child_scene = empty_frame_scene(240.0, 64.0);
+        child_scene.presentation_id = PresentationId::new(10);
+        let mut child_faces = FrameFaceMap::default();
+        let mut child_default = Face::new(FaceId::new(0));
+        child_default.default_resolved_font_id = Some(ResolvedFontId(2));
+        child_faces.insert(FaceId::new(0), child_default);
+        let mut child_by_char = FaceCharFontMap::default();
+        child_by_char.insert(
+            '错',
+            ResolvedCharGlyph {
+                resolved_font_id: ResolvedFontId(99),
+                glyph_id: ResolvedGlyphId::new(42),
+                advance_px: 16.0,
+            },
+        );
+        let mut child_char_fonts = CharFontTable::default();
+        child_char_fonts.insert(FaceId::new(0), child_by_char);
+        child_scene.resources = Arc::new(FrameSceneResources {
+            faces: child_faces,
+            fonts: ResolvedFontTable::default(),
+            char_fonts: child_char_fonts,
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        });
+
+        let build_graph = |child: &FrameScene, origin: Point| {
+            let mut b = SceneGraphBuilder::new();
+            let root_sub = b.emit_frame_scene_subtree(&root_scene, None, 0.0, true);
+            let child_sub = b.emit_child_frame(ChildFrameCompositeSpec {
+                child_id: 7,
+                scene: child,
+                abs_origin: origin,
+                clip_in_root: Rect::new(0.0, 0.0, 800.0, 600.0),
+                scale: 1.0,
+                opacity: 1.0,
+                corner_radius: 0.0,
+                border_width: 1.0,
+                border_color: Color::WHITE,
+                shadow_color: Color::TRANSPARENT,
+                shadow_blur_px: 0.0,
+                shadow_offset: Point::ZERO,
+                backdrop_blur_px: 0.0,
+                cursor_visible: false,
+            });
+            let top = b.group(
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+                &[root_sub, child_sub],
+                Volatility::Static,
+            );
+            b.finish(&root_scene, top, 1)
+        };
+
+        let g1 = build_graph(&child_scene, Point::new(100.0, 200.0));
+        assert_eq!(g1.resource_tables.len(), 2);
+        assert_eq!(
+            g1.resource_table(ResourceScopeId(0))
+                .faces
+                .get(&FaceId::new(0))
+                .and_then(|f| f.default_resolved_font_id),
+            Some(ResolvedFontId(1))
+        );
+        assert!(g1.resource_table(ResourceScopeId(0)).char_fonts.is_empty());
+        assert_eq!(
+            g1.resource_table(ResourceScopeId(1))
+                .faces
+                .get(&FaceId::new(0))
+                .and_then(|f| f.default_resolved_font_id),
+            Some(ResolvedFontId(2))
+        );
+        assert_eq!(
+            g1.resource_table(ResourceScopeId(1))
+                .char_fonts
+                .get(&FaceId::new(0))
+                .and_then(|m| m.get(&'错'))
+                .map(|g| (g.resolved_font_id, g.glyph_id)),
+            Some((ResolvedFontId(99), ResolvedGlyphId::new(42)))
+        );
+        // Child Frame 内部内容容器必须标记为独立的 ResourceScopeId(1)
+        assert!(g1.nodes.iter().any(|n| matches!(
+            n,
+            SceneNode::Group(grp) if grp.resource_scope == Some(ResourceScopeId(1))
+        )));
+
+        // 仅平移子帧位置时静态签名不变（保持 120Hz 纯变换热更新快路径）
+        let g2 = build_graph(&child_scene, Point::new(140.0, 240.0));
+        assert_eq!(g1.static_signature, g2.static_signature);
+
+        // 子帧更新发布代数后静态签名必须变化，禁止误复用旧字体实例缓冲
+        let mut updated_child = child_scene.clone();
+        updated_child.presentation_id = PresentationId::new(11);
+        let g3 = build_graph(&updated_child, Point::new(100.0, 200.0));
+        assert_ne!(g1.static_signature, g3.static_signature);
     }
 }
