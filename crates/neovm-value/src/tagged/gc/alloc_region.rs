@@ -333,23 +333,17 @@ impl TaggedHeap {
                 }
             }
         };
+        let concurrent = self.concurrent_mark_running();
         let color = if self.allocates_black() {
             let base = ConsBlock::block_base_for_ptr(first);
-            let set_riptide_black = self.concurrent_mark_running();
             // SAFETY: `base` is an owned live `ConsBlock` and every reserved interval lies within its payload cells.
             unsafe {
-                ConsBlock::mark_run_at(
-                    base,
-                    ConsBlock::index_of_ptr(first),
-                    first_len,
-                    true,
-                    set_riptide_black,
-                );
+                ConsBlock::mark_run_at(base, ConsBlock::index_of_ptr(first), first_len, true);
             }
             if next_interval.is_null() {
                 self.note_black_cons_region_start(first);
             } else {
-                if set_riptide_black {
+                if concurrent {
                     debug_assert!(self.open_black_cons_intervals.is_empty());
                     self.open_black_cons_intervals.push((
                         first as usize,
@@ -362,15 +356,9 @@ impl TaggedHeap {
                     let (iv_bytes, iv_next) = unsafe { ConsCell::decode_free_interval(cursor) };
                     let iv_len = iv_bytes / size_of::<ConsCell>();
                     unsafe {
-                        ConsBlock::mark_run_at(
-                            base,
-                            ConsBlock::index_of_ptr(cursor),
-                            iv_len,
-                            true,
-                            set_riptide_black,
-                        );
+                        ConsBlock::mark_run_at(base, ConsBlock::index_of_ptr(cursor), iv_len, true);
                     }
-                    if set_riptide_black {
+                    if concurrent {
                         self.open_black_cons_intervals
                             .push((cursor as usize, cursor as usize + iv_bytes));
                     }
@@ -381,6 +369,12 @@ impl TaggedHeap {
         } else {
             RegionColor::White
         };
+        // 同步刷新 JIT 内联分配的新生 Cons 头模板字（空闲期白，并发标记期黑）。
+        self.newborn_cons_header_word.set(if concurrent {
+            ConsCell::CONS_BLACK_HEADER_WORD
+        } else {
+            ConsCell::CONS_WHITE_HEADER_WORD
+        });
         self.charge_conses(total_cells);
         self.region_book.cons = source;
         let stats = &mut self.region_stats;
@@ -726,15 +720,9 @@ impl TaggedHeap {
                 let iv_len = iv_bytes / size_of::<ConsCell>();
                 next_unused += iv_len;
                 if is_black {
-                    // SAFETY: `base` 为本堆存活 ConsBlock，反标黑未消费区间的 mark/riptide 位。
+                    // SAFETY: `base` 为本堆存活 ConsBlock，反标黑未消费区间的 mark 位。
                     unsafe {
-                        ConsBlock::mark_run_at(
-                            base,
-                            ConsBlock::index_of_ptr(cursor),
-                            iv_len,
-                            false,
-                            false,
-                        );
+                        ConsBlock::mark_run_at(base, ConsBlock::index_of_ptr(cursor), iv_len, false);
                     }
                 }
                 cursor = iv_next;
@@ -752,7 +740,7 @@ impl TaggedHeap {
             let start = ConsBlock::index_of_ptr(first);
             if is_black {
                 // SAFETY: `base` is an owned live `ConsBlock` and the marked slot run lies within its payload cells.
-                unsafe { ConsBlock::mark_run_at(base, start, tail_unused, false, false) };
+                unsafe { ConsBlock::mark_run_at(base, start, tail_unused, false) };
             }
             if next_iv_ptr.is_null()
                 && let ConsRegionSource::BlockTail { block } = source

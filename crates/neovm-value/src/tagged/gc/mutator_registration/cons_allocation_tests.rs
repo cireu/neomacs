@@ -184,7 +184,7 @@ fn check_catalog(heap: &TaggedHeap) {
             assert_eq!(map.get(base), ChunkEntry::new(ChunkClass::Cons, index));
         }
         if true {
-            assert!(block.trailer().ages_match_old_bits());
+            assert!(block.ages_match_old_bits());
         }
     }
 }

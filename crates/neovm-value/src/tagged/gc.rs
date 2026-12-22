@@ -63,6 +63,11 @@ mod publication;
 mod publication_owner_seam;
 mod publication_roots;
 mod string_props;
+pub(crate) mod watch_lot;
+pub use watch_lot::{
+    DisplayEpochSnapshot, DomainWatchEpochs, WATCH_SHARDS, WatchHandle, WatchKey, WatchParkingLot,
+    WatchSignal,
+};
 pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]
 pub use cache_root_scan::CacheRootScan;
@@ -1153,6 +1158,12 @@ pub struct TaggedHeap {
     /// 并发标记期（`concurrent_mark_running`）打开的多段黑分配 cons 区间快照
     /// `(start_addr, end_addr)`，用于关闭 region 时精确记录 `BlackBornRegion`（平时为空）。
     open_black_cons_intervals: Vec<(usize, usize)>,
+    /// 第一层粗域 One-Shot 分片原子版本号表（以 `Box` 托管，既保 64B 对齐又保持 `align_of::<TaggedHeap>() == 8`）。
+    pub(crate) watch_epochs: Box<watch_lot::DomainWatchEpochs>,
+    /// 第二层 256 桶 ParkingLot 风格统一精确监听侧表（同时承载堆对象与 Symbol 三槽）。
+    pub(crate) watch_lot: watch_lot::WatchParkingLot,
+    /// JIT 内联分配新生 `ConsCell` 时单条 64-bit 写入的 `header + aux` 模板字（空闲期白，并发期黑）。
+    newborn_cons_header_word: Cell<u64>,
 }
 
 impl Default for TaggedHeap {
@@ -1438,6 +1449,9 @@ impl TaggedHeap {
             string_props: string_props::StringPropSideTable::new(),
             cons_next_interval: Cell::new(0),
             open_black_cons_intervals: Vec::new(),
+            watch_epochs: Box::new(watch_lot::DomainWatchEpochs::new()),
+            watch_lot: watch_lot::WatchParkingLot::new(),
+            newborn_cons_header_word: Cell::new(ConsCell::CONS_WHITE_HEADER_WORD),
         };
         if knobs::concurrent_claims_on() {
             heap.install_concurrent_claims();
@@ -1458,6 +1472,18 @@ impl TaggedHeap {
     #[inline]
     pub fn heap_identity(&self) -> HeapIdentity {
         self.identity
+    }
+
+    /// 返回本堆所属的 256 桶统一精确监听侧表（`WatchParkingLot`）。
+    #[inline]
+    pub fn watch_lot(&self) -> &watch_lot::WatchParkingLot {
+        &self.watch_lot
+    }
+
+    /// 返回本堆所属的四域粗粒度版本号表（`DomainWatchEpochs`）。
+    #[inline]
+    pub fn watch_epochs(&self) -> &watch_lot::DomainWatchEpochs {
+        &self.watch_epochs
     }
 
     /// 遍历指定存活 `StringObj` 挂接的文本属性表 GC 根（仅在 `HAS_PROPS == 1` 时访问侧表）。
@@ -2018,6 +2044,7 @@ impl TaggedHeap {
             match (*header).kind() {
                 HeapObjectKind::String => Self::string_object_bytes(&*(header as *const StringObj)),
                 HeapObjectKind::Float => size_of::<FloatObj>(),
+                HeapObjectKind::Cons => size_of::<ConsCell>(),
                 HeapObjectKind::VecLike => {
                     let ptr = header as *const VecLikeHeader;
                     match (*ptr).type_tag {
@@ -2234,6 +2261,7 @@ impl TaggedHeap {
             match (*header).kind() {
                 HeapObjectKind::String => "string",
                 HeapObjectKind::Float => "float",
+                HeapObjectKind::Cons => "cons",
                 HeapObjectKind::VecLike => match (*(header as *const VecLikeHeader)).type_tag {
                     VecLikeType::Vector => "vector",
                     VecLikeType::Bignum => "bignum",
@@ -2638,8 +2666,8 @@ pub mod cons_blocks;
 #[cfg_attr(not(feature = "jit"), allow(unused_imports))]
 #[doc(hidden)]
 pub use cons_block_trailer::{
-    CONS_AGE_OFFSET, CONS_BLOCK_BYTES, CONS_BLOCK_SIZE as CONS_BLOCK_CELLS, CONS_MARK_WORDS,
-    CONS_MARKS_OFFSET, ConsAge,
+    CONS_BLOCK_BYTES, CONS_BLOCK_SIZE as CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET,
+    ConsAge,
 };
 use cons_blocks::*;
 
@@ -2805,7 +2833,7 @@ pub use era_cons_pool::{STOP_FREE_BATCH_CAP, StopFreeRefillOutcome};
 pub use jit_state::{
     FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
     HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM,
-    JitHeapState,
+    HEAP_JIT_NEWBORN_CONS_HEADER, JitHeapState,
 };
 #[doc(hidden)]
 pub use owner_alloc_region::{ClosedBook, ConsTailRefund, OwnerAllocRegion, OwnerRegionRefund};

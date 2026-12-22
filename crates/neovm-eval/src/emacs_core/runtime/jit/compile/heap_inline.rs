@@ -39,9 +39,10 @@
 
 use super::jit_layout::CONTEXT_TAGGED_HEAP_OFFSET;
 use super::jit_layout::heap::{
-    CONS_INTERVAL_HEADER_OFFSET, FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO,
-    HEAP_JIT_CONS_CUR, HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_FLOAT_CUR,
-    HEAP_JIT_FLOAT_LIM,
+    CONS_INTERVAL_HEADER_OFFSET, FLOAT_SLOT_BYTES, GC_HEADER_COLLECTION_OBSERVED_OFFSET,
+    GC_HEADER_RIPTIDE_STATE_OFFSET, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
+    HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM,
+    HEAP_JIT_NEWBORN_CONS_HEADER, POSSIBLY_BLACK,
 };
 use super::*;
 
@@ -316,6 +317,88 @@ pub(crate) fn emit_tagged_cons_store_barrier(
     NativeConsStoreAdmission::new_tagged(cell, is_cdr)
 }
 
+/// 统一 16-bit Riptide + Watch 内联写屏障（24B 有头 Cons 与 VecLike 共享偏移 0 的 4B `GcHeader`）：
+/// 小端布局下 `[owner + 0..2]` 为 `(watch_mask << 8) | riptide_state`：
+/// - `class == Fixnum`：不引入堆引用，只需单字节检查 `watch_mask (offset 1) != 0`；
+/// - `class == NonFixnum`：单次 `uload16(owner, 0) >= POSSIBLY_BLACK (2)` 同时覆盖老/黑态与全部 Watch 位；
+/// - `class == None`（动态值）：热路径先做 `uload16(owner, 0) >= 2`，年轻未监听对象直接放行（零 fixnum 标签测试），
+///   冷分支再区分 `watch_mask != 0`（必进 slow）与老年代写入动态 fixnum（跳过 slow）。
+fn emit_unified_header_store_barrier(
+    fb: &mut FunctionBuilder,
+    owner: ClifValue,
+    value: ClifValue,
+    class: Option<StoredValueClass>,
+    slow: Block,
+) {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    const _: () = assert!(GC_HEADER_RIPTIDE_STATE_OFFSET == 0);
+    const _: () = assert!(GC_HEADER_COLLECTION_OBSERVED_OFFSET == 1);
+
+    let store = fb.create_block();
+    match class {
+        Some(StoredValueClass::Fixnum) => {
+            // 已知 Fixnum 不产生 GC 引用边，仅检查 Byte 1 (`watch_mask`) 是否非零。
+            let watch = fb.ins().uload8(
+                types::I64,
+                MemFlagsData::trusted(),
+                owner,
+                GC_HEADER_COLLECTION_OBSERVED_OFFSET as i32,
+            );
+            let is_watched = icmp_imm_p(fb, IntCC::NotEqual, watch, 0);
+            fb.ins().brif(is_watched, slow, &[], store, &[]);
+        }
+        Some(StoredValueClass::NonFixnum) => {
+            // 已知非 Fixnum：1 次 16-bit 加载同时覆盖 `riptide_state >= 2` 与 `watch_mask != 0`。
+            let combined = fb.ins().uload16(
+                types::I64,
+                MemFlagsData::trusted(),
+                owner,
+                GC_HEADER_RIPTIDE_STATE_OFFSET as i32,
+            );
+            let needs_slow = icmp_imm_p(
+                fb,
+                IntCC::UnsignedGreaterThanOrEqual,
+                combined,
+                i64::from(POSSIBLY_BLACK),
+            );
+            fb.ins().brif(needs_slow, slow, &[], store, &[]);
+        }
+        None => {
+            // 动态值热路径：年轻且未监听对象仅需 1 次 16-bit 加载与比较即直接进入 store。
+            let combined = fb.ins().uload16(
+                types::I64,
+                MemFlagsData::trusted(),
+                owner,
+                GC_HEADER_RIPTIDE_STATE_OFFSET as i32,
+            );
+            let needs_check = icmp_imm_p(
+                fb,
+                IntCC::UnsignedGreaterThanOrEqual,
+                combined,
+                i64::from(POSSIBLY_BLACK),
+            );
+            let cold_check = fb.create_block();
+            fb.set_cold_block(cold_check);
+            fb.ins().brif(needs_check, cold_check, &[], store, &[]);
+
+            fb.switch_to_block(cold_check);
+            fb.seal_block(cold_check);
+            // `combined >= 256` 等价于 `watch_mask != 0`，立即值写入也必须走 slow 触发 Watch。
+            let is_watched = icmp_imm_p(fb, IntCC::UnsignedGreaterThanOrEqual, combined, 256);
+            let check_fixnum = fb.create_block();
+            fb.set_cold_block(check_fixnum);
+            fb.ins().brif(is_watched, slow, &[], check_fixnum, &[]);
+
+            fb.switch_to_block(check_fixnum);
+            fb.seal_block(check_fixnum);
+            let immediate = super::lowering::fixnum_tag_test(fb, value);
+            fb.ins().brif(immediate, store, &[], slow, &[]);
+        }
+    }
+    fb.switch_to_block(store);
+    fb.seal_block(store);
+}
+
 fn emit_cons_store_barrier_core(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
@@ -331,59 +414,13 @@ fn emit_cons_store_barrier_core(
     emit_barrier_window_check(fb, rt, heap, owner, slow, NativeStoreOwner::Cons);
     let journal = gen1_journals_every_store();
     let class = value_proof.class_of(fb, value);
-    if class == Some(StoredValueClass::Fixnum) {
-        if journal {
-            emit_collection_write(fb, rt, owner, TAG_CONS);
-        }
-        return;
-    }
-    // Riptide 3 指令软件写屏障（Cons 版本）：
-    // 1. 若写入值为 fixnum，不会产生老→新堆引用，跳过状态检查；
-    // 2. 否则读块尾 1 字节 Riptide 状态（`CONS_AGE_OFFSET + cell_idx`），
-    //    仅当 `state >= POSSIBLY_BLACK (2)` 时跳 slow（slow 负责写入 + 降灰为 1 并入 MarkBuffer）；
-    //    White(0) 或已降灰 Grey(1) 直接内联写入，同一周期内重复写零慢路径、零侧表写。
-    let store = fb.create_block();
-    if class.is_none() {
-        let check_state = fb.create_block();
-        let immediate = super::lowering::fixnum_tag_test(fb, value);
-        fb.ins().brif(immediate, store, &[], check_state, &[]);
-        fb.switch_to_block(check_state);
-        fb.seal_block(check_state);
-    }
-    let needs_barrier = emit_cons_riptide_black_check(fb, owner);
-    fb.ins().brif(needs_barrier, slow, &[], store, &[]);
-    fb.switch_to_block(store);
-    fb.seal_block(store);
+    emit_unified_header_store_barrier(fb, owner, value, class, slow);
     if journal {
         emit_collection_write(fb, rt, owner, TAG_CONS);
     }
 }
 
-/// 读取非映射区自有 Cons 槽位在块尾的 1 字节 Riptide 状态并判断是否 `>= POSSIBLY_BLACK (2)`。
-fn emit_cons_riptide_black_check(fb: &mut FunctionBuilder, owner: ClifValue) -> ClifValue {
-    use super::jit_layout::heap::{CONS_AGE_OFFSET, CONS_BLOCK_BYTES, POSSIBLY_BLACK};
-    // 64 KiB 对齐块内偏移即低 16 位：单次零扩展 + 右移 4 位定位 cell 下标。
-    const _: () = assert!(CONS_BLOCK_BYTES == 1 << u16::BITS);
-    let base = band_imm_p(fb, owner, !((CONS_BLOCK_BYTES - 1) as i64));
-    let low = fb.ins().ireduce(types::I16, owner);
-    let offset = fb.ins().uextend(types::I64, low);
-    let index = ushr_imm_p(
-        fb,
-        offset,
-        std::mem::size_of::<ConsCell>().trailing_zeros() as i64,
-    );
-    let address = fb.ins().iadd(base, index);
-    let state = fb.ins().load(
-        types::I8,
-        MemFlagsData::trusted(),
-        address,
-        CONS_AGE_OFFSET as i32,
-    );
-    fb.ins()
-        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, state, i64::from(POSSIBLY_BLACK))
-}
-
-/// Riptide 3 指令软件写屏障（非 Cons 容器槽位版本：Vector / Record 等）。
+/// 统一 16-bit Riptide + Watch 软件写屏障（非 Cons 容器槽位版本：Vector / Record 等）。
 fn emit_slot_store_barrier(
     fb: &mut FunctionBuilder,
     rt: &RtCtx,
@@ -393,44 +430,10 @@ fn emit_slot_store_barrier(
     value_proof: StoredValueProof,
     slow: Block,
 ) {
-    use super::jit_layout::heap::{GC_HEADER_RIPTIDE_STATE_OFFSET, POSSIBLY_BLACK};
     emit_barrier_window_check(fb, rt, heap, owner, slow, NativeStoreOwner::Slots);
     let journal = gen1_journals_every_store();
     let class = value_proof.class_of(fb, value);
-    if class == Some(StoredValueClass::Fixnum) {
-        if journal {
-            emit_collection_write(fb, rt, owner, neovm_value::tagged::value::TAG_VECLIKE);
-        }
-        return;
-    }
-    let immediate_store = if class.is_none() {
-        let store = fb.create_block();
-        let check = fb.create_block();
-        let immediate = super::lowering::fixnum_tag_test(fb, value);
-        fb.ins().brif(immediate, store, &[], check, &[]);
-        fb.switch_to_block(check);
-        fb.seal_block(check);
-        Some(store)
-    } else {
-        None
-    };
-    // 读 1 字节 GcHeader::riptide_state（偏移 4）：仅 >= POSSIBLY_BLACK (2) 时跳 slow 降灰入队。
-    let state = fb.ins().uload8(
-        types::I64,
-        MemFlagsData::trusted(),
-        owner,
-        GC_HEADER_RIPTIDE_STATE_OFFSET as i32,
-    );
-    let needs_barrier = icmp_imm_p(
-        fb,
-        IntCC::UnsignedGreaterThanOrEqual,
-        state,
-        i64::from(POSSIBLY_BLACK),
-    );
-    let store = immediate_store.unwrap_or_else(|| fb.create_block());
-    fb.ins().brif(needs_barrier, slow, &[], store, &[]);
-    fb.switch_to_block(store);
-    fb.seal_block(store);
+    emit_unified_header_store_barrier(fb, owner, value, class, slow);
     if journal {
         emit_collection_write(fb, rt, owner, neovm_value::tagged::value::TAG_VECLIKE);
     }
@@ -886,10 +889,17 @@ pub(crate) fn emit_inline_cons(
     );
     fb.ins().jump(init_cell, &[BlockArg::Value(iv_head)]);
 
-    // 共享初始化块：写入新 cons 的 car/cdr 并打上 TAG_CONS。
+    // 共享初始化块：先以 1 条 64-bit 写入初始化 4B GcHeader + 4B aux，再写 car/cdr 并打上 TAG_CONS。
     fb.switch_to_block(init_cell);
     fb.seal_block(init_cell);
     let cell = fb.block_params(init_cell)[0];
+    let hdr_word = fb.ins().load(
+        types::I64,
+        MemFlagsData::trusted(),
+        heap,
+        HEAP_JIT_NEWBORN_CONS_HEADER as i32,
+    );
+    fb.ins().store(MemFlagsData::trusted(), hdr_word, cell, 0);
     let car_admission = NativeConsStoreAdmission::new_untagged(cell, false);
     let cdr_admission = NativeConsStoreAdmission::new_untagged(cell, true);
     emit_cons_word_store(fb, car_admission, car);

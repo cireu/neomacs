@@ -11,11 +11,12 @@ use std::sync::atomic::Ordering;
 // One cell has only the eight-byte alignment from_cons_ptr promises.
 #[repr(C, align(65536))]
 struct ForeignFooterConses {
-    prefix: [u8; CONS_BLOCK_BYTES - 3 * size_of::<ConsCell>() - size_of::<u64>()],
+    // 65464 % 24 == 16（仅 8 字节对齐，非 24B cell 对齐），65464 + 24 + 8 = 65496（65496 % 24 == 0，24B cell 对齐）。
+    prefix: [u8; CONS_BLOCK_BYTES - 2 * size_of::<ConsCell>() - size_of::<u64>() - 16],
     eight_aligned: ConsCell,
     spacer: u64,
     aligned: ConsCell,
-    tail: [u8; size_of::<ConsCell>()],
+    tail: [u8; 16],
 }
 
 impl ForeignFooterConses {
@@ -82,8 +83,14 @@ fn generational_slot_barrier_rejects_foreign_footer_cells_before_age_access() {
 
             let mut cells = ForeignFooterConses::new();
             let owners = cells.owners();
-            assert_eq!((owners[0].bits() & !TAG_MASK) % 16, 8);
-            assert_eq!((owners[1].bits() & !TAG_MASK) % 16, 0);
+            assert_eq!(
+                ((owners[0].bits() & !TAG_MASK) & (CONS_BLOCK_ALIGN - 1)) % size_of::<ConsCell>(),
+                16
+            );
+            assert_eq!(
+                ((owners[1].bits() & !TAG_MASK) & (CONS_BLOCK_ALIGN - 1)) % size_of::<ConsCell>(),
+                0
+            );
             for owner in owners {
                 let addr = owner.bits() & !TAG_MASK;
                 assert!(addr & (CONS_BLOCK_ALIGN - 1) >= CONS_CELLS_BYTES);

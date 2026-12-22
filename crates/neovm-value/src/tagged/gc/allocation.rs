@@ -19,11 +19,12 @@ impl TaggedHeap {
     #[inline(always)]
     pub fn alloc_cons(&mut self, car: TaggedValue, cdr: TaggedValue) -> TaggedValue {
         let cell = self.take_cons_cell();
+        let concurrent = self.concurrent_mark_running();
         // SAFETY: `cell` is a live, cell-aligned, unpublished slot of a block
         // this heap owns, reserved for this allocation by the open region.
         let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
-        let val = ConsCell::init_fresh_release(slot, car, cdr);
-        if self.concurrent_mark_running() {
+        let val = ConsCell::init_fresh_release(slot, car, cdr, concurrent);
+        if concurrent {
             // 空闲期槽位天然为 DEFINITELY_WHITE，仅并发标记期进入冷路径登记含非立即数子引用的新 Cons。
             self.riptide_note_newborn_cons_concurrent(val, car, cdr);
         }
@@ -57,7 +58,7 @@ impl TaggedHeap {
             // SAFETY: as in `alloc_cons`: an owned unpublished cell the region
             // reserved, fully initialized before it is published.
             let slot = unsafe { crate::tagged::cons_cell::FreshConsSlot::from_raw(cell) };
-            let next = ConsCell::init_fresh_release(slot, value, acc);
+            let next = ConsCell::init_fresh_release(slot, value, acc, concurrent);
             if concurrent {
                 self.riptide_note_newborn_cons_concurrent(next, value, acc);
             }

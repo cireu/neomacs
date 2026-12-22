@@ -434,6 +434,13 @@ impl Obarray {
         let (new_plist, _changed) =
             plist_put(sym.plist.get(), Value::from_sym_id(intern(prop)), value)?;
         store_runtime_plist_head(sym, new_plist);
+        if (sym.watch_bits() & crate::symbol::SYM_WATCH_PLIST) != 0 {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_plist(symbol),
+                sym.watch_mask(),
+                crate::symbol::SYM_WATCH_PLIST,
+            );
+        }
         SymbolPropertyRevision::changed(symbol);
         Ok(())
     }
@@ -452,6 +459,13 @@ impl Obarray {
         let sym = self.ensure_slot(symbol);
         let (new_plist, _changed) = plist_put(sym.plist.get(), Value::from_sym_id(prop), value)?;
         store_runtime_plist_head(sym, new_plist);
+        if (sym.watch_bits() & crate::symbol::SYM_WATCH_PLIST) != 0 {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_plist(symbol),
+                sym.watch_mask(),
+                crate::symbol::SYM_WATCH_PLIST,
+            );
+        }
         SymbolPropertyRevision::changed(symbol);
         Ok(())
     }

@@ -1255,6 +1255,9 @@ fn push_category_table_frame(
         ancestors.remove(&table.bits());
         return;
     };
+    // 统一粗域监听：点亮顶层及父链 CharTableObj 的 `WATCH_CATEGORY`，
+    // 使 `modify-category-entry` / `set-char-table-parent` 写路径推进 `DomainWatchEpochs::category`。
+    obj.header.gc.mark_category_watched();
     let defalt = obj.defalt.get();
     let parent = obj.parent.get();
     let span = GNU_CHARTAB_CHARS[0];

@@ -931,7 +931,8 @@ impl Drop for CollectionReadScope {
 /// enclosing layout-query capture without observing tens of thousands of
 /// individual leaves or touching unrelated bool-vectors / char-tables.
 #[inline]
-pub(crate) fn record_category_watched_dependency() {
+#[doc(hidden)]
+pub fn record_category_watched_dependency() {
     if ACTIVE.with(Cell::get) == ActiveFlag::Inactive {
         return;
     }

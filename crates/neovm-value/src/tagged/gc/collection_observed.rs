@@ -34,7 +34,8 @@ const OWNED_CELL_ADDRESS_STRIDE: usize = std::mem::size_of::<ConsCell>() / CONS_
 const _: () = {
     assert!(CONS_ADDRESS_ALIGN == 8);
     assert!(CONS_OBSERVED_WORDS == 128);
-    assert!(OWNED_CELL_ADDRESS_STRIDE == 2);
+    // 24B 有头 ConsCell 按 8B 对齐，步长恒为 3 个地址槽位。
+    assert!(OWNED_CELL_ADDRESS_STRIDE == 3);
 };
 
 // A monotonic process gate, containing no Lisp identities. Sweep needs one
@@ -344,22 +345,26 @@ fn clear_cons_observed_dead_slow(
         return;
     };
     let mut cleared = 0u64;
-    let cells_per_side_word = u64::BITS as usize / OWNED_CELL_ADDRESS_STRIDE;
+    // 24B 有头 ConsCell 步长为 3 个 8B 槽位（64 不整除 3），按已置位 bit 逐一校验归属格存活态，
+    // 仅遍历真正被观测过的稀疏位，保持 O(observed_bits) 零整除截断误差。
     for (word, observed) in bitmap.cons.iter().enumerate() {
         let current = observed.load(Ordering::Acquire);
         if current == 0 {
             continue;
         }
-        let first = word * cells_per_side_word;
-        let keep = if first >= cells {
-            0
-        } else {
-            let live = trailer.live_word(first / u64::BITS as usize, generational) as u64;
-            let live = (live >> (first % u64::BITS as usize)) as u32;
-            let remaining = (cells - first).min(cells_per_side_word);
-            let valid = u32::MAX >> (u32::BITS as usize - remaining);
-            spread_live_bits(live & valid)
-        };
+        let mut keep = 0u64;
+        let mut rem = current;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let addr_slot = word * (u64::BITS as usize) + bit;
+            if addr_slot.is_multiple_of(OWNED_CELL_ADDRESS_STRIDE) {
+                let cell_idx = addr_slot / OWNED_CELL_ADDRESS_STRIDE;
+                if cell_idx < cells && trailer.is_live_at(cell_idx, generational) {
+                    keep |= 1u64 << bit;
+                }
+            }
+        }
         if current & !keep != 0 {
             let previous = observed.fetch_and(keep, Ordering::Release);
             cleared += u64::from((previous & !keep).count_ones());
@@ -368,17 +373,6 @@ fn clear_cons_observed_dead_slow(
     if cleared != 0 {
         advance_collection_observation_epoch_by(cleared);
     }
-}
-
-// An owned cell's 16-byte stride covers every second 8-byte address bit.
-#[inline]
-fn spread_live_bits(live: u32) -> u64 {
-    let mut bits = u64::from(live);
-    bits = (bits | (bits << 16)) & 0x0000_ffff_0000_ffff;
-    bits = (bits | (bits << 8)) & 0x00ff_00ff_00ff_00ff;
-    bits = (bits | (bits << 4)) & 0x0f0f_0f0f_0f0f_0f0f;
-    bits = (bits | (bits << 2)) & 0x3333_3333_3333_3333;
-    (bits | (bits << 1)) & 0x5555_5555_5555_5555
 }
 
 /// Reset an exclusively owned whole granule before block destruction or

@@ -1462,6 +1462,9 @@ obarray_method_proxies! {
             value: Value,
         ) -> Result<(), Flow>;
     pub fn set_symbol_plist_id(symbol: SymId, plist: Value);
+    pub fn watch_symbol_fn(id: SymId, handle: neovm_value::tagged::gc::WatchHandle) -> bool;
+    pub fn watch_symbol_val(id: SymId, handle: neovm_value::tagged::gc::WatchHandle) -> bool;
+    pub fn watch_symbol_plist(id: SymId, handle: neovm_value::tagged::gc::WatchHandle) -> bool;
     pub fn make_special(name: &str);
     pub fn define_special_variable(name: &str, value: Value);
     pub fn define_c_hook_variable(name: &str);

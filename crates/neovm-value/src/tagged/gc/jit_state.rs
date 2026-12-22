@@ -228,6 +228,13 @@ pub const HEAP_JIT_CONS_LIM: usize =
 #[doc(hidden)]
 pub const HEAP_JIT_CONS_NEXT_INTERVAL: usize =
     std::mem::offset_of!(TaggedHeap, cons_next_interval);
+/// Byte offset, from a `*const TaggedHeap`, of the 64-bit newborn `ConsCell`
+/// header+aux template word (`CONS_WHITE_HEADER_WORD` in idle, `CONS_BLACK_HEADER_WORD`
+/// during concurrent mark), written in 1 store by JIT `emit_inline_cons`.
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+#[doc(hidden)]
+pub const HEAP_JIT_NEWBORN_CONS_HEADER: usize =
+    std::mem::offset_of!(TaggedHeap, newborn_cons_header_word);
 /// Byte offset, from a `*const TaggedHeap`, of the open float region's
 /// cursor.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]

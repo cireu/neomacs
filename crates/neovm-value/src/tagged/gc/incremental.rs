@@ -355,7 +355,8 @@ impl TaggedHeap {
             let base = self.cons_allocator.sweep_base_at(self.sweep_cons_cursor);
             let idx = self.cons_block_index_by_base[&base.addr()];
             let mut head = std::ptr::null_mut();
-            let live = self.cons_blocks[idx].sweep_generational(&mut head);
+            let live = self.cons_blocks[idx]
+                .sweep_generational_with_watch_lot(&mut head, &mut self.watch_lot);
             // SAFETY: this block's sweep just rebuilt its exact dead-cell list;
             // its storage stays heap-owned and publication follows rebuilding.
             unsafe {
@@ -1313,9 +1314,10 @@ impl TaggedHeap {
         for work_index in 0..self.cons_allocator.sweep_len() {
             let base = self.cons_allocator.sweep_base_at(work_index);
             let index = self.cons_block_index_by_base[&base.addr()];
-            let block = &mut self.cons_blocks[index];
             let mut head = std::ptr::null_mut();
-            let live = block.sweep_generational(&mut head);
+            let live = self.cons_blocks[index]
+                .sweep_generational_with_watch_lot(&mut head, &mut self.watch_lot);
+            let block = &self.cons_blocks[index];
             // SAFETY: stopped eager sweep owns the exact rebuilt list and
             // retains the block until publication/release below.
             unsafe {
@@ -1364,6 +1366,7 @@ impl TaggedHeap {
                 census,
                 chunk_map,
                 _satb_layout_reserve,
+                watch_lot,
                 ..
             } = heap;
             let mut logs =
@@ -1371,7 +1374,7 @@ impl TaggedHeap {
                     .expect("eager sweep returned every young-only loan");
             cons_blocks.retain_mut(|block| {
                 let mut head = std::ptr::null_mut();
-                let live = block.sweep_generational(&mut head);
+                let live = block.sweep_generational_with_watch_lot(&mut head, watch_lot);
                 if live == 0 {
                     // SAFETY: exact rebuilt list in retained owned storage;
                     // no mutator runs before immediate unregister/drop.
@@ -1825,20 +1828,43 @@ impl TaggedHeap {
             bignum,
             bool_vector,
         } = ranges;
-        let (fl, ff) = self.float_arena.sweep_range::<GENERATIONAL>(
+        let TaggedHeap {
+            float_arena,
+            string_arena,
+            bytecode_arena,
+            lambda_arena,
+            macro_arena,
+            record_arena,
+            symbol_with_pos_arena,
+            marker_arena,
+            bignum_arena,
+            bool_vector_arena,
+            vector_arena,
+            vector_object_addrs,
+            string_props,
+            watch_lot,
+            ..
+        } = self;
+        let evict_watch_lot = |slot_addr: usize, lot: &mut watch_lot::WatchParkingLot| {
+            let hdr = unsafe { &*(slot_addr as *const GcHeader) };
+            if hdr.has_watch_lot() {
+                lot.forget_unlocked(watch_lot::WatchKey::heap_object(slot_addr));
+            }
+        };
+        let (fl, ff) = float_arena.sweep_range::<GENERATIONAL>(
             float.start,
             float.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let string_props = &mut self.string_props;
-        let (sl, sf) = self.string_arena.sweep_range::<GENERATIONAL>(
+        let (sl, sf) = string_arena.sweep_range::<GENERATIONAL>(
             string.start,
             string.end,
             parity,
             scope,
             |slot_addr| {
+                evict_watch_lot(slot_addr, watch_lot);
                 // 在槽位释放回 ObjectPage 之前先按 HAS_PROPS 摘除侧表条目并清位，杜绝槽位复用 ABA 幽灵属性。
                 let obj = slot_addr as *const StringObj;
                 if unsafe { (*obj).header.has_props() } {
@@ -1847,82 +1873,78 @@ impl TaggedHeap {
                 }
             },
         );
-        let (bl, bf) = self.bytecode_arena.sweep_range::<GENERATIONAL>(
+        let (bl, bf) = bytecode_arena.sweep_range::<GENERATIONAL>(
             bytecode.start,
             bytecode.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let (lal, laf) = self.lambda_arena.sweep_range::<GENERATIONAL>(
+        let (lal, laf) = lambda_arena.sweep_range::<GENERATIONAL>(
             lambda.start,
             lambda.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let (mal, maf) = self.macro_arena.sweep_range::<GENERATIONAL>(
+        let (mal, maf) = macro_arena.sweep_range::<GENERATIONAL>(
             macro_.start,
             macro_.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let (rel, ref_) = self.record_arena.sweep_range::<GENERATIONAL>(
+        let (rel, ref_) = record_arena.sweep_range::<GENERATIONAL>(
             record.start,
             record.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let (swl, swf) = self.symbol_with_pos_arena.sweep_range::<GENERATIONAL>(
+        let (swl, swf) = symbol_with_pos_arena.sweep_range::<GENERATIONAL>(
             symbol_with_pos.start,
             symbol_with_pos.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
         // Markers: `unchain_dead_markers` already detached every unmarked
         // marker from its buffer chain (it runs before the first sweep slice
         // and before the eager sweep), so freeing the slot here cannot leave
         // a dangling chain link.
-        let (mkl, mkf) = self.marker_arena.sweep_range::<GENERATIONAL>(
+        let (mkl, mkf) = marker_arena.sweep_range::<GENERATIONAL>(
             marker.start,
             marker.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
         // Bignums: childless and in no side registry; the in-place drop of a
         // dead slot's `Integer` frees its limb vector (GNU `cleanup_vector`
         // → `mpz_clear`).
-        let (bgl, bgf) = self.bignum_arena.sweep_range::<GENERATIONAL>(
+        let (bgl, bgf) = bignum_arena.sweep_range::<GENERATIONAL>(
             bignum.start,
             bignum.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
         // Bool-vectors: childless and in no side registry; inline <=128-bit
         // words drop trivially and spilled `Box<[u64]>` backings free in place.
-        let (bvl, bvf) = self.bool_vector_arena.sweep_range::<GENERATIONAL>(
+        let (bvl, bvf) = bool_vector_arena.sweep_range::<GENERATIONAL>(
             bool_vector.start,
             bool_vector.end,
             parity,
             scope,
-            |_| {},
+            |slot_addr| evict_watch_lot(slot_addr, watch_lot),
         );
-        let TaggedHeap {
-            vector_arena,
-            vector_object_addrs,
-            ..
-        } = self;
         let (vl, vf) = vector_arena.sweep_range::<GENERATIONAL>(
             vector.start,
             vector.end,
             parity,
             scope,
             |addr| {
+                evict_watch_lot(addr, watch_lot);
                 let removed = vector_object_addrs.remove(&addr);
                 debug_assert!(removed, "freed page vector was not in the registry");
             },
@@ -1993,6 +2015,10 @@ impl TaggedHeap {
         header: *mut BoxedVecLikeHeader,
         mode: ReclamationMode,
     ) {
+        if unsafe { (*header).veclike.gc.has_watch_lot() } {
+            self.watch_lot
+                .forget_unlocked(watch_lot::WatchKey::heap_object(header as usize));
+        }
         if has_noncons_collection_observations() {
             // No mutator or joined collector can retain this dying owner.
             // Clear only collection history; GC category/liveness is intact.

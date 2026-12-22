@@ -86,7 +86,10 @@ fn verify_rejects_a_minor_promotion_that_drops_an_age_write() {
         .expect_err("a promotion that skips the mirror must fail verification");
     drop(fault);
     let message = panic_message(panic);
-    assert!(message.contains("age bytes differ"), "{message}");
+    assert!(
+        message.contains("inline header states differ from its old bits"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -106,7 +109,10 @@ fn verify_rejects_a_major_that_leaves_a_dead_cell_old_in_the_mirror() {
     .expect_err("a major that keeps a dead cell old in the mirror must fail verification");
     drop(fault);
     let message = panic_message(panic);
-    assert!(message.contains("age bytes differ"), "{message}");
+    assert!(
+        message.contains("inline header states differ from its old bits"),
+        "{message}"
+    );
 }
 
 #[test]

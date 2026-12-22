@@ -1736,6 +1736,7 @@ impl TaggedHeap {
                     HeapObjectKind::String => TaggedValue::from_string_ptr(header.cast()),
                     HeapObjectKind::Float => TaggedValue::from_float_ptr(header.cast()),
                     HeapObjectKind::VecLike => TaggedValue::from_veclike_ptr(header.cast()),
+                    HeapObjectKind::Cons => TaggedValue::from_cons_ptr(header.cast()),
                 }
             };
             self.seed_root(owner);

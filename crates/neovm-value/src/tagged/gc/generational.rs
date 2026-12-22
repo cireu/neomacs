@@ -591,12 +591,17 @@ impl TaggedHeap {
         }
     }
 
-    /// Whether VALUE, an owned cons, reads old in the age mirror that the
-    /// write barrier tests.
+    /// Whether VALUE, an owned cons, reads old in its inline `GcHeader.riptide_state`
+    /// that the write barrier tests.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn cons_age_is_old_for_test(&self, value: TaggedValue) -> bool {
-        let (trailer, index) = self.old_cons_trailer(value).expect("owned cons");
-        trailer.age_is_old(index)
+        let _ = self.old_cons_trailer(value).expect("owned cons");
+        let cell = value.gc_cons_ptr();
+        // SAFETY: `old_cons_trailer` proved `value` belongs to a live owned `ConsBlock`.
+        unsafe {
+            (*cell).header.riptide_state.load(Ordering::Relaxed)
+                != crate::tagged::riptide::DEFINITELY_WHITE
+        }
     }
 
     /// 检查 `owner` 是否已被 Riptide 写屏障标记为脏（兼容原有测试命名）。
@@ -654,8 +659,8 @@ impl TaggedHeap {
     fn verify_age_mirror_world_stopped(&self, _stopped: &StoppedWorldProof<'_>) {
         for block in &self.cons_blocks {
             assert!(
-                block.trailer().ages_match_old_bits(),
-                "GC verify: cons block {:#x} age bytes differ from its old bits",
+                block.ages_match_old_bits(),
+                "GC verify: cons block {:#x} inline header states differ from its old bits",
                 block.base_addr()
             );
         }

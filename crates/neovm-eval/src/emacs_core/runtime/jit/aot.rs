@@ -160,7 +160,10 @@ pub(crate) const ABI_TAG: u32 = compute_abi_tag();
 // v57: LispString 剥离内联 intervals 字段（JIT_DATA_OFFSET 24->16，x86-64 slab refcount 使用普通 load）。
 // v58: 24B LispString（23B/22B SSO + 32B StringObj 整槽）与 JIT aset 失效 cached_hash。
 // v59: META_EXCLUSIVE 免追 slab_header + 冷分支 cached_hash 写零优化。
-const ABI_TAG_VERSION: u32 = 59;
+// v60: 24B 有头 ConsCell（4B GcHeader + 4B aux，CAR_OFFSET=8, CDR_OFFSET=16）、
+// 统一 16-bit Riptide+Watch 写屏障、LispSymbol 偏移 31 watch_mask（SYMCELL_INLINE_WRITE_MASK=0x0500_FF8F）、
+// 与 VecLikeType 私有高位段（200..=255）。
+const ABI_TAG_VERSION: u32 = 60;
 
 /// Format version of the AOT descriptor spec-section + the runtime spec ABI
 /// (`SpecSlot`/`spec_expected` sidecar bases, the loader re-classify+arm protocol).
@@ -327,8 +330,12 @@ const fn compute_abi_tag() -> u32 {
     mix_u64!(super::compile::SpecCalleeKind::DISC_COUNT as u64);
     // Heap layouts baked by lower_car_cdr and emit_plain_slot_address.
     // jit_layout.rs admits AOT only for plain constants that this salt covers.
+    mix_u64!(core::mem::size_of::<neovm_value::tagged::header::ConsCell>() as u64);
     mix_u64!(super::compile::jit_layout::CONS_CAR_OFFSET as u64);
     mix_u64!(super::compile::jit_layout::CONS_CDR_OFFSET as u64);
+    mix_u64!(neovm_value::tagged::gc::HEAP_JIT_NEWBORN_CONS_HEADER as u64);
+    mix_u64!(neovm_value::symbol::SYMCELL_INLINE_WRITE_MASK as u64);
+    mix_u64!(neovm_value::tagged::header::VecLikeType::SurfaceHandle as u64);
     mix_u64!(neovm_value::tagged::value::TAG_MASK as u64);
     mix_u64!(neovm_value::tagged::value::TAG_CONS as u64);
     mix_u64!(neovm_value::tagged::value::TAG_STRING as u64);

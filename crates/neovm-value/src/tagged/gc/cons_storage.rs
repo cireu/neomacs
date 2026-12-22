@@ -813,7 +813,7 @@ impl ConsCatalog {
             let first = unsafe { region.first.as_ptr().add(region.used) };
             let start = ConsBlock::index_of_ptr(first);
             if unused != 0 {
-                unsafe { ConsBlock::mark_run_at(base, start, unused, false, false) };
+                unsafe { ConsBlock::mark_run_at(base, start, unused, false) };
                 if region.source != CatalogSource::FreeList && block.next_index() == start + unused
                 {
                     block.rewind_tail(start);
@@ -866,9 +866,7 @@ impl ConsCatalog {
                 block.rewind_tail(tail.start as usize);
             } else {
                 // SAFETY: `tail.base` is an owned `ConsBlock` and `[tail.cursor, tail.cursor + unused)` are unallocated tail cells.
-                unsafe {
-                    ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false, false)
-                };
+                unsafe { ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false) };
                 // SAFETY: these exact unhanded cells are absent from every
                 // free list and exclusively owned by this batch.
                 unsafe {
@@ -1086,15 +1084,7 @@ impl ConsCatalog {
                     block.rewind_tail(tail.cursor as usize);
                 } else {
                     // SAFETY: `tail.base` is an owned `ConsBlock` and `[tail.cursor, tail.cursor + unused)` are unallocated tail cells.
-                    unsafe {
-                        ConsBlock::mark_run_at(
-                            tail.base,
-                            tail.cursor as usize,
-                            unused,
-                            false,
-                            false,
-                        )
-                    };
+                    unsafe { ConsBlock::mark_run_at(tail.base, tail.cursor as usize, unused, false) };
                     // SAFETY: the unhanded suffix is exclusively owned here
                     // and absent from every free list until this publication.
                     unsafe {

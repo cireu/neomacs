@@ -758,6 +758,12 @@ impl TaggedHeap {
                 .iter()
                 .any(|c| self.permanent_child_needs_trace(*c)),
             HeapObjectKind::Float => false,
+            HeapObjectKind::Cons => {
+                // SAFETY: `header` 指向存活 24B 有头 `ConsCell`。
+                let cell = header as *const ConsCell;
+                let (car, cdr) = unsafe { ((*cell).load_car(), (*cell).load_cdr()) };
+                self.permanent_child_needs_trace(car) || self.permanent_child_needs_trace(cdr)
+            }
         };
         if has_collectible {
             let value = match kind {
@@ -766,6 +772,9 @@ impl TaggedHeap {
                 },
                 HeapObjectKind::String => unsafe {
                     TaggedValue::from_string_ptr(header as *mut StringObj)
+                },
+                HeapObjectKind::Cons => unsafe {
+                    TaggedValue::from_cons_ptr(header as *mut ConsCell)
                 },
                 HeapObjectKind::Float => return,
             };
@@ -1492,6 +1501,10 @@ impl TaggedHeap {
                 roots
             }
             HeapObjectKind::Float => Vec::new(),
+            HeapObjectKind::Cons => {
+                let cell = header as *const ConsCell;
+                unsafe { vec![(*cell).load_car(), (*cell).load_cdr()] }
+            }
         }
     }
 

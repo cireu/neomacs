@@ -181,6 +181,9 @@ pub(crate) fn with_char_table_write<R>(
     }
     LispCollectionRevision::changed(value);
     let object = NonNull::new(value.as_veclike_ptr()?.cast_mut().cast::<CharTableObj>())?;
+    // SAFETY: `object` 由 `_guard` 保护为存活 `CharTableObj`；在 `note_heap_write` 消耗粗域位前采样旧兼容标记。
+    let watched = unsafe { object.as_ref().header.gc.is_category_watched() };
+    let _bump = super::CategoryWatchedBumpGuard::new(watched);
     note_heap_write(value, HeapWriteKind::CharTableData);
     Some(f(&mut CharTableWrite {
         object,

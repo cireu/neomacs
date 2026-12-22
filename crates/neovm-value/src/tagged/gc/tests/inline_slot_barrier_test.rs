@@ -192,7 +192,10 @@ fn generational_inline_cons_age_rejects_foreign_boxed_owners_before_trailer_acce
         let mut cells = ForeignConses::new();
         let owners = cells.owners();
         assert!(ConsBlock::ptr_is_cell_aligned(owners[0].xcons_ptr()));
-        assert_eq!((owners[1].bits() & !TAG_MASK) % 16, 8);
+        assert_eq!(
+            ((owners[1].bits() & !TAG_MASK) & (CONS_BLOCK_ALIGN - 1)) % size_of::<ConsCell>(),
+            8
+        );
         assert!(!ConsBlock::ptr_is_cell_aligned(owners[1].xcons_ptr()));
         let child = heap.alloc_cons(TaggedValue::T, TaggedValue::NIL);
         for owner in owners {

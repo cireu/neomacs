@@ -49,7 +49,8 @@ const MMAP_MAGIC: [u8; 16] = *b"NEOMMAPDUMP\0\0\0\0\0";
 // v20: drop trailing NUL from mapped heap string data and symbol table names.
 // v21: strip `intervals` field from `LispString` / `RawStringObj` (40B StringObj, side-table props).
 // v22: 24B `LispString` + 32B `StringObj` / `RawStringObj` with precomputed `cached_hash` and `meta_flags`.
-const MMAP_FORMAT_VERSION: u32 = 22;
+// v23: 24B 有头 `ConsCell`（4B `GcHeader` + 4B `aux` + `car` + `cdr`）与 `VecLikeType` 私有高位段（200..=255）。
+const MMAP_FORMAT_VERSION: u32 = 23;
 
 /// The address every production image plans to map at. Above the worst-case
 /// mmap_rnd_bits=32 PIE window top (0x6555_5555_4000) and the ASAN shadow

@@ -708,7 +708,8 @@ unsafe fn atomic_mark_owned_cons_ptr_scoped<const EDEN: bool>(ptr: *const ConsCe
     if EDEN && trailer.is_old(index) {
         return false;
     }
-    trailer.try_mark(index)
+    // SAFETY: `ptr` 为当前块下标 `index` 处的存活 `ConsCell`。
+    unsafe { trailer.try_mark_with_cell(index, ptr) }
 }
 
 /// CONCURRENT STRING MARKING: try to mark one discovered string on the GC
@@ -2668,6 +2669,144 @@ pub(crate) fn current_string_props() -> Option<*const super::string_props::Strin
     }
 }
 
+/// 返回当前线程已安装 `TaggedHeap` 的粗域分片版本号表指针（未安装堆时返回 `None`）。
+#[inline(always)]
+pub fn current_watch_epochs() -> Option<*const super::watch_lot::DomainWatchEpochs> {
+    let heap = TAGGED_HEAP.with(Cell::get);
+    if heap.is_null() {
+        None
+    } else {
+        // SAFETY: 堆安装期间 `watch_epochs` Box 堆指针稳定，所有字段均为原子 `AtomicU64`。
+        Some(unsafe { &**std::ptr::addr_of!((*heap).watch_epochs) as *const _ })
+    }
+}
+
+/// 返回当前线程已安装 `TaggedHeap` 的 256 桶 `WatchParkingLot` 指针（未安装堆时返回 `None`）。
+#[inline(always)]
+pub fn current_watch_lot() -> Option<*const super::watch_lot::WatchParkingLot> {
+    let heap = TAGGED_HEAP.with(Cell::get);
+    if heap.is_null() {
+        None
+    } else {
+        // SAFETY: 堆安装期间 `watch_lot` 地址稳定，内部由 256 桶 RwLock 做纯叶子访问。
+        Some(unsafe { std::ptr::addr_of!((*heap).watch_lot) })
+    }
+}
+
+/// 快照当前堆的四域显示版本号（未安装堆时返回全 0）。
+#[inline(always)]
+pub fn current_display_epoch_snapshot() -> super::watch_lot::DisplayEpochSnapshot {
+    match current_watch_epochs() {
+        Some(epochs) => unsafe { (*epochs).snapshot() },
+        None => super::watch_lot::DisplayEpochSnapshot::default(),
+    }
+}
+
+/// 读取当前堆的 category 域版本号（未安装堆时返回 0）。
+#[inline(always)]
+pub fn current_category_watch_epoch() -> u64 {
+    match current_watch_epochs() {
+        Some(epochs) => unsafe { (*epochs).category_epoch() },
+        None => 0,
+    }
+}
+
+/// 写屏障慢路径：若堆对象 `hdr.watch_mask` 携带粗域位或 `WATCH_HAS_LOT`，依次执行 One-Shot 消耗。
+#[cold]
+#[inline(never)]
+pub(crate) fn fire_heap_watch_slow(addr: usize, hdr: &crate::tagged::header::GcHeader) {
+    let bits = hdr.watch_bits_relaxed();
+    if (bits & crate::tagged::header::WATCH_DOMAIN_MASK) != 0
+        && let Some(epochs) = current_watch_epochs()
+    {
+        // SAFETY: `epochs` 指向当前活跃堆的稳定 `DomainWatchEpochs`。
+        unsafe { (*epochs).fire_domain_bits(hdr, addr) };
+    }
+    if (bits & crate::tagged::header::WATCH_HAS_LOT) != 0
+        && let Some(lot) = current_watch_lot()
+    {
+        // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+        unsafe { (*lot).wake_heap_object(addr, hdr) };
+    }
+}
+
+/// 热路径封装：仅当 `watch_mask` 含有新 Watch 位（粗域或 ParkingLot）时进入慢路径。
+#[inline(always)]
+pub(crate) fn fire_heap_watch_if_needed(addr: usize, hdr: &crate::tagged::header::GcHeader) {
+    const ACTIVE_WATCH_BITS: u8 =
+        crate::tagged::header::WATCH_DOMAIN_MASK | crate::tagged::header::WATCH_HAS_LOT;
+    if (hdr.watch_bits_relaxed() & ACTIVE_WATCH_BITS) != 0 {
+        fire_heap_watch_slow(addr, hdr);
+    }
+}
+
+/// 原语 1（堆对象版）：将 `handle` 挂入当前堆的 `WatchParkingLot` 并点亮 `WATCH_HAS_LOT`。
+#[inline]
+pub fn watch_heap_object(
+    addr: usize,
+    hdr: &crate::tagged::header::GcHeader,
+    handle: super::watch_lot::WatchHandle,
+) -> bool {
+    let Some(lot) = current_watch_lot() else {
+        return false;
+    };
+    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+    unsafe { (*lot).watch_heap_object(addr, hdr, handle) };
+    true
+}
+
+/// 原语 1（Symbol 槽版）：将 `handle` 挂入当前堆的 `WatchParkingLot` 并点亮 Symbol 对应门控位。
+#[inline]
+pub fn watch_symbol(
+    key: super::watch_lot::WatchKey,
+    mask: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    handle: super::watch_lot::WatchHandle,
+) -> bool {
+    let Some(lot) = current_watch_lot() else {
+        return false;
+    };
+    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+    unsafe { (*lot).watch(key, mask, bit, handle) };
+    true
+}
+
+/// 原语 2（Symbol 槽版）：One-Shot 唤醒当前堆中某 Symbol 槽上的全部存活监听者。
+#[cold]
+#[inline(never)]
+pub fn wake_symbol_watch(
+    key: super::watch_lot::WatchKey,
+    mask: &std::sync::atomic::AtomicU8,
+    bit: u8,
+) -> usize {
+    let Some(lot) = current_watch_lot() else {
+        mask.fetch_and(!bit, Ordering::AcqRel);
+        return 0;
+    };
+    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+    unsafe { (*lot).wake_all(key, mask, bit) }
+}
+
+/// 死 Symbol 释放时清理 `WatchParkingLot` 残留条目。
+#[inline]
+pub(crate) fn forget_symbol_watch(sym: crate::intern::SymId) {
+    if let Some(lot) = current_watch_lot() {
+        // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+        unsafe { (*lot).forget_symbol(sym) };
+    }
+}
+
+/// 全局函数表失效时唤醒当前堆中全部 `SymbolFn` 监听者。
+#[cold]
+#[inline(never)]
+pub(crate) fn wake_all_symbol_fn_watches() -> usize {
+    let Some(lot) = current_watch_lot() else {
+        return 0;
+    };
+    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+    unsafe { (*lot).wake_all_symbol_fn() }
+}
+
 /// The shared store entry: one const-initialized heap TLS load, then inline
 /// scalar fields at fixed offsets. A null installation is supported by native
 /// symbol stores and admission tests; its outlined path never installs a heap.
@@ -2708,6 +2847,9 @@ fn store_without_heap<R>(f: impl FnOnce(&super::super::collection_reads::StoreSt
 #[inline(always)]
 pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
     if owner.is_heap_object() {
+        let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
+        // SAFETY: `owner.is_heap_object()` 证明偏移 0 指向存活 `GcHeader`（含 24B 有头 Cons）。
+        fire_heap_watch_if_needed(addr, unsafe { &*(addr as *const GcHeader) });
         let ptr = TAGGED_HEAP.with(Cell::get);
         if !ptr.is_null() {
             // 纯 Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer。
@@ -2736,13 +2878,18 @@ pub(crate) fn note_heap_slot_write_in_store(
 ) -> bool {
     let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
     let hit_real_window = owner.is_cons() && store.windows.window.get().covers(addr);
-    // 纯 Riptide 3 指令软件写屏障热路径：检查 1 字节状态并写私有 MarkBuffer。
-    if owner.is_heap_object() && crate::tagged::riptide::needs_barrier_child(value) {
-        let ptr = store.heap.get();
-        if !ptr.is_null() {
-            // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
-            unsafe {
-                (*ptr).riptide_note_slot_write(owner, value);
+    if owner.is_heap_object() {
+        // 统一 Watch 检查：对任意写入值（含 fixnum/nil/t）生效，未监听时仅 1 次 Relaxed 字节加载跳过。
+        // SAFETY: 所有存活堆对象（含 24B 有头 Cons）起始地址均为 4B `GcHeader`。
+        fire_heap_watch_if_needed(addr, unsafe { &*(addr as *const GcHeader) });
+        // 纯 Riptide 软件写屏障热路径：跳过 fixnum/nil/t，仅当需要 GC 追踪子值时查 state 并降灰入队。
+        if crate::tagged::riptide::needs_barrier_child(value) {
+            let ptr = store.heap.get();
+            if !ptr.is_null() {
+                // SAFETY: 当前线程已安装存活堆，Riptide 写屏障仅读取 1 字节状态并写私有 MarkBuffer。
+                unsafe {
+                    (*ptr).riptide_note_slot_write(owner, value);
+                }
             }
         }
     }
@@ -2917,8 +3064,14 @@ pub(super) fn barrier_needs_heap(
                     .r_mapped_seen
                     .contains(&record.owner.bits())
             } else if record.owner.is_cons() {
-                heap.old_cons_trailer(record.owner)
-                    .is_some_and(|(trailer, index)| trailer.age_is_old(index))
+                heap.old_cons_trailer(record.owner).is_some()
+                    && unsafe {
+                        (*record.owner.gc_cons_ptr())
+                            .header
+                            .riptide_state
+                            .load(Ordering::Relaxed)
+                            != crate::tagged::riptide::DEFINITELY_WHITE
+                    }
             } else {
                 TaggedHeap::value_heap_addr(record.owner).is_some_and(|addr| {
                     // SAFETY: `record.owner` is a live non-cons heap object

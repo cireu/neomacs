@@ -62,6 +62,13 @@ impl RawGcHeader {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RawConsHeader {
+    header: RawGcHeader,
+    aux: u32,
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct RawFloatObj {
@@ -1382,12 +1389,13 @@ impl MappedHeapBuilder {
                 DumpHeapObject::Cons { car, cdr } => {
                     if let Some(span) = heap.mapped_cons.get(index).copied().flatten() {
                         let offset = span.offset as usize;
-                        self.write_dump_value_word(offset, car, heap);
-                        self.write_dump_value_word(
-                            offset + std::mem::size_of::<TaggedValue>(),
-                            cdr,
-                            heap,
-                        );
+                        let raw_hdr = RawConsHeader {
+                            header: RawGcHeader::for_kind(HeapObjectKind::Cons),
+                            aux: 0,
+                        };
+                        self.write_bytes(offset, bytemuck::bytes_of(&raw_hdr));
+                        self.write_dump_value_word(offset + ConsCell::CAR_OFFSET, car, heap);
+                        self.write_dump_value_word(offset + ConsCell::CDR_OFFSET, cdr, heap);
                     }
                 }
                 DumpHeapObject::Float(value) => {

@@ -52,8 +52,8 @@ impl TaggedHeap {
     /// Riptide 统一软件写后屏障：槽位写入（写入 `owner.slot = child` 之后调用）。
     ///
     /// - 立即数与 `nil`/`t` 直接跳过（保留未驻留符号 `SymId`）；
-    /// - 运行时 Cons 通过 `addr & !(65536 - 1)` O(1) 访问块尾 `age`（即 `riptide_state`）侧表；
-    /// - 运行时非 Cons 直接读 `GcHeader::riptide_state`（offset 4）；
+    /// - 随着 24B 有头 `ConsCell` 与非 Cons 共享偏移 0 的 4B `GcHeader`，所有堆对象统一直读
+    ///   `(*header).riptide_state`（偏移 0），彻底消除 `ConsBlock` 60 KiB 块尾侧表跳跃与归属哈希查找；
     /// - 因已改为真正的 post-store 屏障，只需入队 `owner` 1 条记录（不再重复塞入 `child`）。
     #[inline(always)]
     pub(crate) fn riptide_note_slot_write(&mut self, owner: TaggedValue, child: TaggedValue) {
@@ -62,49 +62,12 @@ impl TaggedHeap {
         }
         let concurrent = self.concurrent_mark_running();
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
-        if owner.is_cons() {
-            if addr < self.dump_addr_lo || addr >= self.dump_addr_hi {
-                // 空闲期若地址落在全年轻块（无老 cell）的快速证书内，直接零访存跳过。
-                if !concurrent && self.region_book.no_old_cons_block_contains(addr) {
-                    return;
-                }
-                let ptr = addr as *const ConsCell;
-                let block_base = ConsBlock::block_base_for_ptr(ptr);
-                // O(1) 归属校验：先比对打开的分配游标，再查 chunk_map（关闭时回退 base 表），
-                // 防止外源/伪造 Cons 越界读取不存在的 64 KiB 块尾侧表。
-                let cur = self.jit.cons_cur();
-                let owned = (cur != 0
-                    && ConsBlock::block_base_for_ptr(cur as *const ConsCell) == block_base)
-                    || match self.chunk_map.as_ref() {
-                        Some(map) => map.get(addr).is(ChunkClass::Cons),
-                        None => self.cons_block_index_by_base.contains_key(&block_base),
-                    };
-                if !owned {
-                    return;
-                }
-                debug_assert!(ConsBlock::ptr_is_cell_aligned(ptr));
-                let idx = ConsBlock::index_of_ptr(ptr);
-                // SAFETY: 已证明 `block_base` 属于本堆存活的 64 KiB 对齐 ConsBlock。
-                let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
-                let _ = self.riptide.barrier.barrier_cons_slot_in_mode(
-                    owner,
-                    trailer.riptide_state(idx),
-                    child,
-                    concurrent,
-                );
-                return;
-            }
-            self.riptide_note_mapped_or_fallback_cons_slot(owner, addr, child, concurrent);
-            return;
-        }
-
         if addr >= self.dump_addr_lo && addr < self.dump_addr_hi {
-            self.riptide_note_mapped_or_fallback_noncons_slot(owner, addr, child, concurrent);
+            self.riptide_note_mapped_or_fallback_slot(owner, addr, child, concurrent);
             return;
         }
-
         let header = addr as *const GcHeader;
-        // SAFETY: 非映射区非 Cons 堆对象指针均指向存活的 `GcHeader` 起始地址。
+        // SAFETY: 所有堆对象（含 24B 有头 Cons、String、Float、VecLike）起始偏移 0 均为存活 `GcHeader`。
         if unsafe {
             self.riptide
                 .barrier
@@ -117,35 +80,7 @@ impl TaggedHeap {
 
     #[cold]
     #[inline(never)]
-    fn riptide_note_mapped_or_fallback_cons_slot(
-        &mut self,
-        owner: TaggedValue,
-        addr: usize,
-        child: TaggedValue,
-        concurrent: bool,
-    ) {
-        let block_base = ConsBlock::block_base_for_ptr(addr as *const ConsCell);
-        if self.cons_block_index_by_base.contains_key(&block_base) {
-            let idx = ConsBlock::index_of_ptr(addr as *const ConsCell);
-            // SAFETY: `cons_block_index_by_base` 证明 `block_base` 属于本堆存活 ConsBlock。
-            let trailer = unsafe { ConsBlockTrailer::from_block_base(block_base) };
-            let _ = self.riptide.barrier.barrier_cons_slot_in_mode(
-                owner,
-                trailer.riptide_state(idx),
-                child,
-                concurrent,
-            );
-        } else if self.owner_is_mapped(owner) {
-            self.mapped_remembered.insert(owner.bits());
-            self.riptide
-                .barrier
-                .record_dirty_bits_in_mode(owner.bits(), concurrent);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn riptide_note_mapped_or_fallback_noncons_slot(
+    fn riptide_note_mapped_or_fallback_slot(
         &mut self,
         owner: TaggedValue,
         addr: usize,
@@ -160,7 +95,7 @@ impl TaggedHeap {
             return;
         }
         let header = addr as *const GcHeader;
-        // SAFETY: 落入映射包围盒间隙里的自有堆对象，头有效。
+        // SAFETY: 落入映射包围盒间隙里的自有堆对象（含 24B 有头 Cons），头部有效。
         if unsafe {
             self.riptide
                 .barrier
@@ -192,21 +127,8 @@ impl TaggedHeap {
                 .barrier
                 .record_bulk_dirty_dedup(owner.bits(), true);
         }
-        if owner.is_cons() {
-            if let Some((trailer, idx)) = self.old_cons_trailer(owner) {
-                let state_slot = trailer.riptide_state(idx) as *const std::sync::atomic::AtomicU8;
-                // SAFETY: `trailer` 来自本堆持有的 ConsBlock，`riptide.barrier` 与 `cons_blocks` 字段不重叠。
-                let _ = self.riptide.barrier.barrier_cons_bulk_in_mode(
-                    owner,
-                    unsafe { &*state_slot },
-                    concurrent,
-                );
-            }
-            return;
-        }
-
         let header = addr as *const GcHeader;
-        // SAFETY: 非映射区非 Cons 堆对象指针均指向存活 `GcHeader`。
+        // SAFETY: 非映射区所有堆对象（含 24B 有头 Cons）起始地址均指向存活 `GcHeader`。
         if unsafe {
             self.riptide
                 .barrier
@@ -220,7 +142,7 @@ impl TaggedHeap {
     /// Full GC 开始前，重置所有非 `PERMANENT_BLACK` 对象的 Riptide 状态为 `DEFINITELY_WHITE`。
     pub(crate) fn riptide_reset_states_for_full_gc(&mut self) {
         for block in &self.cons_blocks {
-            block.trailer().clear_riptide_states(block.next_index());
+            block.clear_riptide_states();
         }
         let mut cur = self.all_objects;
         while !cur.is_null() {
@@ -369,27 +291,24 @@ impl TaggedHeap {
         n
     }
 
-    /// 排空脏对象时把被降灰的父对象恢复为 `POSSIBLY_BLACK`（O(1) 无哈希表查询）。
+    /// 排空脏对象时把被降灰的父对象恢复为 `POSSIBLY_BLACK`（统一 O(1) 直写内联 `GcHeader`）。
     #[inline(always)]
     pub(super) fn riptide_restore_black_state(&self, val: TaggedValue) {
+        if !val.is_heap_object() {
+            return;
+        }
         let addr = val.bits() & !crate::tagged::value::TAG_MASK;
         if addr >= self.dump_addr_lo && addr < self.dump_addr_hi && self.owner_is_mapped(val) {
             return;
         }
-        if val.is_cons() {
-            if let Some((trailer, idx)) = self.old_cons_trailer(val) {
-                marker_blacken_before_scan(trailer.riptide_state(idx));
-            }
-        } else if let Some(heap_addr) = Self::value_heap_addr(val) {
-            let header = heap_addr as *const GcHeader;
-            // SAFETY: 非映射区非 Cons 脏对象头部有效。
-            marker_blacken_before_scan(unsafe { &(*header).riptide_state });
-        }
+        let header = addr as *const GcHeader;
+        // SAFETY: 非映射区所有脏堆对象（含 24B 有头 Cons）起始地址均指向存活 `GcHeader`。
+        marker_blacken_before_scan(unsafe { &(*header).riptide_state });
     }
 
     /// 检查 `owner` 在当前 Riptide 写屏障下是否已处于待重扫脏态（供验证器与单元测试使用）：
     /// - 映射/永久对象查 `mapped_remembered`；
-    /// - 自有 Cons 查块尾 `riptide_state == POSSIBLY_GREY` 或并行 `major_cons_writes`；
+    /// - 自有 Cons 查内联 `header.riptide_state == POSSIBLY_GREY` 或并行 `major_cons_writes`；
     /// - 自有非 Cons 堆对象查 `GcHeader::riptide_state == POSSIBLY_GREY` 或 `mapped_remembered`。
     pub(crate) fn riptide_owner_is_dirty(&self, owner: TaggedValue) -> bool {
         if !owner.is_heap_object() {
@@ -399,8 +318,10 @@ impl TaggedHeap {
             return self.mapped_remembered.contains(&owner.bits());
         }
         if owner.is_cons() {
-            if let Some((trailer, idx)) = self.old_cons_trailer(owner) {
-                if trailer.riptide_state(idx).load(Ordering::Relaxed)
+            if self.old_cons_trailer(owner).is_some() {
+                let cell = owner.gc_cons_ptr();
+                // SAFETY: `old_cons_trailer` 证明 `owner` 属于本堆存活 `ConsBlock`。
+                if unsafe { (*cell).header.riptide_state.load(Ordering::Relaxed) }
                     == crate::tagged::riptide::POSSIBLY_GREY
                 {
                     return true;

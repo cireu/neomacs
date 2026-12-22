@@ -113,8 +113,8 @@ fn gen1_sweep_preserves_untraced_old_and_marked_young_cons_observations() {
     for (_, bits) in observed {
         assert!(unsafe { mark_collection_observed(bits) });
     }
-    block.trailer().set_old(0);
-    block.trailer().set_old(63);
+    block.set_old_for_test(0);
+    block.set_old_for_test(63);
     block.mark_cell_offset(std::mem::size_of::<ConsCell>());
     block.mark_cell_offset(64 * std::mem::size_of::<ConsCell>());
     let live = [0, 1, 63, 64];

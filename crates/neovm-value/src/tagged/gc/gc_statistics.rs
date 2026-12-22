@@ -175,6 +175,7 @@ impl TaggedHeap {
                     counts.string_bytes += (*header.cast::<StringObj>()).data.byte_len();
                 }
                 HeapObjectKind::Float => counts.floats_used += 1,
+                HeapObjectKind::Cons => counts.conses_used += 1,
                 HeapObjectKind::VecLike => {
                     counts.vectors_used += 1;
                     let vector = header.cast::<VecLikeHeader>();

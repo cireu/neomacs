@@ -256,14 +256,15 @@ fn reserves_mapped_cons_cells_as_heap_objects() {
     assert_eq!(ptr.cast::<u8>(), heap.bytes.as_mut_ptr());
 
     assert_eq!(
-        read_usize(&heap.bytes, first.offset as usize),
+        heap.bytes[first.offset as usize + std::mem::offset_of!(RawGcHeader, meta)] & 0b11,
+        u8::from(HeapObjectKind::Cons)
+    );
+    assert_eq!(
+        read_usize(&heap.bytes, first.offset as usize + ConsCell::CAR_OFFSET),
         TaggedValue::fixnum(1).bits()
     );
     assert_eq!(
-        read_usize(
-            &heap.bytes,
-            first.offset as usize + std::mem::size_of::<TaggedValue>()
-        ),
+        read_usize(&heap.bytes, first.offset as usize + ConsCell::CDR_OFFSET),
         TaggedValue::fixnum(2).bits()
     );
 }
@@ -354,11 +355,15 @@ fn emits_tagged_relocations_for_heap_values_in_raw_cons_payload() {
     assert!(
         heap.relocations
             .iter()
-            .any(|relocation| relocation.location_offset == cons_span.offset
+            .any(|relocation| relocation.location_offset
+                == cons_span.offset + ConsCell::CAR_OFFSET as u64
                 && relocation.addend == TAG_STRING as u8)
     );
     assert_eq!(
-        read_usize(&heap.bytes, cons_span.offset as usize),
+        read_usize(
+            &heap.bytes,
+            cons_span.offset as usize + ConsCell::CAR_OFFSET
+        ),
         string_span.offset as usize
     );
 }

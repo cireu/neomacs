@@ -294,23 +294,43 @@ pub(crate) unsafe fn checked_veclike_type_under_guard(raw: usize) -> VecLikeType
 }
 
 /// Post-mutation drop guard for `CategoryWatched` bool-vectors and
-/// sub-char-tables. Bumping the owning World's `category_watched_tick` on drop
-/// ensures the invalidation is published AFTER the mutation completes (even on
-/// unwind). Mutations and layout readers are serialized by the World Baton.
-pub(super) struct CategoryWatchedBumpGuard(bool);
+/// sub-char-tables. Bumping the owning World's `category_watched_tick` and
+/// firing unified `GcHeader` watch bits on drop ensures invalidation is
+/// published AFTER the mutation completes (even on unwind).
+pub(super) struct CategoryWatchedBumpGuard {
+    addr: usize,
+    legacy_category_watched: bool,
+}
 
 impl CategoryWatchedBumpGuard {
     #[inline(always)]
     pub(super) fn new(watched: bool) -> Self {
-        Self(watched)
+        Self {
+            addr: 0,
+            legacy_category_watched: watched,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn for_object(addr: usize, legacy_category_watched: bool) -> Self {
+        Self {
+            addr,
+            legacy_category_watched,
+        }
     }
 }
 
 impl Drop for CategoryWatchedBumpGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.0 {
+        if self.legacy_category_watched {
             super::collection_reads::bump_category_watched_write_tick();
+        }
+        if self.addr != 0 {
+            // SAFETY: `self.addr` 由调用方 `HeapMutClosureGuard` 保证在写闭包退出前始终指向存活 `GcHeader`。
+            super::gc::fire_heap_watch_if_needed(self.addr, unsafe {
+                &*(self.addr as *const super::header::GcHeader)
+            });
         }
     }
 }
@@ -347,7 +367,7 @@ pub(crate) fn with_bool_vector_mut<R>(
     // `&mut BoolVectorObj` over `header`), then project `&mut (*ptr).storage`
     // exclusively so concurrent `header.gc.mark_claim_at` cannot alias `&mut`.
     let watched = unsafe { (*ptr).header.gc.is_category_watched() };
-    let _bump = CategoryWatchedBumpGuard::new(watched);
+    let _bump = CategoryWatchedBumpGuard::for_object(raw, watched);
     let nbits = unsafe { (*ptr).nbits };
     let storage = unsafe { &mut (*ptr).storage };
     let mut payload = super::header::BoolVectorMut::new(nbits, storage);

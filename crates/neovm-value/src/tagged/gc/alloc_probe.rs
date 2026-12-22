@@ -79,6 +79,7 @@ unsafe fn kind_index(header: *const GcHeader) -> usize {
     let kind = match unsafe { (*header).kind() } {
         HeapObjectKind::String => AllocKind::String,
         HeapObjectKind::Float => AllocKind::Float,
+        HeapObjectKind::Cons => unreachable!("alloc_probe::record only tracks non-cons headers"),
         HeapObjectKind::VecLike => match unsafe { (*(header as *const VecLikeHeader)).type_tag } {
             VecLikeType::Vector => AllocKind::Vector,
             VecLikeType::Bignum => AllocKind::Bignum,

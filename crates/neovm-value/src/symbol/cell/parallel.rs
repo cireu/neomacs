@@ -49,7 +49,7 @@ impl LispSymbol {
     }
 
     pub(crate) fn parallel_store_plain(&self, value: Value, _: &SymbolWriteToken<'_>) -> bool {
-        if !self.flags.is_plain_untrapped_unprojected() {
+        if !self.flags.is_plain_untrapped_unprojected() || self.has_value_watch() {
             return false;
         }
         self.val.store_release(value.bits());

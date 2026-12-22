@@ -174,7 +174,11 @@ impl ConsBlock {
     /// VIS row: age-byte promotion for the re-homed cons minor-sweep oracle.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_old_for_test(&self, index: usize) {
-        self.trailer().set_old(index)
+        // SAFETY: `index < CONS_BLOCK_SIZE` 由 `set_old_with_cell` 校验。
+        unsafe {
+            self.trailer()
+                .set_old_with_cell(index, Some(self.cells_ptr().add(index)));
+        }
     }
 
     pub(super) fn mark_cell_offset(&mut self, offset: usize) -> bool {
@@ -214,7 +218,7 @@ impl ConsBlock {
         self.next_index = index as u16;
     }
 
-    /// Set (`set == true`) or clear the mark bits of cells
+    /// Set (`set_mark == true`) or clear the mark bits of cells
     /// `[start, start + n)` of the block whose storage begins at `base`,
     /// a word at a time with the same relaxed atomics the marker uses
     /// (`mark_cell_offset`): an allocation region pre-marked black at grant,
@@ -222,21 +226,10 @@ impl ConsBlock {
     /// region names its block by address alone.
     /// # Safety
     /// `base` must be a live cons block base and `start + n <= CONS_BLOCK_SIZE`.
-    pub(super) unsafe fn mark_run_at(
-        base: usize,
-        start: usize,
-        n: usize,
-        set_mark: bool,
-        set_riptide_black: bool,
-    ) {
+    pub(super) unsafe fn mark_run_at(base: usize, start: usize, n: usize, set_mark: bool) {
         // SAFETY: the allocation region names an owned block held live for
         // the duration of its extent. Its tail ranges stay inside the cells.
-        unsafe { ConsBlockTrailer::from_block_base(base) }.mark_run(
-            start,
-            n,
-            set_mark,
-            set_riptide_black,
-        );
+        unsafe { ConsBlockTrailer::from_block_base(base) }.mark_run(start, n, set_mark);
     }
 
     /// Clear all mark bits used by this block. Runs stop-the-world (at
@@ -270,15 +263,42 @@ impl ConsBlock {
     /// minors ignore those old cells, and majors clear every block's marks.
     /// GEN1 verification checks marked => old in every non-young block.
     pub(super) fn promote_marked_world_stopped(&self) -> usize {
-        self.trailer()
-            .promote_marked_world_stopped(self.next_index as usize)
+        // SAFETY: STW 晋升边界，本块 `cells_ptr()` 覆盖 `0..next_index`。
+        unsafe {
+            self.trailer()
+                .promote_marked_world_stopped(self.next_index as usize, self.cells_ptr())
+        }
+    }
+
+    /// 校验本块所有已分配格的内联 `header.riptide_state` 与块尾 `old` 位图完全一致。
+    pub(super) fn ages_match_old_bits(&self) -> bool {
+        // SAFETY: STW 校验边界，`cells_ptr()` 覆盖 `0..next_index`。
+        unsafe {
+            self.trailer()
+                .ages_match_old_bits(self.next_index as usize, self.cells_ptr())
+        }
+    }
+
+    /// Full GC 启动前清空本块所有已分配格的内联 `riptide_state`。
+    pub(super) fn clear_riptide_states(&self) {
+        // SAFETY: STW Full GC 重置边界，`cells_ptr()` 覆盖 `0..next_index`。
+        unsafe {
+            self.trailer()
+                .clear_riptide_states(self.next_index as usize, self.cells_ptr());
+        }
     }
 
     /// 内部通用清扫内核：按 64-bit 位图字扫描 `0..next_index`，将每段连续死槽合并为 1 个
     /// WebKit JSC 风格 `FreeInterval`（升序链接），写开销由 O(死 cell 数) 降为 O(空闲区间数)。
     /// - `GENERATIONAL == true`：活位为 `old | mark`（Minor/分代清扫）；
     /// - `GENERATIONAL == false`：活位为 `mark`（全量清扫）。
-    fn sweep_intervals<const GENERATIONAL: bool>(&mut self, free_list: &mut *mut ConsCell) -> usize {
+    /// - 当 `watch_lot` 非空且存在堆精确监听条目时，顺带摘除死格的 `WatchParkingLot` 条目防 ABA；
+    ///   当无堆精确监听时保持零死格访存快路径。
+    fn sweep_intervals<const GENERATIONAL: bool>(
+        &mut self,
+        free_list: &mut *mut ConsCell,
+        mut watch_lot: Option<&mut super::watch_lot::WatchParkingLot>,
+    ) -> usize {
         let used = self.next_index as usize;
         clear_cons_observed_dead(self.base_addr(), self.trailer(), used, GENERATIONAL);
         if used == 0 {
@@ -301,6 +321,26 @@ impl ConsBlock {
         let mut flush_interval = |seg_start: usize, seg_len: usize| {
             // SAFETY: `[seg_start, seg_start + seg_len)` 全部是本块已确认死亡且独占的槽位。
             let seg_ptr = unsafe { cells_ptr.add(seg_start) };
+            // 仅在存在堆对象精确监听时检查并摘除死格的 `WatchParkingLot` 侧表条目，防地址复用 ABA。
+            if let Some(lot) = watch_lot.as_deref_mut()
+                && lot.has_heap_entries()
+            {
+                for offset in 0..seg_len {
+                    // SAFETY: 死区间内每个槽位独占归本次清扫所有。
+                    let dead_cell = unsafe { seg_ptr.add(offset) };
+                    if unsafe { (*dead_cell).header.has_watch_lot() } {
+                        lot.forget_unlocked(super::watch_lot::WatchKey::heap_object(
+                            dead_cell as usize,
+                        ));
+                        unsafe {
+                            (*dead_cell)
+                                .header
+                                .watch_mask()
+                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             // 调试/测试构建下毒化区间内部非首格，维持 UAF 检测（Release 构建编译为空操作）。
             #[cfg(any(debug_assertions, test, feature = "test-support"))]
             for offset in 1..seg_len {
@@ -350,8 +390,7 @@ impl ConsBlock {
             }
 
             if dead_bits == valid_mask {
-                // 整字全死快捷路径：批量 64 位清零 Riptide 状态，并直接向右延伸当前开放区间。
-                trailer.clear_riptide_states_range(word_base, word_base + valid_bits);
+                // 整字全死快捷路径：内联头由下次分配覆写，无需触碰死槽，直接向右延伸当前开放区间。
                 if open_len > 0 && open_start + open_len == word_base {
                     open_len += valid_bits;
                 } else {
@@ -370,8 +409,6 @@ impl ConsBlock {
                 let tz = rem.trailing_zeros() as usize;
                 let run_len = (rem >> tz).trailing_ones() as usize;
                 let seg_start = word_base + tz;
-                let seg_end = seg_start + run_len;
-                trailer.clear_riptide_states_range(seg_start, seg_end);
 
                 if open_len > 0 && open_start + open_len == seg_start {
                     open_len += run_len;
@@ -410,13 +447,26 @@ impl ConsBlock {
     /// with allocation regions closed and no concurrent marker; old cells
     /// stay intact in a minor; major promotion first replaces old with mark.
     pub(super) fn sweep_generational(&mut self, free_list: &mut *mut ConsCell) -> usize {
-        self.sweep_intervals::<true>(free_list)
+        self.sweep_intervals::<true>(free_list, None)
+    }
+
+    /// 分代清扫并在需要时同步摘除死格的 `WatchParkingLot` 侧表条目。
+    pub(super) fn sweep_generational_with_watch_lot(
+        &mut self,
+        free_list: &mut *mut ConsCell,
+        watch_lot: &mut super::watch_lot::WatchParkingLot,
+    ) -> usize {
+        self.sweep_intervals::<true>(free_list, Some(watch_lot))
     }
 
     /// Replace old age with current major liveness at the stop-all boundary.
     #[inline]
     pub(super) fn promote_major_world_stopped(&self) -> usize {
-        self.trailer().promote_major_world_stopped()
+        // SAFETY: STW Major 晋升边界，本块 `cells_ptr()` 覆盖 `0..next_index`。
+        unsafe {
+            self.trailer()
+                .promote_major_world_stopped(self.next_index as usize, self.cells_ptr())
+        }
     }
 
     #[inline]
@@ -427,7 +477,7 @@ impl ConsBlock {
     /// Sweep: thread reclaimed cells into this block's intrusive interval free list and
     /// return the number of live cells in this block.
     pub(super) fn sweep(&mut self, free_list: &mut *mut ConsCell) -> usize {
-        self.sweep_intervals::<false>(free_list)
+        self.sweep_intervals::<false>(free_list, None)
     }
 }
 

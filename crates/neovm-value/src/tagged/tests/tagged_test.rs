@@ -335,7 +335,7 @@ fn value_size_is_one_word() {
 #[test]
 fn cons_cell_is_two_words() {
     crate::test_utils::init_test_tracing();
-    assert_eq!(std::mem::size_of::<ConsCell>(), 16);
+    assert_eq!(std::mem::size_of::<ConsCell>(), 24);
 }
 
 #[test]

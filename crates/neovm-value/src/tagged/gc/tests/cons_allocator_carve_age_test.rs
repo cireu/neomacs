@@ -20,7 +20,7 @@ fn registered_block(allocator: &mut ConsAllocator, old: bool) -> ConsBlock {
             (*block.cells_ptr()).set_car_plain_for_test(TaggedValue::T);
             (*block.cells_ptr()).store_cdr_for_gc_test(TaggedValue::NIL);
         }
-        block.trailer().set_old(0);
+        block.set_old_for_test(0);
         // SAFETY: no worker, marker or allocation region exists in this fixture.
         unsafe { allocator.stopped_world() }.record_major_old_count(ConsBlockBase::of(&block), 1);
     }
@@ -97,8 +97,17 @@ fn carve_age_sole_mixed_block_stays_conservative_after_becoming_young_work() {
     let mut allocator = ConsAllocator::new(heap.heap_identity());
     let block = registered_block(&mut allocator, true);
     let base = ConsBlockBase::of(&block);
-    assert!(block.trailer().age_is_old(0));
-    assert!(!block.trailer().age_is_old(1));
+    assert!(unsafe {
+        (*block.cells_ptr()).header.riptide_state.load(Ordering::Relaxed)
+            != crate::tagged::riptide::DEFINITELY_WHITE
+    });
+    assert!(unsafe {
+        (*block.cells_ptr().add(1))
+            .header
+            .riptide_state
+            .load(Ordering::Relaxed)
+            == crate::tagged::riptide::DEFINITELY_WHITE
+    });
     // SAFETY: the fixture excludes workers, callbacks and collection.
     let mut world = unsafe { SingleMutatorWorld::from_heap(&mut heap) };
     let id = world.current_young_registration_id();

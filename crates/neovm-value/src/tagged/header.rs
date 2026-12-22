@@ -51,6 +51,8 @@ pub enum HeapObjectKind {
     String = 0,
     Float = 1,
     VecLike = 2,
+    /// 24B 有头 ConsCell（Byte 0..4 为统一 GcHeader，Byte 4..8 为保留 aux 槽）。
+    Cons = 3,
 }
 
 #[repr(C)]
@@ -256,14 +258,29 @@ pub(crate) enum RememberedState {
 enum CollectionObservedState {
     Unobserved = 0,
     /// Bit 0: sticky `collection_reads` observation (paired with
-    /// `observation_radix` noncons metadata). Compiled string/vector stores
-    /// test the whole byte for zero; bit 1 is never set on strings or vectors.
+    /// `observation_radix` noncons metadata). Kept during Phase 0-2 coexistence
+    /// until Phase 3-4 retires `collection_reads`.
     Observed = 1 << 0,
-    /// Bit 1: sticky mark on `BoolVectorObj` / `SubCharTableObj` visited by a
-    /// table-level category scan (`char_table_category_bit_runs`). Mutations
-    /// to marked objects bump the owning World's `category_watched_tick`.
+    /// Bit 1: `WATCH_CATEGORY` — category-table / `BoolVectorObj` / `SubCharTableObj`
+    /// coarse domain watch bit.
     CategoryWatched = 1 << 1,
 }
+
+/// `GcHeader::collection_observed`（即统一 `watch_mask` 字节，偏移 1）位域定义：
+/// - `bit 0`: 旧 `collection_reads` 兼容位（Phase 3-4 退役）
+/// - `bit 1`: `WATCH_CATEGORY`（零侧表粗域 One-Shot）
+/// - `bit 2`: `WATCH_FACE`（零侧表粗域 One-Shot）
+/// - `bit 3`: `WATCH_DISPLAY`（零侧表粗域 One-Shot）
+/// - `bit 4`: `WATCH_INVISIBILITY`（零侧表粗域 One-Shot）
+/// - `bit 7`: `WATCH_HAS_LOT`（256 桶 `WatchParkingLot` 精确监听门控位）
+pub const WATCH_LEGACY_OBSERVED: u8 = 1 << 0;
+pub const WATCH_CATEGORY: u8 = 1 << 1;
+pub const WATCH_FACE: u8 = 1 << 2;
+pub const WATCH_DISPLAY: u8 = 1 << 3;
+pub const WATCH_INVISIBILITY: u8 = 1 << 4;
+pub const WATCH_DOMAIN_MASK: u8 =
+    WATCH_CATEGORY | WATCH_FACE | WATCH_DISPLAY | WATCH_INVISIBILITY;
+pub const WATCH_HAS_LOT: u8 = 1 << 7;
 
 // 4B 紧凑头布局静态契约：JIT 仅直读偏移 0 (`riptide_state`) 与偏移 1 (`collection_observed`)。
 const _: () = assert!(std::mem::offset_of!(GcHeader, riptide_state) == 0);
@@ -311,14 +328,15 @@ impl GcHeader {
         }
     }
 
-    /// 读取对象大类（String / Float / VecLike）。
+    /// 读取对象大类（String / Float / VecLike / Cons）。
     #[inline(always)]
     pub fn kind(&self) -> HeapObjectKind {
         match self.meta.load(Ordering::Relaxed) & META_KIND_MASK {
             0 => HeapObjectKind::String,
             1 => HeapObjectKind::Float,
             2 => HeapObjectKind::VecLike,
-            raw => unreachable!("invalid GcHeader kind bits: {raw}"),
+            3 => HeapObjectKind::Cons,
+            _ => unreachable!(),
         }
     }
 
@@ -458,30 +476,57 @@ impl GcHeader {
             != 0
     }
 
+    /// Unified `watch_mask` atomic byte at offset 1 of `GcHeader`.
+    #[inline(always)]
+    pub fn watch_mask(&self) -> &AtomicU8 {
+        &self.collection_observed
+    }
+
+    #[inline(always)]
+    pub fn watch_bits_relaxed(&self) -> u8 {
+        self.collection_observed.load(Ordering::Relaxed)
+    }
+
+    /// 原子置位一个或多个粗域监视位（已置位时跳过 RMW，零总线流量）。
+    #[inline(always)]
+    pub fn arm_watch_bits(&self, bits: u8) {
+        if (self.collection_observed.load(Ordering::Relaxed) & bits) != bits {
+            self.collection_observed.fetch_or(bits, Ordering::Release);
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_watch_lot(&self) -> bool {
+        (self.collection_observed.load(Ordering::Relaxed) & WATCH_HAS_LOT) != 0
+    }
+
+    #[inline(always)]
+    pub fn has_domain_watch(&self) -> bool {
+        (self.collection_observed.load(Ordering::Relaxed) & WATCH_DOMAIN_MASK) != 0
+    }
+
+    /// 热路径 16-bit 合并读取：`offset 0 (riptide_state) | (offset 1 (watch_mask) << 8)`。
+    /// 仅当 `riptide_state < 2 && watch_mask == 0` 时返回 `< 2`（直接跳过慢路径）。
+    #[inline(always)]
+    pub fn combined_barrier_word_relaxed(&self) -> u16 {
+        let state = self.riptide_state.load(Ordering::Relaxed) as u16;
+        let watch = self.collection_observed.load(Ordering::Relaxed) as u16;
+        state | (watch << 8)
+    }
+
     /// Sticky-mark a `BoolVectorObj` or `SubCharTableObj` that was visited by
     /// a table-level category scan (`char_table_category_bit_runs`).
     #[inline]
-    pub(crate) fn mark_category_watched(&self) {
-        if !self.is_category_watched() {
-            self.collection_observed.fetch_or(
-                CollectionObservedState::CategoryWatched as u8,
-                Ordering::Release,
-            );
-        }
+    pub fn mark_category_watched(&self) {
+        self.arm_watch_bits(WATCH_CATEGORY);
     }
 
     /// Whether this `BoolVectorObj` or `SubCharTableObj` was read by a
     /// table-level category scan and therefore must bump the owning World's
-    /// `category_watched_tick` on mutation.
-    ///
-    /// Uses `Ordering::Relaxed`: mutations and layout scans are serialized by
-    /// the World Baton on the same logical owner, and the sticky bit is only
-    /// ever cleared on dead objects during GC reclamation.
+    /// `category_watched_tick` / `DomainWatchEpochs::category` on mutation.
     #[inline]
-    pub(crate) fn is_category_watched(&self) -> bool {
-        (self.collection_observed.load(Ordering::Relaxed)
-            & CollectionObservedState::CategoryWatched as u8)
-            != 0
+    pub fn is_category_watched(&self) -> bool {
+        (self.collection_observed.load(Ordering::Relaxed) & WATCH_CATEGORY) != 0
     }
 
     /// Clear a dying object's mark under collector/mutator exclusion. No
@@ -541,6 +586,31 @@ impl GcHeader {
         *self.meta.get_mut() = (m & !META_GEN_MASK) | META_GEN_PERMANENT;
         self.riptide_state
             .store(crate::tagged::riptide::PERMANENT_BLACK, Ordering::Release);
+    }
+
+    /// 24B 有头 Cons 专用（STW 晋升）：在 `&self` 上原子置老年代位并将 `riptide_state` 置为 `POSSIBLY_BLACK`。
+    #[inline(always)]
+    pub(crate) fn promote_cons_old_world_stopped(&self) {
+        let m = self.meta.load(Ordering::Relaxed);
+        if (m & META_GEN_MASK) == META_GEN_YOUNG {
+            self.meta
+                .store((m & !META_GEN_MASK) | META_GEN_OLD, Ordering::Relaxed);
+        }
+        self.riptide_state
+            .store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
+    }
+
+    /// 24B 有头 Cons 专用（STW Major 死亡老 Cons 降级）：清回 Young 且 `riptide_state = DEFINITELY_WHITE`，
+    /// 保留 `watch_mask` 供随后的 `ConsBlock::sweep_intervals` 清理 `WatchParkingLot`。
+    #[inline(always)]
+    pub(crate) fn demote_cons_young_world_stopped(&self) {
+        let m = self.meta.load(Ordering::Relaxed);
+        if (m & META_GEN_MASK) != META_GEN_YOUNG {
+            self.meta
+                .store((m & !META_GEN_MASK) | META_GEN_YOUNG, Ordering::Relaxed);
+        }
+        self.riptide_state
+            .store(crate::tagged::riptide::DEFINITELY_WHITE, Ordering::Relaxed);
     }
 
     /// Promote a runtime survivor to the ordinary-old (tenured) generation
@@ -843,19 +913,24 @@ pub enum VecLikeType {
     Macro = 36,
     ByteCode = 37,
     Timer = 38,
+    // -----------------------------------------------------------------------
+    // 0..=199 留给 GNU Emacs `enum pvec_type` 同步演进；
+    // 200..=255 归属 Neomacs 私有扩展类型段，避免与上游新增 PVEC_* 编号冲突。
+    // -----------------------------------------------------------------------
+
     /// GC-managed shader-surface handle (NeoMacs-only; no GNU counterpart).
     /// Wraps a host-allocated surface id from `neomacs-surface-create`; the
     /// sweep queues the id for a best-effort
     /// `DisplayHost::destroy_shader_surface` when the handle dies.
-    SurfaceHandle = 39,
+    SurfaceHandle = 200,
     /// GC-managed video-session handle (NeoMacs-only; no GNU counterpart).
     /// The stable [`VideoId`] names a session across native decoder recovery;
     /// it is deliberately a different identity domain from glyph ids.
-    VideoHandle = 40,
+    VideoHandle = 201,
     /// 1-shot delimited continuation prompt tag (NeoMacs-only).
-    PromptTag = 41,
+    PromptTag = 202,
     /// 1-shot delimited continuation object (NeoMacs-only).
-    Continuation = 42,
+    Continuation = 203,
 }
 
 impl VecLikeType {}

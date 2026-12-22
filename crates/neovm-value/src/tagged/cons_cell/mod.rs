@@ -6,10 +6,11 @@
 //! use distinct crate-internal slot witnesses that cannot accept a live
 //! `TaggedValue` or `&ConsCell`.
 
+use super::header::{GcHeader, HeapObjectKind};
 use super::value::TaggedValue;
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub(crate) mod permit;
 pub(crate) mod sink;
@@ -21,10 +22,10 @@ pub union ConsCdrOrNext {
     pub cdr: TaggedValue,
     pub(crate) next_free: *mut ConsCell,
     /// 空闲区间链表头（WebKit JSC `FreeCell` 风格）：
-    /// - 高 32 位：`len_bytes: u32`（当前连续空闲区间的字节长度，`>= 16` 且为 16 的倍数）；
-    /// - 低 32 位：`offset_to_next: i32`（到下一段同块空闲区间头的有符号字节偏移，16 的倍数；`0` 表示尾哨兵）。
+    /// - 高 32 位：`len_bytes: u32`（当前连续空闲区间的字节长度，`>= 24` 且为 24 的倍数）；
+    /// - 低 32 位：`offset_to_next: i32`（到下一段同块空闲区间头的有符号字节偏移，24 的倍数；`0` 表示尾哨兵）。
     ///
-    /// 因偏移量必为 16 的倍数（含 `0`），低 3 位恒为 `0b000`（`TAG_SYMBOL`），
+    /// 因偏移量必为 24（8 的倍数）的整数倍（含 `0`），低 3 位恒为 `0b000`（`TAG_SYMBOL`），
     /// 既保证与历史空槽检查兼容，又让 JIT 两级内联分配只需一次 64 位读取即可完成跳转。
     pub(crate) free_interval: u64,
 }
@@ -201,30 +202,60 @@ impl std::fmt::Debug for ConsCdrWord {
     }
 }
 
-/// A cons cell: two sealed tagged words, no header (16 bytes on 64-bit).
+/// 24 字节有头 `ConsCell`（`4B GcHeader + 4B aux + 8B car + 8B cdr_or_next`）。
 ///
-/// Fields are private so downstream code cannot forge or overwrite live cons
-/// cells directly; live writes pass through `tagged::mutate::store_cons_slot`.
+/// 与所有堆对象（`StringObj` / `FloatObj` / `VecLikeHeader`）共享统一的偏移 0..4 `GcHeader`
+/// （Byte 0 = `riptide_state`, Byte 1 = `watch_mask`），从而消除块尾 `age` 侧表并允许
+/// 统一 16-bit 合并写屏障。`car` 与 `cdr_or_next` 保持私有，所有活写操作必须经
+/// `tagged::mutate::store_cons_slot`。
 #[repr(C)]
 pub struct ConsCell {
+    /// 统一 4 字节 GC/Watch 对象头（偏移 0..4）。
+    pub header: GcHeader,
+    /// 4 字节保留辅助槽（Phase 1 保持零初始化）。
+    pub aux: AtomicU32,
     car: ConsWord,
     cdr_or_next: ConsCdrWord,
 }
 
-static_assertions::assert_eq_size!(ConsCell, [usize; 2]);
+static_assertions::assert_eq_size!(ConsCell, [usize; 3]);
 static_assertions::assert_eq_align!(ConsCell, usize);
 static_assertions::assert_eq_size!(ConsWord, TaggedValue);
 static_assertions::assert_eq_align!(ConsWord, TaggedValue);
 static_assertions::assert_eq_size!(ConsCdrWord, ConsCdrOrNext);
 static_assertions::assert_eq_align!(ConsCdrWord, ConsCdrOrNext);
-const _: () = assert!(std::mem::offset_of!(ConsCell, car) == 0);
-const _: () = assert!(std::mem::offset_of!(ConsCell, cdr_or_next) == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::offset_of!(ConsCell, header) == 0);
+const _: () = assert!(std::mem::offset_of!(ConsCell, aux) == 4);
+const _: () = assert!(std::mem::offset_of!(ConsCell, car) == 8);
+const _: () = assert!(std::mem::offset_of!(ConsCell, cdr_or_next) == 16);
 
 impl ConsCell {
-    /// Byte offset of `car` within [`ConsCell`] (pinned at 0 for JIT loads).
+    /// Byte offset of `car` within [`ConsCell`] (pinned at 8 for JIT loads).
     pub const CAR_OFFSET: usize = std::mem::offset_of!(ConsCell, car);
-    /// Byte offset of `cdr_or_next` within [`ConsCell`] (pinned at `size_of::<usize>()`).
+    /// Byte offset of `cdr_or_next` within [`ConsCell`] (pinned at 16 for JIT loads).
     pub const CDR_OFFSET: usize = std::mem::offset_of!(ConsCell, cdr_or_next);
+    /// 新生白 ConsCell 的前 8 字节（`header` + `aux=0`）整字镜像，供 JIT 单条 64-bit store 初始化。
+    pub const CONS_WHITE_HEADER_WORD: u64 = u64::from_ne_bytes([
+        crate::tagged::riptide::DEFINITELY_WHITE,
+        0,
+        0,
+        HeapObjectKind::Cons as u8,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    /// 并发标记期新生黑 ConsCell 的前 8 字节（`riptide_state=POSSIBLY_BLACK` + `aux=0`）整字镜像。
+    pub const CONS_BLACK_HEADER_WORD: u64 = u64::from_ne_bytes([
+        crate::tagged::riptide::POSSIBLY_BLACK,
+        0,
+        0,
+        HeapObjectKind::Cons as u8,
+        0,
+        0,
+        0,
+        0,
+    ]);
 
     /// Plain owner read of `car`.
     #[inline(always)]
@@ -357,11 +388,19 @@ impl ConsCell {
         slot: FreshConsSlot<'_>,
         car: TaggedValue,
         cdr: TaggedValue,
+        concurrent_black: bool,
     ) -> TaggedValue {
         let cell = slot.ptr;
         // SAFETY: `FreshConsSlot` proves exclusive ownership of an unpublished,
         // live, cell-aligned slot reserved from a cons block.
         unsafe {
+            let hdr = GcHeader::new(HeapObjectKind::Cons);
+            if concurrent_black {
+                hdr.riptide_state
+                    .store(crate::tagged::riptide::POSSIBLY_BLACK, Ordering::Relaxed);
+            }
+            std::ptr::addr_of_mut!((*cell).header).write(hdr);
+            std::ptr::addr_of_mut!((*cell).aux).write(AtomicU32::new(0));
             (*cell).car.store_atomic_private(car);
             (*cell).cdr_or_next.store_atomic_private(cdr);
             TaggedValue::from_cons_ptr(cell)
@@ -381,6 +420,8 @@ impl ConsCell {
         // cons cell slot with no concurrent marker reading it.
         unsafe {
             cell.write(ConsCell {
+                header: GcHeader::new(HeapObjectKind::Cons),
+                aux: AtomicU32::new(0),
                 car: ConsWord::new(car),
                 cdr_or_next: ConsCdrWord::new(cdr),
             });
@@ -400,6 +441,8 @@ impl ConsCell {
     #[inline(always)]
     pub const fn new_unattached_for_test(car: TaggedValue, cdr: TaggedValue) -> Self {
         Self {
+            header: GcHeader::new(HeapObjectKind::Cons),
+            aux: AtomicU32::new(0),
             car: ConsWord::new(car),
             cdr_or_next: ConsCdrWord::new(cdr),
         }
@@ -441,7 +484,7 @@ impl ConsCell {
     ) -> TaggedValue {
         // SAFETY: caller proves `cell` is an unpublished fresh cons slot.
         let slot = unsafe { FreshConsSlot::from_raw(cell) };
-        Self::init_fresh_release(slot, car, cdr)
+        Self::init_fresh_release(slot, car, cdr, false)
     }
 }
 

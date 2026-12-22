@@ -456,6 +456,20 @@ impl CellWord {
     }
 }
 
+/// `LispSymbol` 偏移 31 统一 `watch_mask` 位定义（原地替代原 `display_affecting: bool`，
+/// 保持 `LISP_SYMBOL_SIZE == 32` 冻结布局不变）：
+/// - `bit 0`: `SYM_WATCH_DISPLAY` — 原 `display_affecting`，拒绝快路径写并推进显示刷新
+/// - `bit 1`: `SYM_WATCH_FN`      — `function` 槽在 `WatchParkingLot` 有活跃 JIT 依赖
+/// - `bit 2`: `SYM_WATCH_VAL`     — `val` 槽在 `WatchParkingLot` 有活跃 JIT/缓存依赖
+/// - `bit 3`: `SYM_WATCH_PLIST`   — `plist` 槽在 `WatchParkingLot` 有活跃依赖
+pub const SYM_WATCH_DISPLAY: u8 = 1 << 0;
+pub const SYM_WATCH_FN: u8 = 1 << 1;
+pub const SYM_WATCH_VAL: u8 = 1 << 2;
+pub const SYM_WATCH_PLIST: u8 = 1 << 3;
+/// 会阻止 `LispSymbol::val` 走内联快路径写的监视位集合（仅 `DISPLAY | VAL`，
+/// 确保 `SYM_WATCH_FN` / `SYM_WATCH_PLIST` 绝不拖慢同一 Symbol 的变量读写）。
+pub const SYM_WATCH_VALUE_WRITE_MASK: u8 = SYM_WATCH_DISPLAY | SYM_WATCH_VAL;
+
 /// Per-symbol metadata stored in the obarray. Mirrors GNU `struct
 /// Lisp_Symbol` at `src/lisp.h:786-829`.
 ///
@@ -463,8 +477,23 @@ impl CellWord {
 /// module; see the module documentation for what that buys. The other
 /// fields belong to the obarray module (`function`, `plist` and the
 /// membership flags have no tag to stay consistent with).
+#[repr(C)]
 pub struct LispSymbol {
-    /// The symbol's name, held as the raw [`NameId`] `u32` in an atomic cell.
+    /// Offset 0: The value cell's word, read under `flags`' redirect.
+    val: CellWord,
+    /// Offset 8: Function slot. `Value::NIL` is the unbound sentinel (GNU `Qnil` in
+    /// `struct Lisp_Symbol::s.function`, `lisp.h:820`). Crate-private so
+    /// cross-crate code cannot bypass `Obarray`'s SATB barrier and function
+    /// epoch bumps through a shared `&LispSymbol`; read via
+    /// [`Self::function`].
+    pub(crate) function: AtomicTaggedValue,
+    /// Offset 16: Property list as a Lisp cons list (NIL = empty). Matches GNU
+    /// `struct Lisp_Symbol::s.plist` (`lisp.h:820`). Crate-private so
+    /// cross-crate code cannot bypass [`store_plist_head`]'s SATB barrier and
+    /// plist epoch bumps through a shared `&LispSymbol`; read via
+    /// [`Self::plist`].
+    pub(crate) plist: AtomicTaggedValue,
+    /// Offset 24: The symbol's name, held as the raw [`NameId`] `u32` in an atomic cell.
     /// This field is BOTH the real name AND the obarray slot's presence
     /// discriminant ([`SYMBOL_NAME_SENTINEL`] == empty), so that the concurrent
     /// GC obarray scan (`ObarrayScanSnapshot::scan`, the only cross-thread
@@ -474,27 +503,13 @@ pub struct LispSymbol {
     /// (name is never reset to the sentinel on a live slot — presence is
     /// monotonic), so the single mutator reads it `Relaxed` ([`LispSymbol::name`]).
     pub(super) name: AtomicU32,
-    /// Packed flags: redirect tag, trapped-write tag, interned tag,
+    /// Offset 28: Packed flags: redirect tag, trapped-write tag, interned tag,
     /// declared-special bit. Mirrors the first byte of GNU
     /// `Lisp_Symbol::s` (`lisp.h:786-792`).
     flags: SymbolFlags,
-    /// The value cell's word, read under `flags`' redirect.
-    val: CellWord,
-    /// Function slot. `Value::NIL` is the unbound sentinel (GNU `Qnil` in
-    /// `struct Lisp_Symbol::s.function`, `lisp.h:820`). Crate-private so
-    /// cross-crate code cannot bypass `Obarray`'s SATB barrier and function
-    /// epoch bumps through a shared `&LispSymbol`; read via
-    /// [`Self::function`].
-    pub(crate) function: AtomicTaggedValue,
-    /// Property list as a Lisp cons list (NIL = empty). Matches GNU
-    /// `struct Lisp_Symbol::s.plist` (`lisp.h:820`). Crate-private so
-    /// cross-crate code cannot bypass [`store_plist_head`]'s SATB barrier and
-    /// plist epoch bumps through a shared `&LispSymbol`; read via
-    /// [`Self::plist`].
-    pub(crate) plist: AtomicTaggedValue,
-    /// Whether this symbol is interned in the global obarray.
+    /// Offset 29: Whether this symbol is interned in the global obarray.
     pub(super) interned_global: bool,
-    /// Whether `fmakunbound` explicitly masked the symbol's fallback function.
+    /// Offset 30: Whether `fmakunbound` explicitly masked the symbol's fallback function.
     ///
     /// INVARIANT: `true` implies `function` is NIL. Every writer that raises
     /// the flag stores NIL in the same serialized write (`fmakunbound_id`,
@@ -506,13 +521,9 @@ pub struct LispSymbol {
     /// flag/cell pair that never existed. Do not raise this flag without
     /// clearing the cell in the same writer.
     pub(super) function_unbound: bool,
-    /// Not a GNU field: this symbol governs cached display/layout state
-    /// (`WindowLayoutVariable::invalidates_display_cache`), so fast-path
-    /// inline/cached writes and `let` bind/unwind tiers must refuse it via
-    /// [`super::SYMCELL_INLINE_WRITE_MASK`] and route through the display-
-    /// invalidating path. Kept distinct from `SymbolFlags::RUNTIME_PROJECTED_BIT`
-    /// so parallel symbol admission (`host_projected`) is unaffected.
-    pub(super) display_affecting: bool,
+    /// Offset 31: 统一 Symbol 监视门控字节（`SYM_WATCH_DISPLAY | SYM_WATCH_FN |
+    /// SYM_WATCH_VAL | SYM_WATCH_PLIST`），原地替代原 `display_affecting: bool`。
+    pub(super) watch_mask: AtomicU8,
 }
 
 /// Size of one obarray slot.
@@ -552,7 +563,7 @@ const _: () = {
     assert!(LISP_SYMBOL_FLAGS_OFFSET == 28);
     assert!(LISP_SYMBOL_INTERNED_GLOBAL_OFFSET == 29);
     assert!(offset_of!(LispSymbol, function_unbound) == 30);
-    assert!(offset_of!(LispSymbol, display_affecting) == 31);
+    assert!(offset_of!(LispSymbol, watch_mask) == 31);
     assert!(size_of::<CellWord>() == size_of::<AtomicUsize>());
     assert!(align_of::<CellWord>() == align_of::<AtomicUsize>());
     assert!(LISP_SYMBOL_VAL_OFFSET % align_of::<AtomicUsize>() == 0);
@@ -575,7 +586,7 @@ impl std::fmt::Debug for LispSymbol {
             .field("plist", &self.plist)
             .field("interned_global", &self.interned_global)
             .field("function_unbound", &self.function_unbound)
-            .field("display_affecting", &self.display_affecting)
+            .field("watch_mask", &self.watch_mask.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -606,7 +617,8 @@ impl LispSymbol {
             plist: self.plist.clone(),
             interned_global: self.interned_global,
             function_unbound: self.function_unbound,
-            display_affecting: self.display_affecting,
+            // 克隆出的新 Obarray 仅保留静态 `SYM_WATCH_DISPLAY` 位，清空旧堆关联的 JIT/ParkingLot 监视位。
+            watch_mask: AtomicU8::new(self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_DISPLAY),
         }
     }
 }
@@ -743,7 +755,7 @@ impl LispSymbol {
             plist: AtomicTaggedValue::new(Value::NIL),
             interned_global: false,
             function_unbound: false,
-            display_affecting: false,
+            watch_mask: AtomicU8::new(0),
         }
     }
 
@@ -806,7 +818,7 @@ impl LispSymbol {
             plist: AtomicTaggedValue::new(Value::NIL),
             interned_global: false,
             function_unbound: false,
-            display_affecting: false,
+            watch_mask: AtomicU8::new(0),
         };
         store_construction_plist_head(&mut sym, plist);
         sym
@@ -907,7 +919,8 @@ impl LispSymbol {
         store_construction_plist_head(self, plist);
         self.interned_global = src.interned_global;
         self.function_unbound = src.function_unbound;
-        self.display_affecting = src.display_affecting;
+        self.watch_mask
+            .store(src.watch_mask.load(Ordering::Relaxed), Ordering::Relaxed);
         // Terminal Release: publishes the arm writes above to the GC scan's
         // Acquire load of `name`.
         self.name.store(published_name, Ordering::Release);
@@ -974,23 +987,46 @@ impl LispSymbol {
 
     #[inline(always)]
     #[doc(hidden)]
+    pub fn watch_mask(&self) -> &AtomicU8 {
+        &self.watch_mask
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn watch_bits(&self) -> u8 {
+        self.watch_mask.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn has_value_watch(&self) -> bool {
+        (self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_VALUE_WRITE_MASK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
     pub fn display_affecting(&self) -> bool {
-        self.display_affecting
+        (self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_DISPLAY) != 0
     }
 
     pub(super) fn set_display_affecting(&mut self, v: bool) {
-        self.display_affecting = v;
+        if v {
+            self.watch_mask.fetch_or(SYM_WATCH_DISPLAY, Ordering::Release);
+        } else {
+            self.watch_mask.fetch_and(!SYM_WATCH_DISPLAY, Ordering::Release);
+        }
     }
 
     /// The symbol's 32-bit write window at [`LISP_SYMBOL_FLAGS_OFFSET`]:
-    /// `flags | (interned_global << 8) | (display_affecting << 24)` (with
-    /// `function_unbound` at byte 2 masked out by `SYMCELL_INLINE_WRITE_MASK`).
+    /// `flags | (interned_global << 8) | (watch_mask << 24)` (with
+    /// `function_unbound` at byte 2 and non-value watch bits masked out by
+    /// `SYMCELL_INLINE_WRITE_MASK`).
     #[inline(always)]
     #[doc(hidden)]
     pub fn write_window(&self) -> u32 {
         u32::from(self.flags.bits())
             | (u32::from(self.interned_global) << 8)
-            | (u32::from(self.display_affecting) << 24)
+            | (u32::from(self.watch_mask.load(Ordering::Relaxed)) << 24)
     }
 
     #[inline]
@@ -1189,6 +1225,7 @@ fn seqlock_exit(seq: &AtomicU32) {
 /// nothing beyond the stores.
 #[must_use = "a cell write publishes nothing until one of its transitions runs"]
 pub(super) struct CellWrite<'a> {
+    id: SymId,
     sym: &'a mut LispSymbol,
     /// The chunk seqlock, held odd for this write; `None` off the mark.
     seq: Option<&'a AtomicU32>,
@@ -1201,6 +1238,7 @@ impl<'a> CellWrite<'a> {
     /// GATE is the caller's read of the mark gate.
     #[inline(always)]
     pub(super) fn begin(
+        id: SymId,
         sym: &'a mut LispSymbol,
         seq: impl FnOnce() -> &'a AtomicU32,
         gate: MarkGate,
@@ -1216,7 +1254,7 @@ impl<'a> CellWrite<'a> {
         } else {
             None
         };
-        Self { sym, seq }
+        Self { id, sym, seq }
     }
 
     /// The symbol being written, for the checks a writer makes first.
@@ -1262,7 +1300,7 @@ impl<'a> CellWrite<'a> {
     /// which implies the `Plainval` tag), else `None`.
     #[inline(always)]
     pub(super) fn plain_untrapped_unprojected(&mut self) -> Option<PlainArm<'_, 'a>> {
-        (self.sym.flags.is_plain_untrapped_unprojected() && !self.sym.display_affecting)
+        (self.sym.flags.is_plain_untrapped_unprojected() && !self.sym.has_value_watch())
             .then_some(PlainArm { write: self })
     }
 
@@ -1297,6 +1335,14 @@ impl<'a> CellWrite<'a> {
         match tag {
             NewTag::Keep => {}
             NewTag::Set(redirect) => self.sym.flags.set_redirect(redirect),
+        }
+        // 统一 Symbol 值槽写后唤醒：未监听时仅 1 次 Relaxed 字节加载跳过。
+        if (self.sym.watch_bits() & SYM_WATCH_VAL) != 0 {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_val(self.id),
+                self.sym.watch_mask(),
+                SYM_WATCH_VAL,
+            );
         }
     }
 }

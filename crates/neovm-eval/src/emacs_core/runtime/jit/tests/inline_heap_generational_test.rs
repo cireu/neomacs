@@ -537,14 +537,11 @@ fn clean_old_owner(context: &mut Context) -> Value {
     owner
 }
 
-/// CLIF 中 Riptide Cons 黑态检查的次数：读取块尾 `CONS_AGE_OFFSET` 处的 1 字节状态。
+/// CLIF 中统一 16-bit Riptide+Watch Cons 屏障检查的次数：读取偏移 0 的 16-bit 合并头字（uload16）。
+/// 已知 Fixnum 写入仅做偏移 1 的单字节 `uload8` Watch 检查，不产生 `uload16` Riptide 黑态检查。
 fn riptide_cons_black_checks(clif: &str) -> usize {
-    let disp_hex = format!("+{:#x}", neovm_value::tagged::gc::CONS_AGE_OFFSET);
-    let disp_dec = format!("+{}", neovm_value::tagged::gc::CONS_AGE_OFFSET);
     clif.lines()
-        .filter(|line| {
-            line.contains("load.i8") && (line.contains(&disp_hex) || line.contains(&disp_dec))
-        })
+        .filter(|line| line.contains("uload16.i64"))
         .count()
 }
 

@@ -16,10 +16,10 @@ use neovm_value::tagged::header::{BoxedVecLikeHeader, GcHeader};
 use std::mem::{align_of, offset_of, size_of};
 
 pub(crate) use neovm_value::tagged::gc::{
-    CONS_AGE_OFFSET, CONS_BLOCK_BYTES, CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET,
-    FLOAT_SLOT_BYTES, HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR,
-    HEAP_JIT_CONS_LIM, HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO,
-    HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, HEAP_JIT_SINGLE_CONS,
+    CONS_BLOCK_BYTES, CONS_BLOCK_CELLS, CONS_MARK_WORDS, CONS_MARKS_OFFSET, FLOAT_SLOT_BYTES,
+    HEAP_JIT_BARRIER_LEN, HEAP_JIT_BARRIER_LO, HEAP_JIT_CONS_CUR, HEAP_JIT_CONS_LIM,
+    HEAP_JIT_CONS_NEXT_INTERVAL, HEAP_JIT_EXCLUSION_LEN, HEAP_JIT_EXCLUSION_LO,
+    HEAP_JIT_FLOAT_CUR, HEAP_JIT_FLOAT_LIM, HEAP_JIT_NEWBORN_CONS_HEADER, HEAP_JIT_SINGLE_CONS,
 };
 /// 空闲区间头中压缩编码词 `(len_bytes << 32 | offset_to_next_i32)` 在 `ConsCell` 中的字节偏移。
 pub(crate) const CONS_INTERVAL_HEADER_OFFSET: i32 =
@@ -72,15 +72,12 @@ const _: () = {
     assert!(FLOAT_VALUE_OFFSET as usize == 8);
     assert!(FLOAT_SLOT_BYTES == 16);
     assert!(FLOAT_SLOT_BYTES >= FLOAT_VALUE_OFFSET as usize + size_of::<f64>());
-    // The cons-block trailer: the mark words sit right after the cells,
-    // inside the block.
-    assert!(CONS_MARKS_OFFSET + CONS_MARK_WORDS * size_of::<usize>() <= CONS_BLOCK_BYTES);
-    // ... then the old bitmap and one age byte per cell, which GEN1 stores
-    // test.
-    assert!(CONS_AGE_OFFSET == CONS_MARKS_OFFSET + 2 * CONS_MARK_WORDS * size_of::<u64>());
-    assert!(CONS_AGE_OFFSET + CONS_BLOCK_CELLS <= CONS_BLOCK_BYTES);
+    // The cons-block trailer: compact mark + old bitmaps sit right after the
+    // 24B headed cons cells (2702 * 24 + 43 * 16 == 65536).
+    assert!(CONS_MARKS_OFFSET + 2 * CONS_MARK_WORDS * size_of::<u64>() == CONS_BLOCK_BYTES);
     assert!(CONS_BLOCK_BYTES.is_power_of_two());
-    assert!(CONS_BLOCK_CELLS > 0);
+    assert!(CONS_BLOCK_CELLS == 2702);
+    assert!(size_of::<neovm_value::tagged::header::ConsCell>() == 24);
 };
 
 /// `(data pointer, length)` offsets within a `LispValueVec`, shared by its

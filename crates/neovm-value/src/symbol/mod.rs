@@ -1328,19 +1328,22 @@ pub const SYMBOL_FLAGS_REDIRECT_MASK: u8 = SymbolFlags::REDIRECT_MASK;
 #[doc(hidden)]
 pub const LISP_SYMBOL_WRITE_WINDOW_OFFSET: usize = LISP_SYMBOL_FLAGS_OFFSET & !3;
 
+pub use cell::{
+    SYM_WATCH_DISPLAY, SYM_WATCH_FN, SYM_WATCH_PLIST, SYM_WATCH_VAL, SYM_WATCH_VALUE_WRITE_MASK,
+};
+
 /// The bits of a symbol's [`LispSymbol::write_window`] every inline or
 /// cached symbol-cell write tests: the redirect, the trapped-write state, the
-/// host-projection bit, the `interned_global` byte, and the dedicated
-/// `display_affecting` byte (byte 31, leaving `function_unbound` at byte 30
-/// masked out). Keeping `display_affecting` separate from
-/// `SymbolFlags::RUNTIME_PROJECTED_BIT` lets display-affecting variables refuse
-/// fast-path writes/binds without changing parallel admission (`host_projected`).
+/// host-projection bit, the `interned_global` byte, and the value-affecting
+/// watch bits (`SYM_WATCH_DISPLAY | SYM_WATCH_VAL`) inside byte 31 (leaving
+/// `function_unbound` at byte 30 and `SYM_WATCH_FN` / `SYM_WATCH_PLIST`
+/// unmasked so watching function/plist slots never slows inline variable writes).
 #[doc(hidden)]
 pub const SYMCELL_INLINE_WRITE_MASK: u32 = (SymbolFlags::REDIRECT_MASK
     | SymbolFlags::TRAPPED_WRITE_MASK
     | SymbolFlags::RUNTIME_PROJECTED_BIT) as u32
     | 0x0000_FF00
-    | 0xFF00_0000;
+    | ((SYM_WATCH_VALUE_WRITE_MASK as u32) << 24);
 /// The masked window of a symbol a store may write without the general
 /// path: untrapped (no watcher, not a constant), not host-projected, not
 /// display-affecting, and an interned member of the obarray, with redirect
@@ -1357,7 +1360,7 @@ pub const fn symcell_inline_write_value(redirect: SymbolRedirect) -> u32 {
 const _: () = {
     assert!(std::mem::size_of::<bool>() == 1);
     assert!(SymbolTrappedWrite::Untrapped as u8 == 0);
-    assert!(SYMCELL_INLINE_WRITE_MASK == 0xFF00_FF8F);
+    assert!(SYMCELL_INLINE_WRITE_MASK == 0x0500_FF8F);
     assert!(LISP_SYMBOL_INTERNED_GLOBAL_OFFSET == LISP_SYMBOL_FLAGS_OFFSET + 1);
     assert!(LISP_SYMBOL_INTERNED_GLOBAL_OFFSET & !3 == LISP_SYMBOL_WRITE_WINDOW_OFFSET);
     assert!(LISP_SYMBOL_WRITE_WINDOW_OFFSET + 4 <= LISP_SYMBOL_SIZE);
@@ -1516,7 +1519,12 @@ impl SymbolChunks {
             return None;
         }
         let sides = &self.sides;
-        Some(CellWrite::begin(slot, || &sides[idx >> 12].seq, gate))
+        Some(CellWrite::begin(
+            SymId(idx as u32),
+            slot,
+            || &sides[idx >> 12].seq,
+            gate,
+        ))
     }
 
     /// The function-stamp validity rule for slot `idx` (see
@@ -2558,10 +2566,13 @@ impl Obarray {
         let Some(sym) = self.slot(id) else {
             return true;
         };
+        if sym.watch_bits() != 0 {
+            crate::tagged::gc::forget_symbol_watch(id);
+        }
         let flags = sym.flags();
         let is_global = sym.interned_global;
         if is_global
-            || sym.display_affecting
+            || sym.display_affecting()
             || flags.redirect() != SymbolRedirect::Plainval
             || flags.trapped_write() != SymbolTrappedWrite::Untrapped
             || flags.runtime_projected()
@@ -3171,7 +3182,7 @@ impl Obarray {
         self.slot(id).is_some_and(|sym| {
             sym.flags().is_plain_untrapped_unprojected()
                 && sym.interned_global
-                && !sym.display_affecting
+                && !sym.has_value_watch()
         })
     }
 
@@ -3200,6 +3211,87 @@ impl Obarray {
     #[doc(hidden)]
     pub fn is_display_affecting_id(&self, id: SymId) -> bool {
         self.slot(id).is_some_and(|sym| sym.display_affecting())
+    }
+
+    /// 监听符号 `id` 的函数槽（`SYM_WATCH_FN`）：下次重定义/清除函数槽时唤醒 `handle`。
+    #[inline]
+    pub fn watch_symbol_fn(
+        &mut self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let sym = self.ensure_slot(id);
+        crate::tagged::gc::watch_symbol(
+            crate::tagged::gc::WatchKey::symbol_fn(id),
+            sym.watch_mask(),
+            SYM_WATCH_FN,
+            handle,
+        )
+    }
+
+    /// 只读引用变体：仅当 `id` 槽位已存在时挂入函数槽监听。
+    #[inline]
+    pub fn watch_existing_symbol_fn(
+        &self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let Some(sym) = self.slot(id) else {
+            return false;
+        };
+        crate::tagged::gc::watch_symbol(
+            crate::tagged::gc::WatchKey::symbol_fn(id),
+            sym.watch_mask(),
+            SYM_WATCH_FN,
+            handle,
+        )
+    }
+
+    /// 监听符号 `id` 的值槽（`SYM_WATCH_VAL`）：下次变量赋值/动态绑定/解绑/makunbound 时唤醒 `handle`。
+    /// 注意：点亮 `SYM_WATCH_VAL` 会通过 `SYMCELL_INLINE_WRITE_MASK` 自动让 JIT/VM 快路径 `setq` 退回慢路径。
+    #[inline]
+    pub fn watch_symbol_val(
+        &mut self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let sym = self.ensure_slot(id);
+        crate::tagged::gc::watch_symbol(
+            crate::tagged::gc::WatchKey::symbol_val(id),
+            sym.watch_mask(),
+            SYM_WATCH_VAL,
+            handle,
+        )
+    }
+
+    /// 监听符号 `id` 的属性表槽（`SYM_WATCH_PLIST`）：下次 `put` / `setplist` 时唤醒 `handle`。
+    #[inline]
+    pub fn watch_symbol_plist(
+        &mut self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let sym = self.ensure_slot(id);
+        crate::tagged::gc::watch_symbol(
+            crate::tagged::gc::WatchKey::symbol_plist(id),
+            sym.watch_mask(),
+            SYM_WATCH_PLIST,
+            handle,
+        )
+    }
+
+    /// 若符号 `id` 的值槽挂有 `SYM_WATCH_VAL` 监听，在非 `Plainval`（如 Localized/Forwarded）写后唤醒其监听者。
+    #[inline(always)]
+    pub fn note_symbol_val_written(&self, id: SymId) {
+        if let Some(sym) = self.slot(id)
+            && (sym.watch_bits() & SYM_WATCH_VAL) != 0
+        {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_val(id),
+                sym.watch_mask(),
+                SYM_WATCH_VAL,
+            );
+        }
     }
 
     /// GNU `SET_SYMBOL_VAL` on `id`'s cell -- watched, host-projected and
@@ -4361,6 +4453,7 @@ impl Obarray {
         let _writing_default = crate::value::eq_value(&valcell, &defcell);
         let _ = blv;
         valcell.set_cdr(value);
+        self.note_symbol_val_written(sym_id);
 
         // Phase F: the legacy SymbolValue::BufferLocal mirror is no
         // longer written; symbol_value_id reads directly from the BLV
@@ -4378,45 +4471,63 @@ impl Obarray {
     /// without per-buffer entries.
     fn set_symbol_value_id_inner(&mut self, id: SymId, value: Value, raw: bool) {
         let target = self.resolve_alias_for_write(id);
-        let blv = match self.cell_write_ensure(target).arm() {
-            ArmMut::Localized(local) => local.blv(),
+        enum SetInnerOutcome {
+            Done,
+            NotifyVal,
+            Localized(BlvPtr),
+        }
+        let outcome = match self.cell_write_ensure(target).arm() {
+            ArmMut::Localized(local) => SetInnerOutcome::Localized(local.blv()),
             ArmMut::Forwarded(forwarded) => {
                 let fwd = forwarded.descriptor();
                 // A projected variable's canonical storage takes the write.
                 if let Some(projection) = fwd.thread_projection() {
                     projection::store_projected_canonical(forwarded, projection, value, raw);
-                    return;
-                }
-                // This is the storage-level entry point, below the evaluator,
-                // so a refusal has no way to become a Lisp signal here; the
-                // Lisp-visible check runs in `set_runtime_binding_in_state`.
-                // Refusing to store is what GNU's longjmp out of
-                // `store_symval_forwarding` leaves behind, so the slot keeps
-                // its old value either way.
-                match fwd.store(value) {
-                    Ok(store) => {
-                        if raw {
-                            fwd.commit_raw(store);
-                        } else {
-                            fwd.commit(store);
+                    SetInnerOutcome::NotifyVal
+                } else {
+                    // This is the storage-level entry point, below the evaluator,
+                    // so a refusal has no way to become a Lisp signal here; the
+                    // Lisp-visible check runs in `set_runtime_binding_in_state`.
+                    // Refusing to store is what GNU's longjmp out of
+                    // `store_symval_forwarding` leaves behind, so the slot keeps
+                    // its old value either way.
+                    match fwd.store(value) {
+                        Ok(store) => {
+                            if raw {
+                                fwd.commit_raw(store);
+                            } else {
+                                fwd.commit(store);
+                            }
+                            SetInnerOutcome::NotifyVal
+                        }
+                        Err(error) => {
+                            debug_assert!(
+                                false,
+                                "forwarded slot refused an internal write: {error:?}"
+                            );
+                            SetInnerOutcome::Done
                         }
                     }
-                    Err(error) => {
-                        debug_assert!(false, "forwarded slot refused an internal write: {error:?}")
-                    }
                 }
-                return;
             }
             ArmMut::Plain(plain) => {
                 plain.store(value);
-                return;
+                SetInnerOutcome::Done
             }
             // `resolve_alias_for_write` stops on an alias only when the chain
             // does not end; the write lands here as it always has.
             ArmMut::Alias(alias) => {
                 alias.unalias(value);
+                SetInnerOutcome::Done
+            }
+        };
+        let blv = match outcome {
+            SetInnerOutcome::Done => return,
+            SetInnerOutcome::NotifyVal => {
+                self.note_symbol_val_written(target);
                 return;
             }
+            SetInnerOutcome::Localized(blv) => blv,
         };
         // LOCALIZED: write to BLV defcell (the default). The cell keeps
         // its arm -- replacing it would orphan the BLV record.
@@ -4432,6 +4543,7 @@ impl Obarray {
                 blv.valcell.get().set_cdr(value);
             }
         }
+        self.note_symbol_val_written(target);
     }
 
     /// Visit each stored symbol value cell that currently holds a `Value`.
@@ -4589,6 +4701,7 @@ impl Obarray {
             .function_epoch
             .store(epoch, Ordering::Release);
         note_function_epoch_move(why, None);
+        crate::tagged::gc::wake_all_symbol_fn_watches();
         #[cfg(feature = "jit")]
         if let Some(observer) = function_cell_observer() {
             (observer.epoch_bump)(why, None);
@@ -4655,6 +4768,15 @@ impl Obarray {
             .function_epoch
             .store(epoch, Ordering::Release);
         note_function_epoch_move(why, Some(id));
+        if let Some(sym) = self.slot(id)
+            && (sym.watch_bits() & SYM_WATCH_FN) != 0
+        {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_fn(id),
+                sym.watch_mask(),
+                SYM_WATCH_FN,
+            );
+        }
         #[cfg(feature = "jit")]
         if let Some(observer) = function_cell_observer() {
             (observer.epoch_bump)(why, Some(id));
@@ -4823,6 +4945,7 @@ impl Obarray {
         if crate::value::eq_value(&blv.valcell.get(), &blv.defcell.get()) {
             blv.valcell.get().set_cdr(Value::UNBOUND);
         }
+        self.note_symbol_val_written(target);
     }
 
     /// Check if a symbol is bound (has a value cell).
@@ -4942,6 +5065,13 @@ impl Obarray {
         };
         let sym = self.ensure_slot(symbol);
         store_runtime_plist_head(sym, new_plist);
+        if (sym.watch_bits() & SYM_WATCH_PLIST) != 0 {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_plist(symbol),
+                sym.watch_mask(),
+                SYM_WATCH_PLIST,
+            );
+        }
         SymbolPropertyRevision::changed(symbol);
     }
 
@@ -4952,6 +5082,13 @@ impl Obarray {
         self.ensure_global_member_if_canonical(symbol);
         let sym = self.ensure_slot(symbol);
         store_runtime_plist_head(sym, plist);
+        if (sym.watch_bits() & SYM_WATCH_PLIST) != 0 {
+            crate::tagged::gc::wake_symbol_watch(
+                crate::tagged::gc::WatchKey::symbol_plist(symbol),
+                sym.watch_mask(),
+                SYM_WATCH_PLIST,
+            );
+        }
         SymbolPropertyRevision::changed(symbol);
     }
 
