@@ -941,8 +941,6 @@ pub(crate) fn baked_stub_template(extras_len: usize) -> Box<[u8]> {
         assert!(stub.interactive.is_none());
         assert_eq!(stub.closure_slot_count, extras_len);
         assert!(stub.extra_slots.is_empty());
-        #[cfg(feature = "jit")]
-        assert!(stub.runtime().is_none());
         assert!(stub.lazy_gnu_code().is_none());
 
         // All fields own nothing, so the template needs no drop. The bytes

@@ -68,8 +68,6 @@ pub mod flow_vocab;
 mod hash_mutation;
 #[doc(hidden)]
 pub use hash_mutation::HashTableWrite;
-#[doc(hidden)]
-pub mod jit_runtime;
 pub mod positions;
 pub mod scratch_bridge;
 pub mod prop_dict;
@@ -4452,29 +4450,6 @@ impl TaggedValue {
     /// present `nil` slot.
     pub fn closure_interactive(self) -> Option<Value> {
         self.closure_slot(CLOSURE_INTERACTIVE)
-    }
-
-    /// The word a byte-code object's `runtime` field holds (`None` for any
-    /// other value): the source identity a compiled closure-source guard
-    /// compares (`jit_layout::BYTECODE_RUNTIME_WORD_OFFSET`), 0 on a pdump
-    /// stub. Never materializes a stub. The call-target recorder's key.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn bytecode_runtime_word(self) -> Option<usize> {
-        if self.veclike_type()? != VecLikeType::ByteCode {
-            return None;
-        }
-        let ptr = (self.bits() & !TAG_MASK) as *const ByteCodeObj;
-        // SAFETY: a live byte-code object (the type test above); the field
-        // is one word (`Option<Runtime>`'s null niche, asserted in
-        // `bytecode::chunk`), read without forming a reference to the
-        // function, which a stub has not filled.
-        Some(unsafe {
-            std::ptr::addr_of!((*ptr).data.runtime)
-                .cast::<usize>()
-                .read()
-        })
     }
 
     /// Get the buffer ID from a buffer value.

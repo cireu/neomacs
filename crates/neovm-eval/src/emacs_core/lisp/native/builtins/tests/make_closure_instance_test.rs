@@ -275,8 +275,6 @@ fn make_closure_by_clone_and_in_place_build_the_same_instance() {
                 .unwrap()
                 .shares_storage_with(p.gnu_bytecode_bytes().unwrap())
         );
-        #[cfg(feature = "jit")]
-        assert!(std::ptr::eq(&**i.jit_runtime(), &**p.jit_runtime()));
         assert_eq!(i.extra_slots, p.extra_slots);
         assert_eq!(i.closure_slot_count, p.closure_slot_count);
         assert_eq!(i.interactive, p.interactive);

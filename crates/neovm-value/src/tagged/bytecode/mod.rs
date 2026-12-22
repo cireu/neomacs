@@ -12,7 +12,7 @@
 //! `jit::compile`) is named here.
 
 pub(crate) use crate::intern::SymId;
-pub(crate) use crate::value::{LambdaParams, Value, jit_runtime::Runtime};
+pub(crate) use crate::value::{LambdaParams, Value};
 
 #[doc(hidden)]
 pub mod chunk;

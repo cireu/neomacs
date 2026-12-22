@@ -18,9 +18,6 @@ use super::function_slots::{FunctionParams, StackDepth};
 use super::opcode::Op;
 use super::{LambdaParams, Value};
 
-#[cfg(feature = "jit")]
-use super::Runtime;
-
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -77,13 +74,6 @@ pub struct LazyGnuCode {
     /// Source-invariant iterative admission, excluding the per-instance env.
     /// Append only: decoded/proof offsets are used by inlined VM projections.
     pub(crate) iterative_admission: OnceLock<Option<IterativeArgRange>>,
-    /// Source-invariant `nmjit` SSA candidacy memo, appended beside
-    /// `iterative_admission` so polymorphic non-candidates hit on the same
-    /// cache line with one relaxed byte load and zero registry probes:
-    /// - `0`: unknown (first open-era call classifies once)
-    /// - `1`: permanently ineligible (absorbing)
-    /// - `2`: eligible SSA candidate
-    pub(crate) nmjit_ssa_memo: std::sync::atomic::AtomicU8,
     /// Memoized owner-local admission (an upper policy's answer over the
     /// decoded instructions, excluding the per-instance env), stamped with the
     /// policy generation it was computed under: `0` = never computed, else
@@ -135,19 +125,11 @@ impl OwnerAdmissionGeneration {
 
 impl LazyGnuCode {
     #[doc(hidden)]
-    pub const NMJIT_SSA_MEMO_UNKNOWN: u8 = 0;
-    #[doc(hidden)]
-    pub const NMJIT_SSA_MEMO_INELIGIBLE: u8 = 1;
-    #[doc(hidden)]
-    pub const NMJIT_SSA_MEMO_CANDIDATE: u8 = 2;
-
-    #[doc(hidden)]
     pub fn new() -> Self {
         Self {
             decoded: OnceLock::new(),
             proof: OnceLock::new(),
             iterative_admission: OnceLock::new(),
-            nmjit_ssa_memo: std::sync::atomic::AtomicU8::new(Self::NMJIT_SSA_MEMO_UNKNOWN),
             owner_admission: AtomicU8::new(0),
             owner_escape_class: AtomicU16::new(0),
         }
@@ -184,38 +166,6 @@ impl LazyGnuCode {
     #[doc(hidden)]
     pub fn iterative_admission(&self) -> Option<&Option<IterativeArgRange>> {
         self.iterative_admission.get()
-    }
-
-    /// Lock-free read of the per-source `nmjit` SSA candidacy memo.
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn nmjit_ssa_memo(&self) -> u8 {
-        self.nmjit_ssa_memo
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Permanently memoize this GNU source as ineligible for `nmjit` SSA
-    /// compilation (absorbing).
-    #[inline]
-    #[doc(hidden)]
-    pub fn set_nmjit_ssa_ineligible(&self) {
-        self.nmjit_ssa_memo.store(
-            Self::NMJIT_SSA_MEMO_INELIGIBLE,
-            std::sync::atomic::Ordering::Release,
-        );
-    }
-
-    /// Memoize this GNU source as an eligible `nmjit` SSA candidate if not
-    /// already marked permanently ineligible.
-    #[inline]
-    #[doc(hidden)]
-    pub fn set_nmjit_ssa_candidate(&self) {
-        let _ = self.nmjit_ssa_memo.compare_exchange(
-            Self::NMJIT_SSA_MEMO_UNKNOWN,
-            Self::NMJIT_SSA_MEMO_CANDIDATE,
-            std::sync::atomic::Ordering::Release,
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     /// SEAL read: the memoized owner-local admission computed under
@@ -467,19 +417,6 @@ pub struct ByteCodeFunction {
     /// GNU accepts `&rest ELEMENTS` after the interactive slot.  They have no
     /// execution significance, but remain observable through closure slots.
     pub extra_slots: Vec<Value>,
-    /// Runtime tiering/profiling state (the JIT path): a handle SHARED with
-    /// every `make-closure` instance of this source (same lifetime as
-    /// `source_id`). NOT part of the dumped representation — pure runtime
-    /// state, started cold each session. Present only under the `jit`
-    /// feature. See `jit::Runtime`.
-    ///
-    /// `None` ONLY on a pdump stub (see [`Self::is_pdump_stub`]): stubs are
-    /// baked byte-for-byte into the dump image, and `None` is the one
-    /// process-independent bit pattern an `Arc`-backed handle has. Every
-    /// executable function carries `Some`; read through
-    /// [`Self::jit_runtime`], never the field.
-    #[cfg(feature = "jit")]
-    pub(crate) runtime: Option<Runtime>,
     /// Present for GNU-backed functions whose validated decoded IR has been
     /// released until first execution. One pointer (an `Arc`), so ordinary
     /// bytecode objects continue to fit the existing 384-byte arena slot —
@@ -717,13 +654,6 @@ impl Clone for ByteCodeFunction {
             interactive: self.interactive,
             closure_slot_count: self.closure_slot_count,
             extra_slots: self.extra_slots.clone(),
-            // A clone SHARES the source's tiering state (heat, feedback,
-            // compiled leaf, patched-prefix record): `make-closure` clones the
-            // prototype per instantiation, and per-instance state meant closure
-            // code never tiered. Overturns the earlier "starts cold" rule — see
-            // `jit::Runtime`. The identity this follows is `source_id` above.
-            #[cfg(feature = "jit")]
-            runtime: self.runtime.clone(),
             // Shares the deferred-decode cell (see the field doc).
             lazy_gnu_code: self.lazy_gnu_code.clone(),
         }
@@ -756,8 +686,6 @@ impl ByteCodeFunction {
             interactive: None,
             closure_slot_count: 4,
             extra_slots: Vec::new(),
-            #[cfg(feature = "jit")]
-            runtime: Some(Runtime::new()),
             lazy_gnu_code: None,
         }
     }
@@ -1193,57 +1121,6 @@ impl ByteCodeFunction {
         &self.lazy_gnu_code
     }
 
-    /// Lock-free fast-path check for open-era Bcall tiering (`S4`): true when
-    /// this callee is already memoized as permanently ineligible for `nmjit`
-    /// SSA compilation. For GNU-backed `.elc` functions this reads the
-    /// `nmjit_ssa_memo` byte right beside `LazyGnuCode::iterative_admission`
-    /// (already hot in L1 from iterative admission); eager hand-assembled
-    /// functions fall back to `RuntimeState::is_nmjit_loop_ineligible_relaxed`.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn is_nmjit_ssa_ineligible_fast(&self) -> bool {
-        if let Some(lazy) = self.lazy_gnu_code.as_deref() {
-            lazy.nmjit_ssa_memo() == LazyGnuCode::NMJIT_SSA_MEMO_INELIGIBLE
-        } else if let Some(rt) = self.runtime.as_deref() {
-            rt.is_nmjit_loop_ineligible_relaxed()
-        } else {
-            true
-        }
-    }
-
-    /// Lock-free check whether this GNU source was already classified as an
-    /// eligible `nmjit` SSA candidate (avoids re-scanning ops while warming).
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    #[doc(hidden)]
-    pub fn is_nmjit_ssa_candidate_memo(&self) -> bool {
-        self.lazy_gnu_code
-            .as_deref()
-            .is_some_and(|lazy| lazy.nmjit_ssa_memo() == LazyGnuCode::NMJIT_SSA_MEMO_CANDIDATE)
-    }
-
-    /// Mirror permanent `nmjit` SSA ineligibility onto the per-source
-    /// `LazyGnuCode` memo cell when present.
-    #[cfg(feature = "jit")]
-    #[inline]
-    #[doc(hidden)]
-    pub fn mark_nmjit_ssa_ineligible_memo(&self) {
-        if let Some(lazy) = self.lazy_gnu_code.as_deref() {
-            lazy.set_nmjit_ssa_ineligible();
-        }
-    }
-
-    /// Record positive `nmjit` SSA candidacy onto the per-source `LazyGnuCode`
-    /// memo cell when present (never overwrites `INELIGIBLE`).
-    #[cfg(feature = "jit")]
-    #[inline]
-    #[doc(hidden)]
-    pub fn mark_nmjit_ssa_candidate_memo(&self) {
-        if let Some(lazy) = self.lazy_gnu_code.as_deref() {
-            lazy.set_nmjit_ssa_candidate();
-        }
-    }
     #[inline]
     #[doc(hidden)]
     pub fn ops_sealed(&self) -> bool {
@@ -1334,38 +1211,6 @@ impl ByteCodeFunction {
         // SAFETY: the caller guarantees the place.
         unsafe { &raw mut (*this).gnu_byte_offset_map }
     }
-    #[cfg(feature = "jit")]
-    #[inline]
-    #[doc(hidden)]
-    pub fn runtime(&self) -> &Option<Runtime> {
-        &self.runtime
-    }
-    /// Test-support setter for the tiering handle on a bytecode function the
-    /// test owns: the moved eval bench gives a local clone its own `Runtime`
-    /// so a hot/cold pin does not reach the sibling copy.  The field stays
-    /// `pub(crate)` with no A-prime; this method is the test-support route.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn set_jit_runtime_for_test(&mut self, runtime: Option<Runtime>) {
-        self.runtime = runtime;
-    }
-    /// Copied identity of the SHARED JIT runtime state for the value
-    /// arena-reuse test. Identity only; never rebuild a pointer from it.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    pub(crate) fn jit_runtime_identity_for_test(&self) -> usize {
-        std::sync::Arc::as_ptr(
-            &self
-                .runtime
-                .as_ref()
-                .expect("jit runtime on a materialized function")
-                .shared,
-        )
-        .addr()
-    }
-    #[cfg(feature = "jit")]
-    #[doc(hidden)]
-    pub const RUNTIME_OFFSET: usize = core::mem::offset_of!(Self, runtime);
     #[inline]
     #[doc(hidden)]
     pub fn source_id(&self) -> u64 {
@@ -1456,8 +1301,6 @@ impl ByteCodeFunction {
             interactive,
             closure_slot_count,
             extra_slots,
-            #[cfg(feature = "jit")]
-            runtime: Some(Runtime::new()),
             lazy_gnu_code: None,
         }
     }
@@ -1499,8 +1342,6 @@ impl ByteCodeFunction {
             interactive,
             closure_slot_count,
             extra_slots,
-            #[cfg(feature = "jit")]
-            runtime,
             lazy_gnu_code,
         } = self;
         ByteCodeInstanceImage {
@@ -1520,8 +1361,6 @@ impl ByteCodeFunction {
             interactive: *interactive,
             closure_slot_count: *closure_slot_count,
             extra_slots: extra_slots.clone(),
-            #[cfg(feature = "jit")]
-            runtime: runtime.clone(),
             lazy_gnu_code: lazy_gnu_code.clone(),
         }
     }
@@ -1545,8 +1384,6 @@ pub(crate) struct ByteCodeInstanceImage {
     interactive: Option<Value>,
     closure_slot_count: usize,
     extra_slots: Vec<Value>,
-    #[cfg(feature = "jit")]
-    runtime: Option<Runtime>,
     lazy_gnu_code: Option<std::sync::Arc<LazyGnuCode>>,
 }
 
@@ -1578,8 +1415,6 @@ impl ByteCodeInstanceImage {
             interactive,
             closure_slot_count,
             extra_slots,
-            #[cfg(feature = "jit")]
-            runtime,
             lazy_gnu_code,
         } = self;
         // SAFETY: the caller guarantees `data` is uninitialized storage that
@@ -1603,8 +1438,6 @@ impl ByteCodeInstanceImage {
             addr_of_mut!((*data).interactive).write(interactive);
             addr_of_mut!((*data).closure_slot_count).write(closure_slot_count);
             addr_of_mut!((*data).extra_slots).write(extra_slots);
-            #[cfg(feature = "jit")]
-            addr_of_mut!((*data).runtime).write(runtime);
             addr_of_mut!((*data).lazy_gnu_code).write(lazy_gnu_code);
         }
     }

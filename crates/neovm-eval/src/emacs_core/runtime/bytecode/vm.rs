@@ -12755,9 +12755,6 @@ impl<'a> Vm<'a> {
                     u8::try_from(shape.nonrest()),
                 )
             {
-                #[cfg(feature = "jit")]
-                let nmjit_ineligible = code.is_nmjit_ssa_ineligible_fast();
-                #[cfg(not(feature = "jit"))]
                 let nmjit_ineligible = true;
                 self.ctx
                     .symbol_bytecode_call_cache

@@ -1296,16 +1296,6 @@ pub mod authority {
 
 
 
-    /// Copy the armed identity at the caller's observed epoch.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn armed_leaf_identity_for_test(
-        runtime: &neovm_value::value::jit_runtime::Runtime,
-        epoch: u64,
-    ) -> Option<LeafIdentity> {
-        runtime
-            .armed_leaf_word(epoch)
-            .map(|word| LeafIdentity::from_address(word.get() as usize))
-    }
 
 
 

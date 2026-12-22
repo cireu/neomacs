@@ -113,15 +113,6 @@ fn decode_lazy_gnu_code<'a, 'l>(
     }
 }
 
-/// Baked pdump stubs rely on `Option<Runtime>` taking the null-pointer niche
-/// through the inner `Arc` (None = zero word, `unwrap_unchecked` = no-op). If
-/// a compiler ever declines the niche, fail the build rather than regress.
-#[cfg(feature = "jit")]
-const _: () = assert!(
-    std::mem::size_of::<Option<neovm_value::value::jit_runtime::Runtime>>()
-        == std::mem::size_of::<neovm_value::value::jit_runtime::Runtime>()
-);
-
 /// What a function's lazy iterative admission says without being written
 /// ([`ByteCodeFunctionExt::peek_lazy_iterative_admission`]).
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -143,14 +134,6 @@ pub(crate) enum LazyAdmissionPeek {
 /// no duplicate struct. Callers import the trait (`as _` is enough).
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 pub(crate) trait ByteCodeFunctionExt {
-    /// The tiering/profiling handle (JIT builds only).
-    #[cfg(feature = "jit")]
-    fn jit_runtime(&self) -> &neovm_value::value::jit_runtime::Runtime;
-
-    /// The constant base a compiled leaf reads through (JIT builds only).
-    #[cfg(feature = "jit")]
-    fn jit_constant_base(&self) -> *const neovm_value::value::Value;
-
     /// Release validated GNU decoded IR until first execution.
     fn defer_gnu_decode(&mut self);
 
@@ -222,31 +205,6 @@ pub(crate) trait ByteCodeFunctionExt {
 }
 
 impl ByteCodeFunctionExt for ByteCodeFunction {
-    /// The tiering/profiling handle. Every function that can be observed
-    /// outside the pdump loader carries `Some` (the chokepoints materialize
-    /// stubs before handing data out), so the unwrap compiles to nothing —
-    /// `Option<Runtime>` has the null-pointer niche (compile-asserted below).
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    fn jit_runtime(&self) -> &neovm_value::value::jit_runtime::Runtime {
-        debug_assert!(
-            self.runtime().is_some(),
-            "jit runtime read on an unmaterialized pdump stub"
-        );
-        // SAFETY: `runtime` is `None` only on a pdump stub, and stubs are
-        // unreachable here (chokepoints materialize first; see field doc).
-        unsafe { self.runtime().as_ref().unwrap_unchecked() }
-    }
-    /// The constant base a compiled leaf of this function reads its
-    /// `make-closure`-patched constants through (the leaf entry's `aux`
-    /// word): the first word of the constant pool, owned or mapped. The one
-    /// place the JIT takes it from (`jit_layout::bytecode_constants_offsets`
-    /// is the same word, read from the object).
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    fn jit_constant_base(&self) -> *const neovm_value::value::Value {
-        self.constants().as_ptr()
-    }
     /// Release already-validated GNU decoded IR until it is first needed.
     /// The original byte string remains the single source of truth.
     fn defer_gnu_decode(&mut self) {
