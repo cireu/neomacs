@@ -1144,6 +1144,9 @@ pub struct Obarray {
     /// assigned only by the Context constructors, so in practice this moves
     /// only with the heap; the JIT cache checks it anyway on every GC root
     /// walk (`jit::cache::sync_cache_to_obarray`).
+    /// `Obarray::watch_existing_symbol_display_epoch` 遇到尚未建槽符号时的兜底标志：
+    /// 一旦此后首次为任意新符号建槽（`ensure_slot`），自动消费并推进显示粗域 epoch。
+    has_unslotted_display_watch: std::sync::atomic::AtomicBool,
     generation: u64,
 }
 
@@ -1329,7 +1332,8 @@ pub const SYMBOL_FLAGS_REDIRECT_MASK: u8 = SymbolFlags::REDIRECT_MASK;
 pub const LISP_SYMBOL_WRITE_WINDOW_OFFSET: usize = LISP_SYMBOL_FLAGS_OFFSET & !3;
 
 pub use cell::{
-    SYM_WATCH_DISPLAY, SYM_WATCH_FN, SYM_WATCH_PLIST, SYM_WATCH_VAL, SYM_WATCH_VALUE_WRITE_MASK,
+    SYM_WATCH_DISPLAY, SYM_WATCH_DISPLAY_EPOCH, SYM_WATCH_FN, SYM_WATCH_PLIST, SYM_WATCH_VAL,
+    SYM_WATCH_VALUE_WRITE_MASK,
 };
 
 /// The bits of a symbol's [`LispSymbol::write_window`] every inline or
@@ -1360,7 +1364,7 @@ pub const fn symcell_inline_write_value(redirect: SymbolRedirect) -> u32 {
 const _: () = {
     assert!(std::mem::size_of::<bool>() == 1);
     assert!(SymbolTrappedWrite::Untrapped as u8 == 0);
-    assert!(SYMCELL_INLINE_WRITE_MASK == 0x0500_FF8F);
+    assert!(SYMCELL_INLINE_WRITE_MASK == 0x1500_FF8F);
     assert!(LISP_SYMBOL_INTERNED_GLOBAL_OFFSET == LISP_SYMBOL_FLAGS_OFFSET + 1);
     assert!(LISP_SYMBOL_INTERNED_GLOBAL_OFFSET & !3 == LISP_SYMBOL_WRITE_WINDOW_OFFSET);
     assert!(LISP_SYMBOL_WRITE_WINDOW_OFFSET + 4 <= LISP_SYMBOL_SIZE);
@@ -1885,6 +1889,7 @@ impl Clone for Obarray {
             collectable_cell_ids: self.collectable_cell_ids.clone(),
             max_lisp_eval_depth_localized: self.max_lisp_eval_depth_localized,
             host_mirror_alias_mask: self.host_mirror_alias_mask,
+            has_unslotted_display_watch: std::sync::atomic::AtomicBool::new(false),
             // A deep copy is new storage: every address it holds is new.
             generation: next_obarray_generation(),
         }
@@ -1954,6 +1959,19 @@ impl Obarray {
         let slot = self.symbols.ensure(idx);
         if !slot.is_present() {
             Self::publish_fresh_slot(slot, id, self.generation);
+            if self
+                .has_unslotted_display_watch
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && self
+                    .has_unslotted_display_watch
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                crate::tagged::gc::bump_current_display_domains(
+                    crate::tagged::header::WATCH_DISPLAY
+                        | crate::tagged::header::WATCH_FACE
+                        | crate::tagged::header::WATCH_INVISIBILITY,
+                );
+            }
             if slot.is_collectable_uninterned() {
                 self.collectable_cell_ids.insert(id);
             }
@@ -2349,6 +2367,7 @@ impl Obarray {
             collectable_cell_ids: rustc_hash::FxHashSet::default(),
             max_lisp_eval_depth_localized: false,
             host_mirror_alias_mask: HostMirrorMask::EMPTY,
+            has_unslotted_display_watch: std::sync::atomic::AtomicBool::new(false),
             generation: next_obarray_generation(),
         };
 
@@ -3280,17 +3299,41 @@ impl Obarray {
         )
     }
 
-    /// 若符号 `id` 的值槽挂有 `SYM_WATCH_VAL` 监听，在非 `Plainval`（如 Localized/Forwarded）写后唤醒其监听者。
+    /// 为布局/显示路径无锁监听符号 `id` 的值槽与属性表变更（One-Shot 推进 `DomainWatchEpochs`）。
+    /// 支持 `&self` 不可变借用：若符号已建槽直接置 `SYM_WATCH_DISPLAY_EPOCH`，否则置位未建槽兜底标志。
+    #[inline]
+    pub fn watch_existing_symbol_display_epoch(&self, id: SymId) {
+        if let Some(sym) = self.slot(id) {
+            sym.arm_display_epoch_watch();
+        } else if !self
+            .has_unslotted_display_watch
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.has_unslotted_display_watch
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// 若符号 `id` 的值槽挂有 `SYM_WATCH_VAL` 或 `SYM_WATCH_DISPLAY_EPOCH` 监听，在非 `Plainval`
+    /// （如 Localized/Forwarded）写后唤醒其监听者或推进显示域版本号。
     #[inline(always)]
     pub fn note_symbol_val_written(&self, id: SymId) {
-        if let Some(sym) = self.slot(id)
-            && (sym.watch_bits() & SYM_WATCH_VAL) != 0
-        {
-            crate::tagged::gc::wake_symbol_watch(
-                crate::tagged::gc::WatchKey::symbol_val(id),
-                sym.watch_mask(),
-                SYM_WATCH_VAL,
-            );
+        if let Some(sym) = self.slot(id) {
+            let watch = sym.watch_bits();
+            if (watch & (SYM_WATCH_VAL | SYM_WATCH_DISPLAY_EPOCH)) != 0 {
+                if (watch & SYM_WATCH_VAL) != 0 {
+                    crate::tagged::gc::wake_symbol_watch(
+                        crate::tagged::gc::WatchKey::symbol_val(id),
+                        sym.watch_mask(),
+                        SYM_WATCH_VAL,
+                    );
+                }
+                if (watch & SYM_WATCH_DISPLAY_EPOCH) != 0 && sym.consume_display_epoch_watch() {
+                    crate::tagged::gc::bump_current_display_domains(
+                        crate::tagged::header::WATCH_DISPLAY,
+                    );
+                }
+            }
         }
     }
 
@@ -5065,11 +5108,19 @@ impl Obarray {
         };
         let sym = self.ensure_slot(symbol);
         store_runtime_plist_head(sym, new_plist);
-        if (sym.watch_bits() & SYM_WATCH_PLIST) != 0 {
+        let watch = sym.watch_bits();
+        if (watch & SYM_WATCH_PLIST) != 0 {
             crate::tagged::gc::wake_symbol_watch(
                 crate::tagged::gc::WatchKey::symbol_plist(symbol),
                 sym.watch_mask(),
                 SYM_WATCH_PLIST,
+            );
+        }
+        if (watch & SYM_WATCH_DISPLAY_EPOCH) != 0 && sym.consume_display_epoch_watch() {
+            crate::tagged::gc::bump_current_display_domains(
+                crate::tagged::header::WATCH_DISPLAY
+                    | crate::tagged::header::WATCH_FACE
+                    | crate::tagged::header::WATCH_INVISIBILITY,
             );
         }
         SymbolPropertyRevision::changed(symbol);
@@ -5082,11 +5133,19 @@ impl Obarray {
         self.ensure_global_member_if_canonical(symbol);
         let sym = self.ensure_slot(symbol);
         store_runtime_plist_head(sym, plist);
-        if (sym.watch_bits() & SYM_WATCH_PLIST) != 0 {
+        let watch = sym.watch_bits();
+        if (watch & SYM_WATCH_PLIST) != 0 {
             crate::tagged::gc::wake_symbol_watch(
                 crate::tagged::gc::WatchKey::symbol_plist(symbol),
                 sym.watch_mask(),
                 SYM_WATCH_PLIST,
+            );
+        }
+        if (watch & SYM_WATCH_DISPLAY_EPOCH) != 0 && sym.consume_display_epoch_watch() {
+            crate::tagged::gc::bump_current_display_domains(
+                crate::tagged::header::WATCH_DISPLAY
+                    | crate::tagged::header::WATCH_FACE
+                    | crate::tagged::header::WATCH_INVISIBILITY,
             );
         }
         SymbolPropertyRevision::changed(symbol);
@@ -5826,6 +5885,7 @@ impl Obarray {
             // dumped Localized symbol through `make_symbol_localized`.
             max_lisp_eval_depth_localized: false,
             host_mirror_alias_mask: HostMirrorMask::EMPTY,
+            has_unslotted_display_watch: std::sync::atomic::AtomicBool::new(false),
             generation: next_obarray_generation(),
         };
         for (id, mut sym) in symbols {

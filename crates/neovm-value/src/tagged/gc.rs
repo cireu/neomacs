@@ -65,8 +65,8 @@ mod publication_roots;
 mod string_props;
 pub(crate) mod watch_lot;
 pub use watch_lot::{
-    DisplayEpochSnapshot, DomainWatchEpochs, WATCH_SHARDS, WatchHandle, WatchKey, WatchParkingLot,
-    WatchSignal,
+    DisplayEpochSnapshot, DisplayWatchSnapshot, DomainWatchEpochs, WATCH_SHARDS, WatchHandle,
+    WatchKey, WatchParkingLot, WatchSignal, watch_heap_graph, watch_heap_object_domain,
 };
 pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]

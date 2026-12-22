@@ -182,7 +182,11 @@ const MAX_OBSERVED_FACE_LOOKUPS: usize = 256;
 #[derive(Default)]
 pub(crate) struct DisplaySourceResolveState {
     face_cache: HashMap<DisplayFaceCacheKey, FaceId>,
-    observed_face_lookups: HashMap<(FaceId, usize), ObservedFaceLookup>,
+    /// Phase 3：按 `(base_face_id, heap_face_bits)` 索引的 O(1) 指针快表，
+    /// 依托 `DomainWatchEpochs::face_global` 版本号自失效（零 `CollectionReads` / 零 `cert_pool`）。
+    ptr_face_cache: HashMap<(FaceId, usize), FaceId>,
+    face_epoch: u64,
+    face_epoch_initialized: bool,
     #[cfg(test)]
     structural_face_lookups: usize,
     #[cfg(test)]
@@ -191,12 +195,20 @@ pub(crate) struct DisplaySourceResolveState {
     resolved_faces: HashMap<FaceId, ResolvedFace>,
 }
 
-struct ObservedFaceLookup {
-    face_id: FaceId,
-    reads: neovm_core::tagged::collection_reads::CollectionReads,
-}
-
 impl DisplaySourceResolveState {
+    #[inline]
+    fn ensure_face_epoch_current(&mut self) -> u64 {
+        let cur = neovm_core::tagged::gc::current_face_watch_epoch();
+        if !self.face_epoch_initialized {
+            self.face_epoch = cur;
+            self.face_epoch_initialized = true;
+        } else if self.face_epoch != cur {
+            self.face_cache.clear();
+            self.ptr_face_cache.clear();
+            self.face_epoch = cur;
+        }
+        cur
+    }
     pub(crate) fn remember_face(&mut self, face_id: FaceId, face: &ResolvedFace) {
         // Source cursors recreate their resolver for every item, including
         // each character of a run that wrapping declined to batch. Keep the
@@ -218,12 +230,7 @@ impl DisplaySourceResolveState {
     }
 
     fn cached_face(&mut self, base_face_id: FaceId, face_value: &Value) -> Option<RenderFaceRef> {
-        // Immediate face designators (symbols such as `font-lock-keyword-face`,
-        // `bold`, `org-level-1`, nil, fixnums) cannot be mutated in place and
-        // read zero Lisp collections during `Hash`/`PartialEq` (tag mismatch
-        // short-circuits before dereferencing any heap key). Skip nested
-        // `collection_reads::capture()` so alternating symbol-face spans never
-        // wipe the enclosing capture's recent-read cache.
+        let epoch = self.ensure_face_epoch_current();
         if !face_value.is_heap_object() {
             return self
                 .face_cache
@@ -235,43 +242,33 @@ impl DisplaySourceResolveState {
                 .map(RenderFaceRef::FaceId);
         }
         let lookup_key = (base_face_id, face_value.bits());
-        if let Some(cached) = self.observed_face_lookups.get(&lookup_key) {
-            if cached.reads.unchanged_and_observe() {
-                return Some(RenderFaceRef::FaceId(cached.face_id));
-            }
-            self.observed_face_lookups.remove(&lookup_key);
+        if let Some(&face_id) = self.ptr_face_cache.get(&lookup_key) {
+            return Some(RenderFaceRef::FaceId(face_id));
         }
         #[cfg(test)]
         {
             self.structural_face_lookups += 1;
-            self.nested_face_captures += 1;
         }
-        let (entry, reads) = neovm_core::tagged::collection_reads::capture_for_memo(
-            neovm_core::tagged::collection_reads::ReleasableMemoKind::Layout,
-            || {
-                self.face_cache
-                    .get_key_value(&DisplayFaceCacheKey {
-                        base_face_id,
-                        face_value: *face_value,
-                    })
-                    .map(|(key, id)| (key.face_value.bits(), *id))
-            },
+        let watched = neovm_core::tagged::gc::watch_heap_graph(
+            *face_value,
+            neovm_core::tagged::header::WATCH_FACE,
         );
-        // Alternating face spans across a rich viewport commonly revisit a
-        // bounded working set of face plists. Retain observed pointer hits
-        // (up to `MAX_OBSERVED_FACE_LOOKUPS`) so revisiting another span reuses
-        // its certificate via `unchanged_and_observe()` instead of opening a
-        // nested `capture()` (and wiping the outer recent-read cache) on every
-        // span transition. Keep structural equality for distinct equal values
-        // and only retain identities already held by `face_cache`.
-        if let Some(((bits, face_id), reads)) = entry.zip(reads)
+        let entry = self
+            .face_cache
+            .get_key_value(&DisplayFaceCacheKey {
+                base_face_id,
+                face_value: *face_value,
+            })
+            .map(|(key, id)| (key.face_value.bits(), *id));
+        if watched
+            && neovm_core::tagged::gc::current_face_watch_epoch() == epoch
+            && let Some((bits, face_id)) = entry
             && bits == face_value.bits()
         {
-            if self.observed_face_lookups.len() >= MAX_OBSERVED_FACE_LOOKUPS {
-                self.observed_face_lookups.clear();
+            if self.ptr_face_cache.len() >= MAX_OBSERVED_FACE_LOOKUPS {
+                self.ptr_face_cache.clear();
             }
-            self.observed_face_lookups
-                .insert(lookup_key, ObservedFaceLookup { face_id, reads });
+            self.ptr_face_cache.insert(lookup_key, face_id);
         }
         entry.map(|(_, id)| RenderFaceRef::FaceId(id))
     }
@@ -283,17 +280,29 @@ impl DisplaySourceResolveState {
         face_id: FaceId,
         resolved: &ResolvedFace,
     ) {
+        let epoch = self.ensure_face_epoch_current();
         let key = DisplayFaceCacheKey {
             base_face_id,
             face_value,
         };
         if face_value.is_heap_object() {
+            let watched = neovm_core::tagged::gc::watch_heap_graph(
+                face_value,
+                neovm_core::tagged::header::WATCH_FACE,
+            );
             if let Some((old_key, _)) = self.face_cache.get_key_value(&key) {
-                self.observed_face_lookups
+                self.ptr_face_cache
                     .remove(&(base_face_id, old_key.face_value.bits()));
             }
-            self.observed_face_lookups
-                .remove(&(base_face_id, face_value.bits()));
+            if watched && neovm_core::tagged::gc::current_face_watch_epoch() == epoch {
+                if self.ptr_face_cache.len() >= MAX_OBSERVED_FACE_LOOKUPS {
+                    self.ptr_face_cache.clear();
+                }
+                self.ptr_face_cache
+                    .insert((base_face_id, face_value.bits()), face_id);
+            } else {
+                self.ptr_face_cache.remove(&(base_face_id, face_value.bits()));
+            }
         }
         self.face_cache.insert(key, face_id);
         self.remember_face(face_id, resolved);

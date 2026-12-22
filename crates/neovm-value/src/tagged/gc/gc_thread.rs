@@ -2693,6 +2693,25 @@ pub fn current_watch_lot() -> Option<*const super::watch_lot::WatchParkingLot> {
     }
 }
 
+thread_local! {
+    /// 线程本地有界图打标溢出计数器（`watch_heap_graph` 超过节点上限时递增，
+    /// 令活跃 `DisplayWatchSnapshot::unchanged()` 严格 fail-closed）。
+    static WATCH_OVERFLOW_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 读取当前线程有界图打标溢出计数。
+#[inline(always)]
+pub fn current_watch_overflow_epoch() -> u64 {
+    WATCH_OVERFLOW_EPOCH.with(Cell::get)
+}
+
+/// 标记当前线程发生了一次有界图打标溢出（fail-closed 令外层显示快照拒绝缓存）。
+#[cold]
+#[inline(never)]
+pub fn note_watch_graph_overflow() {
+    WATCH_OVERFLOW_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 /// 快照当前堆的四域显示版本号（未安装堆时返回全 0）。
 #[inline(always)]
 pub fn current_display_epoch_snapshot() -> super::watch_lot::DisplayEpochSnapshot {
@@ -2702,12 +2721,45 @@ pub fn current_display_epoch_snapshot() -> super::watch_lot::DisplayEpochSnapsho
     }
 }
 
+/// 捕获当前堆完整的 48B 轻量显示监视快照（未安装堆时返回 `None`）。
+#[inline(always)]
+pub fn current_display_watch_snapshot() -> Option<super::watch_lot::DisplayWatchSnapshot> {
+    let heap_identity = current_tagged_heap_identity()?;
+    let epochs = current_watch_epochs()?;
+    // SAFETY: `epochs` 指向当前活跃堆的稳定 `DomainWatchEpochs`。
+    let snap = unsafe { (*epochs).snapshot() };
+    Some(super::watch_lot::DisplayWatchSnapshot {
+        heap_identity,
+        epochs: snap,
+        overflow_epoch: current_watch_overflow_epoch(),
+    })
+}
+
 /// 读取当前堆的 category 域版本号（未安装堆时返回 0）。
 #[inline(always)]
 pub fn current_category_watch_epoch() -> u64 {
     match current_watch_epochs() {
         Some(epochs) => unsafe { (*epochs).category_epoch() },
         None => 0,
+    }
+}
+
+/// 读取当前堆的 face 域全局版本号（未安装堆时返回 0）。
+#[inline(always)]
+pub fn current_face_watch_epoch() -> u64 {
+    match current_watch_epochs() {
+        Some(epochs) => unsafe { (*epochs).face_global_epoch() },
+        None => 0,
+    }
+}
+
+/// 推进当前活跃堆中指定粗域的全局版本号（供 `LispSymbol::SYM_WATCH_DISPLAY_EPOCH` 写路径调用）。
+#[cold]
+#[inline(never)]
+pub fn bump_current_display_domains(mask: u8) {
+    if let Some(epochs) = current_watch_epochs() {
+        // SAFETY: `epochs` 指向当前活跃堆的稳定 `DomainWatchEpochs`。
+        unsafe { (*epochs).bump_domains(mask) };
     }
 }
 

@@ -458,17 +458,21 @@ impl CellWord {
 
 /// `LispSymbol` 偏移 31 统一 `watch_mask` 位定义（原地替代原 `display_affecting: bool`，
 /// 保持 `LISP_SYMBOL_SIZE == 32` 冻结布局不变）：
-/// - `bit 0`: `SYM_WATCH_DISPLAY` — 原 `display_affecting`，拒绝快路径写并推进显示刷新
-/// - `bit 1`: `SYM_WATCH_FN`      — `function` 槽在 `WatchParkingLot` 有活跃 JIT 依赖
-/// - `bit 2`: `SYM_WATCH_VAL`     — `val` 槽在 `WatchParkingLot` 有活跃 JIT/缓存依赖
-/// - `bit 3`: `SYM_WATCH_PLIST`   — `plist` 槽在 `WatchParkingLot` 有活跃依赖
+/// - `bit 0`: `SYM_WATCH_DISPLAY`       — 原 `display_affecting`，拒绝快路径写并推进显示刷新
+/// - `bit 1`: `SYM_WATCH_FN`            — `function` 槽在 `WatchParkingLot` 有活跃 JIT 依赖
+/// - `bit 2`: `SYM_WATCH_VAL`           — `val` 槽在 `WatchParkingLot` 有活跃 JIT/缓存依赖
+/// - `bit 3`: `SYM_WATCH_PLIST`         — `plist` 槽在 `WatchParkingLot` 有活跃依赖
+/// - `bit 4`: `SYM_WATCH_DISPLAY_EPOCH` — One-Shot 显示/布局域监视位（如自定义 overlay-arrow /
+///   category 符号的值槽或属性表变更时推进 `DomainWatchEpochs`）
 pub const SYM_WATCH_DISPLAY: u8 = 1 << 0;
 pub const SYM_WATCH_FN: u8 = 1 << 1;
 pub const SYM_WATCH_VAL: u8 = 1 << 2;
 pub const SYM_WATCH_PLIST: u8 = 1 << 3;
-/// 会阻止 `LispSymbol::val` 走内联快路径写的监视位集合（仅 `DISPLAY | VAL`，
+pub const SYM_WATCH_DISPLAY_EPOCH: u8 = 1 << 4;
+/// 会阻止 `LispSymbol::val` 走内联快路径写的监视位集合（仅 `DISPLAY | VAL | DISPLAY_EPOCH`，
 /// 确保 `SYM_WATCH_FN` / `SYM_WATCH_PLIST` 绝不拖慢同一 Symbol 的变量读写）。
-pub const SYM_WATCH_VALUE_WRITE_MASK: u8 = SYM_WATCH_DISPLAY | SYM_WATCH_VAL;
+pub const SYM_WATCH_VALUE_WRITE_MASK: u8 =
+    SYM_WATCH_DISPLAY | SYM_WATCH_VAL | SYM_WATCH_DISPLAY_EPOCH;
 
 /// Per-symbol metadata stored in the obarray. Mirrors GNU `struct
 /// Lisp_Symbol` at `src/lisp.h:786-829`.
@@ -1009,6 +1013,28 @@ impl LispSymbol {
         (self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_DISPLAY) != 0
     }
 
+    /// 置位 One-Shot 显示/布局域监视位（`SYM_WATCH_DISPLAY_EPOCH`），支持 `&self` 无锁调用。
+    #[inline(always)]
+    pub(crate) fn arm_display_epoch_watch(&self) {
+        if (self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_DISPLAY_EPOCH) == 0 {
+            self.watch_mask
+                .fetch_or(SYM_WATCH_DISPLAY_EPOCH, Ordering::AcqRel);
+        }
+    }
+
+    /// One-Shot 消费 `SYM_WATCH_DISPLAY_EPOCH`，返回先前是否处于监听状态。
+    #[inline(always)]
+    pub(crate) fn consume_display_epoch_watch(&self) -> bool {
+        if (self.watch_mask.load(Ordering::Relaxed) & SYM_WATCH_DISPLAY_EPOCH) == 0 {
+            return false;
+        }
+        (self
+            .watch_mask
+            .fetch_and(!SYM_WATCH_DISPLAY_EPOCH, Ordering::AcqRel)
+            & SYM_WATCH_DISPLAY_EPOCH)
+            != 0
+    }
+
     pub(super) fn set_display_affecting(&mut self, v: bool) {
         if v {
             self.watch_mask.fetch_or(SYM_WATCH_DISPLAY, Ordering::Release);
@@ -1337,12 +1363,20 @@ impl<'a> CellWrite<'a> {
             NewTag::Set(redirect) => self.sym.flags.set_redirect(redirect),
         }
         // 统一 Symbol 值槽写后唤醒：未监听时仅 1 次 Relaxed 字节加载跳过。
-        if (self.sym.watch_bits() & SYM_WATCH_VAL) != 0 {
-            crate::tagged::gc::wake_symbol_watch(
-                crate::tagged::gc::WatchKey::symbol_val(self.id),
-                self.sym.watch_mask(),
-                SYM_WATCH_VAL,
-            );
+        let watch = self.sym.watch_bits();
+        if (watch & (SYM_WATCH_VAL | SYM_WATCH_DISPLAY_EPOCH)) != 0 {
+            if (watch & SYM_WATCH_VAL) != 0 {
+                crate::tagged::gc::wake_symbol_watch(
+                    crate::tagged::gc::WatchKey::symbol_val(self.id),
+                    self.sym.watch_mask(),
+                    SYM_WATCH_VAL,
+                );
+            }
+            if (watch & SYM_WATCH_DISPLAY_EPOCH) != 0 && self.sym.consume_display_epoch_watch() {
+                crate::tagged::gc::bump_current_display_domains(
+                    crate::tagged::header::WATCH_DISPLAY,
+                );
+            }
         }
     }
 }

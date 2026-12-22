@@ -7,7 +7,6 @@ use neovm_core::window::display::WindowDisplayContextExt;
 use neovm_core::{
     buffer::{BufferId, BufferSourceAuthority, LispCharPos1},
     emacs_core::{Context, eval::RowsObservationEpoch},
-    tagged::collection_reads::CollectionReads,
     window::{
         FrameId, WindowDisplaySnapshot, WindowDisplaySnapshotFreshness, WindowId,
         WindowLayoutAttemptFreshness, WindowLayoutQuery, WindowLayoutQueryScope,
@@ -32,7 +31,6 @@ pub(super) struct OriginalRowsFacts {
 struct OriginalRowsCapture {
     facts: OriginalRowsFacts,
     query: WindowLayoutQuery,
-    reads: CollectionReads,
 }
 
 pub(in crate::engine) struct PublicationCandidate(OriginalRowsCapture);
@@ -63,16 +61,8 @@ impl PublicationCandidate {
     /// query/reads are moved from that same lexical canonical capture. Reject
     /// per-entry size limits before calling or cloning the canonical return.
     /// There is no detached proof or unpack/rebind API outside this module.
-    pub(super) fn from_finished(
-        facts: OriginalRowsFacts,
-        query: WindowLayoutQuery,
-        reads: CollectionReads,
-    ) -> Self {
-        Self(OriginalRowsCapture {
-            facts,
-            query,
-            reads,
-        })
+    pub(super) fn from_finished(facts: OriginalRowsFacts, query: WindowLayoutQuery) -> Self {
+        Self(OriginalRowsCapture { facts, query })
     }
 
     /// Run only after every completion trace and optional test sink. Retain
@@ -90,7 +80,7 @@ impl PublicationCandidate {
             // Lisp, callback, tracing, reentry, collection/safepoint, service,
             // source mutation or saved-Value formatting occurs while leased.
             let lease = unsafe { self.0.facts.source_authority.validate(source) }?;
-            if !self.0.reads.unchanged_and_observe() {
+            if !self.0.facts.epoch.watch_unchanged() {
                 return None;
             }
             let snapshot = self.0.query.geometry()?;
@@ -215,7 +205,7 @@ impl StoredRows {
             // Lisp, reentry, GC/safepoint, trace, service, source mutation or
             // saved-Value formatting occurs before the explicit lease drop.
             let lease = unsafe { self.0.facts.source_authority.validate(source) }?;
-            if !self.0.reads.unchanged_and_observe() {
+            if !self.0.facts.epoch.watch_unchanged() {
                 return None;
             }
             let answer =

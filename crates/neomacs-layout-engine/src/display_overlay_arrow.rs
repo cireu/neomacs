@@ -69,6 +69,7 @@ pub(crate) fn capture_overlay_arrow_key(
     ) else {
         return Vec::new();
     };
+    crate::neovm_bridge::watch_layout_value(list, neovm_core::tagged::header::WATCH_DISPLAY);
     let use_fringe = window_system && left_fringe_width > 0.0;
     let mut entries = Vec::new();
     let mut tail = list;
@@ -77,6 +78,9 @@ pub(crate) fn capture_overlay_arrow_key(
         steps += 1;
         let var = tail.cons_car();
         tail = tail.cons_cdr();
+        if let Some(sym) = var.as_bare_symbol_id() {
+            evaluator.obarray().watch_existing_symbol_display_epoch(sym);
+        }
         let Some(charpos) = arrow_marker_charpos(evaluator, var, buffer_id) else {
             continue;
         };

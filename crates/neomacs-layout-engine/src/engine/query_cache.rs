@@ -46,7 +46,7 @@ struct Entry {
 enum Payload {
     Legacy {
         query: WindowLayoutQuery,
-        collections: neovm_core::tagged::collection_reads::CollectionReads,
+        watch: neovm_core::tagged::gc::DisplayWatchSnapshot,
     },
     Certified(Box<StoredRows>),
 }
@@ -207,8 +207,8 @@ impl QueryCache {
         self.entries.iter().rev().find_map(|entry| {
             // Certified payloads have their own closed owner/source/read
             // consumer. The generic legacy transformations cannot use them.
-            let (query, collections) = match &entry.payload {
-                Payload::Legacy { query, collections } => (query, collections),
+            let (query, watch) = match &entry.payload {
+                Payload::Legacy { query, watch } => (query, watch),
                 Payload::Certified(_) => return None,
             };
             match partition {
@@ -238,7 +238,7 @@ impl QueryCache {
             }
             tracing::trace!(target: "neomacs_layout_engine::query_cache", ?scope, entry_scope = ?entry.scope,
                 point_matches = entry.source_point == source_point,
-                collections_match = collections.unchanged(),
+                watch_match = watch.unchanged(),
                 freshness_matches = query.geometry().and_then(|g| g.layout_freshness.as_ref()) == Some(&current),
                 "query cache lookup");
             // A later target completes all earlier exact source points. A
@@ -307,7 +307,7 @@ impl QueryCache {
                 && query
                     .geometry()
                     .is_some_and(|g| g.content_kind.satisfies(required_content_kind))
-                && collections.unchanged_and_observe())
+                && watch.unchanged())
             {
                 return None;
             }
@@ -400,7 +400,7 @@ impl QueryCache {
         window: WindowId,
         scope: WindowLayoutQueryScope,
         query: &WindowLayoutQuery,
-        collections: neovm_core::tagged::collection_reads::CollectionReads,
+        watch: neovm_core::tagged::gc::DisplayWatchSnapshot,
         mut restart_rows: Vec<(neovm_core::buffer::LispCharPos1, i64)>,
         row_coverage: QueryRowCoverage,
         target_prefix_policy: bool,
@@ -445,7 +445,7 @@ impl QueryCache {
             source_point,
             payload: Payload::Legacy {
                 query: query.clone(),
-                collections,
+                watch,
             },
             restart_rows,
             row_coverage,

@@ -598,9 +598,16 @@ fn capture_layout_category_symbol_plists_from_overlays<O: OverlayRead + ?Sized>(
     fn remember(category: Value, obarray: &Obarray, plists: &mut FxHashMap<SymId, Value>) {
         if let Some(category_id) = category.as_bare_symbol_id() {
             neovm_core::emacs_core::symbol::SymbolPropertyRevision::observe(category_id);
-            plists
+            obarray.watch_existing_symbol_display_epoch(category_id);
+            let plist = *plists
                 .entry(category_id)
                 .or_insert_with(|| obarray.symbol_plist_id(category_id));
+            super::watch_layout_value(
+                plist,
+                neovm_core::tagged::header::WATCH_DISPLAY
+                    | neovm_core::tagged::header::WATCH_FACE
+                    | neovm_core::tagged::header::WATCH_INVISIBILITY,
+            );
         }
     }
 
@@ -663,9 +670,16 @@ fn capture_layout_category_symbol_plists_at_position<O: OverlayRead + ?Sized>(
     fn remember(category: Value, obarray: &Obarray, plists: &mut FxHashMap<SymId, Value>) {
         if let Some(category_id) = category.as_bare_symbol_id() {
             neovm_core::emacs_core::symbol::SymbolPropertyRevision::observe(category_id);
-            plists
+            obarray.watch_existing_symbol_display_epoch(category_id);
+            let plist = *plists
                 .entry(category_id)
                 .or_insert_with(|| obarray.symbol_plist_id(category_id));
+            super::watch_layout_value(
+                plist,
+                neovm_core::tagged::header::WATCH_DISPLAY
+                    | neovm_core::tagged::header::WATCH_FACE
+                    | neovm_core::tagged::header::WATCH_INVISIBILITY,
+            );
         }
     }
 
@@ -1156,7 +1170,7 @@ pub(super) fn resolve_layout_vars(
             continue;
         }
         let local = buffer.buffer_local_value_id(sym_id);
-        vars[*var as usize] = local.or_else(|| {
+        let captured = local.or_else(|| {
             if !info.captures_default {
                 return None;
             }
@@ -1165,6 +1179,20 @@ pub(super) fn resolve_layout_vars(
             // variable must reach the captured value (LD-1).
             variables?.value_in_buffer(Some(buffer), sym_id)
         });
+        if let Some(v) = captured {
+            super::watch_layout_value(v, super::watch_domain_for_layout_var(*var));
+        }
+        vars[*var as usize] = captured;
+    }
+    for (idx, val) in vars.iter().enumerate() {
+        if let Some(v) = *val
+            && v.is_heap_object()
+        {
+            super::watch_layout_value(
+                v,
+                super::watch_domain_for_layout_var(LayoutVar::VARIANTS[idx]),
+            );
+        }
     }
     vars
 }
@@ -1262,7 +1290,11 @@ impl LayoutBufferView for LayoutBufferSnapshot {
     }
 
     fn layout_text_prop_at_emacs_byte_pos(&self, pos: EmacsBytePos, name: Value) -> Option<Value> {
-        self.text_snapshot.text_prop_at_emacs_byte_pos(pos, name)
+        let val = self.text_snapshot.text_prop_at_emacs_byte_pos(pos, name);
+        if let Some(v) = val {
+            super::watch_layout_value(v, super::watch_domain_for_property(name));
+        }
+        val
     }
 
     fn layout_category_symbol_property(&self, category: Value, property: Value) -> Option<Value> {
@@ -1328,8 +1360,13 @@ impl LayoutBufferView for LayoutBufferSnapshot {
         name: Value,
         max_len: Option<usize>,
     ) -> Option<(Value, CharPos0, CharPos0)> {
-        self.text_snapshot
-            .single_text_prop_unclipped_char_range(pos, name, max_len)
+        let hit = self
+            .text_snapshot
+            .single_text_prop_unclipped_char_range(pos, name, max_len);
+        if let Some((v, _, _)) = hit {
+            super::watch_layout_value(v, super::watch_domain_for_property(name));
+        }
+        hit
     }
 
     fn layout_next_watched_text_prop_state_change_after_emacs_byte_pos(

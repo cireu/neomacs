@@ -126,6 +126,25 @@ impl DomainWatchEpochs {
         self.category.fetch_add(1, Ordering::Release).wrapping_add(1)
     }
 
+    /// 按位直接推进指定粗域的全局版本号（供 `LispSymbol::SYM_WATCH_DISPLAY_EPOCH`
+    /// 值槽/属性表变更或未建槽符号首次初始化唤醒布局缓存）。
+    #[cold]
+    #[inline(never)]
+    pub fn bump_domains(&self, mask: u8) {
+        if (mask & WATCH_FACE) != 0 {
+            self.face_global.fetch_add(1, Ordering::Release);
+        }
+        if (mask & WATCH_CATEGORY) != 0 {
+            self.category.fetch_add(1, Ordering::Release);
+        }
+        if (mask & WATCH_DISPLAY) != 0 {
+            self.display_global.fetch_add(1, Ordering::Release);
+        }
+        if (mask & WATCH_INVISIBILITY) != 0 {
+            self.invisibility.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// One-Shot 消耗 `hdr.watch_mask` 中的粗域监视位（bits 1..=4），并按位推进对应原子版本号。
     ///
     /// 返回本次实际消费掉的粗域位掩码；保留 bit 0（旧 `Observed` 兼容位）与 bit 7（`WATCH_HAS_LOT`）。
@@ -492,6 +511,209 @@ impl WatchParkingLot {
     }
 }
 
+/// 布局/显示/查询缓存统一的 48B 轻量失效快照（`Copy`，零堆分配、零 `cert_pool`、零 GC 根占用）。
+///
+/// 绑定：
+/// - `heap_identity`：防止跨 World / 跨堆复用误判；
+/// - `epochs`：四域广播条件变量版本号快照（`face` / `display` / `category` / `invisibility`）；
+/// - `overflow_epoch`：线程本地有界图打标溢出计数器（若本次扫描中存在超过 `MAX_WATCH_GRAPH_NODES`
+///   的超大病理堆图，自动递增值令 `unchanged()` 严格 fail-closed 返回 `false`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayWatchSnapshot {
+    pub heap_identity: usize,
+    pub epochs: DisplayEpochSnapshot,
+    pub overflow_epoch: u64,
+}
+
+impl DisplayWatchSnapshot {
+    /// 捕获当前线程已安装堆的四域显示监视快照（未安装堆时返回 `None`）。
+    #[inline]
+    pub fn capture() -> Option<Self> {
+        super::gc_thread::current_display_watch_snapshot()
+    }
+
+    /// 校验当前堆与快照期间完全一致：同一堆、四域均未发生监听写、且未触发有界图打标溢出。
+    #[inline]
+    pub fn unchanged(&self) -> bool {
+        super::gc_thread::current_display_watch_snapshot().is_some_and(|cur| cur == *self)
+    }
+}
+
+/// 单节点粗域打标快路径：直接对单个堆对象 `value` 点亮 `mask` 中的粗域位（零递归、零栈开销）。
+#[inline(always)]
+pub fn watch_heap_object_domain(value: crate::tagged::value::TaggedValue, mask: u8) {
+    let bits = mask & WATCH_DOMAIN_MASK;
+    if bits == 0 || !value.is_heap_object() {
+        return;
+    }
+    let addr = value.bits() & !crate::tagged::value::TAG_MASK;
+    if addr == 0 {
+        return;
+    }
+    // SAFETY: `value.is_heap_object()` 保证非空偏移 0 为存活 `GcHeader`（含 24B 有头 Cons 与 CoW 映射堆）。
+    let watch = unsafe { (*(addr as *const GcHeader)).watch_mask() };
+    if (watch.load(Ordering::Relaxed) & bits) != bits {
+        watch.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+/// 有界递归图打标上限（覆盖所有真实 face plist / display spec / display-table / overlay 属性，
+/// 遇到病理级超大链表或图时 fail-closed 递增溢出计数并返回 `false`）。
+const MAX_WATCH_GRAPH_NODES: usize = 2048;
+
+/// 递归为堆对象图（Cons / String / Vector / Record / CharTable / SubCharTable / Overlay 等）
+/// 全部可达节点点亮指定 `WATCH_*` 粗域监视位。
+///
+/// 关键正确性不变量：
+/// - 使用本次调用私有的已访集合防环，**绝不因节点已有旧 epoch 的 `watch_mask` 而跳过子图**，
+///   确保子节点在上轮被 One-Shot 消费后，下轮重扫时必被重新点亮；
+/// - 对已经携带全部 `bits` 的节点仅读不写 `fetch_or`，避免 CoW 脏页与跨核 cache-line 弹跳；
+/// - 超过 [`MAX_WATCH_GRAPH_NODES`] 时递增线程本地溢出计数并返回 `false`，保证 fail-closed。
+#[inline]
+pub fn watch_heap_graph(value: crate::tagged::value::TaggedValue, mask: u8) -> bool {
+    let bits = mask & WATCH_DOMAIN_MASK;
+    if bits == 0 || !value.is_heap_object() {
+        return true;
+    }
+    watch_heap_graph_slow(value, bits)
+}
+
+fn watch_heap_graph_slow(root: crate::tagged::value::TaggedValue, bits: u8) -> bool {
+    use crate::tagged::header::{
+        CharTableObj, ConsCell, RecordObj, SubCharTableObj, VecLikeHeader, VecLikeType, VectorObj,
+    };
+    use crate::tagged::value::{TAG_CONS, TAG_MASK, TAG_STRING, TAG_VECLIKE, TaggedValue};
+
+    let mut worklist: SmallVec<[TaggedValue; 32]> = SmallVec::new();
+    let mut visited_small: SmallVec<[usize; 64]> = SmallVec::new();
+    let mut visited_large: Option<rustc_hash::FxHashSet<usize>> = None;
+    let mut count = 0usize;
+
+    worklist.push(root);
+    while let Some(v) = worklist.pop() {
+        let tag = v.bits() & TAG_MASK;
+        let addr = v.bits() & !TAG_MASK;
+        if addr == 0 {
+            continue;
+        }
+        // 本次遍历私有去重防环
+        let is_new = if let Some(set) = visited_large.as_mut() {
+            set.insert(addr)
+        } else if visited_small.contains(&addr) {
+            false
+        } else if visited_small.len() < 64 {
+            visited_small.push(addr);
+            true
+        } else {
+            let mut set =
+                rustc_hash::FxHashSet::with_capacity_and_hasher(128, Default::default());
+            for &a in &visited_small {
+                set.insert(a);
+            }
+            let inserted = set.insert(addr);
+            visited_large = Some(set);
+            inserted
+        };
+        if !is_new {
+            continue;
+        }
+        count += 1;
+        if count > MAX_WATCH_GRAPH_NODES {
+            super::gc_thread::note_watch_graph_overflow();
+            return false;
+        }
+
+        // SAFETY: `v` 来自可达堆对象图，非空对齐地址偏移 0 指向存活 `GcHeader`。
+        let watch = unsafe { (*(addr as *const GcHeader)).watch_mask() };
+        if (watch.load(Ordering::Relaxed) & bits) != bits {
+            watch.fetch_or(bits, Ordering::AcqRel);
+        }
+
+        match tag {
+            TAG_CONS => {
+                // SAFETY: `TAG_CONS` 指向存活 24B 有头 `ConsCell`。
+                let cell = unsafe { &*(addr as *const ConsCell) };
+                let cdr = unsafe { cell.cdr() };
+                if cdr.is_heap_object() {
+                    worklist.push(cdr);
+                }
+                let car = cell.car();
+                if car.is_heap_object() {
+                    worklist.push(car);
+                }
+            }
+            TAG_STRING => {
+                // `StringObj` 字节写（`StringData`）与侧表文本属性写（`StringTextProps`）
+                // 均经 `note_heap_write` 触发本对象 `GcHeader::watch_mask`，无需再展子图。
+            }
+            TAG_VECLIKE => {
+                // SAFETY: `TAG_VECLIKE` 指向存活 `VecLikeHeader`。
+                let vh = unsafe { &*(addr as *const VecLikeHeader) };
+                match vh.type_tag {
+                    VecLikeType::Vector => {
+                        let vec_obj = unsafe { &*(addr as *const VectorObj) };
+                        for &elem in vec_obj.data.iter() {
+                            if elem.is_heap_object() {
+                                worklist.push(elem);
+                            }
+                        }
+                    }
+                    VecLikeType::Record => {
+                        let rec_obj = unsafe { &*(addr as *const RecordObj) };
+                        for &elem in rec_obj.data.iter() {
+                            if elem.is_heap_object() {
+                                worklist.push(elem);
+                            }
+                        }
+                    }
+                    VecLikeType::CharTable => {
+                        let ct = unsafe { &*(addr as *const CharTableObj) };
+                        let defalt = ct.defalt.get();
+                        if defalt.is_heap_object() {
+                            worklist.push(defalt);
+                        }
+                        let parent = ct.parent.get();
+                        if parent.is_heap_object() {
+                            worklist.push(parent);
+                        }
+                        // 纯 `WATCH_CATEGORY` 扫描时 `chartab.rs` 已直标全部访问到的子表与
+                        // ~19k `BoolVector` 叶子，这里不重复展开避免误触 2048 节点上限；
+                        // `display-table` / `composition-function-table` 等其余表正常展开。
+                        if bits != WATCH_CATEGORY {
+                            for slot in &ct.contents {
+                                let child = slot.get();
+                                if child.is_heap_object() {
+                                    worklist.push(child);
+                                }
+                            }
+                            for &extra in ct.extras.iter() {
+                                if extra.is_heap_object() {
+                                    worklist.push(extra);
+                                }
+                            }
+                        }
+                    }
+                    VecLikeType::SubCharTable => {
+                        if bits != WATCH_CATEGORY {
+                            let sub = unsafe { &*(addr as *const SubCharTableObj) };
+                            for &child in sub.contents.iter() {
+                                if child.is_heap_object() {
+                                    worklist.push(child);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // BoolVector / HashTable / Overlay / Marker / ByteCode 等写路径均直接命中自身 `GcHeader`。
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +904,86 @@ mod tests {
         assert!(ob.watch_symbol_fn(sym, sig_global_fn.handle()));
         ob.invalidate_all_function_bindings(crate::symbol::FunctionEpochBump::InternalCellWrite);
         assert!(sig_global_fn.is_dirty());
+    }
+
+    #[test]
+    fn display_watch_snapshot_tracks_heap_graph_cycles_and_symbol_display_epoch() {
+        use crate::intern::intern;
+        use crate::symbol::Obarray;
+        use crate::tagged::gc::{TestHeap, set_tagged_heap};
+        use crate::value::Value;
+
+        let mut heap = TestHeap::new();
+        set_tagged_heap(&mut heap);
+
+        // 1. 嵌套 face plist（含字符串）图打标与二连写重打标（防止父旧子新漏唤醒）
+        let color = Value::string("#ff0000");
+        let tail = Value::cons(color, Value::NIL);
+        let head = Value::cons(Value::symbol(":foreground"), tail);
+
+        let snap0 = DisplayWatchSnapshot::capture().expect("heap installed");
+        assert!(watch_heap_graph(head, WATCH_FACE));
+        assert!(snap0.unchanged());
+
+        // 第一次修改子节点 tail：应仅推进 face_global，令 snap0 失效
+        tail.set_car(Value::symbol("red"));
+        assert!(!snap0.unchanged());
+
+        // 第二轮重扫：虽然 head 仍带着 WATCH_FACE，但绝不可跳过子节点 tail！
+        let snap1 = DisplayWatchSnapshot::capture().expect("heap installed");
+        assert!(watch_heap_graph(head, WATCH_FACE));
+        assert!(snap1.unchanged());
+
+        // 第二次修改子节点 tail：必须再次推进 face_global！
+        tail.set_car(Value::symbol("blue"));
+        assert!(!snap1.unchanged());
+
+        // 2. 环形链表必须有界安全终止（不死循环、不误溢出）
+        let cyc_a = Value::cons(Value::fixnum(1), Value::NIL);
+        let cyc_b = Value::cons(Value::fixnum(2), cyc_a);
+        cyc_a.set_cdr(cyc_b);
+        let snap_cyc = DisplayWatchSnapshot::capture().expect("heap installed");
+        assert!(watch_heap_graph(cyc_a, WATCH_DISPLAY));
+        assert!(snap_cyc.unchanged());
+        cyc_b.set_car(Value::fixnum(99));
+        assert!(!snap_cyc.unchanged());
+
+        // 3. LispSymbol::SYM_WATCH_DISPLAY_EPOCH（已建槽 + 未建槽 + plist 写）
+        let mut ob = Obarray::new();
+        let arrow = intern("phase3-custom-arrow-sym");
+        ob.set_symbol_value_id(arrow, Value::NIL);
+        let snap_sym = DisplayWatchSnapshot::capture().expect("heap installed");
+        ob.watch_existing_symbol_display_epoch(arrow);
+        assert!(
+            !ob.is_plain_value_cell_id(arrow),
+            "SYM_WATCH_DISPLAY_EPOCH must reject inline fast path"
+        );
+        assert!(snap_sym.unchanged());
+        ob.set_symbol_value_id(arrow, Value::fixnum(7));
+        assert!(!snap_sym.unchanged());
+        // One-Shot 自愈后恢复快路径
+        assert!(ob.is_plain_value_cell_id(arrow));
+
+        // category symbol plist 写触发 display + face + invisibility 推进
+        let cat_sym = intern("phase3-category-sym");
+        let prop_face = intern("face");
+        ob.set_symbol_value_id(cat_sym, Value::NIL);
+        let snap_plist = DisplayWatchSnapshot::capture().expect("heap installed");
+        ob.watch_existing_symbol_display_epoch(cat_sym);
+        ob.put_property_id(cat_sym, prop_face, Value::symbol("bold"))
+            .expect("put prop");
+        assert!(!snap_plist.unchanged());
+        assert_ne!(
+            DisplayWatchSnapshot::capture().unwrap().epochs.face,
+            snap_plist.epochs.face
+        );
+
+        // 未建槽符号首次建槽触发兜底推进
+        let unslotted = intern("phase3-never-slotted-sym");
+        let snap_unslotted = DisplayWatchSnapshot::capture().expect("heap installed");
+        ob.watch_existing_symbol_display_epoch(unslotted);
+        assert!(snap_unslotted.unchanged());
+        ob.set_symbol_value_id(unslotted, Value::T);
+        assert!(!snap_unslotted.unchanged());
     }
 }

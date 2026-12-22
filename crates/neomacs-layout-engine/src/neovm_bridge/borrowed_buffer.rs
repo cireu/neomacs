@@ -73,7 +73,11 @@ impl LayoutBufferView for BorrowedLayoutBuffer<'_> {
     }
 
     fn layout_buffer_local_value(&self, var: LayoutVar) -> Option<Value> {
-        self.vars[var as usize]
+        let val = self.vars[var as usize];
+        if let Some(v) = val {
+            super::watch_layout_value(v, super::watch_domain_for_layout_var(var));
+        }
+        val
     }
 
     fn layout_point_min_emacs_byte_pos(&self) -> EmacsBytePos {
@@ -142,8 +146,13 @@ impl LayoutBufferView for BorrowedLayoutBuffer<'_> {
     }
 
     fn layout_text_prop_at_emacs_byte_pos(&self, pos: EmacsBytePos, name: Value) -> Option<Value> {
-        self.buffer
-            .text_props_get_property_at_emacs_byte_pos(pos, name)
+        let val = self
+            .buffer
+            .text_props_get_property_at_emacs_byte_pos(pos, name);
+        if let Some(v) = val {
+            super::watch_layout_value(v, super::watch_domain_for_property(name));
+        }
+        val
     }
 
     #[cfg(test)]
@@ -197,8 +206,13 @@ impl LayoutBufferView for BorrowedLayoutBuffer<'_> {
         name: Value,
         max_len: Option<usize>,
     ) -> Option<(Value, CharPos0, CharPos0)> {
-        self.buffer
-            .text_props_single_property_unclipped_char_range(pos, name, max_len)
+        let hit = self
+            .buffer
+            .text_props_single_property_unclipped_char_range(pos, name, max_len);
+        if let Some((v, _, _)) = hit {
+            super::watch_layout_value(v, super::watch_domain_for_property(name));
+        }
+        hit
     }
 
     fn layout_next_watched_text_prop_state_change_after_emacs_byte_pos(

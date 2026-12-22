@@ -7874,7 +7874,7 @@ impl LayoutEngine {
             ),
             ..RedisplayLispLedger::default()
         };
-        let (query, mut collections, lifetime, pending_survived) = {
+        let (query, watch_snapshot, lifetime, pending_survived) = {
             let mut pass = 0usize;
             loop {
                 query_lisp_ledger.query_pass_allows_sync_image_retry =
@@ -7932,7 +7932,7 @@ impl LayoutEngine {
                             | neovm_core::window::WindowLayoutQueryScope::PixelsUntil { .. }
                             | neovm_core::window::WindowLayoutQueryScope::PixelsGeometryUntil { .. }
                     );
-                let (query, collections) =
+                let (query, watch_snapshot) =
                     if let neovm_core::window::WindowLayoutQueryScope::Position { target } = scope {
                         let request = position_chrome::Request::new(frame_id, window_id, target);
                         let mut run = position_chrome::QueryRun::new(
@@ -7941,47 +7941,38 @@ impl LayoutEngine {
                             &mut query_lisp_ledger,
                             request,
                         );
-                        neovm_core::tagged::collection_reads::capture_normalized_for_memo(
-                            neovm_core::tagged::collection_reads::ReleasableMemoKind::Query,
-                            &mut run,
-                            |run| run.normalize(),
-                            |run| run.read(),
-                        )
+                        run.normalize();
+                        let watch = neovm_core::tagged::gc::DisplayWatchSnapshot::capture();
+                        let query = run.read();
+                        (query, watch.filter(neovm_core::tagged::gc::DisplayWatchSnapshot::unchanged))
                     } else if matches!(
                         scope,
                         neovm_core::window::WindowLayoutQueryScope::Rows { .. }
                             | neovm_core::window::WindowLayoutQueryScope::RowGeometry { .. }
                     ) {
                         let face_services = rows_face_services::RowsFaceServiceFactory::new();
-                        let captured =
-                            neovm_core::tagged::collection_reads::capture_normalized_for_memo(
-                                neovm_core::tagged::collection_reads::ReleasableMemoKind::Query,
+                        evaluator.sync_runtime_faces_for_frame(frame_id);
+                        let watch = neovm_core::tagged::gc::DisplayWatchSnapshot::capture();
+                        let query = self
+                            .layout_frame_rust_with_face_services(
                                 evaluator,
-                                |evaluator| {
-                                    evaluator.sync_runtime_faces_for_frame(frame_id);
-                                },
-                                |evaluator| {
-                                    self.layout_frame_rust_with_face_services(
-                                        evaluator,
-                                        frame_id,
-                                        LayoutPurpose::SynchronousQuery { window_id, scope },
-                                        lifetime.as_mut().and_then(|pending| pending.as_mut().ok()),
-                                        #[cfg(test)]
-                                        None,
-                                        &face_services,
-                                        None,
-                                        Some(&mut query_lisp_ledger),
-                                    )
-                                    .into_query()
-                                },
-                            );
+                                frame_id,
+                                LayoutPurpose::SynchronousQuery { window_id, scope },
+                                lifetime.as_mut().and_then(|pending| pending.as_mut().ok()),
+                                #[cfg(test)]
+                                None,
+                                &face_services,
+                                None,
+                                Some(&mut query_lisp_ledger),
+                            )
+                            .into_query();
                         if let Some(producer) =
                             lifetime.as_mut().and_then(|pending| pending.as_mut().ok())
                         {
                             producer.note_face_entry(Some(face_services.cold_entry()));
                             producer.note_diagnostic_effects(face_services.diagnostic_effects());
                         }
-                        captured
+                        (query, watch.filter(neovm_core::tagged::gc::DisplayWatchSnapshot::unchanged))
                     } else if skip_collection_capture {
                         evaluator.sync_runtime_faces_for_frame(frame_id);
                         let query = self
@@ -7999,27 +7990,22 @@ impl LayoutEngine {
                             .into_query();
                         (query, None)
                     } else {
-                        neovm_core::tagged::collection_reads::capture_normalized_for_memo(
-                            neovm_core::tagged::collection_reads::ReleasableMemoKind::Query,
-                            evaluator,
-                            |evaluator| {
-                                evaluator.sync_runtime_faces_for_frame(frame_id);
-                            },
-                            |evaluator| {
-                                self.layout_frame_rust_with_face_services(
-                                    evaluator,
-                                    frame_id,
-                                    LayoutPurpose::SynchronousQuery { window_id, scope },
-                                    lifetime.as_mut().and_then(|pending| pending.as_mut().ok()),
-                                    #[cfg(test)]
-                                    None,
-                                    &rows_face_services::NoopFaceServiceFactory,
-                                    None,
-                                    Some(&mut query_lisp_ledger),
-                                )
-                                .into_query()
-                            },
-                        )
+                        evaluator.sync_runtime_faces_for_frame(frame_id);
+                        let watch = neovm_core::tagged::gc::DisplayWatchSnapshot::capture();
+                        let query = self
+                            .layout_frame_rust_with_face_services(
+                                evaluator,
+                                frame_id,
+                                LayoutPurpose::SynchronousQuery { window_id, scope },
+                                lifetime.as_mut().and_then(|pending| pending.as_mut().ok()),
+                                #[cfg(test)]
+                                None,
+                                &rows_face_services::NoopFaceServiceFactory,
+                                None,
+                                Some(&mut query_lisp_ledger),
+                            )
+                            .into_query();
+                        (query, watch.filter(neovm_core::tagged::gc::DisplayWatchSnapshot::unchanged))
                     };
                 let raw_pending = self.pending_sync_images.take();
                 let pending_survived = raw_pending
@@ -8040,7 +8026,7 @@ impl LayoutEngine {
                              skipping query_cache admission"
                         );
                     }
-                    break (query, collections, lifetime, pending_survived);
+                    break (query, watch_snapshot, lifetime, pending_survived);
                 }
                 drop(lifetime);
                 // Resolve cold pending images OUTSIDE layout while no `&Value`
@@ -8092,7 +8078,7 @@ impl LayoutEngine {
                     self,
                     evaluator,
                     query,
-                    collections.take(),
+                    watch_snapshot.is_some(),
                 );
                 query = completed.canonical_query;
                 candidate = completed.candidate;
@@ -8104,7 +8090,7 @@ impl LayoutEngine {
                     self,
                     evaluator,
                     &query,
-                    collections.as_ref(),
+                    watch_snapshot.is_some(),
                 )
             };
             #[cfg(test)]
@@ -8119,12 +8105,12 @@ impl LayoutEngine {
             if certified_rows {
                 if let Some(candidate) = candidate {
                     // All arbitrary trace/sink boundaries precede this original
-                    // epoch/source/read-set revalidation and native insertion.
+                    // epoch/source/watch revalidation and native insertion.
                     self.query_cache.remember_certified(evaluator, candidate);
                 }
             } else if !text_extent
                 && self.query_body_cache_state == QueryBodyCacheState::Produced
-                && let Some(collections) = collections
+                && let Some(watch) = watch_snapshot
             {
                 self.query_cache.remember(
                     evaluator,
@@ -8132,7 +8118,7 @@ impl LayoutEngine {
                     window_id,
                     scope,
                     &query,
-                    collections,
+                    watch,
                     query_restart_rows,
                     self.query_row_coverage,
                     self.query_target_prefix_policy,

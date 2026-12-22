@@ -10,7 +10,6 @@ use neovm_core::{
         eval::{RowsDependencyMetadata, RowsObservationEpoch, RowsObservationRefusal},
         xdisp::RedisplayFontificationWitness,
     },
-    tagged::collection_reads::CollectionReads,
     window::{
         FrameId, Window, WindowDisplaySnapshot, WindowId, WindowLayoutAttemptFreshness,
         WindowLayoutQuery, WindowLayoutQueryScope,
@@ -105,7 +104,7 @@ pub(super) struct Producer {
 /// Borrows the exact read set and numeric geometry; never retains Lisp Values.
 /// No Debug implementation can format the geometry while its lease is active.
 struct Completed<'a> {
-    dependencies: RowsDependencyMetadata<'a>,
+    dependencies: RowsDependencyMetadata,
     geometry: &'a WindowDisplaySnapshot,
     _source: BufferSourceReadLease<'a>,
     origin: CompletedOrigin,
@@ -285,7 +284,7 @@ impl Producer {
         engine: &LayoutEngine,
         context: &'a Context,
         query: &'a WindowLayoutQuery,
-        reads: Option<&'a CollectionReads>,
+        watch_ok: bool,
     ) -> Result<Completed<'a>, Refusal> {
         if !matches!(self.fontification, FontificationSeal::NoDemand) {
             return Err(Refusal::Fontification);
@@ -306,13 +305,13 @@ impl Producer {
         if engine.font_metrics.is_some() {
             return Err(Refusal::FontServices);
         }
-        // Classify the actual producer seals before an incoherent capture
-        // can mask their refusal. Missing reads still forbid completion.
-        let reads = reads.ok_or(Refusal::Collections)?;
+        if !watch_ok {
+            return Err(Refusal::Collections);
+        }
         // Every native owner/driver/idle/count check precedes saved-key
         // classification AND the first short source lease/header read.
         context.static_rows_observation_current(&self.epoch)?;
-        let dependencies = context.finish_static_rows_observation(self.epoch, reads)?;
+        let dependencies = context.finish_static_rows_observation(self.epoch)?;
         let window = context
             .frame_manager()
             .get(self.frame)
@@ -401,11 +400,10 @@ pub(super) fn finish_for_admission(
     engine: &LayoutEngine,
     context: &Context,
     query: WindowLayoutQuery,
-    reads: Option<CollectionReads>,
+    watch_ok: bool,
 ) -> AdmissionCompletion {
     let (report, facts) = {
-        let result =
-            pending.and_then(|producer| producer.finish(engine, context, &query, reads.as_ref()));
+        let result = pending.and_then(|producer| producer.finish(engine, context, &query, watch_ok));
         match result {
             Ok(proof) => {
                 let report = Report::Certified {
@@ -421,7 +419,7 @@ pub(super) fn finish_for_admission(
                 } = proof;
                 let epoch = dependencies.into_original_epoch();
                 drop(source_lease);
-                // The lease and every borrow of query/reads end before any trace,
+                // The lease and every borrow of query end before any trace,
                 // sink or owned publication candidate can escape this function.
                 match origin.admission {
                     Some(admission) => (
@@ -445,23 +443,18 @@ pub(super) fn finish_for_admission(
             Err(refusal) => (Report::Refused(refusal), None),
         }
     };
-    match (facts, reads) {
-        (Some(facts), Some(reads)) => {
+    match facts {
+        Some(facts) => {
             // finish checked the unchanged existing cache budget before this
             // sole numeric clone, replacing the previous remember-time clone.
             let canonical_query = query.clone();
             AdmissionCompletion {
                 canonical_query,
                 report,
-                candidate: Some(PublicationCandidate::from_finished(facts, query, reads)),
+                candidate: Some(PublicationCandidate::from_finished(facts, query)),
             }
         }
-        (Some(_), None) => AdmissionCompletion {
-            canonical_query: query,
-            report: Report::Refused(Refusal::Collections),
-            candidate: None,
-        },
-        (None, Some(_) | None) => AdmissionCompletion {
+        None => AdmissionCompletion {
             canonical_query: query,
             report,
             candidate: None,
@@ -479,9 +472,9 @@ pub(super) fn finish_and_drop(
     engine: &LayoutEngine,
     context: &Context,
     query: &WindowLayoutQuery,
-    reads: Option<&CollectionReads>,
+    watch_ok: bool,
 ) -> Report {
-    let result = pending.and_then(|producer| producer.finish(engine, context, query, reads));
+    let result = pending.and_then(|producer| producer.finish(engine, context, query, watch_ok));
     let report = match result {
         Ok(proof) => {
             // The proof is consumed only for this observation's numeric report.

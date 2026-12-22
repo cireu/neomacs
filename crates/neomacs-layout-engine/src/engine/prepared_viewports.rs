@@ -22,7 +22,7 @@ use crate::frame_visual_history::FrameVisualHistory;
 use crate::incremental_layout::WindowDelta;
 use neomacs_display_protocol::GlyphRowRole;
 use neovm_core::buffer::CharPos0;
-use neovm_core::tagged::collection_reads::CollectionReads;
+use neovm_core::tagged::gc::DisplayWatchSnapshot;
 use std::collections::VecDeque;
 
 const MAX_VIEWPORTS: usize = 8;
@@ -174,12 +174,12 @@ impl PreparedViewports {
         window: DisplayWindowId,
         retained: RetainedWindowMatrix,
         faces: PreparedFaceSnapshot,
-        reads: CollectionReads,
+        watch: DisplayWatchSnapshot,
         source_roots: Vec<neovm_core::emacs_core::owned_roots::OwnedRoots>,
         complete_viewport: bool,
         query_freshness: Option<neovm_core::window::WindowDisplaySnapshotFreshness>,
     ) -> bool {
-        let cursor_sources = CursorSourceDependencies::from_prepared_rows(reads, source_roots);
+        let cursor_sources = CursorSourceDependencies::from_prepared_rows(watch, source_roots);
         if !cursor_sources.can_replay() || !cursor_sources.unchanged() {
             return false;
         }

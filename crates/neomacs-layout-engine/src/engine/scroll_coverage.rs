@@ -19,7 +19,8 @@ use crate::row_layout::worker::{RowJobTicket, RowWorker};
 use crate::string_property_snapshot::StringSourceRootScope;
 use crate::window_output::prepared_body::position_buffer_rows;
 use neovm_core::buffer::CharPos0;
-use neovm_core::tagged::collection_reads::{self, CollectionReads};
+use neovm_core::tagged::gc::{DisplayWatchSnapshot, watch_heap_graph};
+use neovm_core::tagged::header::WATCH_DISPLAY;
 use neovm_core::window::DisplayFrameExt;
 use neovm_core::window::DisplayFrameManagerExt;
 use neovm_core::window::{FrameId, WindowId};
@@ -40,14 +41,19 @@ pub(super) fn inactive_overlay_arrows(
     };
     let mut tail =
         read(crate::fixed_symbols::OVERLAY_ARROW_VARIABLE_LIST.id()).unwrap_or(Value::NIL);
+    let _ = watch_heap_graph(tail, WATCH_DISPLAY);
     for _ in 0..32 {
         if !tail.is_cons() {
             return true;
         }
-        if let Some(sym) = tail.cons_car().as_bare_symbol_id()
-            && read(sym).is_some_and(|value| !value.is_nil())
-        {
-            return false;
+        if let Some(sym) = tail.cons_car().as_bare_symbol_id() {
+            evaluator.obarray().watch_existing_symbol_display_epoch(sym);
+            if read(sym).is_some_and(|value| {
+                let _ = watch_heap_graph(value, WATCH_DISPLAY);
+                !value.is_nil()
+            }) {
+                return false;
+            }
         }
         tail = tail.cons_cdr();
     }
@@ -73,7 +79,7 @@ impl ScrollCoverageProgress {
 struct Admission {
     roots: Vec<neovm_core::emacs_core::owned_roots::OwnedRoots>,
     display_strings: Vec<neovm_core::tagged::transport::SharedRoot>,
-    reads: CollectionReads,
+    watch: DisplayWatchSnapshot,
     frame: FrameId,
     window: DisplayWindowId,
     ticket: RowJobTicket,
@@ -86,7 +92,7 @@ struct Admission {
 struct Capture {
     roots: Vec<neovm_core::emacs_core::owned_roots::OwnedRoots>,
     display_strings: Vec<neovm_core::tagged::transport::SharedRoot>,
-    reads: Option<CollectionReads>,
+    watch: Option<DisplayWatchSnapshot>,
     frame: FrameId,
     window: WindowId,
     retained: RetainedWindowMatrix,
@@ -249,7 +255,7 @@ impl ScrollCoverage {
         if admission.ticket != result.ticket
             || admission.retained.key.fontset_generation
                 != neovm_core::emacs_core::fontset::fontset_generation()
-            || !admission.reads.unchanged()
+            || !admission.watch.unchanged()
         {
             return Err(RowProgramError::Cancelled);
         }
@@ -405,7 +411,7 @@ impl ScrollCoverage {
             admission.window,
             admission.retained,
             admission.faces,
-            admission.reads,
+            admission.watch,
             admission.roots,
             complete_viewport,
             query_freshness,
@@ -1147,7 +1153,7 @@ impl LayoutEngine {
         self.scroll_coverage.capture = Some(Capture {
             roots: Vec::new(),
             display_strings: Vec::new(),
-            reads: None,
+            watch: None,
             frame,
             window,
             retained,
@@ -1217,23 +1223,19 @@ impl LayoutEngine {
                 .map_err(|_| RowProgramError::Unsupported)?,
             None => arena.begin_attempt(),
         };
-        // Each idle step extends the exact main-thread read certificate.
-        // No Lisp values or collection identities are sent to the worker.
-        let (result, reads) = collection_reads::capture_for_memo(
-            collection_reads::ReleasableMemoKind::Layout,
-            || {
-                if capture
-                    .reads
-                    .as_ref()
-                    .is_some_and(|reads| !reads.unchanged_and_observe())
-                {
+        // Phase 3：跨空闲步骤统一复用首步捕获的 48B `DisplayWatchSnapshot`（零 `CollectionReads` / 零 `cert_pool`）。
+        let watch = match capture.watch {
+            Some(existing) => {
+                if !existing.unchanged() {
                     return Err(RowProgramError::Cancelled);
                 }
-                self.capture_scroll_row(evaluator, &mut capture)
-            },
-        );
+                existing
+            }
+            None => DisplayWatchSnapshot::capture().ok_or(RowProgramError::Budget)?,
+        };
+        let result = self.capture_scroll_row(evaluator, &mut capture);
         // Unsupported source syntax ends this page, not its already complete
-        // prefix. Cancellation and a failed dependency certificate still
+        // prefix. Cancellation and a failed watch snapshot still
         // reject the whole page, including work captured in earlier steps.
         let frontier = match result {
             Ok(()) => false,
@@ -1255,7 +1257,10 @@ impl LayoutEngine {
             ) if !capture.programs.is_empty() => true,
             Err(error) => return Err(error),
         };
-        capture.reads = Some(reads.ok_or(RowProgramError::Budget)?);
+        if !watch.unchanged() {
+            return Err(RowProgramError::Cancelled);
+        }
+        capture.watch = Some(watch);
         // Reserve after every bounded step: an intervening timer redisplay
         // may seal another arena generation before the next idle wake.
         let faces = self
@@ -1294,19 +1299,9 @@ impl LayoutEngine {
                     .count()
                     >= 4
             {
-                let (valid, reads) = collection_reads::capture_for_memo(
-                    collection_reads::ReleasableMemoKind::Layout,
-                    || {
-                        capture
-                            .reads
-                            .as_ref()
-                            .is_some_and(CollectionReads::unchanged_and_observe)
-                    },
-                );
-                if !valid {
+                if !watch.unchanged() {
                     return Err(RowProgramError::Cancelled);
                 }
-                let reads = reads.ok_or(RowProgramError::Budget)?;
                 let ticket = self
                     .scroll_coverage
                     .worker
@@ -1317,7 +1312,7 @@ impl LayoutEngine {
                 self.scroll_coverage.admission = Some(Admission {
                     roots: capture.roots.clone(),
                     display_strings: capture.display_strings.clone(),
-                    reads,
+                    watch,
                     frame: capture.frame,
                     window: DisplayWindowId::new(capture.window.0 as i64),
                     ticket,
@@ -1337,7 +1332,7 @@ impl LayoutEngine {
         self.scroll_coverage.admission = Some(Admission {
             roots: capture.roots,
             display_strings: capture.display_strings,
-            reads: capture.reads.ok_or(RowProgramError::Unsupported)?,
+            watch: capture.watch.ok_or(RowProgramError::Unsupported)?,
             frame: capture.frame,
             window: DisplayWindowId::new(capture.window.0 as i64),
             ticket,

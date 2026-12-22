@@ -246,16 +246,24 @@ impl<'a> LayoutOverlays<'a> {
             .any(|property| self.may_contain_property(property))
     }
     pub(crate) fn overlay_plist(self, overlay: Value) -> Option<Value> {
-        match self {
+        let val = match self {
             Self::Snapshot(list) => OverlayRead::overlay_plist(list, overlay),
             Self::Live(live) => OverlayRead::overlay_plist(live, overlay),
+        };
+        if let Some(v) = val {
+            watch_layout_value(v, neovm_core::tagged::header::WATCH_DISPLAY);
         }
+        val
     }
     pub(crate) fn overlay_get_named(self, overlay: Value, prop_name: Value) -> Option<Value> {
-        match self {
+        let val = match self {
             Self::Snapshot(list) => OverlayRead::overlay_get_named(list, overlay, prop_name),
             Self::Live(live) => OverlayRead::overlay_get_named(live, overlay, prop_name),
+        };
+        if let Some(v) = val {
+            watch_layout_value(v, watch_domain_for_property(prop_name));
         }
+        val
     }
     pub(crate) fn overlay_applies_to_window(self, overlay: Value, window_id: Option<u64>) -> bool {
         match self {
@@ -319,7 +327,7 @@ impl<'a> LayoutOverlays<'a> {
         property: Value,
         window_id: Option<u64>,
     ) -> Option<Value> {
-        match self {
+        let val = match self {
             Self::Snapshot(list) => {
                 OverlayRead::highest_priority_overlay_property_value_at_emacs_byte_pos(
                     list, pos, property, window_id,
@@ -330,7 +338,11 @@ impl<'a> LayoutOverlays<'a> {
                     live, pos, property, window_id,
                 )
             }
+        };
+        if let Some(v) = val {
+            watch_layout_value(v, watch_domain_for_property(property));
         }
+        val
     }
     pub(crate) fn sort_overlay_ids_by_priority_desc(self, overlay_ids: &mut [Value]) {
         match self {
@@ -648,9 +660,11 @@ pub(crate) struct BufferFaceRemapping {
 
 impl BufferFaceRemapping {
     pub(crate) fn capture(buffer: &impl LayoutBufferView) -> Self {
-        Self {
-            alist: buffer.layout_buffer_local_value(LayoutVar::FaceRemappingAlist),
+        let alist = buffer.layout_buffer_local_value(LayoutVar::FaceRemappingAlist);
+        if let Some(v) = alist {
+            watch_layout_value(v, neovm_core::tagged::header::WATCH_FACE);
         }
+        Self { alist }
     }
 
     fn alist(self) -> Option<Value> {
@@ -798,7 +812,11 @@ impl LayoutBufferView for Buffer {
     }
 
     fn layout_buffer_local_value(&self, var: LayoutVar) -> Option<Value> {
-        self.buffer_local_value_id(var.sym_id())
+        let val = self.buffer_local_value_id(var.sym_id());
+        if let Some(v) = val {
+            watch_layout_value(v, watch_domain_for_layout_var(var));
+        }
+        val
     }
 
     fn layout_point_min_emacs_byte_pos(&self) -> EmacsBytePos {
@@ -871,7 +889,11 @@ impl LayoutBufferView for Buffer {
     }
 
     fn layout_text_prop_at_emacs_byte_pos(&self, pos: EmacsBytePos, name: Value) -> Option<Value> {
-        self.text_props_get_property_at_emacs_byte_pos(pos, name)
+        let val = self.text_props_get_property_at_emacs_byte_pos(pos, name);
+        if let Some(v) = val {
+            watch_layout_value(v, watch_domain_for_property(name));
+        }
+        val
     }
 
     #[cfg(test)]
@@ -921,7 +943,11 @@ impl LayoutBufferView for Buffer {
         name: Value,
         max_len: Option<usize>,
     ) -> Option<(Value, CharPos0, CharPos0)> {
-        self.text_props_single_property_unclipped_char_range(pos, name, max_len)
+        let hit = self.text_props_single_property_unclipped_char_range(pos, name, max_len);
+        if let Some((v, _, _)) = hit {
+            watch_layout_value(v, watch_domain_for_property(name));
+        }
+        hit
     }
 
     fn layout_next_watched_text_prop_state_change_after_emacs_byte_pos(
@@ -957,6 +983,44 @@ impl LayoutBufferView for Buffer {
     }
 }
 
+/// 根据文本/Overlay 属性名选择对应的粗域监视掩码（零分配 `SymId` 精确匹配）。
+#[inline]
+pub(crate) fn watch_domain_for_property(prop: Value) -> u8 {
+    use neovm_core::tagged::header::{WATCH_DISPLAY, WATCH_FACE, WATCH_INVISIBILITY};
+    let Some(id) = prop.as_bare_symbol_id() else {
+        return WATCH_DISPLAY;
+    };
+    if id == crate::fixed_symbols::FACE.id()
+        || id == crate::fixed_symbols::FONT_LOCK_FACE.id()
+        || id == crate::fixed_symbols::MOUSE_FACE.id()
+    {
+        WATCH_FACE
+    } else if id == crate::fixed_symbols::INVISIBLE.id() {
+        WATCH_INVISIBILITY
+    } else {
+        WATCH_DISPLAY
+    }
+}
+
+/// 根据布局变量 `LayoutVar` 选择对应的粗域监视掩码。
+#[inline]
+pub(crate) fn watch_domain_for_layout_var(var: LayoutVar) -> u8 {
+    use neovm_core::tagged::header::{WATCH_DISPLAY, WATCH_FACE, WATCH_INVISIBILITY};
+    match var {
+        LayoutVar::FaceRemappingAlist => WATCH_FACE,
+        LayoutVar::BufferInvisibilitySpec => WATCH_INVISIBILITY,
+        _ => WATCH_DISPLAY,
+    }
+}
+
+/// 为布局读到的单个堆值递归打上对应粗域监视位（非堆对象 1 指令零开销跳过）。
+#[inline(always)]
+pub(crate) fn watch_layout_value(value: Value, mask: u8) {
+    if value.is_heap_object() {
+        let _ = neovm_core::tagged::gc::watch_heap_graph(value, mask);
+    }
+}
+
 /// GNU's read of a `DEFVAR_*` global from display code: `find_symbol_value`
 /// with `buffer_id` current.  xdisp.c calls `set_buffer_internal` before the
 /// reads that decide what to draw, so the buffer's slot/local binding, a live
@@ -967,7 +1031,11 @@ pub(crate) fn visible_display_value(
     buffer_id: neovm_core::buffer::BufferId,
     id: neovm_core::emacs_core::SymId,
 ) -> Option<Value> {
-    evaluator.variable_value_in_buffer(evaluator.buffer_manager().get(buffer_id), id)
+    let val = evaluator.variable_value_in_buffer(evaluator.buffer_manager().get(buffer_id), id);
+    if let Some(v) = val {
+        watch_layout_value(v, neovm_core::tagged::header::WATCH_DISPLAY);
+    }
+    val
 }
 
 /// [`visible_value`] starting from the variable's name (interned per call;
@@ -976,7 +1044,11 @@ pub(crate) fn visible_value_by_name(
     evaluator: &neovm_core::emacs_core::Context,
     name: &str,
 ) -> Option<Value> {
-    evaluator.builtin_var_value_by_name(name)
+    let val = evaluator.builtin_var_value_by_name(name);
+    if let Some(v) = val {
+        watch_layout_value(v, neovm_core::tagged::header::WATCH_DISPLAY);
+    }
+    val
 }
 
 /// The current-context visible read (`find_symbol_value` in whatever buffer
@@ -986,7 +1058,11 @@ pub(crate) fn visible_value(
     evaluator: &neovm_core::emacs_core::Context,
     id: neovm_core::emacs_core::SymId,
 ) -> Option<Value> {
-    evaluator.builtin_var_value(id)
+    let val = evaluator.builtin_var_value(id);
+    if let Some(v) = val {
+        watch_layout_value(v, neovm_core::tagged::header::WATCH_DISPLAY);
+    }
+    val
 }
 
 /// GNU's paragraph directions for one window.
@@ -1052,7 +1128,11 @@ fn effective_buffer_value(
     // buffer's slot/local binding, a live `let`, then the default.  The old
     // two-step read (buffer-local, else `vars.value`) answered the DEFAULT
     // cell for a buffer-local variable, so a dynamic binding was invisible.
-    vars.value_in_buffer(Some(buffer), var.sym_id())
+    let val = vars.value_in_buffer(Some(buffer), var.sym_id());
+    if let Some(v) = val {
+        watch_layout_value(v, watch_domain_for_layout_var(var));
+    }
+    val
 }
 
 fn frame_fixed_parameter_int(
@@ -1203,11 +1283,15 @@ fn effective_buffer_bool(buffer: &Buffer, vars: VariableView<'_>, var: LayoutVar
 }
 
 pub(crate) fn window_parameter_by_name(window: &Window, name: &str) -> Option<Value> {
-    window
+    let val = window
         .parameters()
         .iter()
         .find(|(key, _)| key.as_bare_symbol_name() == Some(name))
-        .map(|(_, value)| *value)
+        .map(|(_, value)| *value);
+    if let Some(v) = val {
+        watch_layout_value(v, neovm_core::tagged::header::WATCH_DISPLAY);
+    }
+    val
 }
 
 /// Boolean read of a display-time C variable whose GNU read happens with the
@@ -7597,6 +7681,9 @@ impl FaceResolver {
         if depth > 40 || face_ref.is_nil() || face_ref.is_bare_symbol_named("nil") {
             return None;
         }
+        if depth == 0 && face_ref.is_heap_object() {
+            watch_layout_value(face_ref, neovm_core::tagged::header::WATCH_FACE);
+        }
 
         if let Some(name) = Self::face_name_from_value(&face_ref) {
             let shared = self.resolve_named_face_overlay_spec(name, depth, diagnostics);
@@ -8649,6 +8736,7 @@ impl FaceResolver {
     /// Parse an inline face plist like `(:foreground "red" :weight bold)` into
     /// a `Face` object.  Handles the same keywords as GNU Emacs face specs.
     pub fn face_from_plist(&self, val: &Value) -> Option<NeoFace> {
+        watch_layout_value(*val, neovm_core::tagged::header::WATCH_FACE);
         let items = list_to_vec(val)?;
         Some(NeoFace::from_plist_realized_with_platform(
             "--inline--",

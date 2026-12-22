@@ -10,7 +10,10 @@ use neovm_core::{
         Context, Value,
         owned_roots::{OwnedRootRetainer, OwnedRoots},
     },
-    tagged::collection_reads::{self, CollectionReads},
+    tagged::{
+        gc::{DisplayWatchSnapshot, watch_heap_graph},
+        header::WATCH_DISPLAY,
+    },
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -31,12 +34,12 @@ const _: () = assert!(std::mem::size_of::<CaptureState>() == std::mem::size_of::
 
 #[derive(Debug)]
 struct Observation {
-    reads: Vec<CollectionReads>,
     roots: Vec<OwnedRoots>,
     // Source strings AND directly interpreted payload operands.
     strings: rustc_hash::FxHashSet<SourceObjectIdentity>,
     retainer: OwnedRootRetainer,
-    owner: Option<CollectionReads>,
+    /// Phase 3：捕获于扫描起点的 48B 四域显示监视快照（零 `CollectionReads` / 零 `cert_pool`）。
+    watch: Option<DisplayWatchSnapshot>,
     state: CaptureState,
 }
 // Pass-local scratch, deliberately thread-local (C4b-redisplay R2, peer
@@ -93,8 +96,7 @@ pub(crate) struct OrdinaryCursorSourceProof(());
 #[derive(Debug)]
 enum DependencyAuthority {
     Canonical {
-        owner: CollectionReads,
-        reads: Vec<CollectionReads>,
+        watch: DisplayWatchSnapshot,
         _roots: Vec<OwnedRoots>,
         strings: rustc_hash::FxHashSet<SourceObjectIdentity>,
         ordinary: Option<OrdinaryCursorSourceProof>,
@@ -102,7 +104,7 @@ enum DependencyAuthority {
     // Original prepared-row producer evidence and its original source leases.
     // The domain is opaque, so partial walks cannot claim subset inclusion.
     PreparedRows {
-        reads: CollectionReads,
+        watch: DisplayWatchSnapshot,
         _roots: Vec<OwnedRoots>,
     },
     PreparedUnion(Vec<CursorSourceDependencies>),
@@ -114,15 +116,11 @@ enum DependencyAuthority {
     },
 }
 impl CursorSourceDependencies {
-    /// Validate original mutator identity and bounded projected-write history;
-    /// propagate reads transitively, never rebase a skipped source walk.
+    /// 校验原始宿主堆标识、四域显示版本号与溢出计数均未发生变化（纯原子无锁校验）。
     pub(crate) fn unchanged(&self) -> bool {
         match self.0.as_ref() {
-            DependencyAuthority::Canonical { owner, reads, .. } => {
-                owner.unchanged_and_observe()
-                    && reads.iter().all(CollectionReads::unchanged_and_observe)
-            }
-            DependencyAuthority::PreparedRows { reads, .. } => reads.unchanged_and_observe(),
+            DependencyAuthority::Canonical { watch, .. } => watch.unchanged(),
+            DependencyAuthority::PreparedRows { watch, .. } => watch.unchanged(),
             DependencyAuthority::PreparedUnion(sources) => sources.iter().all(Self::unchanged),
             DependencyAuthority::FrameOnly { previous, fresh } => {
                 previous.unchanged() && fresh.unchanged()
@@ -150,9 +148,9 @@ impl CursorSourceDependencies {
     }
     /// Preserve a prepared page producer's original evidence and leases. This
     /// does not recapture or rebase dependencies when a cached page is selected.
-    pub(crate) fn from_prepared_rows(reads: CollectionReads, roots: Vec<OwnedRoots>) -> Self {
+    pub(crate) fn from_prepared_rows(watch: DisplayWatchSnapshot, roots: Vec<OwnedRoots>) -> Self {
         Self(Rc::new(DependencyAuthority::PreparedRows {
-            reads,
+            watch,
             _roots: roots,
         }))
     }
@@ -271,19 +269,17 @@ impl Capture {
             "layout producer walk started inside a host-service turn \
              (C4b-redisplay R2 invariant I2)"
         );
-        let (_, owner) =
-            collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::Layout, || ());
+        let watch = DisplayWatchSnapshot::capture();
         let previous = ACTIVE.with(|active| {
             active.replace(Some(Observation {
-                reads: Vec::new(),
                 roots: Vec::new(),
                 strings: rustc_hash::FxHashSet::default(),
-                state: if owner.is_some() {
+                state: if watch.is_some() {
                     CaptureState::Ordinary
                 } else {
                     CaptureState::Incomplete
                 },
-                owner,
+                watch,
                 retainer: context.owned_root_retainer(),
             }))
         });
@@ -295,9 +291,9 @@ impl Capture {
         ACTIVE.with(|active| {
             active.borrow().as_ref().is_some_and(|observation| {
                 observation
-                    .reads
-                    .iter()
-                    .all(CollectionReads::unchanged_and_observe)
+                    .watch
+                    .as_ref()
+                    .is_some_and(DisplayWatchSnapshot::unchanged)
             })
         })
     }
@@ -309,9 +305,9 @@ impl Capture {
             active.borrow().as_ref().is_some_and(|observation| {
                 observation.state == CaptureState::Ordinary
                     && observation
-                        .reads
-                        .iter()
-                        .all(CollectionReads::unchanged_and_observe)
+                        .watch
+                        .as_ref()
+                        .is_some_and(DisplayWatchSnapshot::unchanged)
             })
         })
     }
@@ -336,8 +332,7 @@ impl Capture {
         }
         Some(CursorSourceDependencies(Rc::new(
             DependencyAuthority::Canonical {
-                owner: observation.owner?,
-                reads: observation.reads,
+                watch: observation.watch?,
                 _roots: observation.roots,
                 strings: observation.strings,
                 ordinary: (observation.state == CaptureState::Ordinary)
@@ -355,20 +350,18 @@ impl Drop for Capture {
 }
 
 /// Root an original operand BEFORE its callback-free native projection and
-/// observe the actual decoder, including unsuccessful/absent lookups. Rooted
-/// ancestor graphs protect child identities while observed edges stay valid;
-/// changing an edge invalidates the original certificate before reuse.
-/// Operand identities also participate in partial-domain inclusion: observing
-/// a new face plist is not covered merely by having seen its string before.
+/// arm `WATCH_DISPLAY` across its reachable heap graph before projecting.
+/// Rooted ancestor graphs protect child identities while watched edges stay valid;
+/// changing an edge bumps `DomainWatchEpochs::display_global` before reuse.
 pub(crate) fn observe_projection<T>(value: Value, project: impl FnOnce() -> T) -> T {
     let rooted = ACTIVE.with(|active| {
         let mut active = active.borrow_mut();
         let observation = active.as_mut()?;
         assert_not_in_host_service_turn();
         if !observation
-            .owner
+            .watch
             .as_ref()
-            .is_some_and(CollectionReads::unchanged_and_observe)
+            .is_some_and(DisplayWatchSnapshot::unchanged)
         {
             observation.state = CaptureState::Incomplete;
             return None;
@@ -380,7 +373,6 @@ pub(crate) fn observe_projection<T>(value: Value, project: impl FnOnce() -> T) -
                 return None;
             };
             // Root each original object once, before its first projection.
-            // Repeated projections must still record mutation observations.
             observation.roots.push(roots);
             observation.strings.insert(identity);
         }
@@ -389,15 +381,17 @@ pub(crate) fn observe_projection<T>(value: Value, project: impl FnOnce() -> T) -
     if rooted.is_none() {
         return project();
     }
-    let (result, reads) =
-        collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::Layout, project);
+    let watched = watch_heap_graph(value, WATCH_DISPLAY);
+    let result = project();
     ACTIVE.with(|active| {
-        if let Some(observation) = active.borrow_mut().as_mut() {
-            if let Some(reads) = reads {
-                observation.reads.push(reads);
-            } else {
-                observation.state = CaptureState::Incomplete;
-            }
+        if let Some(observation) = active.borrow_mut().as_mut()
+            && (!watched
+                || !observation
+                    .watch
+                    .as_ref()
+                    .is_some_and(DisplayWatchSnapshot::unchanged))
+        {
+            observation.state = CaptureState::Incomplete;
         }
     });
     result

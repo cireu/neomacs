@@ -5,10 +5,7 @@ use super::display_query_hooks;
 use crate::emacs_core::eval::data::face::{FaceTableIdentity, RealizationEpoch};
 use crate::emacs_core::eval::protocol::{InertRowsHostAuthority, actual_rows_host_type};
 use neovm_value::display_vocab::FrameId;
-use neovm_value::tagged::{
-    collection_reads::CollectionReads,
-    gc::{self, HeapIdentity, RowsOwnedDomain},
-};
+use neovm_value::tagged::gc::{self, DisplayWatchSnapshot, HeapIdentity, RowsOwnedDomain};
 use std::any::TypeId;
 use std::{marker::PhantomData, ops::Range};
 
@@ -74,10 +71,18 @@ pub struct RowsObservationEpoch {
     faces: u64,
     owned: RowsOwnedDomain,
     dump: Option<(usize, Range<usize>)>,
+    /// Phase 3：捕获于规范布局扫描前的 48B 轻量四域显示监视快照（替代 `CollectionReads` 证书）。
+    watch: DisplayWatchSnapshot,
     _local: PhantomData<*const ()>,
 }
 
 impl RowsObservationEpoch {
+    /// 校验自本 `RowsObservationEpoch` 捕获以来，所有被监听的显示/面貌/分类/可见性域是否均未发生变更。
+    #[inline]
+    pub fn watch_unchanged(&self) -> bool {
+        self.watch.unchanged()
+    }
+
     /// Copied dump-authority range (owner index, mapped bounds) for the
     /// re-homed rows fixture; the `usize` owner key is deliberately not
     /// exported, and the range is plain data.
@@ -95,13 +100,12 @@ impl RowsObservationEpoch {
 /// A private consumer must establish that this epoch preceded the WHOLE actual
 /// capture before deriving physical-origin/lifetime authority from membership.
 #[derive(Debug)]
-pub struct RowsDependencyMetadata<'reads> {
+pub struct RowsDependencyMetadata {
     epoch: RowsObservationEpoch,
-    reads: &'reads CollectionReads,
     _local: PhantomData<*const ()>,
 }
 static_assertions::assert_not_impl_any!(RowsObservationEpoch: Send, Sync);
-static_assertions::assert_not_impl_any!(RowsDependencyMetadata<'static>: Send, Sync);
+static_assertions::assert_not_impl_any!(RowsDependencyMetadata: Send, Sync);
 
 impl Context {
     // Closed native checks: no normalization, tracing, service, Lisp or GC.
@@ -239,6 +243,8 @@ impl Context {
                 image.rows_mapping_address_range(),
             )
         });
+        let watch = DisplayWatchSnapshot::capture()
+            .ok_or(RowsObservationRefusal::InactiveContext)?;
         Ok(RowsObservationEpoch {
             heap: self.tagged_heap.heap_identity(),
             collections: self.tagged_heap.gc_collections(),
@@ -248,6 +254,7 @@ impl Context {
             faces: self.face_change_count,
             owned,
             dump,
+            watch,
             _local: PhantomData,
         })
     }
@@ -327,44 +334,23 @@ impl Context {
         }
     }
 
-    /// Safe numeric domain matching only, not lifetime or query admission.
-    /// This does not establish that `epoch` preceded these particular `reads`.
-    /// The private layout consumer owns that ordering proof at its sole actual
-    /// canonical-capture call site. Old/arbitrary read sets cannot derive a
-    /// lifetime theorem merely by matching this conditional metadata.
-    pub fn finish_static_rows_observation<'reads>(
+    /// 校验原生宿主/GC/Face/Dump 权威与四域显示监视快照仍与扫描前完全一致（零 `CollectionReads` 持有）。
+    pub fn finish_static_rows_observation(
         &self,
         epoch: RowsObservationEpoch,
-        reads: &'reads CollectionReads,
-    ) -> Result<RowsDependencyMetadata<'reads>, RowsObservationRefusal> {
+    ) -> Result<RowsDependencyMetadata, RowsObservationRefusal> {
         self.static_rows_observation_current(&epoch)?;
-        let known = reads.all_dependency_bits(|bits| {
-            use neovm_value::tagged::value::{TAG_CONS, TAG_MASK, TAG_STRING, TAG_VECLIKE};
-            if !matches!(bits & TAG_MASK, TAG_CONS | TAG_STRING | TAG_VECLIKE) {
-                return false;
-            }
-            let address = bits & !TAG_MASK;
-            address != 0
-                && (self
-                    .tagged_heap
-                    .rows_dependency_in_start_domain(&epoch.owned, bits)
-                    || epoch
-                        .dump
-                        .as_ref()
-                        .is_some_and(|(_, range)| range.contains(&address)))
-        });
-        if !known {
+        if !epoch.watch.unchanged() {
             return Err(RowsObservationRefusal::UnknownOwner);
         }
         Ok(RowsDependencyMetadata {
             epoch,
-            reads,
             _local: PhantomData,
         })
     }
 }
 
-impl RowsDependencyMetadata<'_> {
+impl RowsDependencyMetadata {
     /// Recover this receipt's SAME original pre-read epoch by consuming it.
     /// No capture, renewal, owner/root or geometry authority is created. The
     /// caller must still establish the original capture interval and pairing;
@@ -373,13 +359,9 @@ impl RowsDependencyMetadata<'_> {
         self.epoch
     }
 
-    /// Recheck existing native owners/collector and numeric mutation metadata.
-    /// This performs no saved-key header dereference and grants no pointer
-    /// permission after return. It cannot establish the read-set interval or
-    /// prevent a later callback from collecting. Only the private, ordered,
-    /// inert Layout consumer derives a physical-owner proof from these facts.
+    /// Recheck existing native owners/collector and 4-domain watch epochs.
     pub fn current_and_observe(&self, context: &Context) -> bool {
         context.static_rows_observation_current(&self.epoch).is_ok()
-            && self.reads.unchanged_and_observe()
+            && self.epoch.watch.unchanged()
     }
 }

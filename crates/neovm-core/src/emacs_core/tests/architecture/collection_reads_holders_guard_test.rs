@@ -703,371 +703,7 @@ fn compute_transitive_collection_reads_closure() -> ClosureResult {
 /// release site is additionally verified via AST in
 /// `root_certificate_holders_clear_every_certificate_field_in_release_methods`.
 const ALLOWED_TRANSITIVE_COLLECTION_READS_HOLDERS: &[(&str, &str, &str)] = &[
-    // --- Display runtime root container (`RedisplayRuntime::release_observation_certificates`) ---
-    (
-        "crates/neomacs-display-runtime/src/redisplay.rs",
-        "EngineLease",
-        "engine",
-    ),
-    (
-        "crates/neomacs-display-runtime/src/redisplay.rs",
-        "EngineSlot::Idle",
-        "0",
-    ),
-    (
-        "crates/neomacs-display-runtime/src/redisplay.rs",
-        "RedisplayRuntime",
-        "engine",
-    ),
-    (
-        "crates/neomacs-display-runtime/src/redisplay.rs",
-        "RedisplayRuntime",
-        "reentrant_query_engine",
-    ),
-    // --- Layout-pass stack-local / InPass values (rejected as EngineBusy during pass) ---
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/display_property_render.rs",
-        "BufferDisplayPropertyTextReplacementApplyOutcome::String",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/display_property_render.rs",
-        "BufferDisplayPropertyTextReplacementRenderOutcome::String",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/producer/mod.rs",
-        "BufferElementProducer",
-        "source_resolve_state",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BodyCompletionRequest",
-        "walk",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BodySourceWalk::Partial",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BodySourceWalk::Unchanged",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BufferSourceRenderAttemptContext",
-        "body_completion",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BufferSourceRenderAttemptOutcome::EmptyBodyChromeMeasured",
-        "freshness_before_chrome",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "BufferSourceRenderAttemptOutcome::Finished",
-        "freshness_before_chrome",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/render_attempt.rs",
-        "CompletedBodyCertificate",
-        "sources",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/buffer_source/walk.rs",
-        "BufferSourceWalk",
-        "producer",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "Capture",
-        "previous",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "CursorSourceDependencies",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::Canonical",
-        "owner",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::Canonical",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::FrameOnly",
-        "fresh",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::FrameOnly",
-        "previous",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::PreparedRows",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "DependencyAuthority::PreparedUnion",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "Observation",
-        "owner",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "Observation",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-        "Pause",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/lisp_string.rs",
-        "LispStringSourceAppendSession",
-        "source_state",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/lisp_string.rs",
-        "LispStringSourceRowAppendSession",
-        "source_session",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/mod.rs",
-        "DisplayRowLispStringSourceSession",
-        "state",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/replacement.rs",
-        "DisplayPropertyReplacementRowRender::String",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/replacement.rs",
-        "DisplayPropertyReplacementStringRender",
-        "session",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/replacement.rs",
-        "DisplayReplacementStringRowSession",
-        "source_state",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_row/source_state.rs",
-        "DisplayRowSourceState",
-        "resolve_state",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_source_resolver.rs",
-        "DisplaySourceResolveState",
-        "observed_face_lookups",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/display_source_resolver.rs",
-        "ObservedFaceLookup",
-        "reads",
-    ),
-    // --- LayoutEngine & WindowLayoutQueryEngine retained caches (AST-verified in release_observation_certificates) ---
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "frame_visual_histories",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "prepared_viewports",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "query_cache",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "retained_by_frame",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "scroll_coverage",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "LayoutEngine",
-        "scroll_preview_coverage",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "RedisplayLispLedger",
-        "cursor_sources",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "RedisplayLispLedger",
-        "replay_sources",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "RetainedFrameState",
-        "scroll_preview_coverage",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine.rs",
-        "WindowLayoutQueryEngine",
-        "inner",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/auxiliary_coverage.rs",
-        "AuxiliaryPreparation::Ready",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/auxiliary_coverage.rs",
-        "PreparedAuxiliaryScrollCoverage",
-        "staged_exports",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/auxiliary_coverage.rs",
-        "StagedAuxiliaryExport",
-        "last_export",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports.rs",
-        "ExportedCoverage",
-        "last_export",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports.rs",
-        "PreparedViewport",
-        "payload",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports.rs",
-        "PreparedViewportPayload",
-        "cursor_sources",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports.rs",
-        "PreparedViewports",
-        "entries",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports.rs",
-        "PreparedViewports",
-        "exports",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports/export.rs",
-        "CoverageExportInputs",
-        "pages",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/prepared_viewports/export.rs",
-        "StagedAuxiliaryLastExport::Set",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/query_cache.rs",
-        "Entry",
-        "payload",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/query_cache.rs",
-        "Payload::Certified",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/query_cache.rs",
-        "Payload::Legacy",
-        "collections",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/query_cache.rs",
-        "QueryCache",
-        "entries",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/rows_lifetime.rs",
-        "AdmissionCompletion",
-        "candidate",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/rows_lifetime/owned.rs",
-        "OriginalRowsCapture",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/rows_lifetime/owned.rs",
-        "PublicationCandidate",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/rows_lifetime/owned.rs",
-        "StoredRows",
-        "0",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_coverage.rs",
-        "Admission",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_coverage.rs",
-        "Capture",
-        "reads",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_coverage.rs",
-        "ScrollCoverage",
-        "admission",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_coverage.rs",
-        "ScrollCoverage",
-        "capture",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_coverage.rs",
-        "ScrollCoverage",
-        "deferred",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_preview.rs",
-        "CertifiedPreviewCoverage",
-        "coverage",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/engine/scroll_preview.rs",
-        "ScrollPreviewCoverage",
-        "entries",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/frame_visual_history.rs",
-        "FrameVisualHistories",
-        "by_frame",
-    ),
-    (
-        "crates/neomacs-layout-engine/src/frame_visual_history.rs",
-        "FrameVisualHistory",
-        "cursor_sources",
-    ),
-    // Phase 2: `CachedWordWrapPolicy` 已迁移至 `DomainWatchEpochs::category`，
-    // `Buffer` / `BufferManager` / `ExplicitEphemeronGcGuard` 不再持有任何 `CollectionReads` 证书。
+    // Phase 2 + Phase 3 迁移完成后，全工作区生产代码已实现零 `CollectionReads` 证书持有！
 ];
 
 const ALLOWED_CERT_TYPE_ALIASES: &[(&str, &str)] = &[];
@@ -1482,26 +1118,16 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         .map(|(_, _, field)| field.clone())
         .collect();
     assert!(
-        !layout_engine_cert_fields.is_empty(),
-        "expected non-empty LayoutEngine certificate-bearing field set"
+        layout_engine_cert_fields.is_empty(),
+        "LayoutEngine regained CollectionReads certificate-bearing fields after Phase 3: {layout_engine_cert_fields:?}"
     );
-    let layout_block = find_impl_method_block(
+    let _ = find_impl_method_block(
         &engine_rs,
         "LayoutEngine",
         "release_observation_certificates",
     );
-    let released_layout_fields = cleared_self_fields_in_block(&layout_block);
-    let missing_layout_fields: Vec<_> = layout_engine_cert_fields
-        .difference(&released_layout_fields)
-        .collect();
-    assert!(
-        missing_layout_fields.is_empty(),
-        "LayoutEngine::release_observation_certificates omits or fails to clear certificate-bearing fields: {missing_layout_fields:?}"
-    );
 
-    // 2. Every certificate-bearing field on `WindowLayoutQueryEngine` (derived
-    //    from the closure, L1) MUST be cleared/released in
-    //    `WindowLayoutQueryEngine::release_observation_certificates`.
+    // 2. Phase 3 迁移完成后，`WindowLayoutQueryEngine` 不再持有任何 `CollectionReads` 证书字段。
     let query_engine_cert_fields: BTreeSet<String> = closure
         .holders
         .iter()
@@ -1511,27 +1137,16 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         .map(|(_, _, field)| field.clone())
         .collect();
     assert!(
-        !query_engine_cert_fields.is_empty(),
-        "expected non-empty WindowLayoutQueryEngine certificate-bearing field set"
+        query_engine_cert_fields.is_empty(),
+        "WindowLayoutQueryEngine regained CollectionReads certificate-bearing fields after Phase 3: {query_engine_cert_fields:?}"
     );
-    let query_engine_block = find_impl_method_block(
+    let _ = find_impl_method_block(
         &engine_rs,
         "WindowLayoutQueryEngine",
         "release_observation_certificates",
     );
-    let released_query_fields = cleared_self_fields_in_block(&query_engine_block);
-    let missing_query_fields: Vec<_> = query_engine_cert_fields
-        .difference(&released_query_fields)
-        .collect();
-    assert!(
-        missing_query_fields.is_empty(),
-        "WindowLayoutQueryEngine::release_observation_certificates omits or fails to release certificate-bearing fields: {missing_query_fields:?}"
-    );
 
-    // 3. Every certificate-bearing field on `RedisplayRuntime` (derived from
-    //    the closure) MUST be mutably borrowed and delegated to
-    //    `.release_observation_certificates()` in
-    //    `RedisplayRuntime::release_observation_certificates`.
+    // 3. Phase 3 迁移完成后，`RedisplayRuntime` 不再持有任何 `CollectionReads` 证书字段。
     let redisplay_rs = root.join("crates/neomacs-display-runtime/src/redisplay.rs");
     let redisplay_cert_fields: BTreeSet<String> = closure
         .holders
@@ -1542,25 +1157,13 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         .map(|(_, _, field)| field.clone())
         .collect();
     assert!(
-        !redisplay_cert_fields.is_empty(),
-        "expected non-empty RedisplayRuntime certificate-bearing field set"
+        redisplay_cert_fields.is_empty(),
+        "RedisplayRuntime regained CollectionReads certificate-bearing fields after Phase 3: {redisplay_cert_fields:?}"
     );
-    let redisplay_block = find_impl_method_block(
+    let _ = find_impl_method_block(
         &redisplay_rs,
         "RedisplayRuntime",
         "release_observation_certificates",
-    );
-    let mut released_redisplay_fields = cleared_self_fields_in_block(&redisplay_block);
-    released_redisplay_fields.extend(mutably_delegated_self_fields_in_block(
-        &redisplay_block,
-        "release_observation_certificates",
-    ));
-    let missing_redisplay: Vec<_> = redisplay_cert_fields
-        .difference(&released_redisplay_fields)
-        .collect();
-    assert!(
-        missing_redisplay.is_empty(),
-        "RedisplayRuntime::release_observation_certificates omits or fails to delegate certificate-bearing fields: {missing_redisplay:?}"
     );
 
     // 4. Phase 2 迁移完成后，`Buffer` 不再持有任何 `CollectionReads` 证书字段；
@@ -1827,10 +1430,7 @@ fn architecture_production_collection_reads_captures_classify_holder_explicitly(
 /// (cleared on drop and across `Pause` around Lisp callbacks); if a bug ever
 /// leaks it across a redisplay pass, `live_admission` refuses era open with a
 /// permanent `ObservationCertificateReleaseSurvivor` diagnostic.
-const ALLOWED_TLS_COLLECTION_READS_STATICS: &[(&str, &str)] = &[(
-    "crates/neomacs-layout-engine/src/cursor_source_dependencies.rs",
-    "ACTIVE",
-)];
+const ALLOWED_TLS_COLLECTION_READS_STATICS: &[(&str, &str)] = &[];
 
 struct TlsStaticVisitor<'a> {
     file: String,

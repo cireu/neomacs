@@ -434,11 +434,21 @@ impl Obarray {
         let (new_plist, _changed) =
             plist_put(sym.plist.get(), Value::from_sym_id(intern(prop)), value)?;
         store_runtime_plist_head(sym, new_plist);
-        if (sym.watch_bits() & crate::symbol::SYM_WATCH_PLIST) != 0 {
+        let watch = sym.watch_bits();
+        if (watch & crate::symbol::SYM_WATCH_PLIST) != 0 {
             crate::tagged::gc::wake_symbol_watch(
                 crate::tagged::gc::WatchKey::symbol_plist(symbol),
                 sym.watch_mask(),
                 crate::symbol::SYM_WATCH_PLIST,
+            );
+        }
+        if (watch & crate::symbol::SYM_WATCH_DISPLAY_EPOCH) != 0
+            && sym.consume_display_epoch_watch()
+        {
+            crate::tagged::gc::bump_current_display_domains(
+                crate::tagged::header::WATCH_DISPLAY
+                    | crate::tagged::header::WATCH_FACE
+                    | crate::tagged::header::WATCH_INVISIBILITY,
             );
         }
         SymbolPropertyRevision::changed(symbol);
@@ -459,11 +469,21 @@ impl Obarray {
         let sym = self.ensure_slot(symbol);
         let (new_plist, _changed) = plist_put(sym.plist.get(), Value::from_sym_id(prop), value)?;
         store_runtime_plist_head(sym, new_plist);
-        if (sym.watch_bits() & crate::symbol::SYM_WATCH_PLIST) != 0 {
+        let watch = sym.watch_bits();
+        if (watch & crate::symbol::SYM_WATCH_PLIST) != 0 {
             crate::tagged::gc::wake_symbol_watch(
                 crate::tagged::gc::WatchKey::symbol_plist(symbol),
                 sym.watch_mask(),
                 crate::symbol::SYM_WATCH_PLIST,
+            );
+        }
+        if (watch & crate::symbol::SYM_WATCH_DISPLAY_EPOCH) != 0
+            && sym.consume_display_epoch_watch()
+        {
+            crate::tagged::gc::bump_current_display_domains(
+                crate::tagged::header::WATCH_DISPLAY
+                    | crate::tagged::header::WATCH_FACE
+                    | crate::tagged::header::WATCH_INVISIBILITY,
             );
         }
         SymbolPropertyRevision::changed(symbol);
