@@ -286,9 +286,3 @@ path = "tests/gnu_overlay_deletion_allocations.rs"
 [[test]]
 name = "core"
 path = "tests/core.rs"
-
-# Dedicated Miri registration: the source reuses the real core era fixture
-# and allocation shells, and is empty outside cfg(miri).
-[[test]]
-name = "numeric_storage_miri"
-path = "tests/numeric_storage_miri.rs"

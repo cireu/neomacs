@@ -17,11 +17,7 @@ pub(crate) use crate::emacs_core::eval::frontend_events;
 pub mod fuzz_support;
 pub use neovm_value::display_vocab;
 pub use neovm_value::gc_trace;
-#[cfg(not(test))]
 pub use neovm_value::heap_types;
-#[cfg(test)]
-#[path = "../core_test_facades/heap_types.rs"]
-pub mod heap_types;
 pub use crate::emacs_core::eval::keyboard;
 pub(crate) use crate::emacs_core::eval::keyboard_input;
 pub use crate::emacs_core::host_input;
@@ -38,17 +34,7 @@ pub use neovm_eval::owner_slab_lease_contract;
 #[doc(hidden)]
 pub use neovm_eval::pentry_e2_custody;
 pub use neovm_value::logging;
-#[cfg(test)]
-#[path = "../core_test_facades/symbol.rs"]
-pub mod symbol;
-#[cfg(not(test))]
 pub use neovm_value::tagged;
-#[cfg(test)]
-#[path = "../core_test_facades/keyboard_pure.rs"]
-pub mod keyboard_pure;
-#[cfg(test)]
-#[path = "../core_test_facades/tagged.rs"]
-pub mod tagged;
 #[cfg(test)]
 #[path = "tests/test_utils_test.rs"]
 pub mod test_utils;

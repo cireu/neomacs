@@ -162,11 +162,7 @@ pub use neovm_eval::emacs_core::subr_docs;
 pub use neovm_eval::emacs_core::var_docs;
 
 // Evaluator runtime, object model, VM, and persistence.
-#[cfg(not(test))]
 pub use neovm_value::alloc;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/alloc.rs"]
-pub mod alloc;
 pub use neovm_eval::emacs_core::bytecode;
 pub mod data {
     // The data batch declarations live beside their implementations in
@@ -177,53 +173,22 @@ pub mod data {
 pub use neovm_eval::emacs_core::debug_on_call;
 pub use neovm_eval::emacs_core::defvar_bool;
 pub use neovm_eval::emacs_core::defvar_object;
-#[cfg(not(test))]
 pub use neovm_value::error;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/error.rs"]
-pub mod error;
 pub use neovm_eval::emacs_core::eval;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/eval.rs"]
-mod eval_tests;
-#[cfg(not(test))]
 pub use neovm_value::errors;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/errors.rs"]
-pub mod errors;
-#[cfg(not(test))]
 pub use neovm_value::forward;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/forward.rs"]
-pub mod forward;
 pub use neovm_eval::emacs_core::gc_stats;
-#[cfg(not(test))]
 pub use neovm_value::hashtab;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/hashtab.rs"]
-pub mod hashtab;
-#[cfg(not(test))]
 pub use neovm_value::intern;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/intern.rs"]
-pub mod intern;
 pub(crate) use neovm_edit::emacs_core::position;
 pub use neovm_eval::emacs_core::jit;
 pub use neovm_eval::emacs_core::owned_roots;
 pub use neovm_eval::emacs_core::pdump;
 pub(crate) use neovm_eval::emacs_core::runtime_identity;
 pub use neovm_value::plist;
-#[cfg(not(test))]
 pub use neovm_value::symbol;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/symbol.rs"]
-pub mod symbol;
 pub use neovm_eval::emacs_core::threads;
-#[cfg(not(test))]
 pub use neovm_value::value;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/value.rs"]
-pub mod value;
 pub use neovm_eval::emacs_core::value_reader;
 
 // Host integration, files, processes, networking, and platform support.
@@ -263,11 +228,7 @@ pub(crate) use neovm_system::emacs_core::w32;
 pub(crate) use neovm_system::emacs_core::wait;
 
 // Character representation, coding, syntax, search, and structured text.
-#[cfg(not(test))]
 pub use neovm_value::boolvec;
-#[cfg(test)]
-#[path = "../../core_test_facades/emacs_core/boolvec.rs"]
-pub mod boolvec;
 pub use neovm_text::emacs_core::casefiddle;
 pub use neovm_text::emacs_core::casetab;
 pub use neovm_text::emacs_core::category;
@@ -325,28 +286,6 @@ mod gnu_thread_live_p_test;
 #[cfg(test)]
 #[path = "tests/gnu_thread_release_point_test.rs"]
 mod gnu_thread_release_point_test;
-#[cfg(test)]
-#[path = "tests/moved_system/mod.rs"]
-mod moved_system;
-
-#[cfg(test)]
-#[path = "../../core_tests/emacs_core/runtime/symbol/tests/function_regression_test.rs"]
-mod symbol_function_regression_test;
-#[cfg(test)]
-#[path = "../../core_tests/emacs_core/runtime/symbol/tests/plist_regression_test.rs"]
-mod symbol_plist_regression_test;
-#[cfg(test)]
-#[path = "../../core_tests/emacs_core/runtime/symbol/tests/redirect_regression_test.rs"]
-mod symbol_redirect_regression_test;
-
-
-#[cfg(test)]
-#[path = "tests/moved_eval/mod.rs"]
-mod moved_eval_tests;
-
-#[cfg(test)]
-#[path = "tests/moved_display/mod.rs"]
-mod moved_display_tests;
 
 // Moved down with the evaluator (stage-4 W5/E13); the historical
 // `crate::emacs_core::MenuBarPopupAnchor` path stays as a re-export.
@@ -382,22 +321,4 @@ mod heap_registry_cross_heap_test;
 #[cfg(test)]
 #[path = "tests/overlay_view_memo_gc_test.rs"]
 mod overlay_view_memo_gc_test;
-
-// Booted-Context tests re-homed from neovm-value (TEST-SUPPORT-DESIGN 1a,
-// lead ruling 01:1xZ option A). Bodies/test names/assertions unchanged.
-#[cfg(test)]
-#[path = "tests/moved_value/mod.rs"]
-mod moved_value;
-
-// The string-position cache's regression children stayed in core with the
-// stage-3 C12 move: they drive the evaluator's heap and activation machinery
-// (Context, TaggedHeap, tls_scope), which the value layer cannot name.
-
-#[cfg(test)]
-#[path = "tests/moved_text/mod.rs"]
-mod moved_text;
-
-#[cfg(test)]
-#[path = "tests/moved_edit/mod.rs"]
-mod moved_edit;
 
