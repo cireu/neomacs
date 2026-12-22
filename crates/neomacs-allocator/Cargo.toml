@@ -5,17 +5,14 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Target-aware default allocator selection for Neomacs"
+description = "Unified mimalloc global allocator and optional profiling wrapper for Neomacs"
 
 [features]
 default = []
 # 启用分片零锁全局堆分配计数与抽样钩子（供 timeline-profiler 使用）
 profiling = []
 
-[target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = { version = "0.7", default-features = false }
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

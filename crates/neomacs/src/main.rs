@@ -15,11 +15,11 @@
 use neovm_core::emacs_core::xfaces::realization::XfacesRealizationContextExt;
 use neovm_core::window::display::WindowDisplayContextExt;
 
-// Global allocator: TiKV jemalloc is the Linux production default; mimalloc
-// remains the default elsewhere and is available for Linux throughput
-// comparisons. `--no-default-features` with neither explicit allocator feature
-// uses the system allocator. These affect Rust allocations, not linked C
-// libraries.
+// Global allocator: unified mimalloc across Linux, macOS, and Windows via
+// `platform-allocator` (wrapping `mimalloc::MiMalloc` with optional profiling).
+// TiKV jemalloc remains available as an opt-in Linux feature (`--no-default-features
+// --features ...,jemalloc`) for A/B comparison. `--no-default-features` with no
+// explicit allocator feature uses the system allocator.
 // `cfg(not(test))`: `lib.rs` re-includes this file as `pub mod startup`, so a
 // test target that links the neomacs lib would otherwise declare a SECOND
 // `#[global_allocator]` and fail to compile ("conflicts with global allocator
@@ -41,25 +41,6 @@ cfg_select! {
         static GLOBAL: neomacs_allocator::PlatformAllocator =
             neomacs_allocator::PLATFORM_ALLOCATOR;
     }
-    all(feature = "mimalloc", target_os = "linux") => {
-        // mimalloc initializes its environment options from an ELF constructor
-        // with priority 101. Install Neomacs' default immediately before that:
-        // `set_default` changes the compiled fallback without marking the
-        // option initialized, so MIMALLOC_ARENA_EAGER_COMMIT can still override
-        // it when mimalloc processes the environment.
-        unsafe extern "C" fn configure_mimalloc_before_process_init() {
-            // mimalloc option 4 is `mi_option_arena_eager_commit`.
-            unsafe { libmimalloc_sys::mi_option_set_default(4, 0) };
-        }
-
-        #[used]
-        #[unsafe(link_section = ".init_array.00100")]
-        static CONFIGURE_MIMALLOC: unsafe extern "C" fn() =
-            configure_mimalloc_before_process_init;
-
-        #[global_allocator]
-        static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-    }
     feature = "mimalloc" => {
         #[global_allocator]
         static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -71,11 +52,29 @@ cfg_select! {
     _ => {}
 }
 
+#[cfg(all(
+    not(test),
+    target_os = "linux",
+    any(feature = "platform-allocator", feature = "mimalloc"),
+))]
+mod linux_mimalloc_init {
+    // mimalloc initializes its environment options from an ELF constructor
+    // with priority 101. Install Neomacs' default immediately before that:
+    // `set_default` changes the compiled fallback without marking the
+    // option initialized, so MIMALLOC_ARENA_EAGER_COMMIT can still override
+    // it when mimalloc processes the environment.
+    unsafe extern "C" fn configure_mimalloc_before_process_init() {
+        // mimalloc option 4 is `mi_option_arena_eager_commit`.
+        unsafe { libmimalloc_sys::mi_option_set_default(4, 0) };
+    }
+
+    #[used]
+    #[unsafe(link_section = ".init_array.00100")]
+    static CONFIGURE_MIMALLOC: unsafe extern "C" fn() = configure_mimalloc_before_process_init;
+}
+
 cfg_select! {
-    all(
-        target_os = "linux",
-        any(feature = "platform-allocator", feature = "jemalloc"),
-    ) => {
+    all(target_os = "linux", feature = "jemalloc") => {
         // jemalloc reads this symbol before main. Two arenas for the main and
         // render workloads; _RJEM_MALLOC_CONF still overrides these defaults.
         //
@@ -4776,10 +4775,7 @@ fn gui_frame_font_scale_from_observation(
 /// (see `JEMALLOC_CONFIG`) jemalloc would only purge lazily on later
 /// allocation ticks — an idle session would sit on the slack indefinitely
 /// (the gc-cons-threshold batch timer taught us not to rely on "later").
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "platform-allocator", feature = "jemalloc"),
-))]
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
 fn jemalloc_release_startup_slack() {
     // MALLCTL_ARENAS_ALL is 4096 in jemalloc's public mallctl namespace.
     let name = c"arena.4096.purge";
@@ -4795,10 +4791,7 @@ fn jemalloc_release_startup_slack() {
     }
 }
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(feature = "platform-allocator", feature = "jemalloc"),
-)))]
+#[cfg(not(all(target_os = "linux", feature = "jemalloc")))]
 fn jemalloc_release_startup_slack() {}
 
 fn create_startup_evaluator_for_mode(mode: RuntimeMode, startup: &StartupOptions) -> Context {

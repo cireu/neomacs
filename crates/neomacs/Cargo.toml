@@ -22,17 +22,12 @@ release-pdump-tests = []
 # Keep it out of Cargo defaults so this Linux packaging concern does not change
 # the established macOS/Windows feature surface.
 default = ["jit", "platform-allocator", "neo-term", "sqlite", "renderer-scene-ir"]
-# Use the memory-efficient allocator on Linux without changing the established
-# allocator on macOS and Windows.
-platform-allocator = ["dep:neomacs-allocator", "tikv-jemalloc-sys"]
-# Use mimalloc as the global allocator. Select this instead of `jemalloc` when
-# allocation throughput matters more than settled resident memory.
+# Use unified mimalloc via `neomacs-allocator` across Linux, macOS, and Windows.
+platform-allocator = ["dep:neomacs-allocator", "dep:libmimalloc-sys"]
+# Use mimalloc directly as the global allocator (without neomacs-allocator wrapper).
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
-# Use TiKV's jemalloc fork as the global allocator. This is the Linux production
-# default because it packs Doom's long-lived heap into substantially less
-# resident memory. These allocator features affect Rust allocations only, not
-# linked C libraries. `--no-default-features` with neither feature drops back
-# to the system allocator.
+# Optional TiKV jemalloc fork for Linux A/B comparison and jemalloc heap profiling.
+# `--no-default-features` with neither allocator feature drops back to the system allocator.
 jemalloc = ["dep:tikv-jemallocator", "tikv-jemalloc-sys"]
 # Compile jemalloc's heap profiler and allocator statistics into a jemalloc
 # build. Sampling remains inactive unless enabled at runtime through

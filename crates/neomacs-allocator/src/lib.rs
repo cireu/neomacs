@@ -1,7 +1,6 @@
-//! Neomacs 目标平台默认全局分配器及可选的零锁分片内存剖析包装层。
+//! Neomacs 全平台统一默认全局分配器（`mimalloc`）及可选的零锁分片内存剖析包装层。
 //!
-//! - 默认（未开启 `profiling` feature）：直接导出平台原生分配器（Linux 为 Jemalloc，
-//!   Windows/macOS 为 MiMalloc），零运行时开销。
+//! - 默认（未开启 `profiling` feature）：直接导出全平台统一的 `mimalloc::MiMalloc`，零运行时开销。
 //! - 开启 `profiling` feature：将底层分配器包装为 [`ProfilingAllocator`]，使用 64 个
 //!   缓存行对齐（64-byte aligned）的原子分片记录分配/释放字节数、次数及实时净占用，
 //!   全程不使用 `std::thread_local!` 以彻底避免分配器初始化/线程析构重入死锁。
@@ -50,16 +49,8 @@ impl ThreadAllocSnapshot {
 /// 分配抽样回调函数签名：`(trigger_alloc_size, approx_live_bytes)`。
 pub type AllocSampleHook = fn(usize, u64);
 
-cfg_select! {
-    target_os = "linux" => {
-        type InnerAllocator = tikv_jemallocator::Jemalloc;
-        const INNER_ALLOCATOR: InnerAllocator = tikv_jemallocator::Jemalloc;
-    }
-    _ => {
-        type InnerAllocator = mimalloc::MiMalloc;
-        const INNER_ALLOCATOR: InnerAllocator = mimalloc::MiMalloc;
-    }
-}
+type InnerAllocator = mimalloc::MiMalloc;
+const INNER_ALLOCATOR: InnerAllocator = mimalloc::MiMalloc;
 
 #[cfg(not(feature = "profiling"))]
 mod imp {
@@ -339,7 +330,6 @@ pub use imp::{
     set_alloc_sample_hook, thread_alloc_snapshot,
 };
 
-#[cfg(not(target_os = "linux"))]
 mod mimalloc_tuning {
     use std::ffi::{c_int, c_long};
 
@@ -363,8 +353,8 @@ mod mimalloc_tuning {
     }
 
     pub(super) fn configure_allocator_defaults() {
-        // 禁止提前整块提交 1 GiB arena；开启真正 MEM_DECOMMIT 并缩短 arena 归还延迟（500ms * 2 = 1s）。
-        // 用户显式设置的 MIMALLOC_* 环境变量始终保留最高优先级。
+        // 禁止提前整块提交 1 GiB arena；开启真正页归还（Windows MEM_DECOMMIT / Unix MADV_DONTNEED）
+        // 并缩短 arena 归还延迟（500ms * 2 = 1s）。用户显式设置的 MIMALLOC_* 环境变量始终保留最高优先级。
         set_if_env_unset("MIMALLOC_ARENA_EAGER_COMMIT", MI_OPTION_ARENA_EAGER_COMMIT, 0);
         set_if_env_unset("MIMALLOC_PURGE_DECOMMITS", MI_OPTION_PURGE_DECOMMITS, 1);
         set_if_env_unset("MIMALLOC_PURGE_DELAY", MI_OPTION_PURGE_DELAY, 500);
@@ -377,19 +367,15 @@ mod mimalloc_tuning {
     }
 }
 
-/// 在进程入口单线程期配置平台默认分配器的低基线回收参数（非 Linux 侧配置 `mimalloc`；
-/// 任何用户显式传入的 `MIMALLOC_*` 环境变量仍优先覆盖）。
+/// 在进程入口单线程期配置全平台 `mimalloc` 的低基线回收参数（用户显式传入的
+/// `MIMALLOC_*` 环境变量仍优先覆盖）。
 pub fn configure_allocator_defaults() {
-    #[cfg(not(target_os = "linux"))]
     mimalloc_tuning::configure_allocator_defaults();
 }
 
-/// 触发平台全局分配器归还闲置提交页（非 Linux 侧调用 `mi_collect(force)`）。
+/// 触发全平台 `mimalloc` 归还闲置提交页（`mi_collect(force)`）。
 pub fn collect_idle(force: bool) {
-    #[cfg(not(target_os = "linux"))]
     mimalloc_tuning::collect_idle(force);
-    #[cfg(target_os = "linux")]
-    let _ = force;
 }
 
 #[cfg(test)]

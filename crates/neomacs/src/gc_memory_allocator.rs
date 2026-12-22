@@ -5,31 +5,19 @@
 
 use neovm_core::tagged::gc::memory_telemetry::AllocatorSnapshot;
 
-#[cfg(all(
-    not(test),
-    target_os = "linux",
-    any(feature = "platform-allocator", feature = "jemalloc"),
-))]
+#[cfg(all(not(test), target_os = "linux", feature = "jemalloc"))]
 pub(crate) fn sample() -> AllocatorSnapshot {
     jemalloc::sample()
 }
 
 // Neomacs' own test targets deliberately use the system allocator. Do not
 // report statistics from a linked but inactive jemalloc in those targets.
-#[cfg(not(all(
-    not(test),
-    target_os = "linux",
-    any(feature = "platform-allocator", feature = "jemalloc"),
-)))]
+#[cfg(not(all(not(test), target_os = "linux", feature = "jemalloc")))]
 pub(crate) fn sample() -> AllocatorSnapshot {
     AllocatorSnapshot::default()
 }
 
-#[cfg(all(
-    not(test),
-    target_os = "linux",
-    any(feature = "platform-allocator", feature = "jemalloc"),
-))]
+#[cfg(all(not(test), target_os = "linux", feature = "jemalloc"))]
 mod jemalloc {
     use super::AllocatorSnapshot;
     use std::ffi::CStr;

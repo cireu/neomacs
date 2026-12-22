@@ -3918,7 +3918,6 @@ version = "0.0.22"
 dependencies = [
  "libc",
  "mimalloc",
- "tikv-jemallocator",
 ]
 
 [[package]]
@@ -4752,7 +4751,6 @@ dependencies = [
 name = "neovm-valloc"
 version = "0.0.22"
 dependencies = [
- "allocator-api2",
  "libc",
  "parking_lot",
  "windows-sys 0.61.2",
@@ -4762,7 +4760,6 @@ dependencies = [
 name = "neovm-value"
 version = "0.0.22"
 dependencies = [
- "allocator-api2",
  "bitflags 2.13.1",
  "bytemuck",
  "getrandom 0.4.3",
