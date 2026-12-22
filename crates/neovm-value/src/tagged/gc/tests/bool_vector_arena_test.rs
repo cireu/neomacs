@@ -479,21 +479,19 @@ fn bool_vector_slot_reuse_clears_stale_category_watched_bit() {
         victim,
         crate::tagged::SymbolMode::Bare,
     );
-    let (_, cert_before) = crate::tagged::collection_reads::capture(|| {
-        let _ = crate::chartab::char_table_category_bit_runs(table, u128::MAX);
-    });
-    let cert_before = cert_before.expect("category read capture succeeds");
+    let watch_before = crate::tagged::gc::DisplayWatchSnapshot::capture().expect("installed heap");
+    let _ = crate::chartab::char_table_category_bit_runs(table, u128::MAX);
     assert!(
         bv_obj(victim).header.gc.is_category_watched(),
         "reading category table must mark victim bool-vector CategoryWatched"
     );
-    assert!(cert_before.unchanged());
+    assert!(watch_before.unchanged());
     victim
         .with_bool_vector_mut(|bv| bv.set(0, true))
         .expect("mutate watched victim");
     assert!(
-        !cert_before.unchanged(),
-        "mutating watched victim must bump category_watched_tick"
+        !watch_before.unchanged(),
+        "mutating watched victim must bump DomainWatchEpochs::category"
     );
 
     // Replace `victim` in the table with `anchor`, then collect so `victim`'s
@@ -525,17 +523,15 @@ fn bool_vector_slot_reuse_clears_stale_category_watched_bit() {
         "slot reuse must clear stale CategoryWatched bit"
     );
 
-    let (_, cert_after) = crate::tagged::collection_reads::capture(|| {
-        let _ = crate::chartab::char_table_category_bit_runs(table, u128::MAX);
-    });
-    let cert_after = cert_after.expect("post-reuse category read capture succeeds");
-    assert!(cert_after.unchanged());
+    let watch_after = crate::tagged::gc::DisplayWatchSnapshot::capture().expect("installed heap");
+    let _ = crate::chartab::char_table_category_bit_runs(table, u128::MAX);
+    assert!(watch_after.unchanged());
     reused
         .with_bool_vector_mut(|bv| bv.set(1, true))
         .expect("mutate unwatched reused bool-vector");
     assert!(
-        cert_after.unchanged(),
-        "mutating unwatched reused slot must NOT bump category_watched_tick"
+        watch_after.unchanged(),
+        "mutating unwatched reused slot must NOT bump DomainWatchEpochs::category"
     );
 }
 

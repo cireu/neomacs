@@ -26,7 +26,7 @@ use smallvec::SmallVec;
 
 pub(crate) use deps::{
     MINI_JIT, MiniJitUnit, OsrExitDesc, RuntimeExitSlot, STATUS_OK, STATUS_OSR_TAG, STATUS_SIGNAL,
-    compile_threshold, enabled, invalidate_symbol, trace_roots,
+    compile_threshold, enabled, trace_roots,
 };
 #[cfg(test)]
 pub(crate) use deps::set_enabled_for_test;
@@ -277,7 +277,6 @@ fn compile_entry(
         nonrest: parsed.nonrest,
         has_rest: parsed.has_rest,
         code_ptr: compiled.code_ptr,
-        deps: parsed.deps,
         pinned_values: parsed.pinned_values,
         exits: compiled.exits,
         max_exit_buf: compiled.max_exit_buf,
@@ -407,8 +406,10 @@ pub(crate) fn try_call_bytecode(
     let entry_bits = func_value.bits();
 
     // 1. 快速查表；未命中则推进热度并在达阈值时编译
+    let fn_epoch = ctx.obarray.function_epoch();
     let unit = MINI_JIT.with(|cell| {
         let mut st = cell.borrow_mut();
+        st.sync_function_epoch(fn_epoch);
         if let Some(u) = st.lookup(entry_bits) {
             st.stats.hits += 1;
             return Some(u);
@@ -497,7 +498,7 @@ pub(crate) fn try_call_bytecode(
     // 第 3 个参数传入自递归剩余深度预算（800 层，归零后自动 OSR-Exit 交回 VM 报 max-lisp-eval-depth）
     const MAX_SELF_RECURSION_DEPTH: usize = 800;
 
-    // 递增活跃帧计数，保证运行期间即使被 `invalidate_symbol` 抛弃也不释放本单元内存与 GC 根
+    // 递增活跃帧计数，保证运行期间即使被 `WatchParkingLot` 置脏淘汰也不释放本单元内存与 GC 根
     unit.active_frames.set(unit.active_frames.get() + 1);
     let status = unsafe {
         (unit.code_ptr)(
@@ -511,6 +512,9 @@ pub(crate) fn try_call_bytecode(
     };
     let rem = unit.active_frames.get() - 1;
     unit.active_frames.set(rem);
+    if unit.watch_signal.is_dirty() {
+        MINI_JIT.with(|cell| cell.borrow_mut().retire_if_dirty(&unit));
+    }
 
     if unit.max_root_slots > 0 {
         MINI_JIT.with(|cell| {

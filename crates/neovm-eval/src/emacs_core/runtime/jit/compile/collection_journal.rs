@@ -1,25 +1,12 @@
-//! Collection history for accepted native string byte stores.
-//!
-//! Threading: this shim retains no state. It updates the executing mutator's
-//! existing private revision/journal, exactly like the interpreter helpers.
-//! Certificates remain confined to their capturing mutator (`!Send`); this
-//! does not introduce or claim cross-mutator certificate coherence.
+//! Retired collection-journal JIT shim stubs kept solely so `shim_names.rs`
+//! AOT index tables remain aligned while zero JIT leaves import or call them.
 
-/// No Lisp allocation, callback or collector safe point occurs here. Native
-/// sites have already proved a live string and all store guards, and call
-/// before changing its contents. String bytes need no GC write barrier, but
-/// require the same revision and pointer observation as the string setter.
-///
-/// # Safety
-/// `bits` is a live `Value` word owned by the calling mutator. Rebuilding a
-/// value from any other word and reading its header is undefined behavior.
+/// Retired eager string-write recorder (never emitted after Phase 4C).
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn neovm_jit_string_collection_write(bits: i64) {
-    let owner = unsafe {
-        /* SAFETY: JIT constant-pool word */
-        neovm_value::tagged::value::TaggedValue::from_bits(bits as usize)
-    };
-    neovm_value::tagged::mutate::LispCollectionRevision::changed(owner);
-    let projected = owner.as_string_ptr();
-    debug_assert!(projected.is_some());
+pub(crate) unsafe extern "C" fn neovm_jit_string_collection_write(_bits: i64) {}
+
+/// Retired GEN0 observation-gap refinement shim (never emitted after Phase 4C).
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn neovm_jit_unobserved_collection_owner(_owner_bits: i64) -> i8 {
+    0
 }

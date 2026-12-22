@@ -1148,11 +1148,7 @@ fn hash_body_entry<const OBSERVE: bool>(
 #[doc(hidden)]
 pub fn fingerprint_display_var_value(value: Value) -> DisplayVarFingerprint {
     let mut hasher = StructuralHasher::new();
-    let ok = if neovm_value::tagged::collection_reads::reads_need_observation() {
-        hasher.hash_value::<true>(value, 0).is_ok()
-    } else {
-        hasher.hash_value::<false>(value, 0).is_ok()
-    };
+    let ok = hasher.hash_value::<false>(value, 0).is_ok();
     if ok {
         DisplayVarFingerprint::Cached(hasher.finish())
     } else {
@@ -1308,11 +1304,7 @@ impl Context {
     /// structural hash caps, contains a cycle, or holds an unhashable value
     /// kind.
     pub fn buffer_display_var_fingerprint(&self, buffer_id: BufferId) -> DisplayVarFingerprint {
-        if neovm_value::tagged::collection_reads::reads_need_observation() {
-            self.buffer_display_var_fingerprint_inner::<true>(buffer_id)
-        } else {
-            self.buffer_display_var_fingerprint_inner::<false>(buffer_id)
-        }
+        self.buffer_display_var_fingerprint_inner::<false>(buffer_id)
     }
 
     /// Returns `true` iff `value` is a finite cons graph (within depth/node

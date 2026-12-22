@@ -4503,7 +4503,6 @@ impl Context {
     #[inline(always)]
     #[doc(hidden)]
     pub fn apply1_bytecode_unobserved(&mut self, function: Value, arg0: Value) -> EvalResult {
-        debug_assert!(!neovm_value::tagged::collection_reads::is_active());
         self.apply1_bytecode::<false>(function, arg0)
     }
 
@@ -4730,7 +4729,6 @@ impl Context {
         arg0: Value,
         arg1: Value,
     ) -> EvalResult {
-        debug_assert!(!neovm_value::tagged::collection_reads::is_active());
         self.apply2_bytecode_impl::<false>(function, arg0, arg1)
     }
 

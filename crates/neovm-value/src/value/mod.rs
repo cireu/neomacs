@@ -7297,7 +7297,6 @@ pub fn lexenv_declares_special(lexenv: Value, sym_id: SymId) -> bool {
 
 #[inline(always)]
 fn cons_ptr_unchecked(value: Value) -> *const ConsCell {
-    crate::tagged::collection_reads::observe(value);
     (value.bits() & !TAG_MASK) as *const ConsCell
 }
 

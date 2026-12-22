@@ -530,21 +530,17 @@ fn quoted_spine_mutation_invalidates_via_world_sink() {
     assert_eq!(eval_str(&mut ctx, "(itu-quote-spine)"), "(old tail)");
     assert_eq!(ctx.itu_compiled_count_for_test(), 1);
     let before_stats = ctx.itu_stats_for_test();
-    let before_sink = ctx.itu_sink_stats_for_test();
-    assert_eq!(before_sink.cons_invalidations, 0);
-    assert_eq!(before_sink.active_reservations, 0);
 
     // Mutate the `(quote ...)` spine cell `(cdr qform)` itself: this changes
     // what literal object the compiled code returns and MUST invalidate via
     // `WatchParkingLot` (`WATCH_HAS_LOT` -> `WatchSignal`) without widening
-    // `BarrierWindow::ALL` or engaging the legacy sink.
+    // `BarrierWindow::ALL`.
     eval_str(
         &mut ctx,
         r#"(let* ((body (aref (symbol-function 'itu-quote-spine) 1))
                   (qform (car body)))
              (setcar (cdr qform) '(replaced)))"#,
     );
-    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
     assert_eq!(ctx.itu_compiled_count_for_test(), 0);
 
     assert_eq!(eval_str(&mut ctx, "(itu-quote-spine)"), "(replaced)");
@@ -665,9 +661,6 @@ fn world_b_initialization_preserves_world_a_compiled_declaration_epoch() {
     thread_b.join().expect("World B thread succeeded");
 
     assert_eq!(result, "11");
-    assert_eq!(ctx_a.itu_sink_stats_for_test().cons_invalidations, 0);
-    assert_eq!(ctx_a.itu_sink_stats_for_test().prepared_reserved, 0);
-    assert_eq!(ctx_a.itu_sink_stats_for_test().active_reservations, 0);
     assert_eq!(
         after.cache_hits,
         before.cache_hits + 1,
@@ -698,9 +691,8 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
     let thread_b = std::thread::spawn(move || {
         let mut ctx_b = new_itu_ctx(ItuMode::Off, ItuTrigger::Call1);
         b1.wait();
-        assert!(!ctx_b.tagged_heap.is_itu_cons_engaged());
 
-        // Phase 2: mutate cons cells in unengaged World B while World A is engaged.
+        // Phase 2: mutate cons cells in unengaged World B while World A is active.
         let b_out = eval_str(
             &mut ctx_b,
             r#"(let ((p (cons 'a 'b)))
@@ -720,7 +712,6 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
         );
         ctx_b.clear_itu_cache_for_test();
         assert_eq!(eval_str(&mut ctx_b, "(itu-iso-b)"), "22");
-        assert!(!ctx_b.tagged_heap.is_itu_cons_engaged());
         assert_eq!(ctx_b.itu_compiled_count_for_test(), 1);
         let b_hits_before = ctx_b.itu_stats_for_test().cache_hits;
         b3.wait();
@@ -741,7 +732,6 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
     );
     ctx_a.clear_itu_cache_for_test();
     assert_eq!(eval_str(&mut ctx_a, "(itu-iso-a)"), "11");
-    assert!(!ctx_a.tagged_heap.is_itu_cons_engaged());
     assert_eq!(ctx_a.itu_compiled_count_for_test(), 1);
     phase1_a_engaged.wait();
 
@@ -769,98 +759,14 @@ fn two_world_isolation_unengaged_peer_and_separate_sinks() {
 }
 
 #[test]
-fn world_itu_write_state_reservation_overflow_and_u64_max_saturation() {
-    use super::write_state::{RESERVATION_RING_CAP, WorldItuWriteState};
-    use neovm_value::tagged::mutate::{ConsPrepareDecision, ConsSlot, ConsWriteRoute};
-
-    let state = WorldItuWriteState::new();
-    let watched_addr = 0x1000usize;
-    let unwatched_addr = 0x2000usize;
-    let proto = state.register_proto(vec![watched_addr]);
-    assert!(!state.is_proto_invalidated(&proto));
-    assert_eq!(
-        state.hook_prepare(unwatched_addr, ConsSlot::Car),
-        ConsPrepareDecision::Unwatched
-    );
-
-    // Exhaust all RESERVATION_RING_CAP slots.
-    let mut tickets = Vec::with_capacity(RESERVATION_RING_CAP);
-    for _ in 0..RESERVATION_RING_CAP {
-        match state.hook_prepare(watched_addr, ConsSlot::Car) {
-            ConsPrepareDecision::Watched(ConsWriteRoute::Reserved(ticket)) => {
-                tickets.push(ticket);
-            }
-            other => panic!("expected Reserved ticket, got {other:?}"),
-        }
-    }
-    assert_eq!(
-        state.stats_snapshot().active_reservations,
-        RESERVATION_RING_CAP
-    );
-
-    // 65th concurrent reservation must take the Overflow route.
-    assert_eq!(
-        state.hook_prepare(watched_addr, ConsSlot::Cdr),
-        ConsPrepareDecision::Watched(ConsWriteRoute::Overflow)
-    );
-    assert_eq!(state.stats_snapshot().prepared_overflow, 1);
-
-    // Overflow bump increments overflow_gen, premarks subscribers, and tracks
-    // active_overflow_writers until complete_overflow closes the interval.
-    state.hook_bump_overflow(watched_addr, ConsSlot::Cdr);
-    assert_eq!(state.overflow_gen(), 1);
-    assert_eq!(state.stats_snapshot().active_overflow_writers, 1);
-    assert!(state.is_proto_invalidated(&proto));
-    state.hook_complete_overflow(watched_addr, ConsSlot::Cdr);
-    assert_eq!(state.stats_snapshot().active_overflow_writers, 0);
-    assert_eq!(state.stats_snapshot().overflow_bumps, 1);
-    assert_eq!(state.stats_snapshot().overflow_completions, 1);
-
-    // Drain held tickets (half cancel, half premark+publish) and verify ring recycles.
-    for (i, ticket) in tickets.into_iter().enumerate() {
-        if i % 2 == 0 {
-            state.hook_cancel(ticket);
-        } else {
-            state.hook_premark(watched_addr, ConsSlot::Car, ticket);
-            state.hook_publish(watched_addr, ConsSlot::Car, ticket);
-        }
-    }
-    assert_eq!(state.stats_snapshot().active_reservations, 0);
-    let recycled = state.hook_prepare(watched_addr, ConsSlot::Car);
-    let ConsPrepareDecision::Watched(ConsWriteRoute::Reserved(ticket)) = recycled else {
-        panic!("expected recycled Reserved ticket, got {recycled:?}");
-    };
-    state.hook_cancel(ticket);
-    assert_eq!(state.stats_snapshot().active_reservations, 0);
-
-    // AM2 r6 N6: overflow_gen saturates at u64::MAX and never wraps to 0.
-    state.set_overflow_gen_for_test(u64::MAX - 1);
-    state.hook_bump_overflow(watched_addr, ConsSlot::Car);
-    assert_eq!(state.overflow_gen(), u64::MAX);
-    state.hook_bump_overflow(watched_addr, ConsSlot::Car);
-    assert_eq!(state.overflow_gen(), u64::MAX);
-    state.hook_complete_overflow(watched_addr, ConsSlot::Car);
-    state.hook_complete_overflow(watched_addr, ConsSlot::Car);
-    assert_eq!(state.stats_snapshot().active_overflow_writers, 0);
-
-    // After saturating at u64::MAX, even a newly registered proto is fail-closed.
-    let post_sat = state.register_proto(vec![watched_addr]);
-    assert!(state.is_proto_invalidated(&post_sat));
-}
-
-#[test]
-fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
+fn c3_1_green_owners_share_world_tagged_heap_and_watch_lot() {
     use crate::emacs_core::eval::ThreadingMode;
     use crate::emacs_core::subr::SubrSpec;
 
     fn probe_world_heap(ctx: &mut Context) -> EvalResult {
         let heap_id = ctx.tagged_heap.tagged_heap_identity();
         let heap_ptr = ctx.tagged_heap.heap_root().as_ptr() as usize;
-        let write_state_ptr = ctx.world_lease().itu_write_state()
-            as *const super::write_state::WorldItuWriteState as usize;
-        Ok(Value::string(format!(
-            "{heap_id:?}|0x{heap_ptr:x}|0x{write_state_ptr:x}"
-        )))
+        Ok(Value::string(format!("{heap_id:?}|0x{heap_ptr:x}")))
     }
 
     // Run on a fresh OS thread so no other Context heap is installed.
@@ -879,7 +785,6 @@ fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
         );
         ctx.clear_itu_cache_for_test();
         assert_eq!(eval_str(&mut ctx, "(itu-green-fn)"), "11");
-        assert!(!ctx.tagged_heap.is_itu_cons_engaged());
         assert_eq!(ctx.itu_compiled_count_for_test(), 1);
 
         let main_probe = eval_str(&mut ctx, "(itu-green-heap-probe)");
@@ -897,7 +802,7 @@ fn c3_1_green_owners_share_world_tagged_heap_and_cons_write_sink() {
         );
         assert_eq!(
             worker_probe, main_probe,
-            "Green worker Context must share World's HeapIdentity, TaggedHeap pointer, and WorldItuWriteState"
+            "Green worker Context must share World's HeapIdentity and TaggedHeap pointer"
         );
         assert_eq!(ctx.itu_compiled_count_for_test(), 0);
         assert_eq!(eval_str(&mut ctx, "(itu-green-fn)"), "201");
@@ -941,7 +846,6 @@ fn c3_2_lisp_reachable_cons_mutations_under_itu_never_hit_foreign_heap_and_match
                 (get 'itu-c3-plist-sym 'k1))))"#;
 
     let neo = eval_str(&mut ctx, form);
-    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
     assert_eq!(
         neo,
         "((a2 . b2) (1 22 33) (q1-mut q2-mut) t 3 102 30 1020 v1-mut)"
@@ -1007,8 +911,7 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
     use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
     use crate::emacs_core::jit::compile::opt_census::SelectedTier;
     use neovm_value::intern::intern;
-    use neovm_value::tagged::gc::{BarrierWindow, neovm_jit_unobserved_collection_owner};
-    use neovm_value::tagged::value::TAG_MASK;
+    use neovm_value::tagged::gc::BarrierWindow;
 
     let (proof_name, expected_raw, expected_ops, expected_depth, expected_store_pc): (
         &str,
@@ -1125,7 +1028,6 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
             "expected `{name}` to be Cranelift JIT-compiled before ITU engages"
         );
     }
-    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
 
     // Exact Opt is a compile-producer fact, not a name or generic heat witness.
     // Own-crate tests call only the private origin, never the signed authority.
@@ -1246,7 +1148,6 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
              (fset 'itu-p10-engage (eval '(function (lambda () (+ 1 2))) t))
              (itu-p10-engage))"#,
     );
-    assert!(!ctx.tagged_heap.is_itu_cons_engaged());
     assert_ne!(
         ctx.tagged_heap.jit_barrier_window_for_test(),
         BarrierWindow::ALL
@@ -1378,7 +1279,6 @@ fn m3_p10_cons_stores_with_exact_opt_fixture(fixture: M3ConsStoreFixture) {
         sig_loop.is_dirty(),
         "looping hot-JIT setcar must wake WatchSignal"
     );
-    let _ = (neovm_jit_unobserved_collection_owner, TAG_MASK);
 }
 
 #[test]

@@ -20,11 +20,6 @@ pub(crate) mod cache;
 pub(crate) mod eligibility;
 pub(crate) mod emit;
 pub(crate) mod frame_map;
-pub(crate) mod write_state;
-
-#[cfg(any(test, feature = "test-support"))]
-pub use write_state::WorldItuSinkStats;
-pub(crate) use write_state::WorldItuWriteState;
 
 use super::{Context, SpecBinding};
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
@@ -427,12 +422,6 @@ impl Context {
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn itu_sink_stats_for_test(&self) -> WorldItuSinkStats {
-        self.obarray.itu_write_state().stats_snapshot()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
     pub fn itu_compiled_count_for_test(&self) -> usize {
         self.itu.cache.live_compiled_count()
     }
@@ -441,7 +430,6 @@ impl Context {
     #[doc(hidden)]
     pub fn clear_itu_cache_for_test(&mut self) {
         self.itu.cache.clear();
-        self.obarray.itu_write_state().reset_stats_for_test();
         self.itu.stats = ItuStats::default();
     }
 

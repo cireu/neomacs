@@ -517,14 +517,6 @@ impl TaggedHeap {
         if done {
             self.finish_incremental_sweep(stopped);
         }
-        if has_collection_observations() {
-            // A slice can free/reuse slots before the entire sweep completes.
-            // Its cleared marks and epoch are visible before this publication.
-            // SAFETY: the caller holds this heap's exclusive mutator loan for
-            // this sweep step; no other mutator or compiled leaf runs across
-            // the publication.
-            unsafe { self.publish_barrier_window() };
-        }
         done
     }
 
@@ -2018,11 +2010,6 @@ impl TaggedHeap {
         if unsafe { (*header).veclike.gc.has_watch_lot() } {
             self.watch_lot
                 .forget_unlocked(watch_lot::WatchKey::heap_object(header as usize));
-        }
-        if has_noncons_collection_observations() {
-            // No mutator or joined collector can retain this dying owner.
-            // Clear only collection history; GC category/liveness is intact.
-            unsafe { &(*header).veclike.gc }.clear_collection_observed();
         }
         debug_assert_eq!(
             unsafe { (*header).veclike.gc.kind() },

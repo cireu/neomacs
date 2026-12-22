@@ -437,34 +437,17 @@ pub(crate) fn jit_inline_heap_write_on() -> bool {
     })
 }
 
-/// Retain collection-write history for observed native GEN0 owners by default.
-/// The eager comparison mode retains it on every native store.
-/// Read once at compile time (the vector fallback reads the same process knob).
-/// Threading: immutable process configuration; the test override is scalar only.
-/// Journal state remains owned by the executing mutator, as in the interpreter.
-pub(crate) fn jit_gen0_collection_journal_on() -> bool {
-    neovm_value::tagged::collection_reads::compiled_journal_mode()
-        != neovm_value::tagged::collection_reads::CompiledJournalMode::Off
+/// Phase 4C 退役旧 `collection_reads` 写日志：JIT 内联写统一依赖 `GcHeader::watch_mask`。
+pub(crate) const fn jit_gen0_collection_journal_on() -> bool {
+    false
 }
 
-pub(crate) fn jit_gen0_collection_journal_eager() -> bool {
-    neovm_value::tagged::collection_reads::compiled_journal_mode()
-        == neovm_value::tagged::collection_reads::CompiledJournalMode::Eager
+pub(crate) const fn jit_gen0_collection_journal_eager() -> bool {
+    false
 }
 
 #[cfg(test)]
-pub(crate) fn force_gen0_collection_journal_for_test(on: Option<bool>) {
-    use neovm_value::tagged::collection_reads::{
-        CompiledJournalMode, force_compiled_journal_for_test,
-    };
-    force_compiled_journal_for_test(on.map(|on| {
-        if on {
-            CompiledJournalMode::Observed
-        } else {
-            CompiledJournalMode::Off
-        }
-    }));
-}
+pub(crate) fn force_gen0_collection_journal_for_test(_on: Option<bool>) {}
 
 /// Allocate conses and box floats inline at JIT sites, bumping the heap's
 /// open allocation region (`heap_inline::emit_inline_cons` /

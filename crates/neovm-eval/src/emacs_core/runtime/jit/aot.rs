@@ -699,21 +699,8 @@ pub(crate) fn leaf_content_hash(ops: &[Op], constants: &[Value], arity: usize) -
     test_support::note_hash_call();
     let mut h = Sha256::new();
     h.update(ABI_TAG.to_le_bytes());
-    // Generated store imports and inline journal predicates depend on this
-    // immutable process policy. Qualify each content key before preload or
-    // per-leaf lookup, so a differently compiled policy cannot be reused.
-    use neovm_value::tagged::collection_reads::{CompiledJournalMode, compiled_journal_mode};
-    let journal_policy: &[u8] = match compiled_journal_mode() {
-        CompiledJournalMode::Off => b"collection-off",
-        CompiledJournalMode::Observed => b"collection-observed",
-        CompiledJournalMode::Eager => b"collection-eager",
-    };
-    h.update(journal_policy);
-    if compiled_journal_mode() == CompiledJournalMode::Observed {
-        // Cold heap operands and the split String admission CFG are part
-        // of Observed emission, independently of the unchanged ABI49.
-        h.update(b"gen0-observed-admission-v3");
-    }
+    // Phase 4C：统一 16-bit Riptide+Watch 写屏障与无条件字符串 watch_mask 守卫。
+    h.update(b"watch-parkinglot-v1");
     h.update((arity as u64).to_le_bytes());
     h.update((ops.len() as u64).to_le_bytes());
     // Ops: their Debug form is deterministic for this enum (Constant(idx)/Add/
@@ -6101,9 +6088,6 @@ mod descriptor_v3_tests;
 #[cfg(test)]
 #[path = "aot/tests/lazy_prewarm_test.rs"]
 mod lazy_prewarm_tests;
-#[cfg(test)]
-#[path = "aot/tests/policy_qualification_test.rs"]
-mod policy_qualification_tests;
 #[cfg(test)]
 #[path = "aot/tests/aot_test.rs"]
 mod tests;

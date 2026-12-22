@@ -7778,7 +7778,7 @@ impl<'a> Vm<'a> {
         // Capture guards are synchronous and private: callbacks finish their
         // nested scopes before this driver resumes. A reentrant driver checks
         // its own enclosing scope, so this local policy is valid for this call.
-        let observe_collections = neovm_value::tagged::collection_reads::reads_need_observation();
+        let observe_collections = false;
         // A6, extended across frames: base+len of the operand stack live in
         // registers for the whole DRIVER, not just one frame (GNU keeps
         // top/pc in locals across setup_frame/Breturn, bytecode.c). Escapes
@@ -15459,10 +15459,6 @@ mod builtin_result_return_tests;
 #[cfg(test)]
 #[path = "tests/arith_integer_fast_path_test.rs"]
 mod arith_integer_fast_path_tests;
-
-#[cfg(test)]
-#[path = "tests/collection_capture_test.rs"]
-mod collection_capture_tests;
 
 #[cfg(test)]
 #[path = "tests/stack_pool_test.rs"]

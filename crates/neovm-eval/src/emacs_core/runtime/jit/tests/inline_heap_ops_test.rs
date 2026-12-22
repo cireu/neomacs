@@ -1237,6 +1237,3 @@ fn compiled_cons_loop_hops_fragmented_intervals_without_per_cell_refills() {
         .expect("verify survivors");
     assert_eq!(check_ok, Value::T, "碎片块中的所有既有活 cons 必须完好无损");
 }
-
-#[path = "inline_heap_store_state_consistency_test.rs"]
-mod store_state_consistency_tests;

@@ -13,7 +13,7 @@ use neovm_edit::emacs_core::word_wrap::{
 use neovm_text::emacs_core::category::{
     active_category_table_for_buffer, category_bit_runs_in_table_masked,
 };
-use neovm_value::tagged::{collection_reads, gc};
+use neovm_value::tagged::gc;
 
 #[cfg(test)]
 std::thread_local! {
@@ -30,15 +30,11 @@ pub fn word_wrap_policy_for_buffer(buffer: &Buffer, mode: WordWrapMode) -> WordW
         return WordWrapPolicy::category_from_runs(std::iter::empty());
     };
     let table_bits = table.bits();
-    let reclamation = gc::collection_observation_epoch();
+    let reclamation = gc::current_gc_collections();
     let category_epoch = gc::current_category_watch_epoch();
     if let Some(cached) = buffer.cached_word_wrap_policy()
         && cached.matches(table_bits, reclamation, category_epoch)
     {
-        // Phase 2 共存透传：若外层存在尚未迁移的旧 `CollectionReads` 捕获（Phase 3 前），
-        // 仅记录一次廉价的 table/category 依赖，自身绝不分配或持有 `CollectionReads`。
-        let _ = table.as_char_table_obj();
-        collection_reads::record_category_watched_dependency();
         return cached.policy();
     }
     #[cfg(test)]
@@ -88,28 +84,21 @@ mod tests {
                    (set-category-table ct)))"#,
         );
 
-        let before = capture_overflow_stats();
         let buf_id = ctx.edit.buffers.current_buffer().expect("buf").id();
-        let (first_policy, outer_reads) = {
+        let before = capture_overflow_stats();
+        let watch_before = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let first_policy = {
             let buf = ctx.edit.buffers.get(buf_id).expect("buf");
-            collection_reads::capture(|| word_wrap_policy_for_buffer(buf, WordWrapMode::Category))
+            word_wrap_policy_for_buffer(buf, WordWrapMode::Category)
         };
         let after = capture_overflow_stats();
         assert_eq!(
             after.read_overflows, before.read_overflows,
             "table-level word-wrap capture must not overflow MAX_READS"
         );
-        let outer_reads = outer_reads.expect(
-            "enclosing capture must stay coherent (table-level dependency, not 20k bool-vectors)",
-        );
-        let mut owner_count = 0usize;
-        assert!(outer_reads.all_dependency_bits(|_| {
-            owner_count += 1;
-            true
-        }));
         assert!(
-            owner_count <= 2,
-            "table-level word-wrap capture must observe at most the table + parent chain, got {owner_count}"
+            watch_before.unchanged(),
+            "scanning a 20k-leaf category table must not mutate category watch epoch"
         );
 
         let buf = ctx.edit.buffers.get(buf_id).expect("buf");
@@ -185,23 +174,21 @@ mod tests {
         let opp2 = p2.opportunity('x' as u32, WordWrapDirection::Forward);
         assert!(opp2.before() && !opp2.after());
 
-        // Capture an enclosing layout query around a WARM cache hit so we also
-        // prove transitive invalidation of enclosing `CollectionReads` certificates.
-        let (_, enclosing_reads) = collection_reads::capture(|| {
-            word_wrap_policy_for_buffer(
-                ctx.edit.buffers.get(buf_id).unwrap(),
-                WordWrapMode::Category,
-            )
-        });
-        let enclosing_reads = enclosing_reads.expect("enclosing capture stays coherent");
-        assert!(enclosing_reads.unchanged());
+        // Capture an enclosing `DisplayWatchSnapshot` around a WARM cache hit so we also
+        // prove transitive invalidation of enclosing layout snapshots.
+        let enclosing_watch = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let _ = word_wrap_policy_for_buffer(
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            WordWrapMode::Category,
+        );
+        assert!(enclosing_watch.unchanged());
 
         // 3. Direct in-place bool-vector mutation `(aset (char-category-set ?x) ?| t)`
-        //    must invalidate BOTH `CachedWordWrapPolicy` AND `enclosing_reads`.
+        //    must invalidate BOTH `CachedWordWrapPolicy` AND `enclosing_watch`.
         eval_ok(&mut ctx, "(aset (char-category-set ?x) ?| t)");
         assert!(
-            !enclosing_reads.unchanged(),
-            "in-place bool-vector aset must invalidate enclosing layout CollectionReads"
+            !enclosing_watch.unchanged(),
+            "in-place bool-vector aset must invalidate enclosing DisplayWatchSnapshot"
         );
         let p3 = word_wrap_policy_for_buffer(
             ctx.edit.buffers.get(buf_id).unwrap(),
@@ -464,18 +451,16 @@ mod tests {
         );
 
         // 1. ASCII char whose ASCII sub-table already exists.
-        let (_, enclosing_ascii) = collection_reads::capture(|| {
-            word_wrap_policy_for_buffer(
-                ctx.edit.buffers.get(buf_id).unwrap(),
-                WordWrapMode::Category,
-            )
-        });
-        let enclosing_ascii = enclosing_ascii.expect("enclosing capture stays coherent");
+        let enclosing_ascii = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let _ = word_wrap_policy_for_buffer(
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            WordWrapMode::Category,
+        );
         assert!(enclosing_ascii.unchanged());
         eval_ok(&mut ctx, "(modify-category-entry ?x ?|)");
         assert!(
             !enclosing_ascii.unchanged(),
-            "F2: modify-category-entry on existing ASCII sub-table must invalidate enclosing certificate"
+            "F2: modify-category-entry on existing ASCII sub-table must invalidate enclosing watch snapshot"
         );
 
         // Warm again, then 2. non-ASCII char written a second time (existing sub-tables).
@@ -483,18 +468,16 @@ mod tests {
             ctx.edit.buffers.get(buf_id).unwrap(),
             WordWrapMode::Category,
         );
-        let (_, enclosing_non_ascii) = collection_reads::capture(|| {
-            word_wrap_policy_for_buffer(
-                ctx.edit.buffers.get(buf_id).unwrap(),
-                WordWrapMode::Category,
-            )
-        });
-        let enclosing_non_ascii = enclosing_non_ascii.expect("enclosing capture stays coherent");
+        let enclosing_non_ascii = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let _ = word_wrap_policy_for_buffer(
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            WordWrapMode::Category,
+        );
         assert!(enclosing_non_ascii.unchanged());
         eval_ok(&mut ctx, "(modify-category-entry #x3042 ?|)");
         assert!(
             !enclosing_non_ascii.unchanged(),
-            "F2: second modify-category-entry on non-ASCII char must invalidate enclosing certificate"
+            "F2: second modify-category-entry on non-ASCII char must invalidate enclosing watch snapshot"
         );
     }
 
@@ -531,21 +514,19 @@ mod tests {
         );
         assert!(!p0.opportunity(0x3042, WordWrapDirection::Forward).after());
 
-        // Capture enclosing layout certificate around a WARM policy read of t1.
-        let (_, enclosing) = collection_reads::capture(|| {
-            word_wrap_policy_for_buffer(
-                ctx.edit.buffers.get(buf_id).unwrap(),
-                WordWrapMode::Category,
-            )
-        });
-        let enclosing = enclosing.expect("enclosing capture stays coherent");
+        // Capture enclosing watch snapshot around a WARM policy read of t1.
+        let enclosing = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let _ = word_wrap_policy_for_buffer(
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            WordWrapMode::Category,
+        );
         assert!(enclosing.unchanged());
 
         // Mutate the aliased sub-char-table through t2!
         eval_ok(&mut ctx, "(modify-category-entry #x3042 ?| wrap-f1-t2)");
         assert!(
             !enclosing.unchanged(),
-            "F1: mutating a sub-char-table aliased with t1 via t2 must invalidate t1's enclosing certificate"
+            "F1: mutating a sub-char-table aliased with t1 via t2 must invalidate t1's enclosing watch snapshot"
         );
         let p1 = word_wrap_policy_for_buffer(
             ctx.edit.buffers.get(buf_id).unwrap(),
@@ -581,13 +562,11 @@ mod tests {
             .unwrap()
             .cached_word_wrap_policy()
             .expect("cached");
-        let (_, enclosing) = collection_reads::capture(|| {
-            word_wrap_policy_for_buffer(
-                ctx.edit.buffers.get(buf_id).unwrap(),
-                WordWrapMode::Category,
-            )
-        });
-        let enclosing = enclosing.expect("enclosing capture stays coherent");
+        let enclosing = gc::DisplayWatchSnapshot::capture().expect("installed heap");
+        let _ = word_wrap_policy_for_buffer(
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            WordWrapMode::Category,
+        );
 
         // F4: unrelated char-table allocation + ascii-cache write.
         eval_ok(
@@ -610,7 +589,7 @@ mod tests {
 
         assert!(
             enclosing.unchanged(),
-            "F4/F5: unrelated char-table and bool-vector writes must not invalidate enclosing layout certificate"
+            "F4/F5: unrelated char-table and bool-vector writes must not invalidate enclosing DisplayWatchSnapshot"
         );
         let rebuilds_before = WORD_WRAP_POLICY_REBUILDS.with(std::cell::Cell::get);
         let _ = word_wrap_policy_for_buffer(

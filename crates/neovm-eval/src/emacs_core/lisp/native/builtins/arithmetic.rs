@@ -2806,10 +2806,6 @@ mod arithmetic_limb_kernels_test;
 mod arithmetic_integer_value_test;
 
 #[cfg(test)]
-#[path = "tests/arithmetic_rounding_capture_test.rs"]
-mod arithmetic_rounding_capture_test;
-
-#[cfg(test)]
 #[path = "tests/arithmetic_integer_width_test.rs"]
 mod arithmetic_integer_width_test;
 

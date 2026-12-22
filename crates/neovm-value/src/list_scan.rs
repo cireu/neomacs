@@ -25,8 +25,8 @@ use crate::value::Value;
 /// not change which reads belong to the current thread.
 #[inline(always)]
 #[doc(hidden)]
-pub fn unobserved_list_scan() -> bool {
-    !crate::tagged::collection_reads::reads_need_observation()
+pub const fn unobserved_list_scan() -> bool {
+    true
 }
 
 #[inline(always)]

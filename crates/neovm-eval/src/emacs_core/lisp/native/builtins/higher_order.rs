@@ -16,10 +16,6 @@ pub use sort::{SortRootGuard, ValueRooting};
 
 type MapResultVec = SmallVec<[Value; 8]>;
 
-#[cfg(test)]
-#[path = "tests/higher_order_capture_test.rs"]
-mod higher_order_capture;
-
 pub(crate) fn gnu_mapconcat_unfilled_slot_value() -> Value {
     // GNU `Fmapconcat` allocates the concat argument vector before calling
     // `mapcar1`.  In non-checking builds, a callback that shortens a list
@@ -143,7 +139,7 @@ impl MapCallee {
     #[doc(hidden)]
     pub fn resolve(eval: &mut super::eval::Context, func: Value) -> Self {
         #[cfg(feature = "jit")]
-        if !neovm_value::tagged::collection_reads::reads_need_observation() && func.is_bytecode() {
+        if func.is_bytecode() {
             return Self::UnobservedByteCode(func);
         }
         if eval.named_bytecode_cell(func).is_some() {
@@ -293,27 +289,15 @@ pub(crate) fn mapcar1_eval_from<F>(
 where
     F: FnMut(&mut super::eval::Context, Value) -> Result<Value, Flow>,
 {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        mapcar1_eval_from_with_reads::<false, _>(
-            eval,
-            len,
-            values,
-            sequence,
-            cursor,
-            start_index,
-            call,
-        )
-    } else {
-        mapcar1_eval_from_with_reads::<true, _>(
-            eval,
-            len,
-            values,
-            sequence,
-            cursor,
-            start_index,
-            call,
-        )
-    }
+    mapcar1_eval_from_with_reads::<false, _>(
+        eval,
+        len,
+        values,
+        sequence,
+        cursor,
+        start_index,
+        call,
+    )
 }
 
 /// Capture scopes are synchronous and private to the calling mutator. Nested
@@ -376,10 +360,6 @@ where
 #[cfg(test)]
 #[path = "tests/map_resume_test.rs"]
 mod map_resume;
-
-#[cfg(test)]
-#[path = "tests/map_resume_capture_test.rs"]
-mod map_resume_capture;
 
 #[inline]
 fn apply0(eval: &mut super::eval::Context, func: Value) -> EvalResult {
@@ -638,11 +618,7 @@ pub fn builtin_mapconcat(eval: &mut super::eval::Context, args: Vec<Value>) -> E
 #[cfg(test)]
 #[inline]
 fn mapconcat_identity_list(sequence: Value, parts: &mut MapResultVec) -> usize {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        mapconcat_identity_list_scan_no_quit::<false>(sequence, parts)
-    } else {
-        mapconcat_identity_list_scan_no_quit::<true>(sequence, parts)
-    }
+    mapconcat_identity_list_scan_no_quit::<false>(sequence, parts)
 }
 
 #[cfg(test)]
@@ -673,11 +649,7 @@ fn mapconcat_identity_list_with_quit(
     sequence: Value,
     parts: &mut MapResultVec,
 ) -> Result<usize, Flow> {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        mapconcat_identity_list_scan::<false>(eval, sequence, parts)
-    } else {
-        mapconcat_identity_list_scan::<true>(eval, sequence, parts)
-    }
+    mapconcat_identity_list_scan::<false>(eval, sequence, parts)
 }
 
 #[inline]
@@ -1513,11 +1485,6 @@ pub fn resolve_sort_predicate_for_test(
         SortPredicate::StringLessp { subr, .. } => CapturedSortPredicate::StringLessp { subr },
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "jit")]
-#[path = "tests/higher_order_callback_policy_test.rs"]
-mod higher_order_callback_policy;
 
 #[cfg(all(test, feature = "jit"))]
 #[path = "tests/mapcar_activation_test.rs"]

@@ -1365,8 +1365,6 @@ fn emit_inline_string_aset(
     let object = band_imm_p(fb, array, !(TAG_MASK as i64));
     let i = sshr_imm_p(fb, index, FIXNUM_SHIFT as i64);
     let code = sshr_imm_p(fb, value, FIXNUM_SHIFT as i64);
-    let observed =
-        super::jit_gen0_collection_journal_on() && !super::jit_gen0_collection_journal_eager();
 
     // 单次 32 位 load 同时获取 SSO 判别高字节（bit 24..31）与 Non-SSO `meta_flags`，零冗余访存。
     let meta = fb
@@ -1402,17 +1400,14 @@ fn emit_inline_string_aset(
         .icmp(IntCC::UnsignedLessThanOrEqual, code, sso_limit);
     let sso_ok = fb.ins().band(sso_one_byte, sso_in_range);
     let sso_ok = fb.ins().band(sso_ok, sso_code_ok);
-    let sso_admitted = if observed {
-        let mark_address = iadd_imm_p(
-            fb,
-            object,
-            super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i64,
-        );
-        let marked = fb.ins().atomic_load(types::I8, flags, mark_address);
-        fb.ins().icmp(IntCC::UnsignedGreaterThan, sso_ok, marked)
-    } else {
-        sso_ok
-    };
+    // 统一 Watch 屏障：若字符串 `GcHeader::watch_mask (offset 1) != 0` 则转入慢路径唤醒粗/精两层监听。
+    let sso_watch = fb.ins().uload8(
+        types::I8,
+        flags,
+        object,
+        super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i32,
+    );
+    let sso_admitted = fb.ins().icmp(IntCC::UnsignedGreaterThan, sso_ok, sso_watch);
     let inline_data = iadd_imm_p(fb, object, (base + LispString::JIT_DATA_OFFSET) as i64);
     fb.ins()
         .brif(sso_admitted, store, &[BlockArg::Value(inline_data)], slow, &[]);
@@ -1450,17 +1445,15 @@ fn emit_inline_string_aset(
     let ok0 = fb.ins().band(non_sso_in_range, is_writable_cow);
     let ok1 = fb.ins().band(non_sso_one_byte, non_sso_code_ok);
     let meta_ok = fb.ins().band(ok0, ok1);
-    let non_sso_admitted = if observed {
-        let mark_address = iadd_imm_p(
-            fb,
-            object,
-            super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i64,
-        );
-        let marked = fb.ins().atomic_load(types::I8, flags, mark_address);
-        fb.ins().icmp(IntCC::UnsignedGreaterThan, meta_ok, marked)
-    } else {
-        meta_ok
-    };
+    let non_sso_watch = fb.ins().uload8(
+        types::I8,
+        flags,
+        object,
+        super::jit_layout::heap::GC_HEADER_COLLECTION_OBSERVED_OFFSET as i32,
+    );
+    let non_sso_admitted = fb
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThan, meta_ok, non_sso_watch);
     fb.ins()
         .brif(non_sso_admitted, load_non_sso_ptr, &[], slow, &[]);
 
@@ -1478,13 +1471,6 @@ fn emit_inline_string_aset(
     fb.seal_block(store);
     let data = fb.block_params(store)[0];
     let at = fb.ins().iadd(data, i);
-    if super::jit_gen0_collection_journal_eager() {
-        let record = rt
-            .refs
-            .try_get(fb.func, Shim::StringCollectionWrite)
-            .expect("string-collection-journal refs");
-        fb.ins().call(record, &[array]);
-    }
     fb.ins().istore8(flags, code, at, 0);
     // 仅当 `StringObj::cached_hash != 0` 时才执行冷路径写 0 失效，
     // 避免紧循环中反复向 [object + 4] 写 0 与下轮 [object + 1] 原子读产生 store-forwarding 停顿。

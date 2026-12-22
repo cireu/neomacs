@@ -253,27 +253,13 @@ pub(crate) enum RememberedState {
     Logged = 1,
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CollectionObservedState {
-    Unobserved = 0,
-    /// Bit 0: sticky `collection_reads` observation (paired with
-    /// `observation_radix` noncons metadata). Kept during Phase 0-2 coexistence
-    /// until Phase 3-4 retires `collection_reads`.
-    Observed = 1 << 0,
-    /// Bit 1: `WATCH_CATEGORY` — category-table / `BoolVectorObj` / `SubCharTableObj`
-    /// coarse domain watch bit.
-    CategoryWatched = 1 << 1,
-}
-
 /// `GcHeader::collection_observed`（即统一 `watch_mask` 字节，偏移 1）位域定义：
-/// - `bit 0`: 旧 `collection_reads` 兼容位（Phase 3-4 退役）
+/// - `bit 0`: 保留空闲（原旧 `collection_reads` 位已于 Phase 4 彻底退役）
 /// - `bit 1`: `WATCH_CATEGORY`（零侧表粗域 One-Shot）
 /// - `bit 2`: `WATCH_FACE`（零侧表粗域 One-Shot）
 /// - `bit 3`: `WATCH_DISPLAY`（零侧表粗域 One-Shot）
 /// - `bit 4`: `WATCH_INVISIBILITY`（零侧表粗域 One-Shot）
 /// - `bit 7`: `WATCH_HAS_LOT`（256 桶 `WatchParkingLot` 精确监听门控位）
-pub const WATCH_LEGACY_OBSERVED: u8 = 1 << 0;
 pub const WATCH_CATEGORY: u8 = 1 << 1;
 pub const WATCH_FACE: u8 = 1 << 2;
 pub const WATCH_DISPLAY: u8 = 1 << 3;
@@ -319,7 +305,7 @@ impl GcHeader {
     pub const fn new(kind: HeapObjectKind) -> Self {
         Self {
             riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
-            collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
+            collection_observed: AtomicU8::new(0),
             // Unmarked at rest: white under both parities. Heap allocation
             // paths overwrite this at the link seams (born-at-parity); this
             // default is what mapped/static headers keep.
@@ -452,30 +438,6 @@ impl GcHeader {
         };
     }
 
-    /// Publish this object's sticky observation before recording its read.
-    ///
-    /// The only cross-crate route is the
-    /// `test_support::authority::mark_collection_observed` fence (AUTHORITY
-    /// row 2); production visibility stays `pub(crate)` with no A-prime.
-    #[inline]
-    pub(crate) fn mark_collection_observed(&self) -> bool {
-        if self.collection_observed() {
-            return false;
-        }
-        (self
-            .collection_observed
-            .fetch_or(CollectionObservedState::Observed as u8, Ordering::Release)
-            & CollectionObservedState::Observed as u8)
-            == 0
-    }
-
-    #[inline]
-    #[doc(hidden)]
-    pub fn collection_observed(&self) -> bool {
-        (self.collection_observed.load(Ordering::Acquire) & CollectionObservedState::Observed as u8)
-            != 0
-    }
-
     /// Unified `watch_mask` atomic byte at offset 1 of `GcHeader`.
     #[inline(always)]
     pub fn watch_mask(&self) -> &AtomicU8 {
@@ -493,6 +455,11 @@ impl GcHeader {
         if (self.collection_observed.load(Ordering::Relaxed) & bits) != bits {
             self.collection_observed.fetch_or(bits, Ordering::Release);
         }
+    }
+
+    #[inline(always)]
+    pub fn set_watch_bits(&self, bits: u8) {
+        self.arm_watch_bits(bits);
     }
 
     #[inline(always)]
@@ -523,32 +490,10 @@ impl GcHeader {
 
     /// Whether this `BoolVectorObj` or `SubCharTableObj` was read by a
     /// table-level category scan and therefore must bump the owning World's
-    /// `category_watched_tick` / `DomainWatchEpochs::category` on mutation.
+    /// `DomainWatchEpochs::category` on mutation.
     #[inline]
     pub fn is_category_watched(&self) -> bool {
         (self.collection_observed.load(Ordering::Relaxed) & WATCH_CATEGORY) != 0
-    }
-
-    /// Clear a dying object's mark under collector/mutator exclusion. No
-    /// observation or collection write to this object may still be in flight.
-    ///
-    /// The clear is a WRITE: cross-crate test clears go through
-    /// `test_support::authority::clear_collection_observed_for_test`
-    /// (AUTHORITY row); the method itself stays pub(crate) with no A-prime.
-    #[inline]
-    pub(crate) fn clear_collection_observed(&self) {
-        let cleared = self.collection_observed()
-            && crate::tagged::gc::clear_noncons_collection_observed_metadata(
-                self as *const Self as usize,
-            );
-        self.collection_observed
-            .store(CollectionObservedState::Unobserved as u8, Ordering::Release);
-        if cleared {
-            // Clear both representations before publishing reclamation to
-            // cold ledgers and clearing the collecting mutator's recent reads,
-            // before freeing/reuse.
-            crate::tagged::gc::advance_collection_observation_epoch();
-        }
     }
 
     /// A header of `kind` born marked at `parity`.
@@ -557,7 +502,7 @@ impl GcHeader {
     pub(crate) const fn new_marked(kind: HeapObjectKind, parity: MarkParity) -> Self {
         Self {
             riptide_state: AtomicU8::new(crate::tagged::riptide::DEFINITELY_WHITE),
-            collection_observed: AtomicU8::new(CollectionObservedState::Unobserved as u8),
+            collection_observed: AtomicU8::new(0),
             marked: AtomicU8::new(parity as u8),
             meta: AtomicU8::new(kind as u8),
         }

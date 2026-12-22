@@ -798,15 +798,12 @@ impl TestMutatorSwitch {
             .try_with(|slot| slot.set(heap.cons_barrier_window(window)));
         // Synthetic switching stays on this fixture's executing OS thread.
         let owner = heap._satb_layout_reserve.observations();
-        let itu_engaged = heap.is_itu_cons_engaged();
         if owner.is_detached() {
             let store = unsafe { owner.root().as_ref() };
             store.publish_windows(heap.cons_barrier_window(window), window);
-            store.publish_itu_engaged(itu_engaged);
         } else {
             let store = unsafe { heap.store.assume_init_ref() };
             store.publish_windows(heap.cons_barrier_window(window), window);
-            store.publish_itu_engaged(itu_engaged);
         }
         let _ = TAGGED_HEAP_SATB_CACHE.try_with(|slots| {
             for slot in slots {

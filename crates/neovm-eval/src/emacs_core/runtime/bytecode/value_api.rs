@@ -123,7 +123,6 @@ impl TaggedValueBytecodeExt for TaggedValue {
     #[cfg(feature = "jit")]
     #[inline(always)]
     fn get_bytecode_data_unobserved(self) -> Option<&'static super::ByteCodeFunction> {
-        debug_assert!(!neovm_value::tagged::collection_reads::is_active());
         #[cfg(any(test, feature = "test-support"))]
         neovm_value::value::note_bytecode_data_access();
         if !self.is_veclike() {

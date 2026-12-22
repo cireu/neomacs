@@ -171,47 +171,6 @@ fn emit_barrier_window_check(
     fb.seal_block(outside);
 }
 
-/// Whether GEN1 native stores record collection history for every owner.
-/// Off and Eager keep that original GEN1 journal. Observed mode instead uses
-/// the GEN0 observed-owner gate: the published barrier window covers every
-/// observed owner, whose refusal reaches the shim that journals it, so an
-/// accepted inline store needs no history. The remembered-set barrier below
-/// is separate and unchanged; history never discharges a GC obligation.
-fn gen1_journals_every_store() -> bool {
-    !jit_gen0_collection_journal_on() || jit_gen0_collection_journal_eager()
-}
-
-/// Record an accepted Cons or VecLike store through the shared store helper.
-/// It loads TAGGED_HEAP once and journals in that heap's inline World protocol;
-/// no observation-TLS journal or independent generated revision is maintained.
-/// This has no Lisp allocation, callback or safe point; it runs the same
-/// projected recorder as the interpreter's setter before the actual store.
-/// GEN0 calls it only under the collection-journal knob. Knob-off GEN1
-/// retains its original tag restoration, indirect call and generated CLIF.
-pub(crate) fn emit_collection_write(
-    fb: &mut FunctionBuilder,
-    rt: &RtCtx,
-    owner: ClifValue,
-    tag: usize,
-) {
-    let tagged = if jit_gen0_collection_journal_on() {
-        // Owners are aligned and already untagged. Addition restores the
-        // tag and lets Cranelift cancel the cons site's earlier subtraction.
-        iadd_imm_p(fb, owner, tag as i64)
-    } else {
-        bor_imm_p(fb, owner, tag as i64)
-    };
-    let mut signature = Signature::new(rt.refs.call_conv);
-    signature.params.push(AbiParam::new(rt.ptr_ty));
-    let signature = fb.import_signature(signature);
-    let record = fb.ins().iconst(
-        rt.ptr_ty,
-        neovm_value::tagged::gc::TaggedHeap::record_compiled_collection_write as *const () as usize
-            as i64,
-    );
-    fb.ins().call_indirect(signature, record, &[tagged]);
-}
-
 /// Single-use, owner-bound, slot-bound compile-time admission proving a native
 /// Cranelift cons-word store either passed `emit_cons_store_barrier` /
 /// `emit_tagged_cons_store_barrier`, passed `emit_explicit_cons_hull_admission`,
@@ -412,12 +371,8 @@ fn emit_cons_store_barrier_core(
     note_inline_site();
     let heap = heap_ptr(fb, rt);
     emit_barrier_window_check(fb, rt, heap, owner, slow, NativeStoreOwner::Cons);
-    let journal = gen1_journals_every_store();
     let class = value_proof.class_of(fb, value);
     emit_unified_header_store_barrier(fb, owner, value, class, slow);
-    if journal {
-        emit_collection_write(fb, rt, owner, TAG_CONS);
-    }
 }
 
 /// 统一 16-bit Riptide + Watch 软件写屏障（非 Cons 容器槽位版本：Vector / Record 等）。
@@ -431,12 +386,8 @@ fn emit_slot_store_barrier(
     slow: Block,
 ) {
     emit_barrier_window_check(fb, rt, heap, owner, slow, NativeStoreOwner::Slots);
-    let journal = gen1_journals_every_store();
     let class = value_proof.class_of(fb, value);
     emit_unified_header_store_barrier(fb, owner, value, class, slow);
-    if journal {
-        emit_collection_write(fb, rt, owner, neovm_value::tagged::value::TAG_VECLIKE);
-    }
 }
 
 /// Compile-owned proof that the immediately preceding explicit cons guard
@@ -652,56 +603,6 @@ pub(crate) fn emit_explicit_cons_store_with_proof(
     proof: StoreProof,
 ) {
     emit_inline_cons_store_with_proof(fb, rt, cell, value, is_cdr, slow, res, merge, proof);
-}
-
-/// Keep each hull-outside admission adjacent to its store too. The rejected
-/// edge is the caller's existing collection shim.
-#[allow(clippy::too_many_arguments)]
-fn emit_explicit_cons_hull_admission(
-    fb: &mut FunctionBuilder,
-    heap: ClifValue,
-    owner: ClifValue,
-    cell: ClifValue,
-    value: ClifValue,
-    is_cdr: bool,
-    res: Variable,
-    merge: Block,
-    rejected: Block,
-) {
-    let lo = fb.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        heap,
-        HEAP_JIT_BARRIER_LO as i32,
-    );
-    let len = fb.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        heap,
-        HEAP_JIT_BARRIER_LEN as i32,
-    );
-    let offset = fb.ins().isub(owner, lo);
-    let inside = fb.ins().icmp(IntCC::UnsignedLessThan, offset, len);
-    let hull_store = fb.create_block();
-    fb.ins().brif(inside, rejected, &[], hull_store, &[]);
-    fb.switch_to_block(hull_store);
-    fb.seal_block(hull_store);
-    let admission = NativeConsStoreAdmission::new_tagged(cell, is_cdr);
-    emit_direct_admitted_cons_store(fb, admission, value, res, merge);
-}
-
-/// Address through the tagged SSA cell so each admitted edge can fold the
-/// constant untagging into its store, without an owner merge/register copy.
-fn emit_direct_admitted_cons_store(
-    fb: &mut FunctionBuilder,
-    admission: NativeConsStoreAdmission,
-    value: ClifValue,
-    res: Variable,
-    merge: Block,
-) {
-    emit_cons_word_store(fb, admission, value);
-    fb.def_var(res, value);
-    fb.ins().jump(merge, &[]);
 }
 
 /// `aset` of a plain vector or record, inline — GNU `Baset`'s in-bytecode
@@ -1044,38 +945,17 @@ mod hull_admission_tests {
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
     use neovm_value::tagged::gc::{
-        BarrierWindow, TaggedHeap, clear_tagged_heap_if_installed, set_tagged_heap,
+        TaggedHeap, WatchSignal, clear_tagged_heap_if_installed, set_tagged_heap,
     };
-    use neovm_value::tagged::mutate::{
-        ConsPrepareDecision, ConsSlot, ConsWriteSink, ConsWriteSinkVtable, ConsWriteTicket,
-    };
+    use neovm_value::tagged::header::WATCH_FACE;
     use neovm_value::tagged::value::{TAG_MASK, TaggedValue};
-    use std::ptr::NonNull;
 
-    unsafe extern "C" fn nop_prepare(_: NonNull<()>, _: usize, _: ConsSlot) -> ConsPrepareDecision {
-        ConsPrepareDecision::Unwatched
-    }
-    unsafe extern "C" fn nop_premark(_: NonNull<()>, _: usize, _: ConsSlot, _: ConsWriteTicket) {}
-    unsafe extern "C" fn nop_publish(_: NonNull<()>, _: usize, _: ConsSlot, _: ConsWriteTicket) {}
-    unsafe extern "C" fn nop_cancel(_: NonNull<()>, _: ConsWriteTicket) {}
-    unsafe extern "C" fn nop_bump(_: NonNull<()>, _: usize, _: ConsSlot) {}
-    unsafe extern "C" fn nop_complete(_: NonNull<()>, _: usize, _: ConsSlot) {}
-
-    static NOP_VTABLE: ConsWriteSinkVtable = ConsWriteSinkVtable {
-        prepare: nop_prepare,
-        premark: nop_premark,
-        publish: nop_publish,
-        cancel: nop_cancel,
-        bump_overflow: nop_bump,
-        complete_overflow: nop_complete,
-    };
-
-    /// M-3.1 dynamic hull-admission row: compile `emit_explicit_cons_hull_admission`
-    /// into real native machine code and verify it admits inline stores when
-    /// `HEAP_JIT_BARRIER == NONE` and refuses to `rejected` (never storing
-    /// inline) once ITU engages (`HEAP_JIT_BARRIER == ALL`).
+    /// 回归测试：将统一 16-bit Riptide + Watch 内联写屏障编译为真实机器码，验证：
+    /// 1. 年轻未监听 cons 直接走内联存储快路径；
+    /// 2. 挂入 `WatchParkingLot`（`WATCH_HAS_LOT`）或粗域位（`WATCH_FACE`）后，
+    ///    同一段机器码立刻拦截（哪怕写入 fixnum），转入慢路径且不提前修改槽位。
     #[test]
-    fn m3_hull_admission_native_code_admits_when_disengaged_and_rejects_when_itu_engaged() {
+    fn unified_header_store_barrier_native_code_admits_unwatched_and_rejects_watched_cons() {
         let mut flag_builder = settings::builder();
         flag_builder.set("opt_level", "speed").expect("opt_level");
         let isa_builder = cranelift_native::builder().expect("host ISA");
@@ -1088,14 +968,13 @@ mod hull_admission_tests {
         ));
 
         let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(types::I64)); // heap
         sig.params.push(AbiParam::new(types::I64)); // owner (untagged)
         sig.params.push(AbiParam::new(types::I64)); // cell (tagged)
         sig.params.push(AbiParam::new(types::I64)); // value
         sig.returns.push(AbiParam::new(types::I64)); // 1 = admitted, 0 = rejected
 
         let func_id = module
-            .declare_function("hull_admission_probe", Linkage::Local, &sig)
+            .declare_function("unified_watch_barrier_probe", Linkage::Local, &sig)
             .expect("declare probe");
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
@@ -1109,20 +988,14 @@ mod hull_admission_tests {
             fb.switch_to_block(entry);
             fb.seal_block(entry);
 
-            let heap = fb.block_params(entry)[0];
-            let owner = fb.block_params(entry)[1];
-            let cell = fb.block_params(entry)[2];
-            let value = fb.block_params(entry)[3];
-            let res = fb.declare_var(types::I64);
-            let merge = fb.create_block();
+            let owner = fb.block_params(entry)[0];
+            let cell = fb.block_params(entry)[1];
+            let value = fb.block_params(entry)[2];
             let rejected = fb.create_block();
 
-            emit_explicit_cons_hull_admission(
-                &mut fb, heap, owner, cell, value, false, res, merge, rejected,
-            );
-
-            fb.switch_to_block(merge);
-            fb.seal_block(merge);
+            emit_unified_header_store_barrier(&mut fb, owner, value, None, rejected);
+            let admission = NativeConsStoreAdmission::new_tagged(cell, false);
+            emit_cons_word_store(&mut fb, admission, value);
             let one = fb.ins().iconst(types::I64, 1);
             fb.ins().return_(&[one]);
 
@@ -1138,38 +1011,43 @@ mod hull_admission_tests {
         module.clear_context(&mut ctx);
         module.finalize_definitions().expect("finalize");
         let code = module.get_finalized_function(func_id);
-        let probe: unsafe extern "C" fn(*const TaggedHeap, usize, usize, usize) -> i64 =
+        let probe: unsafe extern "C" fn(usize, usize, usize) -> i64 =
             unsafe { std::mem::transmute(code) };
 
         let mut heap = TaggedHeap::new();
-        let sink = ConsWriteSink::new(heap.heap_identity(), 1, &NOP_VTABLE, NonNull::dangling());
-        let _ = unsafe { heap.install_cons_write_sink(sink) };
         set_tagged_heap(&mut heap);
         let cell = heap.alloc_cons(TaggedValue::fixnum(1), TaggedValue::NIL);
         let owner = cell.bits() & !TAG_MASK;
-        assert_eq!(heap.jit_barrier_window_for_test(), BarrierWindow::NONE);
+        let ptr = cell.as_cons_ptr().expect("cons ptr");
 
-        // Disengaged (NONE): hull admission stores inline and returns 1.
-        let r_open = unsafe { probe(&heap, owner, cell.bits(), TaggedValue::fixnum(10).bits()) };
+        // 1. 年轻未监听 cons 直接放行内联写入。
+        let r_open = unsafe { probe(owner, cell.bits(), TaggedValue::fixnum(10).bits()) };
         assert_eq!(r_open, 1);
         assert_eq!(cell.cons_car(), TaggedValue::fixnum(10));
 
-        // Engaged (ALL): exact same compiled native hull code rejects to slow path (returns 0)
-        // and MUST NOT touch `cell.car`.
-        unsafe { heap.set_itu_cons_engaged(true) }.expect("engage ITU");
-        assert_eq!(heap.jit_barrier_window_for_test(), BarrierWindow::ALL);
-        let r_engaged = unsafe { probe(&heap, owner, cell.bits(), TaggedValue::fixnum(99).bits()) };
-        assert_eq!(
-            r_engaged, 0,
-            "engaged ALL window must reject hull-admitted store"
-        );
+        // 2. 挂载 WatchParkingLot (WATCH_HAS_LOT)：即便写入 fixnum 也必须拦截进慢路径。
+        let sig = WatchSignal::new();
+        unsafe {
+            heap.watch_lot()
+                .watch_heap_object(ptr as usize, &(*ptr).header, sig.handle());
+        }
+        let r_lot = unsafe { probe(owner, cell.bits(), TaggedValue::fixnum(99).bits()) };
+        assert_eq!(r_lot, 0, "WATCH_HAS_LOT must reject inline store");
         assert_eq!(
             cell.cons_car(),
             TaggedValue::fixnum(10),
-            "rejected hull store must not mutate cons word inline"
+            "rejected store must not mutate cons word inline"
         );
 
-        unsafe { heap.set_itu_cons_engaged(false) }.expect("disengage ITU");
+        // 3. 仅置位粗域位 WATCH_FACE：同样拦截 fixnum 内联写入。
+        let cell2 = heap.alloc_cons(TaggedValue::fixnum(2), TaggedValue::NIL);
+        let owner2 = cell2.bits() & !TAG_MASK;
+        let ptr2 = cell2.as_cons_ptr().expect("cons ptr2");
+        unsafe { (*ptr2).header.set_watch_bits(WATCH_FACE) };
+        let r_face = unsafe { probe(owner2, cell2.bits(), TaggedValue::fixnum(88).bits()) };
+        assert_eq!(r_face, 0, "WATCH_FACE must reject inline store");
+        assert_eq!(cell2.cons_car(), TaggedValue::fixnum(2));
+
         unsafe { clear_tagged_heap_if_installed(&heap) };
     }
 }

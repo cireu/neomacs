@@ -365,10 +365,6 @@ const _: () = {
 // which `builtin_aref_values` then answers (or signals) exactly as before.
 use b::aref_fast;
 
-#[cfg(test)]
-#[path = "tests/array_projection_capture_test.rs"]
-mod array_projection_capture;
-
 /// `Op::Aref` (GNU `Baref`) from compiled code: the element's bits, or
 /// [`VALUE_SHIM_SIGNAL`]. `builtin2`'s table dispatch, `Result` and result
 /// slot cost ~50 instructions on top of the builtin's own decode — dhrystone
@@ -496,20 +492,7 @@ type MemqWalk = Result<Value, Value>;
 /// that check fires only after every distinct cons has been visited.
 #[inline(always)]
 fn memq_fast(ctx: &Context, elt: Value, list: Value) -> MemqWalk {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        memq_fast_walk::<false>(ctx, elt, list)
-    } else {
-        memq_observed_walk(ctx, elt, list)
-    }
-}
-
-/// The observed instantiation answers only while a capture scope is open.
-/// Keep it out of line so the shim's hot body holds just the unobserved
-/// walks and keeps its former prologue; the observation calls themselves
-/// are unchanged.
-#[inline(never)]
-fn memq_observed_walk(ctx: &Context, elt: Value, list: Value) -> MemqWalk {
-    memq_fast_walk::<true>(ctx, elt, list)
+    memq_fast_walk::<false>(ctx, elt, list)
 }
 
 /// The flag selects which comparison `eq` means. The flag-off body here must
@@ -632,17 +615,7 @@ fn memq_positioned_target_walk<const OBSERVE: bool>(
 /// that is a cons whose car is `eq` to KEY.
 #[inline(always)]
 fn assq_fast(ctx: &Context, key: Value, list: Value) -> Option<Value> {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        assq_fast_walk::<false>(ctx, key, list)
-    } else {
-        assq_observed_walk(ctx, key, list)
-    }
-}
-
-/// [`memq_observed_walk`]'s twin for `assq`.
-#[inline(never)]
-fn assq_observed_walk(ctx: &Context, key: Value, list: Value) -> Option<Value> {
-    assq_fast_walk::<true>(ctx, key, list)
+    assq_fast_walk::<false>(ctx, key, list)
 }
 
 /// The same two rules as [`memq_fast_walk`], on the entry's key.
@@ -897,59 +870,13 @@ pub unsafe extern "C" fn neovm_jit_setcdr(ctx: *mut u8, cell: i64, new_cdr: i64)
     unsafe { list_slow(ctx, pure_setcdr, cell, new_cdr) }
 }
 
-/// A window hit can be an unobserved hole in the observation envelope.
-/// Keep the GC barrier on every accepted store, but journal only an exact
-/// observed owner in GEN0 observed mode unless explicit write tracking requires
-/// the interpreter's full setter bookkeeping. No safe point intervenes.
 #[inline]
 fn compiled_cons_store(cell: Value, value: Value, cdr: bool) -> bool {
-    use neovm_value::tagged::collection_reads::{CompiledJournalMode, compiled_journal_mode};
-    use neovm_value::tagged::mutate::{
-        ConsJournalPolicy, ConsSlot, classify_compiled_unobserved_cons, store_cons_slot,
-    };
-    let slot = if cdr { ConsSlot::Cdr } else { ConsSlot::Car };
-    // GEN1 shares this observed-owner journal decision; its remembered-set
-    // barrier is note_heap_slot_write inside store_cons_slot, matching the full setter.
-    if compiled_journal_mode() != CompiledJournalMode::Observed
-        || neovm_value::tagged::gc::current_write_tracking_enabled()
-    {
-        return if cdr {
-            neovm_value::tagged::mutate::set_cons_cdr(cell, value)
-        } else {
-            neovm_value::tagged::mutate::set_cons_car(cell, value)
-        };
+    if cdr {
+        neovm_value::tagged::mutate::set_cons_cdr(cell, value)
+    } else {
+        neovm_value::tagged::mutate::set_cons_car(cell, value)
     }
-    if !cell.is_cons() {
-        return false;
-    }
-    #[cfg(test)]
-    {
-        let address = cell.bits() & !TAG_MASK;
-        let (lo, hi) = neovm_value::tagged::collection_reads::compiled_observation_window();
-        if lo <= address && address < hi {
-            CONS_OBSERVATION_QUERIES.with(|count| count.set(count.get() + 1));
-        }
-    }
-    let mut needs_gap_refine = false;
-    let stored = neovm_value::tagged::gc::with_store_state(|store| {
-        let journal = match classify_compiled_unobserved_cons(store, cell) {
-            Some(proof) => {
-                needs_gap_refine = true;
-                ConsJournalPolicy::CompiledUnobserved(proof)
-            }
-            None => ConsJournalPolicy::Record,
-        };
-        store_cons_slot(store, cell, slot, value, journal).is_ok()
-    });
-    if needs_gap_refine {
-        // Cold gap-refinement optimization runs separately from the Rust classifier
-        // proof (C2: its extern "C" i8 return never mints a journal-skip proof).
-        // SAFETY: `cell` passed the cons check above and is a live word this mutator owns.
-        unsafe {
-            neovm_value::tagged::gc::neovm_jit_unobserved_collection_owner(cell.bits() as i64);
-        }
-    }
-    stored
 }
 
 /// # Safety
@@ -1011,18 +938,6 @@ unsafe fn list_slow_memq_from(ctx: *mut u8, elt: Value, list: Value, tail: Value
 /// Must agree with it wherever it stores.
 #[inline(always)]
 fn aset_collection_fast(array: Value, index: Value, value: Value) -> bool {
-    use neovm_value::tagged::collection_reads::{CompiledJournalMode, compiled_journal_mode};
-    let Some(idx) = index.as_fixnum().and_then(|i| usize::try_from(i).ok()) else {
-        return false;
-    };
-    // No callback or safe point can change this process-immutable policy.
-    // Reuse it in the outlined store instead of reading the OnceLock twice.
-    let journal = compiled_journal_mode();
-    if journal != CompiledJournalMode::Off
-        && let Some(stored) = aset_journaled_vector(array, idx, value, journal)
-    {
-        return stored;
-    }
     aset_fast(array, index, value)
 }
 
@@ -1099,72 +1014,6 @@ fn aset_fast(array: Value, index: Value, value: Value) -> bool {
         return fits && array.set_string_byte_same_char_count(idx, code as u8);
     }
     false
-}
-
-/// The native vector setter's projected write must precede its observed
-/// pointer projection. Inspect the immutable header and backing guards
-/// without observing them, then reuse the interpreter's fused recorder.
-/// A failed guard leaves all effects to the existing generic path.
-///
-/// Threading: no state is retained here. The caller's mutator owns the
-/// existing collection journal and heap barrier; the slot store remains
-/// atomic for the concurrent collector, as in the ordinary fast path.
-#[inline]
-fn aset_journaled_vector(
-    array: Value,
-    idx: usize,
-    value: Value,
-    journal: neovm_value::tagged::collection_reads::CompiledJournalMode,
-) -> Option<bool> {
-    if !array.is_veclike() {
-        return None;
-    }
-    let header = (array.bits() & !TAG_MASK) as *const neovm_value::tagged::header::VecLikeHeader;
-    // SAFETY: a live veclike, with an immutable subtype header. There is
-    // no callback or GC safe point between the guards and this mutation.
-    let (data, kind) = match unsafe { (*header).type_tag } {
-        neovm_value::tagged::header::VecLikeType::Vector => (
-            unsafe {
-                std::ptr::addr_of_mut!(
-                    (*(header as *mut neovm_value::tagged::header::VectorObj)).data
-                )
-            },
-            neovm_value::tagged::gc::HeapWriteKind::VectorSlot,
-        ),
-        neovm_value::tagged::header::VecLikeType::Record => (
-            unsafe {
-                std::ptr::addr_of_mut!(
-                    (*(header as *mut neovm_value::tagged::header::RecordObj)).data
-                )
-            },
-            neovm_value::tagged::gc::HeapWriteKind::RecordSlot,
-        ),
-        _ => return None,
-    };
-    if !unsafe { &*data }.is_owned() || idx >= unsafe { &*data }.len() {
-        return Some(false);
-    }
-    // GEN0 and GEN1 share the observed-owner decision. The remembered-set
-    // barrier is note_heap_slot_write below and never depends on history.
-    let record = journal == neovm_value::tagged::collection_reads::CompiledJournalMode::Eager
-        || neovm_value::tagged::gc::current_write_tracking_enabled()
-        || unsafe { (*header).gc.collection_observed() };
-    Some(neovm_value::tagged::gc::with_store_state(|store| {
-        if record {
-            neovm_value::tagged::collection_reads::record_projected_write_in_store(
-                store,
-                array,
-                neovm_value::tagged::collection_reads::WriteProjection::VecLike,
-            );
-        }
-        // SAFETY: subtype, owned backing and bounds were validated above;
-        // no payload loan spans recording or the barrier's preimage reads.
-        unsafe {
-            neovm_value::tagged::mutate::finish_slot_store_in_store(
-                store, array, kind, idx, value, data,
-            )
-        }
-    }))
 }
 
 /// `Op::Aset` (GNU `Baset`) from compiled code: VALUE's bits, or

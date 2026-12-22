@@ -468,21 +468,6 @@ fn mapped_blv_default_never_uses_the_owned_cons_trailer_or_a_baked_remembered_fa
     assert_eq!(owner.cons_cdr().cons_car(), Value::make_int(67));
 }
 
-#[path = "inline_heap_collection_revision_test.rs"]
-mod collection_revision;
-
-#[cfg(test)]
-#[path = "inline_heap_gen0_collection_revision_test.rs"]
-mod gen0_collection_revision;
-
-#[cfg(test)]
-#[path = "gen0_observed_collection_revision_test.rs"]
-mod gen0_observed_collection_revision;
-
-#[cfg(test)]
-#[path = "string_observed_capacity_test.rs"]
-mod string_observed_capacity;
-
 /// `(lambda (owner x) BODY)` through the optimizing tier, with its CLIF.
 /// Threading: the forced tier selection is compiler configuration owned by
 /// this test thread and restored on drop; the leaf belongs to the caller.

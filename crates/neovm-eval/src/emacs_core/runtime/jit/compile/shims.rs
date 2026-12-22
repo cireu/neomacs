@@ -1373,7 +1373,7 @@ unsafe impl Sync for ShimAddr {}
 pub(crate) static JIT_SHIM_TABLE: &[(&str, ShimAddr)] = &[
     (
         "neovm_jit_unobserved_collection_owner",
-        ShimAddr(neovm_value::tagged::gc::neovm_jit_unobserved_collection_owner as *const ()),
+        ShimAddr(super::collection_journal::neovm_jit_unobserved_collection_owner as *const ()),
     ),
     (
         "neovm_jit_string_collection_write",
@@ -1668,10 +1668,6 @@ pub(crate) fn register_shims(builder: &mut cranelift_jit::JITBuilder) {
 #[cfg(test)]
 #[path = "shims/tests/shim_table_test.rs"]
 mod shim_table_tests;
-
-#[cfg(test)]
-#[path = "shims/tests/collection_store_imports.rs"]
-mod collection_store_import_tests;
 
 #[cfg(test)]
 thread_local! {

@@ -11,11 +11,11 @@ use crate::tagged::bytecode::chunk::ByteCodeFunction;
 use crate::value::LispHashTable;
 use crate::value::text_props::TextPropertyTable;
 
-use super::collection_reads::{StoreState, WriteProjection, record_projected_write_in_store};
+use super::collection_reads::StoreState;
 #[cfg(any(test, feature = "test-support"))]
 use super::gc::SerialStringStorageCharge;
 use super::gc::{
-    HeapWriteKind, note_heap_slot_write_in_store, note_heap_write,
+    HeapWriteKind, note_heap_slot_write_in_store, note_heap_write, note_heap_write_gc_only,
     note_string_backing_allocation_in_store, with_store_state,
 };
 use super::header::{
@@ -25,17 +25,8 @@ use super::header::{
 };
 use super::value::{TAG_MASK, TaggedValue};
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use super::cons_cell::permit::ConsWritePermit;
-pub use super::cons_cell::permit::{
-    ConsJournalPolicy, ConsWriteError, UnobservedConsProof, classify_compiled_unobserved_cons,
-    store_cons_slot,
-};
-pub use super::cons_cell::sink::{
-    ConsAffinityError, ConsEngageError, ConsPrepareDecision, ConsSlot, ConsWriteRoute,
-    ConsWriteSink, ConsWriteSinkInstallError, ConsWriteSinkVtable, ConsWriteTicket,
-};
+pub use super::cons_cell::permit::{ConsWriteError, store_cons_slot};
+pub use super::cons_cell::sink::{ConsAffinityError, ConsSlot};
 
 mod chartable;
 pub use chartable::CharTableWrite;
@@ -64,39 +55,12 @@ impl LispCollectionRevision {
     }
 
     pub fn current() -> Self {
-        Self(super::collection_reads::with_store(|store| {
-            store.sequence()
-        }))
-    }
-
-    #[inline]
-    pub(super) fn sequence(self) -> u64 {
-        self.0
-    }
-
-    /// Same revision word. Production `sequence` stays `pub(super)`.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub fn sequence_for_test(self) -> u64 {
-        self.sequence()
-    }
-
-    #[inline]
-    pub(super) fn advance() -> Self {
-        Self(super::collection_reads::with_store(|store| store.advance()))
+        Self(0)
     }
 
     #[inline]
     #[doc(hidden)]
-    pub fn changed(value: TaggedValue) {
-        if !super::collection_reads::history_required() {
-            return;
-        }
-        super::collection_reads::with_store(|store| {
-            let next = store.advance();
-            super::collection_reads::record_write_in_store(store, value, next);
-        });
-    }
+    pub fn changed(_value: TaggedValue) {}
 }
 
 /// Sentinel used by anonymous test/probe scopes (`HeapMutClosureGuard::enter`)
@@ -294,38 +258,22 @@ pub(crate) unsafe fn checked_veclike_type_under_guard(raw: usize) -> VecLikeType
 }
 
 /// Post-mutation drop guard for `CategoryWatched` bool-vectors and
-/// sub-char-tables. Bumping the owning World's `category_watched_tick` and
-/// firing unified `GcHeader` watch bits on drop ensures invalidation is
-/// published AFTER the mutation completes (even on unwind).
+/// sub-char-tables. Firing unified `GcHeader` watch bits on drop ensures
+/// invalidation is published AFTER the mutation completes (even on unwind).
 pub(super) struct CategoryWatchedBumpGuard {
     addr: usize,
-    legacy_category_watched: bool,
 }
 
 impl CategoryWatchedBumpGuard {
     #[inline(always)]
-    pub(super) fn new(watched: bool) -> Self {
-        Self {
-            addr: 0,
-            legacy_category_watched: watched,
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn for_object(addr: usize, legacy_category_watched: bool) -> Self {
-        Self {
-            addr,
-            legacy_category_watched,
-        }
+    pub(super) fn for_object(addr: usize) -> Self {
+        Self { addr }
     }
 }
 
 impl Drop for CategoryWatchedBumpGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.legacy_category_watched {
-            super::collection_reads::bump_category_watched_write_tick();
-        }
         if self.addr != 0 {
             // SAFETY: `self.addr` 由调用方 `HeapMutClosureGuard` 保证在写闭包退出前始终指向存活 `GcHeader`。
             super::gc::fire_heap_watch_if_needed(self.addr, unsafe {
@@ -366,8 +314,7 @@ pub(crate) fn with_bool_vector_mut<R>(
     // immutable `nbits` via raw-pointer field projections (never constructing
     // `&mut BoolVectorObj` over `header`), then project `&mut (*ptr).storage`
     // exclusively so concurrent `header.gc.mark_claim_at` cannot alias `&mut`.
-    let watched = unsafe { (*ptr).header.gc.is_category_watched() };
-    let _bump = CategoryWatchedBumpGuard::for_object(raw, watched);
+    let _bump = CategoryWatchedBumpGuard::for_object(raw);
     let nbits = unsafe { (*ptr).nbits };
     let storage = unsafe { &mut (*ptr).storage };
     let mut payload = super::header::BoolVectorMut::new(nbits, storage);
@@ -415,7 +362,7 @@ pub(crate) fn set_cons_car_in_store(
     cell: TaggedValue,
     value: TaggedValue,
 ) -> bool {
-    store_cons_slot(store, cell, ConsSlot::Car, value, ConsJournalPolicy::Record).is_ok()
+    store_cons_slot(store, cell, ConsSlot::Car, value).is_ok()
 }
 
 #[inline(always)]
@@ -444,7 +391,7 @@ pub(crate) fn set_cons_cdr_in_store(
     cell: TaggedValue,
     value: TaggedValue,
 ) -> bool {
-    store_cons_slot(store, cell, ConsSlot::Cdr, value, ConsJournalPolicy::Record).is_ok()
+    store_cons_slot(store, cell, ConsSlot::Cdr, value).is_ok()
 }
 
 /// Complete a prepared vector/record store without retaining a payload loan
@@ -595,11 +542,9 @@ pub(crate) fn set_vector_slot_in_store(
     index: usize,
     item: TaggedValue,
 ) -> bool {
-    if !record_projected_write_in_store(store, value, WriteProjection::VecLike) {
+    if !value.is_veclike() {
         return false;
     }
-    // The observed header is reused for subtype and payload. Wrong veclike
-    // subtypes still contributed a read, exactly as veclike_type did before.
     let header = (value.bits() & !TAG_MASK) as *const VecLikeHeader;
     if unsafe { (*header).type_tag } != VecLikeType::Vector {
         return false;
@@ -691,7 +636,7 @@ pub(crate) fn set_record_slot_in_store(
     index: usize,
     item: TaggedValue,
 ) -> bool {
-    if !record_projected_write_in_store(store, value, WriteProjection::VecLike) {
+    if !value.is_veclike() {
         return false;
     }
     let header = (value.bits() & !TAG_MASK) as *const VecLikeHeader;
@@ -822,8 +767,13 @@ pub(crate) fn with_string_text_props_mut_with_had<R>(
     let table = unsafe { &mut *table_ptr };
     table.arm_journal_mark();
     let result = f(table);
-    // 纯 Riptide Steele 写后屏障：新属性子对象写入完毕后按需降灰/登记脏对象与 mapped_remembered。
-    note_heap_write(value, HeapWriteKind::StringTextProps);
+    if table.journal_mark_changed() {
+        // 属性表发生内容变更或整表替换：触发完整 GC 写后屏障 + Watch 唤醒。
+        note_heap_write(value, HeapWriteKind::StringTextProps);
+    } else {
+        // 无实际可观察属性变更（如 no-op put 或删除不存在属性）：仅执行 GC 写后屏障，不误唤醒 Watch。
+        note_heap_write_gc_only(value, HeapWriteKind::StringTextProps);
+    }
     Some((had, result))
 }
 
@@ -1054,11 +1004,9 @@ pub(crate) fn set_string_byte_same_char_count_in_store(
     byte_pos: usize,
     byte: u8,
 ) -> bool {
-    super::collection_reads::record_unprojected_write_in_store(store, value);
     if !value.is_string() {
         return false;
     }
-    super::collection_reads::observe_store_projection_in_store(store, value);
     let ptr = (value.bits() & !TAG_MASK) as *mut StringObj;
     // SAFETY: a live string object, exclusively mutated with no callback or
     // safepoint. Guards make the raw byte store total even for invalid callers.
@@ -1079,6 +1027,8 @@ pub(crate) fn set_string_byte_same_char_count_in_store(
         string.set_byte_same_char_count(byte_pos, byte);
         note_string_backing_allocation_in_store(store, string.owned_capacity());
     }
+    // 统一 Watch 唤醒：未监听串仅 1 次 Relaxed 字节加载跳过慢路径，已监听串即时推进粗域/唤醒 ParkingLot。
+    super::gc::fire_heap_watch_if_needed(ptr as usize, unsafe { &(*ptr).header });
     unsafe { (*ptr).invalidate_cached_hash() };
     true
 }

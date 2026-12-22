@@ -1953,10 +1953,6 @@ unsafe fn run_concurrent_mark_impl<
 /// marker all use this one function. There is no second installer.
 #[doc(hidden)]
 pub unsafe fn set_tagged_heap_root(root: std::ptr::NonNull<TaggedHeap>) {
-    // SAFETY: the caller supplies the live allocation's root pointer.
-    if !tagged_heap_is_current(unsafe { root.as_ref() }) {
-        super::super::collection_reads::reset_recent_reads_for_heap_installation();
-    }
     // Attach before deriving the temporary heap loan used by mirror refresh.
     unsafe { attach_store_protocol(root) };
     TAGGED_HEAP.with(|h| h.set(root.as_ptr()));
@@ -1979,9 +1975,6 @@ pub unsafe fn set_tagged_heap_root(root: std::ptr::NonNull<TaggedHeap>) {
 pub fn set_tagged_heap(heap: &mut TaggedHeap) {
     let target = heap as *mut TaggedHeap;
     refuse_if_foreign_heap_installed(target, heap.tagged_heap_identity());
-    if !tagged_heap_is_current(heap) {
-        super::super::collection_reads::reset_recent_reads_for_heap_installation();
-    }
     // Legacy tests retain their existing borrow-derived heap contract.
     unsafe { attach_store_protocol(std::ptr::NonNull::from(&mut *heap)) };
     TAGGED_HEAP.with(|h| h.set(target));
@@ -1993,15 +1986,11 @@ unsafe fn sync_heap_tls_mirrors(root: *mut TaggedHeap) {
     // End each heap loan before an observation-owner access can resolve its
     // inline home through the saved allocation root. Never reuse a sibling
     // &mut heap loan across those accesses.
-    let (owner, dump) = {
+    let owner = {
         let heap = unsafe { &*root };
-        (
-            heap._satb_layout_reserve.observations().clone(),
-            heap.collection_dump_window(),
-        )
+        heap._satb_layout_reserve.observations().clone()
     };
-    owner.install(dump);
-    let observed = super::super::collection_reads::compiled_observation_gate(dump);
+    owner.install();
     {
         let heap = unsafe { &mut *root };
         TAGGED_HEAP_ID.with(|identity| identity.set(Some(heap.tagged_heap_identity())));
@@ -2017,13 +2006,12 @@ unsafe fn sync_heap_tls_mirrors(root: *mut TaggedHeap) {
         });
         TAGGED_HEAP_DUMP_SPAN.with(|s| s.set((heap.dump_addr_lo, heap.dump_addr_hi)));
         let window = heap.barrier_window();
-        heap.set_compiled_barrier_window(window, observed);
+        heap.set_compiled_barrier_window(window);
         TAGGED_HEAP_BARRIER_WINDOW.with(|w| w.set(window));
         TAGGED_HEAP_CONS_BARRIER_WINDOW.with(|w| w.set(heap.cons_barrier_window(window)));
         // This is the legitimate current loan, not the retained sibling root.
         let store = unsafe { heap.store.assume_init_ref() };
         store.publish_windows(heap.cons_barrier_window(window), window);
-        store.publish_itu_engaged(heap.is_itu_cons_engaged());
         heap.current_mutator_gc_mut().remembered_cache.fill(0);
     }
     clear_barrier_cache(&TAGGED_HEAP_SATB_CACHE);
@@ -2199,7 +2187,6 @@ unsafe fn clear_tagged_heap_root_matching(
     let _ = TAGGED_HEAP.try_with(|h| {
         if slot_matches_heap(h.get(), owned, expected_id) {
             super::super::collection_reads::clear_installed_store_heap(owned);
-            super::super::collection_reads::reset_recent_reads_for_heap_installation();
             h.set(std::ptr::null_mut());
             let _ = TAGGED_HEAP_ID.try_with(|identity| identity.set(None));
             let _ = TAGGED_HEAP_WRITE_TRACKING_MODE
@@ -2301,7 +2288,6 @@ impl TaggedHeap {
             );
             let store = self.store.assume_init_ref();
             store.publish_windows(cons, window);
-            store.publish_itu_engaged(self.is_itu_cons_engaged());
         }
     }
 
@@ -2317,6 +2303,20 @@ impl TaggedHeap {
 /// True when this thread has a tagged heap installed for allocation.
 pub fn tagged_heap_is_installed() -> bool {
     TAGGED_HEAP.with(|h| !h.get().is_null())
+}
+
+/// 当前已安装堆已完成的 GC 回收轮次计数（防缓存地址 ABA；未安装堆时返回 0）。
+#[inline]
+pub fn current_gc_collections() -> u64 {
+    TAGGED_HEAP.with(|h| {
+        let heap = h.get();
+        if heap.is_null() {
+            0
+        } else {
+            // SAFETY: 仅经 `addr_of!` 读取当前已安装堆的 `gc_collections` 标量字段，不构造 `&TaggedHeap`。
+            unsafe { std::ptr::read(std::ptr::addr_of!((*heap).gc_collections)) as u64 }
+        }
+    })
 }
 
 /// Check the allocation view without reading the installed heap. A Context
@@ -2883,7 +2883,6 @@ fn store_without_heap<R>(f: impl FnOnce(&super::super::collection_reads::StoreSt
         // infer a live GEN1 heap from such a cons-window mirror.
         store.heap.set(std::ptr::null_mut());
         store.publish_windows(BarrierWindow::NONE, BarrierWindow::NONE);
-        store.publish_itu_engaged(false);
         f(store)
     })
 }
@@ -2902,6 +2901,14 @@ pub fn note_heap_write(owner: TaggedValue, kind: HeapWriteKind) {
         let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
         // SAFETY: `owner.is_heap_object()` 证明偏移 0 指向存活 `GcHeader`（含 24B 有头 Cons）。
         fire_heap_watch_if_needed(addr, unsafe { &*(addr as *const GcHeader) });
+    }
+    note_heap_write_gc_only(owner, kind);
+}
+
+/// 仅执行 Riptide GC 批量写后屏障与写追踪，不触发 Watch 唤醒（供已自行精确判定是否实际变更的路径使用）。
+#[inline(always)]
+pub(crate) fn note_heap_write_gc_only(owner: TaggedValue, kind: HeapWriteKind) {
+    if owner.is_heap_object() {
         let ptr = TAGGED_HEAP.with(Cell::get);
         if !ptr.is_null() {
             // 纯 Riptide 批量写屏障：检查 1 字节 cell_state >= black_threshold 并按需降灰入 MarkBuffer。

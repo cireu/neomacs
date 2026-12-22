@@ -1046,7 +1046,6 @@ impl TaggedValue {
     #[inline(always)]
     pub fn as_cons_ptr(self) -> Option<*const ConsCell> {
         if self.is_cons() {
-            super::collection_reads::observe(self);
             Some((self.0 & !TAG_MASK) as *const ConsCell)
         } else {
             None
@@ -1074,7 +1073,6 @@ impl TaggedValue {
         if !self.is_cons() {
             Self::cons_accessor_requires_a_cons();
         }
-        super::collection_reads::observe(self);
         (self.0 & !TAG_MASK) as *const ConsCell
     }
 
@@ -1091,7 +1089,6 @@ impl TaggedValue {
         if ptr.is_null() {
             return None;
         }
-        super::collection_reads::observe(self);
         Some(ptr)
     }
 
@@ -1111,7 +1108,6 @@ impl TaggedValue {
     #[inline(always)]
     pub fn as_veclike_ptr(self) -> Option<*const VecLikeHeader> {
         if self.is_veclike() {
-            super::collection_reads::observe(self);
             Some((self.0 & !TAG_MASK) as *const VecLikeHeader)
         } else {
             None
@@ -1122,7 +1118,6 @@ impl TaggedValue {
     #[inline]
     pub fn heap_ptr(self) -> Option<*const u8> {
         if self.is_heap_object() {
-            super::collection_reads::observe(self);
             Some((self.0 & !TAG_MASK) as *const u8)
         } else {
             None
@@ -1244,7 +1239,6 @@ impl TaggedValue {
     #[inline(always)]
     pub unsafe fn cons_car_unchecked(self) -> Self {
         debug_assert!(self.is_cons());
-        super::collection_reads::observe(self);
         let car = unsafe { (*((self.0 & !TAG_MASK) as *const ConsCell)).car() };
         debug_assert!(
             !car.is_dead(),
@@ -1261,7 +1255,6 @@ impl TaggedValue {
     #[inline(always)]
     pub unsafe fn cons_cdr_unchecked(self) -> Self {
         debug_assert!(self.is_cons());
-        super::collection_reads::observe(self);
         // SAFETY: caller upholds `self.is_cons()` and live cell contract.
         unsafe {
             let cell = &*((self.0 & !TAG_MASK) as *const ConsCell);

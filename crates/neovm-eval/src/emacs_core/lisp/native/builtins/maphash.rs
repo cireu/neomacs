@@ -27,11 +27,7 @@ impl MaphashCallee {
     pub fn resolve(function: Value) -> Self {
         #[cfg(feature = "jit")]
         if *MAPHASH_BYTECODE && function.is_bytecode() {
-            return if neovm_value::tagged::collection_reads::reads_need_observation() {
-                Self::ByteCode(function)
-            } else {
-                Self::UnobservedByteCode(function)
-            };
+            return Self::UnobservedByteCode(function);
         }
         Self::Generic(function)
     }

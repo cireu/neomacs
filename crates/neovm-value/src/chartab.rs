@@ -1427,7 +1427,6 @@ pub fn char_table_category_bit_runs(table: Value, bit_mask: u128) -> Option<Vec<
     if !table.is_char_table() {
         return None;
     }
-    crate::tagged::collection_reads::record_category_watched_dependency();
     let mut out = Vec::new();
     scan_category_table_iterative(&mut out, table, bit_mask);
     Some(out)

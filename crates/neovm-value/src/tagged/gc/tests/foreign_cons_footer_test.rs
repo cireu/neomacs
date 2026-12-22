@@ -51,19 +51,6 @@ impl ForeignFooterConses {
     }
 }
 
-impl Drop for ForeignFooterConses {
-    fn drop(&mut self) {
-        // Foreign storage does not run ConsBlock's observation cleanup.
-        // Retire only these objects' sticky bits before address reuse.
-        for owner in self.owners() {
-            let (word, mask) = cons_collection_observed_word(owner.bits());
-            if word.fetch_and(!mask, Ordering::Release) & mask != 0 {
-                advance_collection_observation_epoch();
-            }
-        }
-    }
-}
-
 #[test]
 fn generational_slot_barrier_rejects_foreign_footer_cells_before_age_access() {
     assert_eq!(size_of::<ForeignFooterConses>(), CONS_BLOCK_BYTES);

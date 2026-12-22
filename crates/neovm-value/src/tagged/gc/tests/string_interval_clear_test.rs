@@ -1,14 +1,13 @@
 //! `clear_string_intervals` matches GNU `set_text_properties` for a whole string.
 //!
-//! An interval-free string returns false and does not journal. A string that
-//! has an interval tree returns true, records that write, and drops the tree
-//! (`src/textprop.c`, emacs-31.1).
+//! An interval-free string returns false and does not fire display watches. A
+//! string that has an interval tree returns true, fires its display watch, and
+//! drops the tree (`src/textprop.c`, emacs-31.1).
+
 use super::*;
 use crate::heap_types::LispString;
-use crate::tagged::collection_reads::journal_since_for_test;
-use crate::tagged::mutate::{
-    LispCollectionRevision, clear_string_intervals, with_string_text_props_mut,
-};
+use crate::tagged::header::WATCH_DISPLAY;
+use crate::tagged::mutate::{clear_string_intervals, with_string_text_props_mut};
 
 fn has_intervals(value: TaggedValue) -> bool {
     let ptr = value.as_string_ptr().expect("string");
@@ -16,49 +15,51 @@ fn has_intervals(value: TaggedValue) -> bool {
     unsafe { (*ptr).header.has_props() }
 }
 
+fn arm_display_watch(value: TaggedValue) -> DisplayWatchSnapshot {
+    let ptr = value.as_string_ptr().expect("string");
+    unsafe { (*ptr).header.arm_watch_bits(WATCH_DISPLAY) };
+    DisplayWatchSnapshot::capture().expect("installed heap")
+}
+
 #[test]
-fn interval_free_clear_returns_false_and_does_not_journal() {
+fn interval_free_clear_returns_false_and_does_not_bump_watch() {
     let mut heap = TaggedHeap::new();
     set_tagged_heap(&mut heap);
     let value = heap.alloc_string(LispString::from_unibyte(b"abc".to_vec()));
     assert!(!has_intervals(value));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     assert!(
         !clear_string_intervals(value),
         "an interval-free string clear is GNU nil"
     );
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        Vec::<usize>::new(),
-        "a no-op clear must not advance the collection revision"
+    assert!(
+        snap.unchanged(),
+        "a no-op clear must not bump DisplayWatchSnapshot"
     );
     assert!(!has_intervals(value));
 }
 
 #[test]
-fn clearing_an_interval_tree_journals_and_drops_it() {
+fn clearing_an_interval_tree_bumps_watch_and_drops_it() {
     let mut heap = TaggedHeap::new();
     set_tagged_heap(&mut heap);
     let value = heap.alloc_string(LispString::from_unibyte(b"prop".to_vec()));
     with_string_text_props_mut(value, |_| {}).expect("install an interval tree");
     assert!(has_intervals(value));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     assert!(clear_string_intervals(value));
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value.bits()],
-        "dropping an interval tree records one collection write"
+    assert!(
+        !snap.unchanged(),
+        "dropping an interval tree must bump DisplayWatchSnapshot"
     );
     assert!(!has_intervals(value));
 }
 
 fn fresh_string(bytes: &[u8]) -> TaggedValue {
-    // The string is addressed by the thread-local heap. Leak the fixture so
-    // it outlives this helper; nextest runs each test in its own process.
     let heap: &'static mut TaggedHeap = Box::leak(Box::new(TaggedHeap::new()));
     set_tagged_heap(heap);
     heap.alloc_string(LispString::from_unibyte(bytes.to_vec()))
@@ -85,31 +86,26 @@ fn put_face(value: TaggedValue, face: TaggedValue) {
     .expect("string");
 }
 
-/// GNU `add_text_properties_1` returns nil without modifying when the interval
-/// already has the property (`src/textprop.c`, emacs-31.1).
 #[test]
-fn noop_put_of_an_equal_value_does_not_journal() {
+fn noop_put_of_an_equal_value_does_not_bump_watch() {
     let value = fresh_string(b"abcd");
     let bold = TaggedValue::symbol("bold");
     put_face(value, bold);
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     put_face(value, bold);
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        Vec::<usize>::new(),
-        "putting the property the string already has must not journal"
+    assert!(
+        snap.unchanged(),
+        "putting the property the string already has must not bump watch"
     );
 }
 
-/// GNU `Fremove_text_properties` returns nil without modifying when no interval
-/// in the range holds the name.
 #[test]
-fn remove_of_an_absent_property_does_not_journal() {
+fn remove_of_an_absent_property_does_not_bump_watch() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
     let names = [TaggedValue::symbol("absent-prop")];
 
     let removed = crate::value::mutate_string_text_properties(value, |table| {
@@ -118,59 +114,48 @@ fn remove_of_an_absent_property_does_not_journal() {
     .expect("string");
 
     assert!(!removed, "the name is not on the string");
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        Vec::<usize>::new(),
-        "a remove that removes nothing must not journal"
+    assert!(
+        snap.unchanged(),
+        "a remove that removes nothing must not bump watch"
     );
 }
 
-/// Replacing the interval tree with an empty one is one collection write.
-/// `mutate_string_text_properties` used to journal inside the closure and
-/// again when it nulled the empty table.
 #[test]
-fn emptying_a_string_interval_tree_journals_once() {
+fn emptying_a_string_interval_tree_bumps_watch_and_clears_flag() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
     assert!(has_intervals(value));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     crate::value::mutate_string_text_properties(value, |table| {
         *table = crate::value::text_props::TextPropertyTable::new();
     })
     .expect("string");
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value.bits()],
-        "emptying the tree records one collection write"
+    assert!(
+        !snap.unchanged(),
+        "emptying the tree must bump DisplayWatchSnapshot"
     );
     assert!(!has_intervals(value));
 }
 
-/// `set_string_text_properties_table_for_value` eq-identical write-back is
-/// not a mutation. The clone shares the live plist objects.
 #[test]
-fn writing_an_equal_text_property_table_does_not_journal() {
+fn writing_an_equal_text_property_table_does_not_bump_watch() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
     let table = crate::value::get_string_text_properties_table_for_value(value)
         .expect("the face property is installed");
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     crate::value::set_string_text_properties_table_for_value(value, table);
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        Vec::<usize>::new(),
-        "writing an equal interval table must not journal"
+    assert!(
+        snap.unchanged(),
+        "writing an equal interval table must not bump watch"
     );
     assert!(has_intervals(value));
 }
 
-/// A copied plist spine is `equal` to the live one and not `eq`. Writing it
-/// back must install the new conses. `compose-string` does not reach this
-/// skip: its second put `set_car`s the shared value cell before write-back.
 #[test]
 fn write_back_of_an_equal_plist_spine_installs_the_new_conses() {
     let value = fresh_string(b"abcd");
@@ -195,36 +180,25 @@ fn write_back_of_an_equal_plist_spine_installs_the_new_conses() {
     );
 }
 
-/// A put that changes the property value journals the string once.
-///
-/// Replacing the value uses `set_car` on the existing plist value cell, so
-/// that cons records its own write first. The string must still appear once.
 #[test]
-fn changed_put_of_a_different_value_journals_exactly_once() {
+fn changed_put_of_a_different_value_bumps_watch() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
-    let value_cell = crate::value::get_string_text_properties_table_for_value(value)
-        .expect("table")
-        .interval_plist_at_char_pos(crate::value::positions::CharPos0::ZERO)
-        .expect("plist")
-        .cons_cdr();
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
 
     put_face(value, TaggedValue::symbol("italic"));
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value_cell.bits(), value.bits()],
-        "changing a property value journals the plist cell and the string once each"
+    assert!(
+        !snap.unchanged(),
+        "changing a property value must bump DisplayWatchSnapshot"
     );
 }
 
-/// A remove that strips a present name records one collection write.
 #[test]
-fn changed_remove_of_a_present_property_journals_exactly_once() {
+fn changed_remove_of_a_present_property_bumps_watch() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
     let names = [TaggedValue::symbol("face")];
 
     let removed = crate::value::mutate_string_text_properties(value, |table| {
@@ -233,19 +207,16 @@ fn changed_remove_of_a_present_property_journals_exactly_once() {
     .expect("string");
 
     assert!(removed, "face was on the string");
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value.bits()],
-        "removing a present property records one collection write"
+    assert!(
+        !snap.unchanged(),
+        "removing a present property must bump DisplayWatchSnapshot"
     );
 }
 
-/// `set-text-properties` of a non-nil plist installs new conses. It does not
-/// `set_car` an existing cell, so the journal is the string alone.
 #[test]
-fn set_of_a_non_nil_plist_journals_the_string_once() {
+fn set_of_a_non_nil_plist_bumps_watch() {
     let value = fresh_string(b"abcd");
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
     let len = char_len(value);
 
     crate::value::mutate_string_text_properties(value, |table| {
@@ -257,20 +228,17 @@ fn set_of_a_non_nil_plist_journals_the_string_once() {
     })
     .expect("string");
 
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value.bits()],
-        "set-text-properties of a non-nil plist journals the string once"
+    assert!(
+        !snap.unchanged(),
+        "set-text-properties of a non-nil plist must bump DisplayWatchSnapshot"
     );
 }
 
-/// `add-text-properties` of a name the interval does not hold prepends a cons.
-/// That path does not `set_car`, so the journal is the string alone.
 #[test]
-fn add_of_a_new_property_name_journals_the_string_once() {
+fn add_of_a_new_property_name_bumps_watch() {
     let value = fresh_string(b"abcd");
     put_face(value, TaggedValue::symbol("bold"));
-    let start = LispCollectionRevision::current();
+    let snap = arm_display_watch(value);
     let len = char_len(value);
     let properties = [(TaggedValue::symbol("display"), TaggedValue::symbol("raise"))];
 
@@ -285,9 +253,8 @@ fn add_of_a_new_property_name_journals_the_string_once() {
     .expect("string");
 
     assert!(changed, "a new name is added");
-    assert_eq!(
-        journal_since_for_test(start).expect("journal window"),
-        vec![value.bits()],
-        "adding a new property name journals the string once"
+    assert!(
+        !snap.unchanged(),
+        "adding a new property name must bump DisplayWatchSnapshot"
     );
 }

@@ -824,10 +824,6 @@ impl WorkerBackend {
 }
 // END T35 SELECTED SHIM BACKEND
 
-#[cfg(test)]
-#[path = "shared/tests/collection_journal_test.rs"]
-mod collection_journal_tests;
-
 /// Carrier park: drop the shared backend and its code-memory counters.
 ///
 /// Defense-in-depth: never drop `SHARED_JIT` while a live legacy JIT frame or

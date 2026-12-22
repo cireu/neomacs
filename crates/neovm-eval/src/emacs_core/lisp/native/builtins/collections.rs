@@ -195,9 +195,6 @@ impl ArraySymbolPolicy for VmArraySymbolSource<'_, '_> {
 pub(crate) fn aref_fast(array: Value, index: Value) -> Option<Value> {
     use neovm_value::tagged::value::{TAG_MASK, TAG_STRING, TAG_VECLIKE};
     let idx = usize::try_from(index.as_fixnum()?).ok()?;
-    if neovm_value::tagged::collection_reads::reads_need_observation() {
-        return None;
-    }
     let bits = array.bits();
     let object = bits & !TAG_MASK;
     match bits & TAG_MASK {

@@ -70,9 +70,6 @@ impl ConsBlock {
             )
             .unwrap_or_else(|_| alloc::handle_alloc_error(layout))
             .as_ptr();
-        // A fresh owned allocation may reuse an address once occupied by a
-        // foreign cons; its object lifetime starts with no observation.
-        clear_cons_observed_block(storage as usize);
         Self {
             storage,
             next_index: 0,
@@ -300,7 +297,6 @@ impl ConsBlock {
         mut watch_lot: Option<&mut super::watch_lot::WatchParkingLot>,
     ) -> usize {
         let used = self.next_index as usize;
-        clear_cons_observed_dead(self.base_addr(), self.trailer(), used, GENERATIONAL);
         if used == 0 {
             return 0;
         }
@@ -483,7 +479,6 @@ impl ConsBlock {
 
 impl Drop for ConsBlock {
     fn drop(&mut self) {
-        clear_cons_observed_block(self.base_addr());
         if let Some(ptr) = std::ptr::NonNull::new(self.storage) {
             // SAFETY: `self.storage` 由 `neovm-valloc` `GcBlockHeap::global()` 分配，
             // 且 `ConsBlock` 仅在无并发标记读者（STW/sweep 释放或堆销毁）时 Drop。

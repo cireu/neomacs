@@ -25,20 +25,7 @@ use neovm_value::value::Value;
 /// wherever it answers.
 #[inline]
 pub(crate) fn nth_fast(_: &Context, args: &[Value; 4]) -> Option<Value> {
-    if !neovm_value::tagged::collection_reads::reads_need_observation() {
-        nth_fast_walk::<false>(args)
-    } else {
-        nth_fast_observed(args)
-    }
-}
-
-// Select this mutator's current policy on every call; no scope state is cached.
-// The bounded walk runs no Lisp callbacks. Keeping the rare observed arm cold
-// prevents its recorder calls from imposing a frame on the inactive fast half.
-#[cold]
-#[inline(never)]
-fn nth_fast_observed(args: &[Value; 4]) -> Option<Value> {
-    nth_fast_walk::<true>(args)
+    nth_fast_walk::<false>(args)
 }
 
 #[inline]

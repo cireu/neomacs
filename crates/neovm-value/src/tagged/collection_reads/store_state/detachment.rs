@@ -1,14 +1,11 @@
-//! Local effect on the existing observation TLS owner, after collector drain.
-//! This receipt never retains the original non-atomic Rc or a Weak to it.
-//! It is not source ownership, a return witness, or durable export permission.
-//! The collector's existing closed-admission contract must already exclude
-//! outstanding borrowed StoreState views/raw designators and their enclosing
-//! frames. Rc/cold-state counts cannot discover such unowned views. Export
-//! must wait until every collector/store-bearing argument/capture frame ends.
-// Dormant until the owned source transaction is composed.
+//! Local effect on the World's store-state TLS owner, after collector drain.
+//!
+//! Preserves the `SourceObservationsDetached` / `SourceObservationError`
+//! receipt contract used by `facade_mark` and `parallel_entry` heap transfers
+//! without retaining any `CertificatePool` or capture journal storage.
+
 use super::*;
 use crate::tagged::gc::HeapIdentity;
-use std::cell::RefMut;
 use std::thread::ThreadId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +28,6 @@ pub enum SourceObservationError {
     PlaceholderDisplaced,
 }
 
-/// Compared only. The canonical heap OnceCell is the authority on return;
-/// this address can neither reconstruct an Rc nor dereference its payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ObservationIdentity(NonNull<WorldObservations>);
 impl ObservationIdentity {
@@ -66,35 +61,22 @@ impl std::fmt::Debug for SourceObservationRestoreFailure {
     }
 }
 
-// Keep the actual exclusive cold-data borrow through the TLS swap. An
-// uninitialized OnceCell needs no allocation merely to establish idleness.
-enum IdleCold<'a> {
-    Uninitialized,
-    Borrowed { _loan: RefMut<'a, State> },
-}
-fn idle_cold(owner: &ObservationWorld) -> Result<IdleCold<'_>, SourceObservationError> {
-    let Some(cell) = owner.0.cold.get() else {
-        return Ok(IdleCold::Uninitialized);
-    };
-    let loan = cell
-        .try_borrow_mut()
-        .map_err(|_| SourceObservationError::ColdBorrowed)?;
-    if !loan.captures.is_empty() {
+fn check_idle(owner: &ObservationWorld) -> Result<(), SourceObservationError> {
+    if owner.0.active_captures.get() > 0 {
         return Err(SourceObservationError::ActiveCaptures);
     }
-    match loan.certificate_pool.availability() {
-        certificate_storage::CertificateAvailability::Idle => {}
-        certificate_storage::CertificateAvailability::Leased => {
-            return Err(SourceObservationError::LiveCertificates);
-        }
+    if owner.has_live_certificates() {
+        return Err(SourceObservationError::LiveCertificates);
     }
-    Ok(IdleCold::Borrowed { _loan: loan })
+    Ok(())
 }
+
 enum RefOwners {
     HeapOnly,
     HeapAndTls,
     ReceiptAndTls,
 }
+
 fn exclusive_refs(
     owner: &ObservationWorld,
     expected: RefOwners,
@@ -110,8 +92,6 @@ fn exclusive_refs(
 }
 
 impl ObservationWorld {
-    /// Called only with the canonical owner's reference obtained from the
-    /// actual collector loan. Do not clone that owner before this census.
     #[cold]
     pub(in crate::tagged) fn detach_source(
         &self,
@@ -120,10 +100,7 @@ impl ObservationWorld {
         if !self.is_detached() {
             return Err(SourceObservationError::AttachedStore);
         }
-        // All allocation and Rc cloning precedes the borrowed-slot interval.
         let placeholder = Self::default();
-        // A later heap must not adopt a TLS sentinel whose Rc is retained by
-        // a pending source receipt. Reserve this allocation permanently.
         placeholder.0.bound.set(true);
         let arriving = placeholder.clone();
         let departing = STATE.with(|slot| {
@@ -131,31 +108,19 @@ impl ObservationWorld {
                 .owner
                 .try_borrow_mut()
                 .map_err(|_| SourceObservationError::OwnerBorrowed)?;
-            let suspended = slot
-                .suspended
-                .try_borrow_mut()
-                .map_err(|_| SourceObservationError::SuspendedBorrowed)?;
             if !Rc::ptr_eq(&owner.0, &self.0) {
                 return Err(SourceObservationError::WrongOwner);
             }
             if slot.store.get() != self.root() {
                 return Err(SourceObservationError::StoreDisplaced);
             }
-            if !suspended.is_empty() {
-                return Err(SourceObservationError::SuspendedScopes);
-            }
-            let _cold = idle_cold(self)?;
-            // Exactly the canonical heap owner and the installed TLS owner.
+            check_idle(self)?;
             exclusive_refs(self, RefOwners::HeapAndTls)?;
             let departing = std::mem::replace(&mut *owner, arriving);
             slot.store.set(placeholder.root());
-            ACTIVE.with(|active| active.set(ActiveFlag::Inactive));
             Ok(departing)
         })?;
-        // No original Rc destructor runs under any TLS or cold-data guard.
-        // The heap is now its sole strong owner, with no external weak owners.
         drop(departing);
-        reset_recent_reads_for_heap_installation();
         Ok(SourceObservationsDetached {
             heap,
             original: ObservationIdentity::of(self),
@@ -164,9 +129,6 @@ impl ObservationWorld {
         })
     }
 
-    /// Full store detachment refreshes an existing TLS pointer mirror.
-    /// Refuse its uncounted slot loans and a mismatched attached foreign owner
-    /// before that existing operation, rather than panic during unwind.
     #[cold]
     pub(in crate::tagged) fn preflight_source_store_retirement(
         &self,
@@ -186,9 +148,6 @@ impl ObservationWorld {
         })
     }
 
-    /// Destination-local retirement: only remove our exact canonical TLS
-    /// membership; preserve an unrelated current owner. No original Rc is
-    /// retained in the discarded placeholder receipt.
     #[cold]
     pub(in crate::tagged) fn retire_source_membership(
         &self,
@@ -207,43 +166,34 @@ impl ObservationWorld {
         self.validate_source_export()
     }
 
-    /// Cold, instantaneous census for the actual heap export boundary. The
-    /// detach effect may have become stale through later installation or a
-    /// callback. Every export/re-export must validate again immediately before
-    /// consuming collector authority, without intervening source execution.
     #[cold]
     pub(in crate::tagged) fn validate_source_export(&self) -> Result<(), SourceObservationError> {
         if !self.is_detached() {
             return Err(SourceObservationError::AttachedStore);
         }
-        let _cold = idle_cold(self)?;
+        check_idle(self)?;
         exclusive_refs(self, RefOwners::HeapOnly)
     }
 }
 
 impl SourceObservationsDetached {
-    /// Test census only. This compares identities and grants no owner handle.
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     #[doc(hidden)]
     pub(crate) fn original_is_current_for_test(&self) -> bool {
-        super::super::STATE
-            .with(|slot| ObservationIdentity::of(&slot.owner.borrow()) == self.original)
+        STATE.with(|slot| ObservationIdentity::of(&slot.owner.borrow()) == self.original)
     }
 
-    /// Test census only. True when TLS still holds this receipt's placeholder.
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     #[doc(hidden)]
     pub(crate) fn placeholder_is_current_for_test(&self) -> bool {
-        super::super::STATE.with(|slot| {
+        STATE.with(|slot| {
             ObservationIdentity::of(&slot.owner.borrow())
                 == ObservationIdentity::of(&self.placeholder)
         })
     }
 
-    /// Local restoration effect only. An owned source adapter must keep this
-    /// private until its separate matching return control has been validated.
     #[cold]
     pub(in crate::tagged) fn restore(
         self,
@@ -257,8 +207,6 @@ impl SourceObservationsDetached {
         })
     }
 
-    /// A receipt is checked against actual canonical backing at export too;
-    /// possessing an earlier effect never exempts the sender from this census.
     #[cold]
     pub(in crate::tagged) fn validate_interval(
         &self,
@@ -276,11 +224,9 @@ impl SourceObservationsDetached {
         let departing = self.with_interval(heap, canonical, |slot, owner| {
             let departing = std::mem::replace(owner, canonical.clone());
             slot.store.set(canonical.root());
-            ACTIVE.with(|active| active.set(ActiveFlag::Inactive));
             departing
         })?;
         drop(departing);
-        reset_recent_reads_for_heap_installation();
         Ok(())
     }
 
@@ -307,10 +253,6 @@ impl SourceObservationsDetached {
                 .owner
                 .try_borrow_mut()
                 .map_err(|_| SourceObservationError::OwnerBorrowed)?;
-            let suspended = slot
-                .suspended
-                .try_borrow_mut()
-                .map_err(|_| SourceObservationError::SuspendedBorrowed)?;
             if !Rc::ptr_eq(&owner.0, &self.placeholder.0) {
                 return Err(SourceObservationError::PlaceholderDisplaced);
             }
@@ -320,18 +262,11 @@ impl SourceObservationsDetached {
             if !self.placeholder.is_detached() {
                 return Err(SourceObservationError::AttachedStore);
             }
-            if !suspended.is_empty() {
-                return Err(SourceObservationError::SuspendedScopes);
-            }
-            let _original = idle_cold(canonical)?;
-            let _placeholder = idle_cold(&self.placeholder)?;
+            check_idle(canonical)?;
+            check_idle(&self.placeholder)?;
             exclusive_refs(canonical, RefOwners::HeapOnly)?;
             exclusive_refs(&self.placeholder, RefOwners::ReceiptAndTls)?;
             Ok(body(slot, &mut owner))
         })
     }
 }
-
-#[cfg(test)]
-#[path = "tests/detachment_test.rs"]
-mod tests;

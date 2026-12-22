@@ -171,8 +171,8 @@ fn builtin_rassoc_with_symbols(args: Vec<Value>, symbols_with_pos_enabled: bool)
 /// Only no-callback scans may retain this thread's capture state across
 /// iterations. Captures on other mutator threads do not observe our reads.
 #[inline]
-fn unobserved_rassq_scan() -> bool {
-    !neovm_value::tagged::collection_reads::reads_need_observation()
+const fn unobserved_rassq_scan() -> bool {
+    true
 }
 
 #[inline(always)]

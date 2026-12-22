@@ -157,35 +157,12 @@ pub fn arm_bytecode_backtraces_for_test(n: usize) {
 /// envelope before any subsequent compiled mutation. Returns whether the
 /// shared mark is new.
 ///
-/// # Safety
-/// If `bits` carries `TAG_STRING`, `TAG_FLOAT`, or `TAG_VECLIKE` with a
-/// non-zero address, `bits & !TAG_MASK` must point to a live, properly
-/// aligned heap object of that tag whose leading `GcHeader` (or `StringObj`)
-/// remains valid for the duration of this call. `TAG_CONS` and immediate tags
-/// do not dereference `bits`.
-pub unsafe fn mark_collection_observed(bits: usize) -> bool {
-    // SAFETY: caller upholds the live-header contract of `gc::mark_collection_observed`.
-    unsafe { crate::tagged::gc::mark_collection_observed(bits) }
-}
-
 /// FENCE forge (LEAD 12:3xZ/14:0xZ): hand the caller the exact shared
-/// observation byte cell of a live owner header so a race fixture can
-/// `fetch_or` it from scoped workers. The field stays `pub(crate)`; this
-/// forge is the only cross-crate route, and the returned capability is the
-/// real production atomic (no copy, no stand-in). Reads and writes through
-/// the cell are N2 authority operations.
+/// watch_mask byte cell of a live owner header.
 pub fn collection_observed_byte_for_test(
     header: &crate::tagged::header::GcHeader,
 ) -> &std::sync::atomic::AtomicU8 {
     &header.collection_observed
-}
-
-/// FENCE (N2 write): clear a live owner's shared observation byte and its
-/// collection metadata under the production exclusion contract. The original
-/// `GcHeader::clear_collection_observed` stays `pub(crate)` with no A-prime;
-/// this fence is its only cross-crate route.
-pub fn clear_collection_observed_for_test(header: &crate::tagged::header::GcHeader) {
-    header.clear_collection_observed();
 }
 
 /// FENCE (N2 counter reset): drop the thread-local function-cell lookup
@@ -745,12 +722,9 @@ pub fn set_verify_marked_objects_for_test(on: bool) {
     crate::tagged::gc::set_verify_marked_objects_for_test(on);
 }
 
-/// N2 ambient-state write (LEAD 10:1xZ): learn one exclusion in the
-/// mutator-local observed envelope. The journal State is not owned by the
-/// caller, so the original write stays pub(crate) with no A-prime widening;
-/// this fence is its only cross-crate route.
-pub fn observed_exclude_unobserved_for_test(bits: usize) -> bool {
-    crate::tagged::collection_reads::observed_exclude_unobserved_for_test(bits)
+/// Phase 4C 已退役旧 observed envelope 排除表；恒返回 `false`。
+pub fn observed_exclude_unobserved_for_test(_bits: usize) -> bool {
+    false
 }
 
 /// P1-HOOKS-2 FENCE (peer 16:4xZ): opaque copy of an obarray's function-cell
@@ -1810,30 +1784,6 @@ pub unsafe fn with_synthetic_concurrent_barrier_for_test(
         crate::tagged::gc::test_heap::SyntheticConcurrentBarrier::enter(heap, gc_inhibit_depth)
     };
     body();
-}
-
-/// FENCE: process collection-read configuration. The original stays
-/// `pub(crate)`. This is the only public path; it writes the process gate.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn initialize_collection_reads_for_test() {
-    crate::tagged::collection_reads::initialize_for_test();
-}
-
-/// FENCE: zero the observation-access counter. The original stays
-/// `pub(crate)`. This is the only public path.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn reset_observation_state_accesses_for_test() {
-    crate::tagged::collection_reads::reset_observation_state_accesses_for_test();
-}
-
-/// FENCE: hold the cold capture state across `body`. The original stays
-/// `pub(crate)`. This is the only public path.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn with_cold_capture_for_test<R>(body: impl FnOnce() -> R) -> R {
-    crate::tagged::collection_reads::with_cold_state_held(body)
 }
 
 /// FENCE: write a cons car through the store. The original stays

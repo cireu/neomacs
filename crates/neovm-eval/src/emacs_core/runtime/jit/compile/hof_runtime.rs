@@ -31,12 +31,6 @@ const HOF_LIST_PREFLIGHT_MAX: i64 = 65_535;
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn neovm_jit_hof_length(sequence: i64) -> i64 {
     jit_shim_contain!(no_ctx, -1, {
-        // The native loop reads list cells directly. Decline before mapping
-        // entry whenever this mutator must record reads, so the shared builtin
-        // traversal and its callbacks keep the existing capture protocol.
-        if neovm_value::tagged::collection_reads::reads_need_observation() {
-            return -1;
-        }
         let mut tail = unsafe {
             /* SAFETY: JIT constant-pool word */
             Value::from_bits(sequence as usize)

@@ -76,10 +76,7 @@ impl QuiescentCollector<'_> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn install_canonical_source_observations(&mut self) {
-        self.heap
-            ._satb_layout_reserve
-            .observations()
-            .install(BarrierWindow::NONE);
+        self.heap._satb_layout_reserve.observations().install();
     }
 
     /// Retain an extra strong owner of the canonical observation Rc. Transfer

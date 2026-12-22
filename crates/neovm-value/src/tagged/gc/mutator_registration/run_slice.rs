@@ -195,13 +195,7 @@ impl<'brand> RunSlice<'brand, '_> {
             crate::tagged::mutate::ConsSlot::Cdr
         };
         crate::tagged::gc::with_store_state(|store| {
-            let _ = crate::tagged::mutate::store_cons_slot(
-                store,
-                owner,
-                slot,
-                stored,
-                crate::tagged::mutate::ConsJournalPolicy::Record,
-            );
+            let _ = crate::tagged::mutate::store_cons_slot(store, owner, slot, stored);
         });
         if crate::tagged::riptide::needs_barrier_child(stored) {
             // 并行 slice 无主线程 TaggedHeap TLS：直接对存活 24B 有头 Cons 内联 `header.riptide_state` 执行原子降灰，

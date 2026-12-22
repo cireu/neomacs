@@ -1302,10 +1302,6 @@ pub fn copy_sequence_value(arg: Value) -> EvalResult {
     )
 }
 
-#[cfg(test)]
-#[path = "tests/copy_sequence_capture_test.rs"]
-mod copy_sequence_capture;
-
 // ===========================================================================
 // Extended list operations
 // ===========================================================================
@@ -1683,10 +1679,6 @@ fn builtin_nconc_slice_values_scan<const OBSERVED: bool>(args: &[Value]) -> Eval
 }
 
 // ===========================================================================
-
-#[cfg(test)]
-#[path = "tests/collection_scan_capture_test.rs"]
-mod collection_scan_capture;
 
 #[cfg(test)]
 #[path = "tests/gdn_equality_test.rs"]

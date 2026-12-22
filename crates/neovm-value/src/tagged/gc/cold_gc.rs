@@ -268,7 +268,7 @@ const _: () = {
     use std::mem::{align_of, offset_of, size_of};
     assert!(
         size_of::<TaggedHeap>()
-            == 4568
+            == 4528
                 + size_of::<super::super::collection_reads::StoreState>()
                 + size_of::<crate::heap_types::OverlaySerialCounter>()
                 + size_of::<super::memory_registry::EphemeronRecords>()
@@ -282,10 +282,6 @@ const _: () = {
                 + size_of::<super::symbol_reclaim::SymbolReclaim>()
                 + size_of::<std::sync::Arc<super::qsbr_reclaim::ReclaimRegistry>>()
                 + size_of::<Option<std::num::NonZeroU64>>()
-                + size_of::<std::sync::OnceLock<super::super::cons_cell::sink::BoundConsWriteSink>>(
-                )
-                + size_of::<std::cell::Cell<u8>>()
-                + (align_of::<TaggedHeap>() - size_of::<std::cell::Cell<u8>>())
                 + size_of::<crate::tagged::riptide::RiptideState>()
                 + size_of::<super::string_props::StringPropSideTable>()
                 + size_of::<std::cell::Cell<usize>>()

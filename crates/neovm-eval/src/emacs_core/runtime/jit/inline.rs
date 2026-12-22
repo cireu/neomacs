@@ -465,10 +465,8 @@ pub(crate) fn fuse_calls_from_body(
         return None;
     }
     // Only direct bytecode constants can supply a static callee. Avoid the
-    // CFG/depth/tag analysis when there cannot be a splice. Preserve capture
-    // dependencies and CFG's lazy Switch-table projection on their old paths.
-    if !neovm_value::tagged::collection_reads::is_active()
-        && !ops.iter().any(|op| matches!(op, Op::Switch))
+    // CFG/depth/tag analysis when there cannot be a splice.
+    if !ops.iter().any(|op| matches!(op, Op::Switch))
         && (!ops.iter().any(|op| matches!(op, Op::Call(_)))
             || !constants.iter().any(|value| value.is_bytecode()))
     {

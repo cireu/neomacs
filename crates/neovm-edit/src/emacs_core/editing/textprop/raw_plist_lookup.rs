@@ -14,36 +14,7 @@ trait ReadPolicy {
     fn cdr(cell: Value) -> Value;
 }
 
-struct Observed;
 struct Unobserved;
-
-impl ReadPolicy for Observed {
-    #[inline(always)]
-    fn parts(cell: Value) -> Option<ConsParts> {
-        cell.as_cons_ptr().map(|pointer| {
-            // SAFETY: as_cons_ptr admits an allocated cons and observes its
-            // identity. This closed native lookup invokes no callbacks or GC
-            // and retains no pointer beyond these two immediate field reads.
-            // The original lookup reads both fields of this key cell as well.
-            unsafe {
-                ConsParts {
-                    car: (*pointer).car(),
-                    cdr: (*pointer).cdr(),
-                }
-            }
-        })
-    }
-
-    #[inline(always)]
-    fn car(cell: Value) -> Value {
-        cell.cons_car()
-    }
-
-    #[inline(always)]
-    fn cdr(cell: Value) -> Value {
-        cell.cons_cdr()
-    }
-}
 
 impl ReadPolicy for Unobserved {
     #[inline(always)]
@@ -75,13 +46,7 @@ pub fn get(plist: Value, prop: Value) -> Option<Value> {
     if !plist.is_cons() {
         return None;
     }
-    if neovm_value::tagged::collection_reads::reads_need_observation() {
-        lookup::<Observed>(plist, prop)
-    } else {
-        // No callbacks, allocation, GC, or Lisp invocation occur in lookup, so
-        // this mutator cannot enter a capture during the unobserved traversal.
-        lookup::<Unobserved>(plist, prop)
-    }
+    lookup::<Unobserved>(plist, prop)
 }
 
 #[inline]

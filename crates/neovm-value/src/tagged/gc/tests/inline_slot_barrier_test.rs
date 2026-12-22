@@ -171,19 +171,6 @@ impl ForeignConses {
     }
 }
 
-impl Drop for ForeignConses {
-    fn drop(&mut self) {
-        // Foreign storage has no ConsBlock destructor. Clear only these
-        // exact sticky observation bits before their addresses can be reused.
-        for owner in self.owners() {
-            let (word, mask) = cons_collection_observed_word(owner.bits());
-            if word.fetch_and(!mask, Ordering::Release) & mask != 0 {
-                advance_collection_observation_epoch();
-            }
-        }
-    }
-}
-
 #[test]
 fn generational_inline_cons_age_rejects_foreign_boxed_owners_before_trailer_access() {
     assert_eq!(size_of::<ForeignConses>(), CONS_BLOCK_BYTES);

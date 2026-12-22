@@ -530,12 +530,9 @@ pub(crate) struct ShimGroups {
     pub(crate) collection_observation_gate: bool,
 }
 
-/// Scalar frontend selection. Workers obtain this requirement from their
-/// immutable imported-symbol payload; pure compilation never reads a heap.
-/// GEN1 may declare the optional suffix but emits no refinement call.
-pub(crate) fn collection_observation_gate_enabled() -> bool {
-    neovm_value::tagged::collection_reads::compiled_journal_mode()
-        == neovm_value::tagged::collection_reads::CompiledJournalMode::Observed
+/// Phase 4C 已退役旧 `CompiledObservationGate`；恒为 `false`。
+pub(crate) const fn collection_observation_gate_enabled() -> bool {
+    false
 }
 
 impl ShimGroups {
@@ -637,8 +634,7 @@ impl RtRefs {
         let refs = RtRefs {
             ids,
             groups,
-            observation_exclusions: groups.collection_observation_gate
-                && neovm_value::tagged::gc::has_collection_observations(),
+            observation_exclusions: false,
             call_conv,
             ptr_ty,
             imported: std::array::from_fn(|_| Cell::new(None)),
