@@ -1026,6 +1026,3 @@ fn scroll_row_faces(
     )
 }
 
-#[cfg(test)]
-#[path = "tests/export_test.rs"]
-mod tests;

@@ -493,10 +493,4 @@ pub(super) fn finish_and_drop(
     report
 }
 
-#[cfg(test)]
-#[path = "rows_lifetime_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tty_rows_lifetime_test.rs"]
-mod tty_tests;

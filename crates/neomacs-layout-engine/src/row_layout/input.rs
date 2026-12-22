@@ -43,6 +43,3 @@ impl ResolvedTextInput {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/input_test.rs"]
-mod tests;

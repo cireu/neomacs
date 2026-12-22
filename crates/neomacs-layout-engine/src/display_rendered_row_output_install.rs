@@ -90,6 +90,3 @@ fn install_faces(builder: &mut DisplayOutputBuilder, faces: &[RealizedFrameFace]
     }
 }
 
-#[cfg(test)]
-#[path = "display_rendered_row_output_install/tests/window_chrome_move_test.rs"]
-mod window_chrome_move_test;

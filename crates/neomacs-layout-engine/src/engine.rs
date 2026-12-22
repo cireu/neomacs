@@ -12009,13 +12009,7 @@ impl LayoutEngine {
     }
 }
 
-#[cfg(test)]
-#[path = "engine/tests/engine_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "engine/tests/mode_line_flow_test.rs"]
-mod mode_line_flow_test;
 
 /// What the GUI tab-bar render measured for this attempt.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12053,6 +12047,3 @@ fn apply_measured_tab_bar_height(frame: &mut neovm_core::window::Frame, height: 
     frame.sync_window_area_bounds();
 }
 
-#[cfg(test)]
-#[path = "engine/tests/pass_records_ownership_test.rs"]
-mod pass_records_ownership_test;

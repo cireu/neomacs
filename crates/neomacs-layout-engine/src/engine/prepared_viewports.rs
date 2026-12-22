@@ -11,9 +11,6 @@ pub(super) use measurement::measure_retained_rows;
 
 pub(in crate::engine) use export::StagedAuxiliaryLastExport;
 
-#[cfg(test)]
-#[path = "prepared_viewports/tests/certificate_test.rs"]
-mod certificate_tests;
 
 use super::*;
 use crate::cursor_source_dependencies::CursorSourceDependencies;

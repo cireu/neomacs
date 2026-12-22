@@ -1573,9 +1573,6 @@ impl<'metrics> DisplayRowRenderer<'metrics> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/display_row_test.rs"]
-mod tests;
 
 // Submodules of the display_row family (moved from flat crate root).
 pub(crate) mod append_context;

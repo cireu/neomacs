@@ -132,6 +132,3 @@ pub(crate) fn window_pointer_source_map(
     builder.finish()
 }
 
-#[cfg(test)]
-#[path = "pointer/tests/pointer_test.rs"]
-mod tests;

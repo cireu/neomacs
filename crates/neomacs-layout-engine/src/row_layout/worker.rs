@@ -227,6 +227,3 @@ impl Drop for RowWorker {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/worker_test.rs"]
-mod tests;

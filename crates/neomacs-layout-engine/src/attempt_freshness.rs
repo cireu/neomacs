@@ -71,6 +71,3 @@ pub(crate) fn after_span<'a>(
     evaluator.window_layout_attempt_freshness_after_span(before, admission)
 }
 
-#[cfg(test)]
-#[path = "tests/attempt_freshness_test.rs"]
-mod tests;

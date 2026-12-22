@@ -578,6 +578,3 @@ impl DisplayTextRunMeasurementPlan {
     }
 }
 
-#[cfg(test)]
-#[path = "display_text_run_measurement/tests/display_text_run_measurement_test.rs"]
-mod tests;

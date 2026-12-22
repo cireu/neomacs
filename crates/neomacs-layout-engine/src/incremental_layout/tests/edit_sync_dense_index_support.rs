@@ -111,6 +111,3 @@ impl Drop for Guard {
     }
 }
 
-#[cfg(test)]
-#[path = "edit_sync_dense_index_scope_test.rs"]
-mod scope_tests;

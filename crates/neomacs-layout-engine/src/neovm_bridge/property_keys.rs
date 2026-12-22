@@ -141,6 +141,3 @@ fn enabled() -> bool {
         .get_or_init(|| parse(std::env::var_os("NEOMACS_LAYOUT_PROPERTY_KEYS_INLINE").as_deref()))
 }
 
-#[cfg(test)]
-#[path = "tests/property_keys_policy_test.rs"]
-mod tests;

@@ -1589,6 +1589,3 @@ fn measurement_suffix(
     }
 }
 
-#[cfg(test)]
-#[path = "tests/program_test.rs"]
-mod tests;

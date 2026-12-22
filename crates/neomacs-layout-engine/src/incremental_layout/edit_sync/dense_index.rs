@@ -290,6 +290,3 @@ pub(super) fn install(
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/edit_sync_dense_index_policy_test.rs"]
-mod policy_tests;

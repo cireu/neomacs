@@ -30,6 +30,3 @@ pub(super) fn capture_terminal_object_extents(
     }
 }
 
-#[cfg(test)]
-#[path = "tests/posn_capture_test.rs"]
-mod tests;

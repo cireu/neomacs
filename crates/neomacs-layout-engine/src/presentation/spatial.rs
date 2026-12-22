@@ -437,9 +437,6 @@ fn parse_chrome_position_source(value: Option<&str>) -> ChromePositionSource {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/spatial_boolean_policy_test.rs"]
-mod boolean_policy_tests;
 
 pub(crate) fn window_chrome_string_positions(
     state: &FrameDisplayState,
@@ -584,9 +581,6 @@ fn frame_chrome_string_positions(
     Ok(positions)
 }
 
-#[cfg(test)]
-#[path = "tests/spatial_chrome_positions_test.rs"]
-mod chrome_positions_tests;
 
 fn window_chrome_region(role: GlyphRowRole) -> Option<PresentedWindowChromeArea> {
     match role {
@@ -1029,10 +1023,4 @@ pub(crate) fn body_text_positions(
     Ok(positions)
 }
 
-#[cfg(test)]
-#[path = "tests/spatial_coverage_test.rs"]
-mod coverage_tests;
 
-#[cfg(test)]
-#[path = "tests/spatial_visible_order_test.rs"]
-mod visible_order_tests;

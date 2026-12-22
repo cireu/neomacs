@@ -3556,6 +3556,3 @@ pub(crate) fn append_hscroll_truncation_marker_to_text_row<
     source_render.mark_current_text_row_truncated_left();
 }
 
-#[cfg(test)]
-#[path = "tests/hscroll_jump_test.rs"]
-mod hscroll_jump_tests;

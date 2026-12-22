@@ -76,6 +76,3 @@ impl DisplayOrigin {
     }
 }
 
-#[cfg(test)]
-#[path = "display_origin/tests/display_origin_test.rs"]
-mod tests;

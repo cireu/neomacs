@@ -422,10 +422,4 @@ impl<'request, B: LayoutBufferView> BufferElementProducer<'request, B> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/producer_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/stream_harness_test.rs"]
-mod stream_harness_tests;

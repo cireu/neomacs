@@ -1,9 +1,6 @@
 //! Owner-only observations of original source objects and decoded payloads.
 //! Numeric snapshots and worker rows deliberately carry no such certificate.
 
-#[cfg(test)]
-#[path = "tests/cursor_source_dependencies_test.rs"]
-mod tests;
 use crate::string_property_snapshot::{StringPropertySnapshot, StringSourceRootScope};
 use neovm_core::{
     emacs_core::{

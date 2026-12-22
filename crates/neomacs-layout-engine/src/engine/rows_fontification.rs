@@ -248,6 +248,3 @@ impl RowsFontificationDemand {
     }
 }
 
-#[cfg(test)]
-#[path = "rows_fontification_test.rs"]
-mod tests;

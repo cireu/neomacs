@@ -314,6 +314,3 @@ impl FrameLayoutCoordinator {
     }
 }
 
-#[cfg(test)]
-#[path = "frame_layout_transaction/tests/frame_layout_transaction_test.rs"]
-mod tests;

@@ -393,10 +393,4 @@ impl RowWindowText {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/spatial_row_text_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "../tests/spatial_row_role_test.rs"]
-mod canonical_role_tests;

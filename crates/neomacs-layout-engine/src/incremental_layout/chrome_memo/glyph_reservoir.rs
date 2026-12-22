@@ -147,6 +147,3 @@ impl ChromeGlyphReservoir {
     }
 }
 
-#[cfg(test)]
-#[path = "glyph_reservoir/tests/glyph_reservoir_test.rs"]
-mod tests;

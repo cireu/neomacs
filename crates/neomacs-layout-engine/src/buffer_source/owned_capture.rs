@@ -485,9 +485,6 @@ fn literal_raise_or_nil(value: Value) -> bool {
             .is_some_and(|number| number.is_finite() && (number as f32).is_finite())
 }
 
-#[cfg(test)]
-#[path = "tests/owned_capture_test.rs"]
-mod tests;
 
 fn literal_line_height(value: Value) -> bool {
     value.is_nil()

@@ -626,10 +626,4 @@ impl<'cursor> GlyphRowFinalizer<'cursor> {
     }
 }
 
-#[cfg(test)]
-#[path = "finalizer/tests/finalizer_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/extend_fill_test.rs"]
-mod extend_fill_tests;

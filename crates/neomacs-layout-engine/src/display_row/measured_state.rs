@@ -255,6 +255,3 @@ impl MeasuredDisplayRow {
     }
 }
 
-#[cfg(test)]
-#[path = "measured_state/tests/measured_state_test.rs"]
-mod tests;

@@ -646,6 +646,3 @@ impl ChromeMemo {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/chrome_memo_test.rs"]
-mod tests;

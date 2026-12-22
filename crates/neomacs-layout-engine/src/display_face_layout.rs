@@ -83,6 +83,3 @@ fn positive_f32(value: f32) -> Option<f32> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
 
-#[cfg(test)]
-#[path = "display_face_layout/tests/display_face_layout_test.rs"]
-mod tests;

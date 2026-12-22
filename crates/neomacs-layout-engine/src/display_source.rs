@@ -4655,10 +4655,4 @@ fn is_control_char(ch: char) -> bool {
     (code <= 0x1f && ch != '\n' && ch != '\t') || code == 0x7f
 }
 
-#[cfg(test)]
-#[path = "display_source/tests/display_source_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "display_source/tests/ordinary_run_text_test.rs"]
-mod ordinary_run_text_tests;

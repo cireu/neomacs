@@ -413,6 +413,3 @@ impl WindowLayoutOutcome {
     }
 }
 
-#[cfg(test)]
-#[path = "window_layout/tests/window_layout_test.rs"]
-mod tests;

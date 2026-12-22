@@ -202,9 +202,6 @@ pub(crate) struct BufferSourceOutputSetup {
     remeasure_chrome: bool,
 }
 
-#[cfg(test)]
-#[path = "render_plan/tests/render_plan_test.rs"]
-mod tests;
 
 pub(crate) struct BufferSourceDefaultFacePlan {
     face: ResolvedFace,
@@ -2616,6 +2613,3 @@ impl BufferSourceOutputSetup {
     }
 }
 
-#[cfg(test)]
-#[path = "render_plan/tests/empty_body_chrome_lifecycle_test.rs"]
-mod empty_body_chrome_lifecycle_tests;

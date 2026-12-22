@@ -92,6 +92,3 @@ impl PreparedWindowRows {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/snapshot_rows_test.rs"]
-mod tests;

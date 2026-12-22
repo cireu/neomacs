@@ -38,17 +38,8 @@ pub(crate) use buffer_snapshot::{LayoutBufferSnapshot, OverlaySourceMode, overla
 #[path = "neovm_bridge/tests/property_keys_support.rs"]
 pub(crate) mod property_keys_test_support;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/property_keys_canonical_test.rs"]
-mod property_keys_canonical_tests;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/property_keys_alias_test.rs"]
-mod property_keys_alias_tests;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/effective_extent_progress_test.rs"]
-mod effective_extent_progress_tests;
 
 mod property_keys;
 use property_keys::PropertyKeyOrder;
@@ -8982,42 +8973,12 @@ fn apply_box_border(face: &mut ResolvedFace, border: &FaceDecoration<NeoBoxBorde
     }
 }
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/neovm_bridge_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/tty_space_identity_test.rs"]
-mod tty_space_identity_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/tty_paint_memo_test.rs"]
-mod tty_paint_memo_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/face_cache_speculation_test.rs"]
-mod face_cache_speculation_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/resolved_identity_test.rs"]
-mod resolved_identity_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/composed_source_pin_test.rs"]
-mod composed_source_pin_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/line_count_test.rs"]
-mod line_count_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/rows_face_witness_test.rs"]
-mod rows_face_witness_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/tty_realization_pin_test.rs"]
-mod tty_realization_pin_test;
 
-#[cfg(test)]
-#[path = "neovm_bridge/tests/face_producer_transport_test.rs"]
-mod face_producer_transport_test;

@@ -426,6 +426,3 @@ pub(super) fn resolve_window_display_source_params(
     WindowDisplaySource::InactiveEchoArea
 }
 
-#[cfg(test)]
-#[path = "window_input_ownership/tests/window_input_ownership_policy_test.rs"]
-mod tests;

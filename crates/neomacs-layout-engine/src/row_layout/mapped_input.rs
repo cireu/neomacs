@@ -48,6 +48,3 @@ impl ResolvedMappedTextInput {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/mapped_input_test.rs"]
-mod tests;

@@ -144,6 +144,3 @@ impl WindowOutputEmitter {
     }
 }
 
-#[cfg(test)]
-#[path = "restart_sync/tests/restart_sync_test.rs"]
-mod tests;

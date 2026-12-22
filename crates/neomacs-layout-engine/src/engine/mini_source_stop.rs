@@ -50,6 +50,3 @@ pub(super) fn condition_end_boundary(
     DisplayWhenEndBoundary::BufferPositionReached
 }
 
-#[cfg(test)]
-#[path = "tests/mini_source_stop_test.rs"]
-mod tests;

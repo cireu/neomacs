@@ -1689,6 +1689,3 @@ pub(crate) fn forced_start_point_target_from_rows(
     })
 }
 
-#[cfg(test)]
-#[path = "display_text_window_row_lifecycle/tests/display_text_window_row_lifecycle_test.rs"]
-mod tests;

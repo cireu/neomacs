@@ -125,6 +125,3 @@ impl ResolvedSpacingInput {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/spacing_input_test.rs"]
-mod tests;

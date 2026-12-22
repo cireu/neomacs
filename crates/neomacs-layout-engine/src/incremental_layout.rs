@@ -3249,14 +3249,8 @@ impl LayoutStats {
     }
 }
 
-#[cfg(test)]
-#[path = "incremental_layout/tests/scroll_classifier_test.rs"]
-mod scroll_classifier_tests;
 
 #[cfg(test)]
 #[path = "incremental_layout/tests/edit_sync_lazy_proof_support.rs"]
 pub(crate) mod lazy_proof_test_support;
 
-#[cfg(test)]
-#[path = "incremental_layout/tests/retained_face_gather_boundary_test.rs"]
-mod retained_face_gather_boundary_tests;

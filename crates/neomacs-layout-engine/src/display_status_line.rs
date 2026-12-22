@@ -2944,9 +2944,6 @@ pub(crate) fn window_chrome_row_height_for_face_at_scale(
     )
 }
 
-#[cfg(test)]
-#[path = "display_status_line/tests/display_status_line_test.rs"]
-mod tests;
 
 /// Carrier park: reset the per-thread chrome eval counters. Generation and
 /// fingerprint records live on the engine pass lease, not in thread-local

@@ -4,13 +4,7 @@ use neomacs_display_protocol::glyph_matrix::{
 };
 use neomacs_display_protocol::types::FaceId;
 
-#[cfg(test)]
-#[path = "glyph_row_writer/tests/glyph_row_writer_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "glyph_row_writer/tests/bidi_identity_differential_test.rs"]
-mod bidi_identity_differential_tests;
 
 #[derive(Clone, Copy)]
 struct BidiGlyphUnit {

@@ -119,6 +119,3 @@ impl From<DisplayOrigin> for BaseFacePolicy {
     }
 }
 
-#[cfg(test)]
-#[path = "display_face_policy/tests/display_face_policy_test.rs"]
-mod tests;

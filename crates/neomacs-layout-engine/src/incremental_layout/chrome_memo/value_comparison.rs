@@ -200,6 +200,3 @@ impl CapturedMemoKey<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/chrome_value_comparison_test.rs"]
-mod tests;

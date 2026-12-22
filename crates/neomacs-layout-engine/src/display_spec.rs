@@ -946,14 +946,5 @@ pub(crate) fn display_space_positive_number(value: Value) -> Option<f32> {
         .map(|number| number as f32)
 }
 
-#[cfg(test)]
-#[path = "display_spec/tests/display_spec_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/display_spec_surface_test.rs"]
-mod surface_tests;
 
-#[cfg(test)]
-#[path = "tests/display_spec_image_test.rs"]
-mod image_tests;

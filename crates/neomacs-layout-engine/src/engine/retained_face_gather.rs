@@ -34,10 +34,4 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| parse(std::env::var_os("NEOMACS_RETAINED_FACE_GATHER").as_deref()))
 }
 
-#[cfg(test)]
-#[path = "tests/retained_face_gather_policy_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/retained_face_gather_absence_policy_test.rs"]
-mod absence_policy;

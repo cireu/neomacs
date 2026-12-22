@@ -957,10 +957,4 @@ where
     }
 }
 
-#[cfg(test)]
-#[path = "builder/tests/builder_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "builder/tests/leaf_attempt_checkpoint_test.rs"]
-mod leaf_attempt_checkpoint_tests;

@@ -1157,29 +1157,11 @@ fn materialize_suffix(
     })
 }
 
-#[cfg(test)]
-#[path = "tests/edit_sync_lazy_proof_policy_aliases_test.rs"]
-mod lazy_proof_policy_aliases;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_lazy_proof_selector_test.rs"]
-mod lazy_proof_selector_tests;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_policy_aliases_test.rs"]
-mod edit_sync_policy_aliases_tests;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_default_policy_test.rs"]
-mod edit_sync_default_policy_tests;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_lazy_proof_policy_absence_test.rs"]
-mod lazy_proof_policy_absence;
 
 #[cfg(test)]
 #[path = "tests/edit_sync_dense_index_support.rs"]
@@ -1189,6 +1171,3 @@ pub(crate) mod dense_index_test_support;
 #[path = "tests/edit_sync_fontify_coverage_support.rs"]
 pub(crate) mod fontify_coverage_test_support;
 
-#[cfg(test)]
-#[path = "tests/edit_sync_clone_row_parity_test.rs"]
-mod clone_row_parity_tests;

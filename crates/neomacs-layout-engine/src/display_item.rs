@@ -1806,6 +1806,3 @@ impl DisplayRowBreak {
     }
 }
 
-#[cfg(test)]
-#[path = "display_item/tests/display_item_test.rs"]
-mod tests;

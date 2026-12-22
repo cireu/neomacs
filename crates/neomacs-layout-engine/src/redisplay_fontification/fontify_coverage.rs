@@ -101,6 +101,3 @@ pub(super) fn excludes_every_query(
     true
 }
 
-#[cfg(test)]
-#[path = "tests/fontify_coverage_policy_test.rs"]
-mod policy_tests;

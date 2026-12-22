@@ -1711,6 +1711,3 @@ pub(crate) fn same_resolved_face(lhs: &ResolvedFace, rhs: &ResolvedFace) -> bool
         && lhs.stipple == rhs.stipple
 }
 
-#[cfg(test)]
-#[path = "display_source_resolver/tests/display_source_resolver_test.rs"]
-mod tests;

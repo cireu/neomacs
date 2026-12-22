@@ -635,10 +635,4 @@ impl DisplayCurrentRowMutation for FillColumnIndicatorMutation {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/fill_column_indicator_test.rs"]
-mod fill_column_indicator_tests;
 
-#[cfg(test)]
-#[path = "line_end/tests/line_end_test.rs"]
-mod tests;

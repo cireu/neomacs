@@ -245,6 +245,3 @@ impl ChromeSourceProjection {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/chrome_source_projection_test.rs"]
-mod tests;

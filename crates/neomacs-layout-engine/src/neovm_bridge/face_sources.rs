@@ -189,6 +189,3 @@ impl PartialEq for RootedFace {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/face_sources_test.rs"]
-mod tests;

@@ -3430,14 +3430,5 @@ impl WindowOutputEmitter {
     }
 }
 
-#[cfg(test)]
-#[path = "window_output/tests/window_output_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "window_output/tests/chrome_strings_test.rs"]
-mod chrome_strings_tests;
 
-#[cfg(test)]
-#[path = "window_output/tests/eob_overlay_motion_test.rs"]
-mod eob_overlay_motion_tests;

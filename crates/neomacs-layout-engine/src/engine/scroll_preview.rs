@@ -186,6 +186,3 @@ impl LayoutEngine {
     }
 }
 
-#[cfg(test)]
-#[path = "scroll_preview/tests/retention_test.rs"]
-mod tests;

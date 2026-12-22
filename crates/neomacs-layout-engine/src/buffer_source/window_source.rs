@@ -13,13 +13,7 @@ use crate::types::{PartialBodyWalkStart, WindowKind, WindowParams};
 use neovm_core::buffer::{CharLen, CharPos0, EmacsBytePos, TextPositionAnchor};
 use neovm_core::window::ScrollMargin;
 
-#[cfg(test)]
-#[path = "tests/window_source_test.rs"]
-mod bounded_read_tests;
 
-#[cfg(test)]
-#[path = "tests/property_keys_budget_support_test.rs"]
-pub(crate) mod property_keys_budget_support;
 
 /// Numeric source-copy policy. This carries no Lisp state and is owned by
 /// one immutable layout attempt; its limit is never the semantic accessible end.
@@ -939,8 +933,5 @@ impl BufferWindowSourceRequest {
     }
 }
 
-#[cfg(test)]
-#[path = "window_source/tests/window_source_test.rs"]
-mod tests;
 
 

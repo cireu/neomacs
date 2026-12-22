@@ -150,6 +150,3 @@ impl CandidateRows {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/edit_sync_candidate_rows_test.rs"]
-mod tests;

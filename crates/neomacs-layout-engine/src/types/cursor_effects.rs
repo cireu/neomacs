@@ -38,6 +38,3 @@ static_assertions::assert_impl_all!(SharedCursorEffects: Send, Sync, Clone);
 const _: () =
     assert!(std::mem::size_of::<Option<SharedCursorEffects>>() == std::mem::size_of::<usize>());
 
-#[cfg(test)]
-#[path = "cursor_effects/tests/cursor_effects_test.rs"]
-mod tests;

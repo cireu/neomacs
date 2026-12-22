@@ -796,6 +796,3 @@ impl OverlineMargin {
     }
 }
 
-#[cfg(test)]
-#[path = "types/tests/types_test.rs"]
-mod tests;

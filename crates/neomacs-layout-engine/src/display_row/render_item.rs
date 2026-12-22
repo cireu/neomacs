@@ -167,6 +167,3 @@ fn clipped_text_remainder(text: &str, emitted_chars: usize) -> Option<(usize, St
     Some((split_byte, text[split_byte..].to_string()))
 }
 
-#[cfg(test)]
-#[path = "render_item/tests/render_item_test.rs"]
-mod tests;

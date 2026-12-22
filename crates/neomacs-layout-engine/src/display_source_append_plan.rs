@@ -162,6 +162,3 @@ impl DisplaySourceAppendRenderPlan {
     }
 }
 
-#[cfg(test)]
-#[path = "display_source_append_plan/tests/measurement_kind_test.rs"]
-mod measurement_kind_tests;

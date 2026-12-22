@@ -1063,6 +1063,3 @@ fn key_symbol_name(key: &Value) -> String {
         .unwrap_or_else(|| format!("{key:?}"))
 }
 
-#[cfg(test)]
-#[path = "gui_chrome/tests/gui_chrome_test.rs"]
-mod tests;

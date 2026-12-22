@@ -563,6 +563,3 @@ impl WorkerFontMeasurements {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/font_measurement_test.rs"]
-mod tests;

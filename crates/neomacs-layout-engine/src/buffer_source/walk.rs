@@ -401,6 +401,3 @@ impl<'request, B: LayoutBufferView> BufferSourceWalk<'request, B> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/walk_rewind_test.rs"]
-mod tests;

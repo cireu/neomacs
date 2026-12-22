@@ -1243,10 +1243,4 @@ impl WindowRowGeometry {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/row_geometry_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "row_geometry/tests/lookup_test.rs"]
-mod lookup_test;

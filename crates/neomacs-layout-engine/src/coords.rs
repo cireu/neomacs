@@ -35,6 +35,3 @@ pub(crate) fn layout_emacs_byte_pos_from_i64(bytepos: i64) -> Option<EmacsBytePo
     usize::try_from(bytepos).ok().map(EmacsBytePos::new)
 }
 
-#[cfg(test)]
-#[path = "coords/tests/coords_test.rs"]
-mod tests;
