@@ -6,7 +6,6 @@ use crate::emacs_core::subr::SubrSpec;
 
 fn lexical_tree_walker() -> Context {
     let mut context = Context::new(crate::test_utils::unit_runtime());
-    context.set_itu_mode_for_test(Some(ItuMode::Off));
     context.lexenv = Value::cons(Value::T, Value::NIL);
     context
 }

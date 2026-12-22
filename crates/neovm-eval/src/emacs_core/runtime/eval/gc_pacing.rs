@@ -421,7 +421,6 @@ impl Context {
             visit(filter_fn);
         }
         self.cconv_memo.trace_roots(visit);
-        self.itu.trace_roots(visit);
         #[cfg(feature = "jit")]
         crate::emacs_core::mini_jit::trace_roots(visit);
         self.key_reader_scopes.trace_roots_with(visit);

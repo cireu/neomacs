@@ -693,55 +693,8 @@ pub fn builtin_backtrace_locals(eval: &mut super::eval::Context, args: Vec<Value
         ));
     }
     match frame_locs[nframes] {
-        BacktraceFrameLoc::ItuInlinedFault { .. } => return Ok(Value::NIL),
-        BacktraceFrameLoc::ItuEnclosing {
-            active_idx,
-            enc_idx,
-        } => {
-            let Some(frame) = eval.itu.active_frames.get(active_idx) else {
-                return Ok(Value::NIL);
-            };
-            let Some(site) = frame.current_site() else {
-                return Ok(Value::NIL);
-            };
-            let Some(enc) = site.enclosing.get(enc_idx) else {
-                return Ok(Value::NIL);
-            };
-            if frame.lexical && enc.binds_locals {
-                return Ok(frame.build_locals_alist(
-                    &eval.bc_buf,
-                    &site.lex_slots,
-                    usize::from(enc.locals_inside_count),
-                ));
-            }
-            return Ok(Value::NIL);
-        }
         BacktraceFrameLoc::Physical(frame) => {
-            // If this physical frame is an active lexical ITU function, report
-            // its formal parameters (plus any dynamic specpdl binds between it
-            // and the next physical frame).
-            if let Some(itu_frame) = eval
-                .itu
-                .active_frames
-                .iter()
-                .rev()
-                .find(|f| f.owner_specpdl_index == frame && f.lexical)
-            {
-                return Ok(itu_frame.build_locals_alist(
-                    &eval.bc_buf,
-                    &itu_frame.frame_map.formal_lex_slots,
-                    itu_frame.frame_map.formal_lex_slots.len(),
-                ));
-            }
-            let previous_frame = match frame_locs[nframes - 1] {
-                BacktraceFrameLoc::Physical(idx) => idx,
-                BacktraceFrameLoc::ItuEnclosing { active_idx, .. }
-                | BacktraceFrameLoc::ItuInlinedFault { active_idx } => eval
-                    .itu
-                    .active_frames
-                    .get(active_idx)
-                    .map_or(frame, |f| f.owner_specpdl_index),
-            };
+            let BacktraceFrameLoc::Physical(previous_frame) = frame_locs[nframes - 1];
             let count = eval.specpdl.len();
             let distance = count - frame;
             eval.specpdl_swap_suffix_for_backtrace_eval(distance, true)?;
@@ -830,23 +783,8 @@ pub fn builtin_backtrace_debug(eval: &mut super::eval::Context, args: Vec<Value>
     // backtrace is not an error, it is simply nothing to set.
     if let Some(loc) = frame_locs.get(level as usize).copied() {
         let flag = !args[1].is_nil();
-        match loc {
-            BacktraceFrameLoc::Physical(index) => {
-                eval.set_backtrace_debug_on_exit(index, flag);
-            }
-            BacktraceFrameLoc::ItuEnclosing {
-                active_idx,
-                enc_idx,
-            } => {
-                if let Some(frame) = eval.itu.active_frames.get_mut(active_idx) {
-                    if frame.virtual_debug_on_exit.len() <= enc_idx {
-                        frame.virtual_debug_on_exit.resize(enc_idx + 1, false);
-                    }
-                    frame.virtual_debug_on_exit[enc_idx] = flag;
-                }
-            }
-            BacktraceFrameLoc::ItuInlinedFault { .. } => {}
-        }
+        let BacktraceFrameLoc::Physical(index) = loc;
+        eval.set_backtrace_debug_on_exit(index, flag);
     }
     // eval.c:4028 -- the FLAG is returned, unexamined and uncoerced.
     Ok(args[1])
@@ -873,114 +811,17 @@ pub fn builtin_backtrace_eval(eval: &mut super::eval::Context, args: Vec<Value>)
             vec![Value::string("Activation frame not found!")],
         ));
     };
-    match target_loc {
-        BacktraceFrameLoc::Physical(frame_index) => {
-            // The target frame's own specpdl entry is the last one unbound, exactly
-            // as GNU's `distance = specpdl_ptr - pdl` counts it (eval.c:4249).
-            let count = eval.specpdl.len();
-            let distance = count - frame_index;
-            eval.specpdl_swap_suffix_for_backtrace_eval(distance, true)?;
-            eval.push_specpdl_with(|| super::eval::SpecBinding::NativeUnwind {
-                action: super::eval::NativeUnwindAction::BacktraceEvalRewind { distance },
-            });
-            let result = eval.eval_value(&args[0]);
-            eval.unbind_to_with_result(count, result)
-        }
-        BacktraceFrameLoc::ItuEnclosing {
-            active_idx,
-            enc_idx,
-        } => {
-            let (owner_idx, rebuilt_lexenv) = {
-                let Some(frame) = eval.itu.active_frames.get(active_idx) else {
-                    return Err(signal(
-                        "error",
-                        vec![Value::string("Activation frame not found!")],
-                    ));
-                };
-                let lex = if frame.lexical {
-                    frame.current_site().and_then(|site| {
-                        site.enclosing.get(enc_idx).map(|enc| {
-                            frame.build_lexenv_alist(
-                                &eval.bc_buf,
-                                &site.lex_slots,
-                                usize::from(enc.locals_before_count),
-                            )
-                        })
-                    })
-                } else {
-                    None
-                };
-                (frame.owner_specpdl_index, lex)
-            };
-            // Unwind bindings pushed by any physical frames strictly inner to
-            // this ITU activation, while keeping dynamic bindings made inside
-            // this ITU frame live.
-            let inner_phys = frame_locs[..nframes]
-                .iter()
-                .rev()
-                .find_map(|loc| match *loc {
-                    BacktraceFrameLoc::Physical(idx) if idx > owner_idx => Some(idx),
-                    _ => None,
-                });
-            let count = eval.specpdl.len();
-            if let Some(inner_idx) = inner_phys {
-                let distance = count - inner_idx;
-                eval.specpdl_swap_suffix_for_backtrace_eval(distance, true)?;
-                eval.push_specpdl_with(|| super::eval::SpecBinding::NativeUnwind {
-                    action: super::eval::NativeUnwindAction::BacktraceEvalRewind { distance },
-                });
-            }
-            if let Some(new_lexenv) = rebuilt_lexenv {
-                let old_lexenv = std::mem::replace(&mut eval.lexenv, new_lexenv);
-                eval.push_specpdl_with(|| super::eval::SpecBinding::LexicalEnv { old_lexenv });
-            }
-            let result = eval.eval_value(&args[0]);
-            eval.unbind_to_with_result(count, result)
-        }
-        BacktraceFrameLoc::ItuInlinedFault { active_idx } => {
-            let (owner_idx, rebuilt_lexenv) = {
-                let Some(frame) = eval.itu.active_frames.get(active_idx) else {
-                    return Err(signal(
-                        "error",
-                        vec![Value::string("Activation frame not found!")],
-                    ));
-                };
-                let lex = if frame.lexical {
-                    frame.current_site().map(|site| {
-                        frame.build_lexenv_alist(
-                            &eval.bc_buf,
-                            &site.lex_slots,
-                            site.lex_slots.len(),
-                        )
-                    })
-                } else {
-                    None
-                };
-                (frame.owner_specpdl_index, lex)
-            };
-            let inner_phys = frame_locs[..nframes]
-                .iter()
-                .rev()
-                .find_map(|loc| match *loc {
-                    BacktraceFrameLoc::Physical(idx) if idx > owner_idx => Some(idx),
-                    _ => None,
-                });
-            let count = eval.specpdl.len();
-            if let Some(inner_idx) = inner_phys {
-                let distance = count - inner_idx;
-                eval.specpdl_swap_suffix_for_backtrace_eval(distance, true)?;
-                eval.push_specpdl_with(|| super::eval::SpecBinding::NativeUnwind {
-                    action: super::eval::NativeUnwindAction::BacktraceEvalRewind { distance },
-                });
-            }
-            if let Some(new_lexenv) = rebuilt_lexenv {
-                let old_lexenv = std::mem::replace(&mut eval.lexenv, new_lexenv);
-                eval.push_specpdl_with(|| super::eval::SpecBinding::LexicalEnv { old_lexenv });
-            }
-            let result = eval.eval_value(&args[0]);
-            eval.unbind_to_with_result(count, result)
-        }
-    }
+    let BacktraceFrameLoc::Physical(frame_index) = target_loc;
+    // The target frame's own specpdl entry is the last one unbound, exactly
+    // as GNU's `distance = specpdl_ptr - pdl` counts it (eval.c:4249).
+    let count = eval.specpdl.len();
+    let distance = count - frame_index;
+    eval.specpdl_swap_suffix_for_backtrace_eval(distance, true)?;
+    eval.push_specpdl_with(|| super::eval::SpecBinding::NativeUnwind {
+        action: super::eval::NativeUnwindAction::BacktraceEvalRewind { distance },
+    });
+    let result = eval.eval_value(&args[0]);
+    eval.unbind_to_with_result(count, result)
 }
 
 fn runtime_backtrace_indirect_function(
@@ -1002,16 +843,13 @@ fn runtime_backtrace_indirect_function(
     }
 }
 
-/// Logical frame address in the unified physical + lazy-ITU backtrace.
+/// Physical frame index in `specpdl`.
 #[derive(Clone, Copy, Debug)]
 enum BacktraceFrameLoc {
     Physical(usize),
-    ItuEnclosing { active_idx: usize, enc_idx: usize },
-    ItuInlinedFault { active_idx: usize },
 }
 
-/// Snapshot of a single backtrace frame extracted from the specpdl or an active
-/// ITU activation's `ItuFrameMap`.
+/// Snapshot of a single backtrace frame extracted from `specpdl`.
 struct BacktraceFrameSnapshot {
     function: Value,
     args: Vec<Value>,
@@ -1026,56 +864,19 @@ fn backtrace_frame_snapshot_at_loc(
     eval: &super::eval::Context,
     loc: BacktraceFrameLoc,
 ) -> Option<BacktraceFrameSnapshot> {
-    match loc {
-        BacktraceFrameLoc::Physical(index) => {
-            let entry = eval.specpdl.get(index)?;
-            let (function, args, debug_on_exit, unevalled) = eval.backtrace_entry_values(entry)?;
-            Some(BacktraceFrameSnapshot {
-                function,
-                args: args.into_iter().collect(),
-                debug_on_exit,
-                unevalled,
-            })
-        }
-        BacktraceFrameLoc::ItuEnclosing {
-            active_idx,
-            enc_idx,
-        } => {
-            let frame = eval.itu.active_frames.get(active_idx)?;
-            let site = frame.current_site()?;
-            let enc = site.enclosing.get(enc_idx)?;
-            let debug_on_exit = frame
-                .virtual_debug_on_exit
-                .get(enc_idx)
-                .copied()
-                .unwrap_or(false);
-            Some(BacktraceFrameSnapshot {
-                function: Value::from_sym_id(enc.head),
-                args: vec![enc.raw_args()],
-                debug_on_exit,
-                unevalled: true,
-            })
-        }
-        BacktraceFrameLoc::ItuInlinedFault { active_idx } => {
-            let frame = eval.itu.active_frames.get(active_idx)?;
-            let fault = frame.inlined_fault.as_ref()?;
-            Some(BacktraceFrameSnapshot {
-                function: Value::from_sym_id(fault.sym),
-                args: fault.args.iter().copied().collect(),
-                debug_on_exit: false,
-                unevalled: false,
-            })
-        }
-    }
+    let BacktraceFrameLoc::Physical(index) = loc;
+    let entry = eval.specpdl.get(index)?;
+    let (function, args, debug_on_exit, unevalled) = eval.backtrace_entry_values(entry)?;
+    Some(BacktraceFrameSnapshot {
+        function,
+        args: args.into_iter().collect(),
+        debug_on_exit,
+        unevalled,
+    })
 }
 
-/// Collect backtrace frame locations, ordered oldest-first (index 0 = deepest),
-/// lazily expanding any active ITU frames inline after their owner frame.
+/// Collect backtrace frame locations, ordered oldest-first (index 0 = deepest).
 fn collect_backtrace_frame_locs(eval: &mut super::eval::Context) -> Vec<BacktraceFrameLoc> {
-    let has_itu = !eval.itu.active_frames_is_empty();
-    if has_itu {
-        eval.itu.note_backtrace_observed();
-    }
     let mut locs = Vec::new();
     for (index, entry) in eval.specpdl.iter().enumerate() {
         let is_bt = matches!(
@@ -1085,26 +886,8 @@ fn collect_backtrace_frame_locs(eval: &mut super::eval::Context) -> Vec<Backtrac
                 | super::eval::SpecBinding::Backtrace2 { .. }
                 | super::eval::SpecBinding::BacktraceNative { .. }
         );
-        if !is_bt {
-            continue;
-        }
-        locs.push(BacktraceFrameLoc::Physical(index));
-        if has_itu {
-            for (active_idx, frame) in eval.itu.active_frames.iter().enumerate() {
-                if frame.owner_specpdl_index == index {
-                    if let Some(site) = frame.current_site() {
-                        for enc_idx in 0..site.enclosing.len() {
-                            locs.push(BacktraceFrameLoc::ItuEnclosing {
-                                active_idx,
-                                enc_idx,
-                            });
-                        }
-                    }
-                    if frame.inlined_fault.is_some() {
-                        locs.push(BacktraceFrameLoc::ItuInlinedFault { active_idx });
-                    }
-                }
-            }
+        if is_bt {
+            locs.push(BacktraceFrameLoc::Physical(index));
         }
     }
     locs

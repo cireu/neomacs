@@ -2958,8 +2958,8 @@ const _: () = {
 /// when the VM is constructed lets GNU's Bcall-shaped hot path skip both call-
 /// site feedback and the tier dispatcher; an interpreter-only run cannot
 /// accidentally pay for adaptive-tier state through a forgotten call site.
-#[cfg(feature = "jit")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 enum BytecodeTierPolicy {
     InterpreterOnly,
     /// Open live parallel era with `nmjit` enabled (legacy JIT withdrawn):
@@ -2974,27 +2974,31 @@ enum BytecodeTierPolicy {
     AdaptiveRecording,
 }
 
-#[cfg(feature = "jit")]
 impl BytecodeTierPolicy {
     #[doc(hidden)]
+    #[allow(dead_code)]
     pub fn for_process() -> Self {
-        // 仅在启用自研 Baseline JIT / MiniJIT 时开启 VM Bcall 分发，彻底切断旧 Cranelift/nmjit
-        if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
-            Self::Adaptive
-        } else {
-            Self::InterpreterOnly
+        #[cfg(feature = "jit")]
+        {
+            // 仅在启用自研 Baseline JIT / MiniJIT 时开启 VM Bcall 分发，彻底切断旧 Cranelift/nmjit
+            if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
+                return Self::Adaptive;
+            }
         }
+        Self::InterpreterOnly
     }
 
     /// The process policy under a test's per-thread feedback override.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    #[allow(dead_code)]
     pub fn with_test_feedback_override(self) -> Self {
         self
     }
 
     #[inline(always)]
     #[doc(hidden)]
+    #[allow(dead_code)]
     pub fn records_call_feedback(self) -> bool {
         matches!(self, Self::AdaptiveRecording)
     }
@@ -3021,18 +3025,11 @@ impl BytecodeDepthOverflow {
 
 #[cold]
 #[inline(never)]
-fn bytecode_depth_overflow_flow(ctx: &crate::emacs_core::eval::Context) -> Flow {
-    if !ctx.itu.active_frames_is_empty() && ctx.itu.is_current_frame_itu(&ctx.bc_frames) {
-        signal(
-            "excessive-lisp-nesting",
-            vec![Value::fixnum(ctx.depth as i64)],
-        )
-    } else {
-        signal(
-            LispCondition::Error,
-            vec![Value::string("Lisp nesting exceeds ‘max-lisp-eval-depth’")],
-        )
-    }
+fn bytecode_depth_overflow_flow(_ctx: &crate::emacs_core::eval::Context) -> Flow {
+    signal(
+        LispCondition::Error,
+        vec![Value::string("Lisp nesting exceeds ‘max-lisp-eval-depth’")],
+    )
 }
 
 /// The bytecode VM execution engine.
@@ -3043,7 +3040,6 @@ pub struct Vm<'a> {
     /// Pointer-free policy fact; access remains bound by the original ctx borrow.
     sole_owner: crate::emacs_core::eval::world::SoleOwnerVm,
     recent_interpreter_call: RecentInterpreterCall,
-    #[cfg(feature = "jit")]
     bytecode_tier_policy: BytecodeTierPolicy,
     /// Isolation knobs, read once per VM (see `jit::jit_bcall_tier_skipped` /
     /// `jit::jit_bcall_cache_forced`); a field load on the hot path, never an
@@ -3531,11 +3527,12 @@ impl<'a> Vm<'a> {
         let sole_owner = ctx.obarray.sole_owner_registration().into_vm();
         #[cfg(feature = "jit")]
         let tier_policy = knobs.tier_policy;
+        #[cfg(not(feature = "jit"))]
+        let tier_policy = BytecodeTierPolicy::InterpreterOnly;
         Self {
             ctx,
             sole_owner,
             recent_interpreter_call: RecentInterpreterCall::EMPTY,
-            #[cfg(feature = "jit")]
             bytecode_tier_policy: tier_policy,
             #[cfg(feature = "jit")]
             bcall_tier_skipped: knobs.bcall_tier_skipped,
@@ -5063,9 +5060,6 @@ impl<'a> Vm<'a> {
             base: frame_base,
             fun: func_value,
         });
-        if !self.ctx.itu.active_frames_is_empty() {
-            self.ctx.itu.vm_enter_frame(func_value, frame_base);
-        }
         if start_pc >= func.executable_ops().len() || stack.len() > func.max_stack().get() {
             return self.cleanup_bytecode_frame(
                 Err(invalid_bytecode_flow()),
@@ -5158,9 +5152,6 @@ impl<'a> Vm<'a> {
             base: frame_base,
             fun: func_value,
         });
-        if !self.ctx.itu.active_frames_is_empty() {
-            self.ctx.itu.vm_enter_frame(func_value, frame_base);
-        }
         let mut pc: usize = 0;
         let mut handlers = HandlerStack::new();
         let specpdl_base = self.ctx.specpdl.len();
@@ -7160,45 +7151,13 @@ impl<'a> Vm<'a> {
             stacks.suspended,
         );
 
-        // Select ITU tracking from actual activation, not the process mode.
-        // An ITU activation enters a nested VM and pops before this driver
-        // resumes; iterative bytecode calls do not push ITU activations. Thus
-        // this entry fact remains valid through calls, returns and cleanup.
-        // Inactive drivers erase both call-site tracking hooks at compile time.
-        // An ITU-3 entry guard can reuse this same activation classification.
-        let itu_active = !self.ctx.itu.active_frames_is_empty();
         // VERIFIED removes per-push capacity guards using `verify_stack_effects`.
-        // Checked serial, verified serial and verified owner drivers each have
-        // active/inactive instances. Only inactive verified serial is inlined
-        // into run_loop; all three active copies stay behind the boundary below.
-        // The checked monomorph is a separate cold function. Inlining both
-        // into `run_loop` was one spill of the verified fetch; after the
-        // split the fetch still reloads the ops pointer and rematerializes
-        // the jump table. The verified driver stays inlined here.
-        let result = if itu_active {
-            if owner_mode {
-                self.run_itu_interpreter::<true, true>(
-                    &mut callers,
-                    &mut aux_stack,
-                    &mut quitcounter,
-                )
-            } else if trust_stack_proof && entry_func.executes_verified_ops() {
-                self.run_itu_interpreter::<true, false>(
-                    &mut callers,
-                    &mut aux_stack,
-                    &mut quitcounter,
-                )
-            } else {
-                self.run_itu_interpreter::<false, false>(
-                    &mut callers,
-                    &mut aux_stack,
-                    &mut quitcounter,
-                )
-            }
-        } else if owner_mode {
+        // The checked monomorph and owner-mode driver stay out of line from
+        // `run_loop` so the verified serial driver keeps its registers.
+        let result = if owner_mode {
             self.run_owner_interpreter(&mut callers, &mut aux_stack, &mut quitcounter)
         } else if trust_stack_proof && entry_func.executes_verified_ops() {
-            self.run_interpreter_driver::<true, false, false>(
+            self.run_interpreter_driver::<true, false>(
                 &mut callers,
                 &mut aux_stack,
                 &mut quitcounter,
@@ -7231,7 +7190,7 @@ impl<'a> Vm<'a> {
         aux_stack: &mut InterpreterFrameAuxStack,
         driver_quitcounter: &mut u8,
     ) -> EvalResult {
-        self.run_interpreter_driver::<false, false, false>(callers, aux_stack, driver_quitcounter)
+        self.run_interpreter_driver::<false, false>(callers, aux_stack, driver_quitcounter)
     }
 
     /// Owner-mode driver (INTERPRETER-r0 step 1), out of line from
@@ -7244,33 +7203,12 @@ impl<'a> Vm<'a> {
         aux_stack: &mut InterpreterFrameAuxStack,
         driver_quitcounter: &mut u8,
     ) -> EvalResult {
-        let result = self.run_interpreter_driver::<true, true, false>(
+        let result = self.run_interpreter_driver::<true, true>(
             callers,
             aux_stack,
             driver_quitcounter,
         );
         self.owner_flush_counters();
-        result
-    }
-
-    /// Activated ITU driver copies stay out of the inactive verified driver's
-    /// protected inline body, just like checked and owner execution. A mode
-    /// override cannot disable tracking for an activation that is still live.
-    #[inline(never)]
-    fn run_itu_interpreter<const VERIFIED: bool, const OWNER: bool>(
-        &mut self,
-        callers: &mut InterpreterCallerStack,
-        aux_stack: &mut InterpreterFrameAuxStack,
-        driver_quitcounter: &mut u8,
-    ) -> EvalResult {
-        let result = self.run_interpreter_driver::<VERIFIED, OWNER, true>(
-            callers,
-            aux_stack,
-            driver_quitcounter,
-        );
-        if OWNER {
-            self.owner_flush_counters();
-        }
         result
     }
 
@@ -7294,7 +7232,7 @@ impl<'a> Vm<'a> {
     /// `setup_frame`/`Breturn` jumps; the inner loop remains opcode dispatch.
     #[inline(always)]
     #[doc(hidden)]
-    fn run_interpreter_driver<const VERIFIED: bool, const OWNER: bool, const ITU_ACTIVE: bool>(
+    fn run_interpreter_driver<const VERIFIED: bool, const OWNER: bool>(
         &mut self,
         callers: &mut InterpreterCallerStack,
         aux_stack: &mut InterpreterFrameAuxStack,
@@ -8342,9 +8280,6 @@ impl<'a> Vm<'a> {
                         // sets `quit-flag` immediately before a call: the callee
                         // must not run.
                         poll_quit!(bc_position);
-                        if ITU_ACTIVE {
-                            self.ctx.itu.vm_note_call_pc(frame_base, pc_local - 1);
-                        }
                         // GNU `bytecode.c:795-799`: Bcall records its frame and
                         // then tests `debug_on_next_call`.  Only `Bcall` does --
                         // the inline opcodes (`Op::CallBuiltin`/
@@ -10559,9 +10494,6 @@ impl<'a> Vm<'a> {
                         // straight off the stack) and leaves the rest to the
                         // generic by-symbol dispatch.
                         use crate::emacs_core::eval::InlineSubrKind;
-                        if ITU_ACTIVE {
-                            self.ctx.itu.vm_note_call_pc(frame_base, pc_local - 1);
-                        }
                         let inline = crate::emacs_core::eval::inline_subr(*sym);
                         let result = match inline.kind {
                             // The four read-only fast paths cannot run Lisp.
@@ -11941,23 +11873,8 @@ impl<'a> Vm<'a> {
         // Value first: rebuilding `Ok(v)` from the value moves one word, where
         // passing the whole result through moved 16 bytes over the callee's
         // narrow tag and value stores.
-        let itu_frame_base = if !self.ctx.itu.active_frames_is_empty() {
-            let fb = self.ctx.bc_frames.last().map(|f| f.base);
-            if let Some(frame_base) = fb {
-                self.ctx.itu.vm_note_arith_slow_site(
-                    &self.ctx.bc_buf,
-                    frame_base,
-                    pc,
-                    args_start,
-                    nargs,
-                );
-            }
-            fb
-        } else {
-            None
-        };
-        let arith_res = match Self::call_arith_builtin_on_context(self.ctx, kind, args_start, nargs)
-        {
+        let _ = (func, pc);
+        match Self::call_arith_builtin_on_context(self.ctx, kind, args_start, nargs) {
             Some(Ok(value)) => Ok(value),
             Some(Err(flow)) => Err(flow),
             // These are static subrs, so this is unreachable in practice; take
@@ -11972,13 +11889,7 @@ impl<'a> Vm<'a> {
                     true,
                 )
             },
-        };
-        if arith_res.is_ok()
-            && let Some(frame_base) = itu_frame_base
-        {
-            self.ctx.itu.vm_clear_inlined_fault(frame_base);
         }
-        arith_res
     }
 
     /// The all-integer answer of an arithmetic opcode's slow arm, if it has
@@ -13116,26 +13027,13 @@ impl<'a> Vm<'a> {
             }
             _ => flow,
         };
-        let itu_frame_base = callers.active().frame_base;
-        if !self.ctx.itu.active_frames_is_empty() {
-            self.ctx.itu.vm_note_cold_fault(
-                &self.ctx.bc_buf,
-                itu_frame_base,
-                pc_local.saturating_sub(1),
-            );
-        }
         let resume = {
             let func = callers.active().function.code();
             let aux = aux_stack.current_mut();
             self.resume_nonlocal(func, pc_local, &mut aux.handlers, &mut aux.bind_stack, flow)
         };
         match resume {
-            Ok(()) => {
-                if !self.ctx.itu.active_frames_is_empty() {
-                    self.ctx.itu.vm_clear_inlined_fault(itu_frame_base);
-                }
-                ResumeFlowOutcome::ResumeOp
-            }
+            Ok(()) => ResumeFlowOutcome::ResumeOp,
             Err(flow) => {
                 callers
                     .active_mut()

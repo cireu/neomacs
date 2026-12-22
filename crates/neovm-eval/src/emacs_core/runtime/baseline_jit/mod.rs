@@ -345,9 +345,6 @@ fn run_baseline_frame(
         base: frame_base,
         fun: func_value,
     });
-    if !ctx.itu.active_frames_is_empty() {
-        ctx.itu.vm_enter_frame(func_value, frame_base);
-    }
     let specpdl_base = ctx.specpdl.len();
     let mut handlers = HandlerStack::new();
     let mut bind_stack = BindStack::new();

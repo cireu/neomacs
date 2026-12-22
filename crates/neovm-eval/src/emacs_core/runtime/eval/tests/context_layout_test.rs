@@ -185,9 +185,7 @@ fn every_context_offset_is_mains() {
     // stays unchanged (`Option<RedisplaySignature>` keeps its exact 288-byte
     // footprint via boxed `other_visible_frames` + packed `active_minibuffer_window`).
     const DISPLAY_VAR_MEMO_EXTRA: usize = 16;
-    #[cfg(feature = "jit")]
-    const NMJIT_ERA_CACHE_EXTRA: usize = 8;
-    #[cfg(not(feature = "jit"))]
+    // Both `itu` (-8 B) and `cached_nmjit_era` (-8 B under jit) have been retired.
     const NMJIT_ERA_CACHE_EXTRA: usize = 0;
     // #18052 r7 R1 appends `quit_suspensions: Option<Box<QuitSuspensionStack>>`
     // (+8 bytes, niche-optimized) after `cached_nmjit_era` without shifting any
@@ -214,7 +212,7 @@ fn every_context_offset_is_mains() {
     #[cfg(debug_assertions)]
     assert_eq!(
         size_of::<Context>(),
-        40328
+        40320
             + TEST_EXTRA
             + NMJIT_ERA_CACHE_EXTRA
             + DISPLAY_VAR_MEMO_EXTRA
@@ -227,7 +225,7 @@ fn every_context_offset_is_mains() {
     #[cfg(not(debug_assertions))]
     assert_eq!(
         size_of::<Context>(),
-        40320
+        40312
             + TEST_EXTRA
             + NMJIT_ERA_CACHE_EXTRA
             + DISPLAY_VAR_MEMO_EXTRA

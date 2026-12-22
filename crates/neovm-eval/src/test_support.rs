@@ -1069,16 +1069,6 @@ pub mod authority {
         crate::emacs_core::eval::UnwindCleanupGuard::enter(ctx)
     }
 
-    /// FENCE delegate: ITU test policy writes.
-    pub fn configure_itu_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-        mode: crate::emacs_core::eval::ItuMode,
-        trigger: crate::emacs_core::eval::ItuTrigger,
-    ) {
-        ctx.set_itu_mode_for_test(Some(mode));
-        ctx.set_itu_trigger_for_test(Some(trigger));
-    }
-
     /// FENCE delegate: plant a stale named-call cache entry (dispatch-cache
     /// write; the entry type and the map stay private).
     pub fn plant_stale_named_call_cache_entry_for_test(
