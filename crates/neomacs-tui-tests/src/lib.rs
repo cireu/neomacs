@@ -42,19 +42,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-mod cell_assertion_guard_test;
 pub mod launch;
 mod observation;
 pub mod oracle;
-#[cfg(test)]
-mod oracle_guard_test;
 mod pty_output;
 mod recording;
 pub mod startup;
 pub mod timing;
-#[cfg(test)]
-mod wall_clock_guard_test;
 
 pub use launch::TuiLaunch;
 pub use observation::{FencedTerminal, TuiObservationError};

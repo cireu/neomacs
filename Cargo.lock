@@ -4067,13 +4067,10 @@ dependencies = [
  "neomacs-test-oracle",
  "neomacs-video",
  "pollster",
- "proc-macro2",
  "rustix 1.1.6",
  "serde",
  "serde_json",
  "strum",
- "syn 3.0.9",
- "toml",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -4338,14 +4335,11 @@ dependencies = [
  "neomacs-melpa-test-support",
  "neomacs-test-env",
  "neomacs-test-oracle",
- "proc-macro2",
  "pty-process",
  "serde_json",
  "static_assertions",
- "syn 3.0.9",
  "tempfile",
  "thiserror 2.0.20",
- "toml",
  "tracing",
  "vt100",
 ]
@@ -4512,7 +4506,6 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-json",
  "tree-sitter-language",
- "trybuild",
  "typed-index-collections",
  "unicode-general-category",
  "unicode_names2",
@@ -7467,12 +7460,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
-name = "target-tuple"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
-
-[[package]]
 name = "teletypewriter"
 version = "0.5.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7937,21 +7924,6 @@ name = "triomphe"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
-
-[[package]]
-name = "trybuild"
-version = "1.0.121"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0cabaa10be1917331a313866bd94526343e03c77bcf69144b62b072ad35d47c"
-dependencies = [
- "glob",
- "serde",
- "serde_derive",
- "serde_json",
- "target-tuple",
- "termcolor",
- "toml",
-]
 
 [[package]]
 name = "ttf-parser"

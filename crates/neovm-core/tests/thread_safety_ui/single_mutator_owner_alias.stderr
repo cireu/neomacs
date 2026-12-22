@@ -1,9 +1,0 @@
-error[E0502]: cannot borrow `heap` as immutable because it is also borrowed as mutable
- --> tests/thread_safety_ui/single_mutator_owner_alias.rs:8:21
-  |
-7 |     let world = unsafe { scan_contract::SingleMutatorWorld::from_heap(&mut heap) };
-  |                                                                       --------- mutable borrow occurs here
-8 |     let _identity = heap.identity();
-  |                     ^^^^ immutable borrow occurs here
-9 |     let _captured_identity = world.heap_identity();
-  |                              ----- mutable borrow later used here

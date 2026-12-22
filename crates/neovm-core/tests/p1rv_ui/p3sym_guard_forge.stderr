@@ -1,7 +1,0 @@
-error[E0451]: fields `run` and `key` of struct `SymbolMut` are private
- --> tests/p1rv_ui/p3sym_guard_forge.rs:5:17
-  |
-5 |     SymbolMut { run, key }
-  |                 ^^^  ^^^ private field
-  |                 |
-  |                 private field

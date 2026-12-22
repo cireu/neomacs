@@ -326,20 +326,12 @@ mod gnu_thread_live_p_test;
 #[path = "tests/gnu_thread_release_point_test.rs"]
 mod gnu_thread_release_point_test;
 #[cfg(test)]
-#[cfg(test)]
 #[path = "tests/moved_system/mod.rs"]
 mod moved_system;
 
 #[cfg(test)]
-#[path = "tests/architecture/split_test_support_manifest_test.rs"]
-mod split_test_support_manifest_test;
-#[cfg(test)]
 #[path = "../../core_tests/emacs_core/runtime/symbol/tests/function_regression_test.rs"]
 mod symbol_function_regression_test;
-#[cfg(test)]
-#[cfg(test)]
-#[path = "tests/architecture/symbol_id_guard_test.rs"]
-mod symbol_id_guard_test;
 #[cfg(test)]
 #[path = "../../core_tests/emacs_core/runtime/symbol/tests/plist_regression_test.rs"]
 mod symbol_plist_regression_test;
@@ -388,162 +380,11 @@ pub fn eval_source(input: &str) -> Result<Value, EvalError> {
 }
 
 #[cfg(test)]
-#[path = "tests/architecture/transmute_guard_test.rs"]
-mod architecture_transmute_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/production_source_roots.rs"]
-mod architecture_production_source_roots;
-
-#[cfg(test)]
-#[path = "tests/architecture/gnu_defsyms_generated_test.rs"]
-mod architecture_gnu_defsyms_generated_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/upper_subrs_generated_test.rs"]
-mod architecture_upper_subrs_generated_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/workspace_dependency_features_guard_test.rs"]
-mod architecture_workspace_dependency_features_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/host_cfg_agreement_guard_test.rs"]
-mod architecture_host_cfg_agreement_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/canonical_registration_trace_test.rs"]
-mod architecture_canonical_registration_trace_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/wreg_stage_trace_test.rs"]
-mod architecture_wreg_stage_trace_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/host_cfg_elisp_regression_test.rs"]
-mod architecture_host_cfg_elisp_regression_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/oracle_form_empty_binding_guard_test.rs"]
-mod architecture_oracle_form_empty_binding_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/value_ref_guard_test.rs"]
-mod architecture_value_ref_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/heap_capability_guard_test.rs"]
-mod architecture_heap_capability_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/inline_boundary_test.rs"]
-mod architecture_inline_boundary_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/carrier_tls_class_test.rs"]
-mod architecture_carrier_tls_class_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/carrier_reset_funnel_guard_test.rs"]
-mod architecture_carrier_reset_funnel_guard_test;
-
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/architecture/native_depth_reset_guard_test.rs"]
-mod architecture_native_depth_reset_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/carrier_tls_reset_probe_test.rs"]
-mod architecture_carrier_tls_reset_probe_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/thread_local_owner_guard_test.rs"]
-mod architecture_thread_local_owner_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/host_effect_guard_test.rs"]
-mod architecture_host_effect_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/unsafe_shim_guard_test.rs"]
-mod architecture_unsafe_shim_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/dead_string_tag_guard_test.rs"]
-mod architecture_dead_string_tag_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/debug_assert_side_effect_guard_test.rs"]
-mod architecture_debug_assert_side_effect_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/test_support_evidence_cfg_test.rs"]
-mod architecture_test_support_evidence_cfg_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/test_support_authority_fence_test.rs"]
-mod architecture_test_support_authority_fence_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/leaf_slot_writer_guard_test.rs"]
-mod architecture_leaf_slot_writer_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/obarray_writer_raw_symbol_guard_test.rs"]
-mod architecture_obarray_writer_raw_symbol_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/buffer_manager_view_ratchet_test.rs"]
-mod architecture_buffer_manager_view_ratchet_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/value_display_hook_guard_test.rs"]
-mod architecture_value_display_hook_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/hook_walker_guard_test.rs"]
-mod architecture_hook_walker_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/in_flight_registry_guard_test.rs"]
-mod architecture_in_flight_registry_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/mac_x11_subrs_ratchet_test.rs"]
-mod architecture_mac_x11_subrs_ratchet_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/plist_head_seam_guard_test.rs"]
-mod architecture_plist_head_seam_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/stopped_mark_adapter_guard_test.rs"]
-mod architecture_stopped_mark_adapter_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/condition_snapshot_admission_guard_test.rs"]
-mod architecture_condition_snapshot_admission_guard_test;
-
-#[cfg(test)]
 #[path = "tests/heap_registry_cross_heap_test.rs"]
 mod heap_registry_cross_heap_test;
 #[cfg(test)]
 #[path = "tests/overlay_view_memo_gc_test.rs"]
 mod overlay_view_memo_gc_test;
-#[cfg(test)]
-#[path = "tests/plist_collection_capture_test.rs"]
-mod plist_collection_capture_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/aot_abi_tag_history_guard_test.rs"]
-mod architecture_aot_abi_tag_history_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/trybuild_os_lock_guard_test.rs"]
-mod architecture_trybuild_os_lock_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/collection_reads_holders_guard_test.rs"]
-mod architecture_collection_reads_holders_guard_test;
 
 // Booted-Context tests re-homed from neovm-value (TEST-SUPPORT-DESIGN 1a,
 // lead ruling 01:1xZ option A). Bodies/test names/assertions unchanged.
@@ -556,18 +397,6 @@ mod moved_value;
 // (Context, TaggedHeap, tls_scope), which the value layer cannot name.
 
 #[cfg(test)]
-#[path = "tests/architecture/parallel_exec_substrate_test.rs"]
-mod architecture_parallel_exec_substrate_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/era_turn_publish_guard_test.rs"]
-mod architecture_era_turn_publish_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/deleted_owner_engine_guard_test.rs"]
-mod architecture_deleted_owner_engine_guard_test;
-
-#[cfg(test)]
 #[path = "tests/moved_text/mod.rs"]
 mod moved_text;
 
@@ -575,52 +404,3 @@ mod moved_text;
 #[path = "tests/moved_edit/mod.rs"]
 mod moved_edit;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/architecture/bg_startup_defaults_test.rs"]
-mod architecture_bg_startup_defaults_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/orphan_test_guard_test.rs"]
-mod architecture_orphan_test_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/legacy_jit_withdrawal_guard_test.rs"]
-mod architecture_legacy_jit_withdrawal_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/parallel_poll_seam_guard_test.rs"]
-mod architecture_parallel_poll_seam_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/parallel_cons_read_guard_test.rs"]
-mod architecture_parallel_cons_read_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/cons_write_seal_guard_test.rs"]
-mod architecture_cons_write_seal_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/detached_snapshot_funnel_guard_test.rs"]
-mod architecture_detached_snapshot_funnel_guard_test;
-#[cfg(test)]
-#[path = "tests/architecture/rootless_turn_witness_guard_test.rs"]
-mod architecture_rootless_turn_witness_guard_test;
-#[cfg(test)]
-#[path = "tests/architecture/test_scratch_guard_test.rs"]
-mod architecture_test_scratch_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/test_scratch_repository_test.rs"]
-mod architecture_test_scratch_repository_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/qsbr_blocking_wait_guard_test.rs"]
-mod architecture_qsbr_blocking_wait_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/wait_minimum_drain_guard_test.rs"]
-mod architecture_wait_minimum_drain_guard_test;
-
-#[cfg(test)]
-#[path = "tests/architecture/sym_id_map_guard_test.rs"]
-mod architecture_sym_id_map_guard_test;

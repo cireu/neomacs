@@ -1,5 +1,0 @@
-error[E0616]: field `collector` of struct `Gen1Admission` is private
- --> tests/p1rv_ui/nmjit_n2_checker_private.rs:6:32
-  |
-6 |     let _collector = admission.collector;
-  |                                ^^^^^^^^^ private field

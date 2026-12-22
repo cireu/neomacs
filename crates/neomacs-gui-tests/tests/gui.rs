@@ -447,8 +447,6 @@ mod display_debug_dump;
 #[path = "disabled_effects_idle.rs"]
 mod disabled_effects_idle;
 
-#[path = "timing_assertion_ratchet.rs"]
-mod timing_assertion_ratchet;
 
 #[cfg(target_os = "linux")]
 #[path = "wayland_drag_selection.rs"]

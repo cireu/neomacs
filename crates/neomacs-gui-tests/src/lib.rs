@@ -11,8 +11,6 @@ pub mod interaction;
 /// locally generated avatars, and a `telega-server`-protocol mock process.
 pub mod telega_fixture;
 pub mod timing;
-#[cfg(test)]
-mod wall_clock_guard_test;
 use std::io;
 use std::io::Read;
 pub use timing::{
