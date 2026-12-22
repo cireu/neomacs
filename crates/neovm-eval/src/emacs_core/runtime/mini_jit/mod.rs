@@ -14,13 +14,13 @@ mod ir;
 mod parser;
 
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
 
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::bytecode::{ByteCodeFunction, Vm};
 use crate::emacs_core::eval::{Context, LispArgVec};
 use neovm_value::error::EvalResult;
 use neovm_value::intern::SymId;
+use neovm_value::tagged::gc::WatchSignal;
 use neovm_value::value::Value;
 use smallvec::SmallVec;
 
@@ -231,18 +231,15 @@ unsafe extern "C" fn mini_jit_eq_swp(a_bits: i64, b_bits: i64) -> i64 {
 
 /// 尝试将入口字节码函数整体解析、优化并编译为 `MiniJitUnit`。
 fn compile_entry(
-    ctx: &Context,
+    ctx: &mut Context,
     bc: &ByteCodeFunction,
     func_value: Value,
 ) -> Result<Rc<MiniJitUnit>, &'static str> {
     let mut parsed = parser::parse_entry_function(ctx, bc, func_value)?;
     ir::optimize(&mut parsed.ir);
 
-    let (unit_id, invalidated) = MINI_JIT.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let id = st.alloc_id();
-        (id, Box::new(AtomicBool::new(false)))
-    });
+    let unit_id = MINI_JIT.with(|cell| cell.borrow_mut().alloc_id());
+    let watch_signal = WatchSignal::new();
 
     let compiled = MINI_JIT.with(|cell| -> Result<codegen::CompiledCode, String> {
         let mut st = cell.borrow_mut();
@@ -260,13 +257,18 @@ fn compile_entry(
             st.jit_module = Some(m);
         }
         let module = st.jit_module.as_mut().unwrap();
-        codegen::compile_ir(module, unit_id, func_value, &parsed.ir, &invalidated)
+        codegen::compile_ir(module, unit_id, func_value, &parsed.ir, &watch_signal)
     });
 
     let compiled = match compiled {
         Ok(c) => c,
         Err(_) => return Err("codegen_err"),
     };
+
+    // 将本编译单元依赖的全部符号函数槽统一挂入 `WatchParkingLot`（`SYM_WATCH_FN`）。
+    for &sym in &parsed.deps {
+        ctx.obarray.watch_symbol_fn(sym, watch_signal.handle());
+    }
 
     let unit = Rc::new(MiniJitUnit {
         id: unit_id,
@@ -280,7 +282,7 @@ fn compile_entry(
         exits: compiled.exits,
         max_exit_buf: compiled.max_exit_buf,
         max_root_slots: compiled.max_root_slots,
-        invalidated,
+        watch_signal,
         active_frames: std::cell::Cell::new(0),
     });
 

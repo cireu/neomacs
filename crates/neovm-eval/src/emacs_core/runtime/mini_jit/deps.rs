@@ -7,13 +7,13 @@
 //! - 若作废时该单元仍有栈帧在运行（`active_frames > 0`），移入 `retired` 延迟回收，确保零 UAF。
 
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use cranelift_jit::JITModule;
 use neovm_value::error::Flow;
 use neovm_value::intern::SymId;
+use neovm_value::tagged::gc::WatchSignal;
 use neovm_value::value::Value;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -93,8 +93,9 @@ pub(crate) struct MiniJitUnit {
     pub(crate) max_exit_buf: usize,
     /// safepoint 所需的最大 `root_slots` 槽位数。
     pub(crate) max_root_slots: usize,
-    /// 运行期作废标记（堆上固定地址，机器码仅在 `has_reentrant_call` 时读取）。
-    pub(crate) invalidated: Box<AtomicBool>,
+    /// 统一 `WatchParkingLot` 作废信号（`Arc<AtomicU64>` 堆上固定地址，机器码仅在 `has_reentrant_call` 时内联判脏；
+    /// 单元被 Drop 时自动令全部弱柄作废，无需额外反注册）。
+    pub(crate) watch_signal: WatchSignal,
     /// 当前原生调用栈上正在执行本单元的活跃层数（归零后才可安全释放）。
     pub(crate) active_frames: Cell<u32>,
 }
@@ -163,8 +164,15 @@ impl MiniJitState {
         id
     }
 
-    pub(crate) fn lookup(&self, entry_bits: usize) -> Option<Rc<MiniJitUnit>> {
-        self.by_entry.get(&entry_bits).cloned()
+    pub(crate) fn lookup(&mut self, entry_bits: usize) -> Option<Rc<MiniJitUnit>> {
+        let unit = self.by_entry.get(&entry_bits)?.clone();
+        if unit.watch_signal.is_dirty() {
+            self.stats.invalidations += 1;
+            self.refused.clear();
+            self.retire_unit_inner(unit);
+            return None;
+        }
+        Some(unit)
     }
 
     pub(crate) fn is_refused(&self, entry_bits: usize) -> bool {
@@ -208,7 +216,9 @@ impl MiniJitState {
     }
 
     fn retire_unit_inner(&mut self, unit: Rc<MiniJitUnit>) {
-        unit.invalidated.store(true, Ordering::Relaxed);
+        if !unit.watch_signal.is_dirty() {
+            unit.watch_signal.bump();
+        }
         self.by_id.remove(&unit.id);
         let entry_bits = unit.entry_func.bits();
         if self

@@ -5,8 +5,6 @@
 //! - 精确 62 位 fixnum 算术溢出检测：加/减采用 `(r << 2) >> 2 == r`，乘法用 `smul_overflow + 62 位范围检测`；
 //! - 每个实际被引用的 `ExitId` 对应一个冷路径退出口基本块，将活值（unboxed `I64` 自动 re-box）写入 `exit_buf` 后返回。
 
-use std::sync::atomic::AtomicBool;
-
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, Signature, UserFuncName,
@@ -249,7 +247,7 @@ pub(crate) fn compile_ir(
     unit_id: u64,
     entry_func: Value,
     ir: &IrFunc,
-    invalidated_flag: &AtomicBool,
+    watch_signal: &neovm_value::tagged::gc::WatchSignal,
 ) -> Result<CompiledCode, String> {
     let helpers = declare_host_helpers(module)?;
     let frontend_config = module.target_config();
@@ -425,7 +423,7 @@ pub(crate) fn compile_ir(
 
     // 延迟记录需要生成的 OSR-Exit 冷块（因为跳转发生时所有活 VReg 已在支配路径上定义完毕）
     let mut pending_exit_blocks: Vec<(Block, ExitId)> = Vec::new();
-    let invalidated_addr = std::ptr::from_ref(invalidated_flag) as usize as i64;
+    let invalidated_addr = watch_signal.as_ptr() as usize as i64;
     let async_attn_addr = ASYNC_ATTENTION.addr() as i64;
     let ctx_attn_off = CONTEXT_ATTENTION_OFFSET as i32;
     let ctx_swp_off = CONTEXT_SYMBOLS_WITH_POS_ENABLED_OFFSET as i32;
@@ -987,9 +985,9 @@ pub(crate) fn compile_ir(
                         }
                         if ir.has_reentrant_call {
                             let flag_ptr = b.ins().iconst(ptr_ty, invalidated_addr);
-                            let inv_byte =
-                                b.ins().load(types::I8, MemFlagsData::trusted(), flag_ptr, 0);
-                            let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_byte, 0);
+                            let inv_word =
+                                b.ins().load(types::I64, MemFlagsData::trusted(), flag_ptr, 0);
+                            let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_word, 0);
                             let after_exit_bb = spawn_exit_block(&mut b, *exit_after);
                             let next_bb = b.create_block();
                             b.ins().brif(still_valid, next_bb, &[], after_exit_bb, &[]);
@@ -1022,9 +1020,9 @@ pub(crate) fn compile_ir(
                             vmap[d.0 as usize] = Some(ret_val);
                         }
                         let flag_ptr = b.ins().iconst(ptr_ty, invalidated_addr);
-                        let inv_byte =
-                            b.ins().load(types::I8, MemFlagsData::trusted(), flag_ptr, 0);
-                        let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_byte, 0);
+                        let inv_word =
+                            b.ins().load(types::I64, MemFlagsData::trusted(), flag_ptr, 0);
+                        let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_word, 0);
                         let after_exit_bb = spawn_exit_block(&mut b, *exit_after);
                         let next_bb = b.create_block();
                         b.ins().brif(still_valid, next_bb, &[], after_exit_bb, &[]);
@@ -1086,8 +1084,9 @@ pub(crate) fn compile_ir(
                     }
                     if *may_reenter {
                         let flag_ptr = b.ins().iconst(ptr_ty, invalidated_addr);
-                        let inv_byte = b.ins().load(types::I8, MemFlagsData::trusted(), flag_ptr, 0);
-                        let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_byte, 0);
+                        let inv_word =
+                            b.ins().load(types::I64, MemFlagsData::trusted(), flag_ptr, 0);
+                        let still_valid = b.ins().icmp_imm(IntCC::Equal, inv_word, 0);
                         let exit_bb = spawn_exit_block(&mut b, *exit_after);
                         let next_bb = b.create_block();
                         b.ins().brif(still_valid, next_bb, &[], exit_bb, &[]);

@@ -799,6 +799,9 @@ pub struct CompiledLeaf {
     /// map activation is GNU-exact with a call-free callback by admission,
     /// so HOF-only leaves arm no epoch.
     pub(crate) inline_deps: Box<[neovm_value::intern::SymId]>,
+    /// 统一 `WatchParkingLot` 失效信号（由 `arm_inline_watches` 挂入 `SymbolFn`/`SymbolVal`；
+    /// 叶子 Drop 时自动令全部弱柄作废，零反注册开销）。
+    pub(crate) watch_signal: neovm_value::tagged::gc::WatchSignal,
     /// R1a: per-leaf heap-constant relocation vector. Generated code loads each
     /// heap-object constant from `reloc_data[idx]` through a baked base pointer
     /// instead of baking the tagged heap pointer as an immediate — so the code
@@ -1183,6 +1186,7 @@ impl CompiledLeaf {
             inline_epoch: None,
             has_side_effects: meta.has_side_effects,
             inline_deps: Box::from([]),
+            watch_signal: neovm_value::tagged::gc::WatchSignal::new(),
             spec_slots,
             spec_expected,
             deopt_spill,
@@ -1211,6 +1215,31 @@ impl CompiledLeaf {
     #[doc(hidden)]
     pub fn inline_deps(&self) -> &[neovm_value::intern::SymId] {
         &self.inline_deps
+    }
+
+    /// 本编译叶子的统一 `WatchParkingLot` 失效信号。
+    #[inline]
+    #[doc(hidden)]
+    pub fn watch_signal(&self) -> &neovm_value::tagged::gc::WatchSignal {
+        &self.watch_signal
+    }
+
+    /// 本编译叶子是否已被 `WatchParkingLot`（如 `SymbolFn`/`SymbolVal` 写入）标记作废。
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_watch_dirty(&self) -> bool {
+        self.watch_signal.is_dirty()
+    }
+
+    /// 将 `inline_deps` 中的全部内联被调符号挂入 `WatchParkingLot`（`SYM_WATCH_FN`）。
+    #[inline]
+    pub(crate) fn arm_inline_watches(&self, obarray: &neovm_value::symbol::Obarray) {
+        if self.inline_deps.is_empty() {
+            return;
+        }
+        for &sym in &self.inline_deps {
+            obarray.watch_existing_symbol_fn(sym, self.watch_signal.handle());
+        }
     }
 
     /// Clear each of this leaf's BYTECODE-kind spec slots whose cached callee

@@ -1457,6 +1457,9 @@ fn compile_bytecode_function_inner(
             // cache compile-miss site so a redefinition of any inlined callee
             // evicts exactly this leaf).
             leaf.inline_deps = inlined_syms.into();
+            if let Some(ob) = obarray {
+                leaf.arm_inline_watches(ob);
+            }
             return Ok(leaf);
         }
         drop(lower_phase);
@@ -1575,6 +1578,9 @@ fn compile_bytecode_function_inner(
             }
             leaf.inline_deps = inline_syms.into();
         }
+    }
+    if let Some(ob) = obarray {
+        leaf.arm_inline_watches(ob);
     }
     Ok(leaf)
 }
@@ -4104,6 +4110,7 @@ fn lower_leaf_body_with_plan(
         has_side_effects: false,
         // The baseline never inlines.
         inline_deps: Box::from([]),
+        watch_signal: neovm_value::tagged::gc::WatchSignal::new(),
         has_binds,
         has_handlers,
         needs_vmctx: heap_inline::inline_heap_sites() > 0

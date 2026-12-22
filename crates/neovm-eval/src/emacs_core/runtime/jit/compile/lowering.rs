@@ -3454,6 +3454,7 @@ pub(super) fn lower_mir_with_plan(
         // Baseline default; compile_bytecode_function_inner overrides with the
         // actual inlined-callee SymIds after the inline pass.
         inline_deps: Box::from([]),
+        watch_signal: neovm_value::tagged::gc::WatchSignal::new(),
         spec_slots: plan.spec_slots,
         spec_expected: Box::from([]),
         deopt_spill,

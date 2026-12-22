@@ -1001,6 +1001,7 @@ fn compile_osr_leaf_timed(
         }
         leaf.inline_deps = deps.into_boxed_slice();
     }
+    leaf.arm_inline_watches(obarray);
     Some(OsrEntry {
         leaf: Rc::new(leaf),
         stack_depth: entry_depth,
@@ -3708,7 +3709,8 @@ pub(crate) unsafe fn resolve_spec_call_leaf(
             // the strict seam. A retired leaf stays allocated (`DenseCache::
             // remove`), so a pointer never dangles.
             CacheEntry::Compiled(leaf)
-                if leaf.inline_deps().is_empty() || leaf.inline_epoch().is_none() =>
+                if !leaf.is_watch_dirty()
+                    && (leaf.inline_deps().is_empty() || leaf.inline_epoch().is_none()) =>
             {
                 // A pending Fast result can arrive after its heat crossing.
                 // Arming it now would bypass the strict re-tier branch forever:
@@ -3726,7 +3728,9 @@ pub(crate) unsafe fn resolve_spec_call_leaf(
                 Some(SpecCallLeaf::Armable(Rc::as_ptr(leaf)))
             }
             CacheEntry::CompiledUpgrading(upgrade)
-                if upgrade.old.inline_deps().is_empty() || upgrade.old.inline_epoch().is_none() =>
+                if !upgrade.old.is_watch_dirty()
+                    && (upgrade.old.inline_deps().is_empty()
+                        || upgrade.old.inline_epoch().is_none()) =>
             {
                 Some(SpecCallLeaf::RetainedUpgrade(Rc::clone(&upgrade.old)))
             }

@@ -509,3 +509,91 @@ fn mini_jit_eq_respects_symbols_with_pos_enabled() {
         }
     }
 }
+
+/// 回归测试：MiniJIT 经 `LispSymbol` 的 `SYM_WATCH_FN` + `WatchParkingLot` 挂表后，
+/// 在已编译机器码重入宿主调用并执行 `fset` 重定义被内联符号时，
+/// 64 位 `WatchSignal` 指针检查必须立刻观测到脏状态并 OSR-Exit 回退执行新定义。
+#[test]
+fn mini_jit_symbol_fn_watch_wakes_signal_on_reentrant_fset() {
+    crate::test_utils::init_test_tracing();
+    let mut ctx = Context::new(crate::test_utils::unit_runtime());
+    let _mini_guard = MiniJitTestGuard::new();
+
+    let (_v1_bc, v1_fn) = make_stack_bc(1, 3, vec![Op::StackRef(0), Op::Add1, Op::Return], vec![]);
+    let (_v2_bc, v2_fn) = make_stack_bc(
+        1,
+        4,
+        vec![Op::StackRef(0), Op::Constant(0), Op::Add, Op::Return],
+        vec![Value::fixnum(100)],
+    );
+    ctx.obarray.set_symbol_function("mj-watch-callee", v1_fn);
+    ctx.set_variable("mj-watch-v2", v2_fn);
+    ctx.set_variable("mj-watch-do-redef", Value::NIL);
+    ctx.eval_str(
+        "(fset 'mj-watch-redef \
+           (lambda () \
+             (if mj-watch-do-redef \
+                 (fset 'mj-watch-callee mj-watch-v2) \
+               nil)))",
+    )
+    .expect("define mj-watch-redef");
+
+    // 逻辑等价于 (lambda (x) (let ((r1 (mj-watch-callee x))) (mj-watch-redef) (cons r1 (mj-watch-callee x))))
+    let (caller_bc, caller_fn) = make_stack_bc(
+        1,
+        8,
+        vec![
+            Op::Constant(0),
+            Op::StackRef(1),
+            Op::Call(1),
+            Op::Constant(1),
+            Op::Call(0),
+            Op::DiscardN(1),
+            Op::Constant(0),
+            Op::StackRef(2),
+            Op::Call(1),
+            Op::Cons,
+            Op::Return,
+        ],
+        vec![
+            Value::symbol("mj-watch-callee"),
+            Value::symbol("mj-watch-redef"),
+        ],
+    );
+
+    // 第 1 轮：编译并缓存 `caller`（内联 v1，并挂入 `mj-watch-callee` 的 `SYM_WATCH_FN` 监听）。
+    let r_warm = crate::emacs_core::mini_jit::try_call_bytecode(
+        &mut ctx,
+        &caller_bc,
+        &[Value::fixnum(10)],
+        caller_fn,
+    )
+    .expect("compile caller in mini_jit")
+    .expect("warm call succeeds");
+    assert_eq!(print_value(&r_warm), "(11 . 11)");
+
+    // 第 2 轮：命中已编译机器码；中段重入宿主 `fset` 触发 `WatchSignal` 唤醒并 OSR-Exit，
+    // 第一次调用走已内联的 v1 (11)，第二次调用必须看到重定义后的 v2 (110)。
+    ctx.set_variable("mj-watch-do-redef", Value::T);
+    let r_redef = crate::emacs_core::mini_jit::try_call_bytecode(
+        &mut ctx,
+        &caller_bc,
+        &[Value::fixnum(10)],
+        caller_fn,
+    )
+    .expect("hit compiled caller in mini_jit")
+    .expect("reentrant fset call succeeds via OSR-Exit");
+    assert_eq!(print_value(&r_redef), "(11 . 110)");
+
+    // 第 3 轮：旧单元已被作废淘汰，重新编译/执行必须两次都走 v2 (110 . 110)。
+    ctx.set_variable("mj-watch-do-redef", Value::NIL);
+    let r_after = crate::emacs_core::mini_jit::try_call_bytecode(
+        &mut ctx,
+        &caller_bc,
+        &[Value::fixnum(10)],
+        caller_fn,
+    )
+    .expect("recompile caller in mini_jit")
+    .expect("post-redef call succeeds");
+    assert_eq!(print_value(&r_after), "(110 . 110)");
+}

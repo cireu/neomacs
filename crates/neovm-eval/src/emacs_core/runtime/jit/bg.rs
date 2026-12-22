@@ -835,9 +835,10 @@ pub(crate) fn install(
         // A precise MIR leaf that inlined a callee guards every inline
         // entry against the epoch its front armed (`emit_mir_inline_entry_
         // guard`); once the epoch moved, every call would deopt there.
-        if front.tier() == super::compile::LeafTier::Mir
-            && front.has_side_effects
-            && front.inline_epoch().is_some_and(|armed| armed != epoch)
+        if front.is_watch_dirty()
+            || (front.tier() == super::compile::LeafTier::Mir
+                && front.has_side_effects
+                && front.inline_epoch().is_some_and(|armed| armed != epoch))
         {
             let id = job.id;
             EPOCH_DISCARDS.with(|m| *m.borrow_mut().entry(id).or_default() += 1);
