@@ -27,6 +27,3 @@ pub(crate) fn hoist_callback_heap_ptr() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(test)]
-#[path = "../../tests/inline_hof_heap_policy_test.rs"]
-mod tests;

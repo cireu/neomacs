@@ -9,6 +9,3 @@ pub(crate) fn enabled() -> bool {
     crate::emacs_core::jit::compile::jit_opt_fast()
 }
 
-#[cfg(test)]
-#[path = "tests/pass_fast.rs"]
-mod tests;

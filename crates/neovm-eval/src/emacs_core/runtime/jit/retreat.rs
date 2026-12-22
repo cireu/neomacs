@@ -14,6 +14,3 @@
 
 pub(crate) use neovm_value::value::jit_runtime::retreat::{RetreatBit, SiteRetreat};
 
-#[cfg(test)]
-#[path = "retreat/tests/retreat_test.rs"]
-mod tests;

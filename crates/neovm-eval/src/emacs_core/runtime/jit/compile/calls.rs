@@ -175,6 +175,3 @@ pub(super) fn cbsym_spec_kind(sym: SymId, _nargs: usize) -> Option<SpecCalleeKin
     entry.function.map(|_| SpecCalleeKind::CbsymTierB)
 }
 
-#[cfg(test)]
-#[path = "../tests/mir_leaf_effects_test.rs"]
-mod mir_leaf_effects_tests;

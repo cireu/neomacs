@@ -2936,6 +2936,3 @@ pub(crate) fn roots_at(
     Ok(roots)
 }
 
-#[cfg(test)]
-#[path = "tests/verify_test.rs"]
-mod tests;

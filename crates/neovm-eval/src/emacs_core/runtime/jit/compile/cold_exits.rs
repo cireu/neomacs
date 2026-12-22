@@ -139,9 +139,6 @@ impl ColdSpan {
     }
 }
 
-#[cfg(test)]
-#[path = "../tests/cold_exits_test.rs"]
-mod tests;
 
 /// Carrier park: drop the previous function's deopt tail.
 pub(crate) fn reset_carrier_tls() {

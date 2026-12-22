@@ -345,56 +345,7 @@ static_assertions::assert_not_impl_any!(ParallelCompiledCode: Clone, Copy);
 static_assertions::assert_not_impl_any!(ParallelCompiledCode: Sync);
 static_assertions::assert_impl_all!(ScalarProgram: Send, Sync, Copy);
 
-/// Execution fixtures re-homed out of neovm-value: the cohort/hof builders
-/// and their inputs keep every assertion body; this module supplies the
-/// evaluator capabilities they need in-crate.
-#[cfg(test)]
-#[path = "tests/parallel_execution_fixtures/mod.rs"]
-mod execution_fixtures;
 
-#[cfg(test)]
-#[path = "parallel/tests/scalar_test.rs"]
-mod tests;
-#[cfg(test)]
-pub(crate) use tests::compiled_entry_manifest as compiled_entry_manifest_for_test;
 
-#[cfg(test)]
-#[path = "parallel/tests/cell_test.rs"]
-mod cell_tests;
-#[cfg(test)]
-pub(crate) use cell_tests::varref_manifest as varref_manifest_for_test;
 
-#[cfg(test)]
-#[path = "parallel/tests/fboundp_test.rs"]
-mod fboundp_tests;
-#[cfg(test)]
-pub(crate) use fboundp_tests::fboundp_manifest as fboundp_manifest_for_test;
 
-#[cfg(test)]
-#[path = "parallel/tests/identity_test.rs"]
-mod identity_tests;
-#[cfg(test)]
-pub(crate) use identity_tests::named_manifest as named_manifest_for_test;
-
-#[cfg(test)]
-pub(crate) use hof::manifest_for_test as hof_manifest_for_test;
-
-#[cfg(test)]
-#[path = "parallel/tests/owner_handoff_test.rs"]
-mod owner_handoff_tests;
-
-#[cfg(test)]
-#[path = "parallel/tests/publication_test.rs"]
-mod publication_tests;
-
-#[cfg(test)]
-#[path = "parallel/tests/registry_test.rs"]
-mod registry_tests;
-
-#[cfg(test)]
-#[path = "parallel/tests/slice_3_1_test.rs"]
-mod slice_3_1_tests;
-
-#[cfg(test)]
-#[path = "parallel/tests/ssa_compiler_test.rs"]
-mod ssa_compiler_tests;

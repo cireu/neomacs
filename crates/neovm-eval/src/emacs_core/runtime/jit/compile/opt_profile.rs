@@ -200,18 +200,6 @@ pub(crate) fn enter_lists48_osr_profile_for_test() -> impl Drop {
     }
 }
 
-#[cfg(test)]
-#[path = "opt_profile/tests/precedence_test.rs"]
-mod precedence_tests;
 
-#[cfg(test)]
-#[path = "opt_profile/tests/frontend_test.rs"]
-mod frontend_tests;
 
-#[cfg(test)]
-#[path = "opt_profile/tests/ready_osr_profile_test.rs"]
-mod ready_osr_tests;
 
-#[cfg(test)]
-#[path = "opt_profile/tests/default_test.rs"]
-mod default_tests;

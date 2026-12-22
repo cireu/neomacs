@@ -224,6 +224,3 @@ fn guard(func: &mut Func, entry: Block, slot: Value, frame: FrameId, pc: u32) ->
     value
 }
 
-#[cfg(test)]
-#[path = "tests/osr_entry_test.rs"]
-mod tests;

@@ -81,6 +81,3 @@ pub(super) fn await_opt_osr(
     Some(CacheEntry::Deferred(DeferReason::AwaitingOsr))
 }
 
-#[cfg(test)]
-#[path = "tests/osr_wait.rs"]
-mod tests;

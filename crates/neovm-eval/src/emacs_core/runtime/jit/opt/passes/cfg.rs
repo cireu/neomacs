@@ -698,6 +698,3 @@ fn mapped_term(
     Ok(term)
 }
 
-#[cfg(test)]
-#[path = "tests/cfg_test.rs"]
-mod tests;

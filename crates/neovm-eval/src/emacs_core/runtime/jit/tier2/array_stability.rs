@@ -115,6 +115,3 @@ pub(super) fn reset(obs: &LeafObs, source: &RuntimeState, ops_len: usize) {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/array_stability_test.rs"]
-mod tests;

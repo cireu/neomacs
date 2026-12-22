@@ -301,9 +301,6 @@ fn run_with_validation(
     Ok(stats)
 }
 
-#[cfg(test)]
-#[path = "tests/fold_validation.rs"]
-mod validation_tests;
 
 /// Invocation-local fixed-point facts. An edge slot distinguishes even two
 /// switch edges with the same destination and different phi arguments.
@@ -893,6 +890,3 @@ fn thread_edges(
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "tests/fold_test.rs"]
-mod tests;

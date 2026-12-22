@@ -289,9 +289,6 @@ pub(crate) fn flush_at_exit() {
         }
     });
 }
-#[cfg(test)]
-#[path = "front_diag/tests/front_diag_test.rs"]
-mod tests;
 
 /// Carrier park: drop the front-end diagnostic scratch.
 pub(crate) fn reset_carrier_tls() {

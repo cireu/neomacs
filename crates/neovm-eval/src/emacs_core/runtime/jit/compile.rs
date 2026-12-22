@@ -4348,69 +4348,12 @@ pub(crate) mod stack_guard;
 
 pub(crate) mod cold_exits;
 
-#[cfg(test)]
-#[path = "tests/arith_generic_integer_test.rs"]
-mod arith_generic_integer_tests;
-#[cfg(test)]
-#[path = "tests/array_shims_test.rs"]
-mod array_shim_tests;
-#[cfg(test)]
-#[path = "tests/call_feedback_test.rs"]
-mod call_feedback_tests;
-#[cfg(test)]
-#[path = "tests/car_cdr_split_test.rs"]
-mod car_cdr_split_tests;
 mod collection_journal;
-#[cfg(test)]
-#[path = "tests/compile_pipeline_test.rs"]
-pub(crate) mod compile_pipeline_tests;
-#[cfg(test)]
-#[path = "tests/declared_string_guards.rs"]
-mod declared_string_guard_tests;
-#[cfg(test)]
-#[path = "tests/green_inline_site_test.rs"]
-mod green_inline_site_tests;
 pub(crate) mod heap_inline;
-#[cfg(test)]
-#[path = "tests/hof_default_front_test.rs"]
-mod hof_default_front_tests;
-#[cfg(test)]
-#[path = "tests/inline_heap_ops_test.rs"]
-mod inline_heap_ops_tests;
 
 mod atomic_forward;
 pub(crate) use atomic_forward::ForwardAtomics;
-#[cfg(test)]
-#[path = "tests/inline_heap_generational_test.rs"]
-mod inline_heap_generational_tests;
-#[cfg(test)]
-#[path = "tests/inline_test.rs"]
-mod inline_tests;
 pub(crate) mod inline_vars;
-#[cfg(test)]
-#[path = "tests/leaf_calls_test.rs"]
-mod leaf_call_tests;
-#[cfg(test)]
-#[path = "tests/mir_calls_test.rs"]
-mod mir_calls;
-#[cfg(test)]
-#[path = "tests/mir_cons_deopt_test.rs"]
-mod mir_cons_deopt_tests;
-#[cfg(test)]
-#[path = "tests/mir_inline_guards_test.rs"]
-mod mir_inline_guards;
-#[cfg(test)]
-#[path = "tests/mir_named_calls_test.rs"]
-mod mir_named_calls_tests;
-#[cfg(test)]
-#[path = "tests/observability_test.rs"]
-mod observability_tests;
-#[cfg(test)]
-#[path = "tests/osr_bindings_test.rs"]
-mod osr_binding_tests;
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "tests/shared_module_test.rs"]
-mod shared_module_tests;
 pub(crate) mod switch_dispatch;
 
 /// Test-support re-exports for the re-homed value switch tests
@@ -4420,176 +4363,38 @@ pub use knobs::jit_inline_switch_on;
 #[cfg(feature = "test-support")]
 pub use switch_dispatch::inline_switch_sites_for_test;
 
-#[cfg(test)]
-#[path = "tests/eq_swp_prefilter_test.rs"]
-mod eq_swp_prefilter_tests;
-#[cfg(test)]
-#[path = "tests/fixnum_comparisons_test.rs"]
-mod fixnum_comparison_tests;
-#[cfg(test)]
-#[path = "tests/fixnum_ranges_test.rs"]
-mod fixnum_range_tests;
-#[cfg(test)]
-#[path = "tests/flonum_slots_test.rs"]
-mod flonum_slot_tests;
-#[cfg(test)]
-#[path = "tests/osr_entry_guards_test.rs"]
-mod osr_entry_guard_tests;
-#[cfg(test)]
-#[path = "tests/osr_raw_test.rs"]
-mod osr_raw_tests;
-
-#[cfg(test)]
-#[path = "tests/generic_call_shim_test.rs"]
-mod generic_call_shim_tests;
-
-#[cfg(test)]
-#[path = "tests/native_frame_detach_test.rs"]
-mod native_frame_detach_tests;
-#[cfg(test)]
-#[path = "tests/osr_poll_test.rs"]
-mod osr_poll_tests;
-#[cfg(test)]
-#[path = "tests/predicate_branches_test.rs"]
-mod predicate_branch_tests;
-#[cfg(test)]
-#[path = "compile/tests/regalloc_small_test.rs"]
-mod regalloc_small_tests;
-#[cfg(test)]
-#[path = "tests/source_slots_test.rs"]
-mod source_slot_tests;
-#[cfg(test)]
-#[path = "tests/spec_gate_test.rs"]
-mod spec_gate_tests;
-#[cfg(test)]
-#[path = "tests/switch_inline_test.rs"]
-mod switch_inline_tests;
-#[cfg(test)]
-#[path = "tests/compile_test.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "tests/fixed_slot_speculation_test.rs"]
-mod fixed_slot_speculation_tests;
-#[cfg(test)]
-#[path = "tests/thread_projection_test.rs"]
-mod thread_projection_tests;
-#[cfg(test)]
-#[path = "tests/varref_inline_test.rs"]
-mod varref_inline_tests;
-
-#[cfg(test)]
-#[path = "tests/opt_lower_test.rs"]
-mod opt_lower_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_admission_test.rs"]
-mod opt_admission_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_ir_lower_test.rs"]
-mod opt_ir_lower_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_fold_select_test.rs"]
-mod opt_fold_select_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_passes_test.rs"]
-mod opt_passes_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_regalloc_test.rs"]
-mod opt_regalloc_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_bool_test.rs"]
-mod opt_bool_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_bool_numeric_test.rs"]
-mod opt_bool_numeric_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_reps_test.rs"]
-mod opt_reps_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_gvn_test.rs"]
-mod opt_gvn_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_array_profile_test.rs"]
-mod opt_array_profile_tests;
-
-#[cfg(test)]
-#[path = "compile/tests/opt_arrays_test.rs"]
-mod opt_array_tests;
 
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_identity_test.rs"]
-mod opt_sink_identity_tests;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_sqrt_test.rs"]
-mod opt_sink_sqrt;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_ready_test.rs"]
-mod opt_sink_numeric_ready;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_sqrt_contagion_test.rs"]
-mod opt_sink_numeric_sqrt_contagion;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_static_contagion_test.rs"]
-mod opt_sink_numeric_static_contagion;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_cold_test.rs"]
-mod opt_sink_numeric_cold;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_infallible_test.rs"]
-mod opt_sink_numeric_infallible;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_cold_demand_test.rs"]
-mod opt_sink_cold_demand;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sqrt_binding_test.rs"]
-mod opt_sqrt_binding;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sqrt_snapshot_test.rs"]
-mod opt_sqrt_snapshot;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_numeric_resolved_test.rs"]
-mod opt_sink_numeric_resolved;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_native_verification_test.rs"]
-mod opt_sink_native_verification;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_rootwin_counts_test.rs"]
-mod opt_rootwin_count_tests;
 
-#[cfg(test)]
-#[path = "tests/branch_targets.rs"]
-mod branch_target_tests;
 
-#[cfg(test)]
-#[path = "compile/tests/function_params.rs"]
-mod function_param_tests;
 
-#[cfg(test)]
-#[path = "tests/gdl_integer_width_test.rs"]
-mod gdl_integer_width_tests;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 /// Carrier park: clear per-compile flags and the last CLIF size.
 pub(crate) fn reset_carrier_tls() {

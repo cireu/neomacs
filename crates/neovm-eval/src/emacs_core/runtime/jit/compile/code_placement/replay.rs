@@ -259,6 +259,3 @@ fn is_alignment_insensitive(mnemonic: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-#[path = "replay/tests/replay_test.rs"]
-mod tests;

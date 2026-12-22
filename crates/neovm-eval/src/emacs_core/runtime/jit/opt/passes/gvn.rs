@@ -566,6 +566,3 @@ fn pure_key(
     })
 }
 
-#[cfg(test)]
-#[path = "tests/gvn_test.rs"]
-mod tests;

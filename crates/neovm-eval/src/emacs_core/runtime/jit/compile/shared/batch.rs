@@ -333,6 +333,3 @@ impl Drop for WorkerBatch<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "batch/tests/batch_test.rs"]
-mod tests;

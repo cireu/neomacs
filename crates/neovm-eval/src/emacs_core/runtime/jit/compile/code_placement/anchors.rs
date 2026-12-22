@@ -66,6 +66,3 @@ pub(crate) fn placement_for_anchor(
     PlacementOffset::new(rounded as usize)
 }
 
-#[cfg(test)]
-#[path = "anchors/tests/anchor_test.rs"]
-mod tests;

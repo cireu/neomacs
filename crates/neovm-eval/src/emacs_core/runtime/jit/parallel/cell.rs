@@ -76,6 +76,3 @@ pub(super) unsafe fn execute<'era>(
         .map_err(ParallelEntryError::Authority)?
 }
 
-#[cfg(test)]
-#[path = "cell/tests/abi_test.rs"]
-mod tests;

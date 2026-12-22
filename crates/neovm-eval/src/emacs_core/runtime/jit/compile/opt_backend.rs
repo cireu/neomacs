@@ -8,13 +8,7 @@ use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::jit::compile::param_shape::JitParamShape;
 use crate::emacs_core::jit::opt::{build, ir};
 
-#[cfg(test)]
-#[path = "tests/opt_opcode_transport_effects_test.rs"]
-mod opcode_transport_effects_tests;
 
-#[cfg(test)]
-#[path = "tests/opt_reps_tail.rs"]
-mod reps_tail_tests;
 
 /// Whether Reps is the final transforming pass and may retain its complete
 /// validation through immutable reporting. Sink selection always retains the

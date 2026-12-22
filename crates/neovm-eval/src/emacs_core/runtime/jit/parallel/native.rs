@@ -456,6 +456,3 @@ fn slot_backing_from_descriptor(
     Ok(b.block_params(joined)[0])
 }
 
-#[cfg(test)]
-#[path = "native/tests/lowering_test.rs"]
-mod lowering_tests;

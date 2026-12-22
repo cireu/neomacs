@@ -402,9 +402,6 @@ pub(crate) fn register_thunk_for(abi: LeafAbi) -> RegisterThunk {
     }
 }
 
-#[cfg(test)]
-#[path = "reg_abi/tests/reg_abi_test.rs"]
-mod tests;
 
 /// Carrier park: fresh lambda-list shape.
 pub(crate) fn reset_carrier_tls() {

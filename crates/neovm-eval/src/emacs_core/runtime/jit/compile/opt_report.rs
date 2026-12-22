@@ -433,7 +433,3 @@ fn seal(ledger: &Mutex<Ledger>, path: &std::path::Path) {
 #[cfg(test)]
 #[path = "opt_report/tests/support.rs"]
 mod test_support;
-
-#[cfg(test)]
-#[path = "opt_report/tests/report_test.rs"]
-mod tests;

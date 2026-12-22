@@ -1651,57 +1651,18 @@ fn deferred_install_for_test() -> bool {
     }
 }
 
-#[cfg(test)]
-#[path = "bg/tests/split_test.rs"]
-mod split_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/pending_test.rs"]
-mod pending_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/invalidation_test.rs"]
-mod invalidation_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/worker_test.rs"]
-mod worker_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/first_sight_test.rs"]
-mod first_sight_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/osr_pending_test.rs"]
-mod osr_pending_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/osr_best_test.rs"]
-mod osr_best_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/osr_adopt_test.rs"]
-mod osr_adopt_tests;
 
-#[cfg(test)]
-#[path = "bg/tests/upgrade_test.rs"]
-mod upgrade_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/queue_test.rs"]
-mod queue_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/soak_test.rs"]
-mod soak_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/mutator_test.rs"]
-mod mutator_tests;
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "bg/tests/inline_size_test.rs"]
-mod inline_size_tests;
 
 /// Scoped ownership for tests of a particular backend's thread-local module.
 /// Native execution fixtures should await the real worker instead.

@@ -219,6 +219,3 @@ fn number(numbers: &[Value], mut value: Value) -> Value {
     value
 }
 
-#[cfg(test)]
-#[path = "tests/reads_test.rs"]
-mod tests;

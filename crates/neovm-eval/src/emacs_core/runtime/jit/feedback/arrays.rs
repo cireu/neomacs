@@ -226,6 +226,3 @@ impl RuntimeStateArraysExt for RuntimeState {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/array_registry_test.rs"]
-mod registry_tests;

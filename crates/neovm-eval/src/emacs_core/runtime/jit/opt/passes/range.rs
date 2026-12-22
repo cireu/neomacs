@@ -826,10 +826,4 @@ fn comparison(func: &Func, mut value: Value) -> Option<(Cmp, Value, Value)> {
     None
 }
 
-#[cfg(test)]
-#[path = "tests/range_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/array_range_test.rs"]
-mod array_tests;

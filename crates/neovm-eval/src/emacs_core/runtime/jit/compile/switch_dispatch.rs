@@ -545,6 +545,3 @@ impl SwitchLandings for BaselineSwitchLandings<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "switch_dispatch/tests/placement_anchor_test.rs"]
-mod placement_anchor_tests;

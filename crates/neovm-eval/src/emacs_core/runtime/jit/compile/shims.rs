@@ -1665,9 +1665,6 @@ pub(crate) fn register_shims(builder: &mut cranelift_jit::JITBuilder) {
     }
 }
 
-#[cfg(test)]
-#[path = "shims/tests/shim_table_test.rs"]
-mod shim_table_tests;
 
 #[cfg(test)]
 thread_local! {

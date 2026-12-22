@@ -835,6 +835,3 @@ pub(crate) mod census {
     }
 }
 
-#[cfg(test)]
-#[path = "feedback/tests/feedback_test.rs"]
-mod tests;

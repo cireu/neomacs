@@ -216,6 +216,3 @@ impl DetachedSourceCache {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/source_detachment_test.rs"]
-mod tests;

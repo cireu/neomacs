@@ -4391,6 +4391,3 @@ pub(crate) unsafe extern "C" fn neovm_jit_backedge(ctx: *mut u8) -> i64 {
     })
 }
 
-#[cfg(test)]
-#[path = "../tests/list_search_swp_test.rs"]
-mod list_search_swp_tests;

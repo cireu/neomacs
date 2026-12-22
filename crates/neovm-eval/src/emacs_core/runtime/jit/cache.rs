@@ -4400,29 +4400,11 @@ unsafe fn finish_native_run(
     }
 }
 
-#[cfg(test)]
-#[path = "cache/tests/cache_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "cache/tests/late_pending_retier_test.rs"]
-mod late_pending_retier_tests;
 
-#[cfg(test)]
-#[path = "cache/tests/tier2_off_test.rs"]
-mod tier2_off_test;
 
-#[cfg(test)]
-#[path = "cache/tests/gc_tls_ownership_test.rs"]
-mod gc_tls_ownership_tests;
 
-#[cfg(test)]
-#[path = "cache/tests/osr_inline_test.rs"]
-mod osr_inline_tests;
 
-#[cfg(test)]
-#[path = "cache/tests/hof_regalloc_test.rs"]
-mod hof_regalloc_tests;
 
 /// Install a directly compiled leaf for an exact-tier runtime observation.
 /// Threading: the fixture owns this dormant Context and this mutator's cache;

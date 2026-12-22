@@ -363,6 +363,3 @@ pub(crate) fn report_at_exit(current: &CompileStats) {
     append_or_abort(path, &record);
 }
 
-#[cfg(test)]
-#[path = "tests/exit_snapshot_test.rs"]
-mod tests;

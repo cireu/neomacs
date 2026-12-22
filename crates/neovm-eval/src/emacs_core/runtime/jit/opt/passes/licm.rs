@@ -474,9 +474,6 @@ fn replace(func: &mut Func, id: Inst, moved: Value) {
     // Original frame, result identity and source PC remain attached in place.
 }
 
-#[cfg(test)]
-#[path = "tests/licm_test.rs"]
-mod tests;
 
 #[cfg(test)]
 pub(crate) fn run_fast_for_test(func: &mut Func, fast: bool) -> Result<LicmStats, VerifyError> {

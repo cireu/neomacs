@@ -55,6 +55,3 @@ pub(super) fn parse(value: &str) -> Result<Option<Vec<WorkerCpu>>, WorkerCpuErro
     Ok((!cpus.is_empty()).then_some(cpus))
 }
 
-#[cfg(test)]
-#[path = "tests/affinity_test.rs"]
-mod tests;

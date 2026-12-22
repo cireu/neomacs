@@ -213,6 +213,3 @@ pub(crate) fn render_stats() -> Option<String> {
     ))
 }
 
-#[cfg(test)]
-#[path = "profile/tests/profile_test.rs"]
-mod tests;

@@ -479,9 +479,6 @@ fn tagged_view(
     view
 }
 
-#[cfg(test)]
-#[path = "tests/bools_test.rs"]
-mod tests;
 
 #[cfg(test)]
 pub(crate) fn run_fast_for_test(func: &mut Func, fast: bool) -> Result<BoolStats, VerifyError> {

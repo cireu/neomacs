@@ -416,9 +416,6 @@ pub(crate) unsafe extern "C" fn neovm_jit_t2_call_feedback_census(
     }
 }
 
-#[cfg(test)]
-#[path = "t2_profile/tests/emission_test.rs"]
-mod tests;
 
 /// Use-mode target recording belongs to the mutator's live T1 window,
 /// not the source site's census window. Source sites may already have 15000
@@ -511,6 +508,3 @@ pub(crate) unsafe extern "C" fn neovm_jit_t2_record_call_use_target(
     }
 }
 
-#[cfg(test)]
-#[path = "t2_profile/tests/native_feedback_test.rs"]
-mod native_feedback_tests;

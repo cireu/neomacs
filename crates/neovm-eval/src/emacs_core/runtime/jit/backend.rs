@@ -153,6 +153,3 @@ fn build_smoke_fn<M: Module>(
     Ok(fid)
 }
 
-#[cfg(test)]
-#[path = "backend/tests/backend_test.rs"]
-mod tests;

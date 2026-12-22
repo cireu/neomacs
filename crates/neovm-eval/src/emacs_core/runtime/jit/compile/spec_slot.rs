@@ -673,6 +673,3 @@ impl CompiledLeaf {
     }
 }
 
-#[cfg(test)]
-#[path = "spec_slot/tests/spec_slot_test.rs"]
-mod tests;

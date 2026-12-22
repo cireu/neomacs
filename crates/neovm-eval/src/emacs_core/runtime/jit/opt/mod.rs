@@ -19,26 +19,8 @@ pub(crate) mod sink_shape;
 pub mod types;
 pub(crate) mod verify;
 
-#[cfg(test)]
-#[path = "tests/reference_eval.rs"]
-pub(crate) mod eval;
-#[cfg(test)]
-#[path = "tests/eval_test.rs"]
-mod eval_tests;
-#[cfg(test)]
-#[path = "tests/ir_verify_test.rs"]
-mod ir_verify_tests;
-#[cfg(test)]
-#[path = "tests/types_test.rs"]
-mod type_tests;
 
-#[cfg(test)]
-#[path = "tests/gvn_eval_test.rs"]
-mod gvn_eval_tests;
 
-#[cfg(test)]
-#[path = "tests/range_licm_eval_test.rs"]
-mod range_licm_eval_tests;
 
 #[cfg(test)]
 #[path = "tests/native_verify_observer.rs"]

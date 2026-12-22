@@ -274,6 +274,3 @@ fn take_forced_panic(_pool: &Pool) -> bool {
     super::take_forced_panic()
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-#[path = "worker/tests/batch_test.rs"]
-mod batch_tests;

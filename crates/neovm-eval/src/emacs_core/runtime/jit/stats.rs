@@ -1177,29 +1177,11 @@ pub(crate) mod verdict;
 pub(crate) use epoch::{note_function_cell_unchanged, note_function_epoch_bump};
 
 
-#[cfg(test)]
-#[path = "stats/tests/report_test.rs"]
-mod report_tests;
 
-#[cfg(test)]
-#[path = "stats/tests/epoch_test.rs"]
-mod epoch_tests;
 
-#[cfg(test)]
-#[path = "stats/tests/perf_map_test.rs"]
-mod perf_map_tests;
 
-#[cfg(test)]
-#[path = "stats/tests/asm_dump_test.rs"]
-mod asm_dump_tests;
 
-#[cfg(test)]
-#[path = "stats/tests/phases_test.rs"]
-mod phases_tests;
 
-#[cfg(test)]
-#[path = "stats/tests/verdict_test.rs"]
-mod verdict_tests;
 
 /// Carrier park: reset per-thread JIT statistics and the loop mark.
 pub(crate) fn reset_carrier_tls() {

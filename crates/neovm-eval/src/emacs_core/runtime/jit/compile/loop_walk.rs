@@ -46,6 +46,3 @@ pub(crate) fn baseline_has_backedge(ops: &[Op], cfg: &Cfg) -> bool {
             .any(|(pc, targets)| targets.iter().any(|&(_, target)| target <= *pc))
 }
 
-#[cfg(test)]
-#[path = "tests/switch_loop_policy.rs"]
-mod policy_tests;

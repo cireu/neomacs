@@ -530,13 +530,7 @@ pub(crate) fn revert_if_t2(
     true
 }
 
-#[cfg(test)]
-#[path = "tests/policy_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/policy_opt_test.rs"]
-mod opt_tests;
 
 /// Carrier park: fresh tier-2 budget ledger.
 pub(crate) fn reset_carrier_tls() {

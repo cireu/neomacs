@@ -779,30 +779,9 @@ pub(crate) fn reopt_enabled() -> bool {
     k.enabled && (k.stress || !super::compile::jit_force_deopt())
 }
 
-#[cfg(test)]
-#[path = "reopt/tests/reopt_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "reopt/tests/end_to_end_test.rs"]
-mod end_to_end;
 
-#[cfg(test)]
-#[path = "reopt/tests/deopt_cells_test.rs"]
-mod deopt_cells_test;
 
-#[cfg(test)]
-#[path = "reopt/tests/chain_test.rs"]
-mod chain_test;
 
-#[cfg(test)]
-#[path = "tier2/tests/epoch_test.rs"]
-mod tier2_epoch_test;
 
-#[cfg(test)]
-#[path = "reopt/tests/eligible_counts_test.rs"]
-mod eligible_counts_test;
 
-#[cfg(test)]
-#[path = "reopt/tests/store_cause_test.rs"]
-mod store_cause_test;

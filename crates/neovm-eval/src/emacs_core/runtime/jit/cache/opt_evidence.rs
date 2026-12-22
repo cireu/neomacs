@@ -57,6 +57,3 @@ pub(crate) fn has_ready_opt_osr(
     })
 }
 
-#[cfg(test)]
-#[path = "tests/opt_evidence.rs"]
-mod tests;

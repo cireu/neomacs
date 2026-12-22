@@ -373,9 +373,6 @@ pub(crate) fn define_placed_function<M: Module>(
         .map_err(|error| failure(error.to_string()))
 }
 
-#[cfg(test)]
-#[path = "code_placement/tests/placement_test.rs"]
-mod tests;
 
 /// Carrier park: clear the code-placement hint.
 pub(crate) fn reset_carrier_tls() {

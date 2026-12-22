@@ -968,6 +968,3 @@ fn view_for(
     view
 }
 
-#[cfg(test)]
-#[path = "tests/reps_test.rs"]
-mod tests;

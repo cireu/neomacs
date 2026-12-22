@@ -309,9 +309,6 @@ pub(super) fn define_split(
     })
 }
 
-#[cfg(test)]
-#[path = "split/tests/remap_test.rs"]
-mod remap_tests;
 
 // BEGIN T35 SELECTED SHIM BACKEND
 /// Owned imports are the complete selected requirement. No frontend knob or

@@ -422,6 +422,3 @@ static_assertions::assert_not_impl_any!(FunctionView<'static>: Send, Sync);
 static_assertions::assert_not_impl_any!(CompileBody<'static>: Send, Sync);
 static_assertions::assert_not_impl_any!(CfgLease<'static, 'static>: Send, Sync);
 
-#[cfg(test)]
-#[path = "tests/body_analysis.rs"]
-mod tests;

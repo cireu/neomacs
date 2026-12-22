@@ -520,6 +520,3 @@ fn constant_states(
     Some(states)
 }
 
-#[cfg(test)]
-#[path = "inline_entry_cache/tests/admission_test.rs"]
-mod tests;

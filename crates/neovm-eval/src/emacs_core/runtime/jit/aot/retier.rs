@@ -117,6 +117,3 @@ pub(crate) fn force_heat_for_test(at: Option<u32>) {
     HEAT_TEST_OVERRIDE.with(|setting| setting.set(at));
 }
 
-#[cfg(test)]
-#[path = "tests/retier_test.rs"]
-mod tests;

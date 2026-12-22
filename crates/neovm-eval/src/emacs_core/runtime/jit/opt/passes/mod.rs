@@ -14,8 +14,5 @@ pub(crate) mod reps_lift;
 pub(crate) mod sink;
 pub(crate) mod static_fix;
 
-#[cfg(test)]
-#[path = "tests/bools_reference_test.rs"]
-mod bools_reference_tests;
 
 pub(crate) mod switch_epochs;

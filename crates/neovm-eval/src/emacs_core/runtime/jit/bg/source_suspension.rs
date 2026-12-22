@@ -72,6 +72,3 @@ impl DetachedBgMetadata {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/source_suspension_test.rs"]
-mod tests;

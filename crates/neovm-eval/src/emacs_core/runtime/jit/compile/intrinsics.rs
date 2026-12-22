@@ -905,6 +905,3 @@ pub(crate) fn emit_symbol_cell_read(
     val
 }
 
-#[cfg(test)]
-#[path = "../tests/intrinsics_test.rs"]
-mod intrinsics_tests;

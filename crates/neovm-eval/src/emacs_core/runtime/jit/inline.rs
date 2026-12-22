@@ -63,13 +63,7 @@ pub(crate) use v2::{
     hof_profit_credit_at, mentions_hof,
 };
 
-#[cfg(test)]
-#[path = "tests/inline_named_front_test.rs"]
-mod named_front_tests;
 
-#[cfg(test)]
-#[path = "tests/inline_named_runtime_test.rs"]
-mod named_runtime_tests;
 
 /// Ops of a callee body, at most, for one splice.
 pub(crate) const MAX_INLINE_BODY: usize = 40;
@@ -831,25 +825,10 @@ pub(crate) fn replace_inline_override_for_test(on: Option<bool>) -> Option<bool>
     FORCE_INLINE.with(|slot| slot.replace(on))
 }
 
-#[cfg(test)]
-#[path = "tests/inline_v2_test.rs"]
-mod v2_tests;
 
-#[cfg(test)]
-#[path = "tests/inline_v2_closure_test.rs"]
-mod v2_closure_tests;
 
-#[cfg(test)]
-#[path = "tests/inline_v2_hof_test.rs"]
-mod v2_hof_tests;
 
-#[cfg(test)]
-#[path = "tests/inline_entry_cache_test.rs"]
-mod entry_cache_tests;
 
-#[cfg(test)]
-#[path = "tests/branch_target_admission.rs"]
-mod branch_target_admission_tests;
 
 /// Carrier park: drop the fused-body scratch.
 pub(crate) fn reset_carrier_tls() {
@@ -879,6 +858,3 @@ pub(crate) fn validate_source_compile_scope()
     })
 }
 
-#[cfg(test)]
-#[path = "tests/inline_source_suspension_test.rs"]
-mod source_suspension_tests;

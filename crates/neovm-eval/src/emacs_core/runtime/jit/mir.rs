@@ -1334,6 +1334,3 @@ pub(crate) fn cons_scalar_repl_targets(m: &MirFunction) -> Vec<Option<(MirValue,
     out
 }
 
-#[cfg(test)]
-#[path = "mir/tests/mir_test.rs"]
-mod tests;

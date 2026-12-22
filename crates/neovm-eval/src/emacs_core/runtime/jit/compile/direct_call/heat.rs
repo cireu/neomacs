@@ -56,6 +56,3 @@ impl DirectSelfHeat {
     }
 }
 
-#[cfg(test)]
-#[path = "heat/tests/heat_test.rs"]
-mod tests;

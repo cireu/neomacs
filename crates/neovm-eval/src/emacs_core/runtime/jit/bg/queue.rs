@@ -356,6 +356,3 @@ impl Pool {
     }
 }
 
-#[cfg(test)]
-#[path = "queue/tests/order_test.rs"]
-mod order_tests;

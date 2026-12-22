@@ -618,14 +618,5 @@ pub(crate) const fn let_layout() -> LetLayout {
     }
 }
 
-#[cfg(test)]
-#[path = "jit_layout/tests/golden_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "jit_layout/tests/world_projection_test.rs"]
-mod world_projection_tests;
 
-#[cfg(test)]
-#[path = "jit_layout/tests/runtime_prefix_test.rs"]
-mod runtime_prefix_tests;

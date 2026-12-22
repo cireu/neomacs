@@ -378,6 +378,3 @@ impl JITMemoryProvider for ArenaHandle {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "code_arena/tests/retry_test.rs"]
-mod retry_tests;

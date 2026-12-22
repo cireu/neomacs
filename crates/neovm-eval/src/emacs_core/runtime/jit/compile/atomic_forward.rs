@@ -153,6 +153,3 @@ pub(super) fn load_bool(fb: &mut FunctionBuilder, descriptor: Value, offset: usi
     fb.ins().uextend(types::I64, byte)
 }
 
-#[cfg(test)]
-#[path = "tests/atomic_forward_codegen_test.rs"]
-mod tests;

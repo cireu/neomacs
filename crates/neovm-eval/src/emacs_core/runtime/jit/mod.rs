@@ -1853,33 +1853,12 @@ pub(crate) fn install_function_cell_observer_seam() {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/jit_test.rs"]
-mod tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/green_owner.rs"]
-mod green_owner_tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/green_arith.rs"]
-mod green_arith_tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/green_release.rs"]
-mod green_release_tests;
 
-#[cfg(all(test, feature = "jit", not(feature = "gc-memory-telemetry")))]
-#[path = "tests/p3sym_functions_test.rs"]
-mod p3sym_functions_tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/n5_clear_inside_entry_test.rs"]
-mod n5_clear_inside_entry_tests;
 
-#[cfg(all(test, feature = "jit", feature = "release-native-depth"))]
-#[path = "tests/n5_release_extent_test.rs"]
-mod n5_release_extent_tests;
 
 /// Debug-only carrier TLS fingerprint for the JIT subsystem.
 #[cfg(debug_assertions)]

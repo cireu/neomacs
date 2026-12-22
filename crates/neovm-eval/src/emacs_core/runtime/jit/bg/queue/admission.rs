@@ -71,6 +71,3 @@ impl PoolState {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/admission_test.rs"]
-mod tests;

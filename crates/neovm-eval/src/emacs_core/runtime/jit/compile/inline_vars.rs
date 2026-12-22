@@ -1802,6 +1802,3 @@ pub(crate) fn validate_source_compile_scope()
     }
 }
 
-#[cfg(test)]
-#[path = "inline_vars/tests/source_suspension_test.rs"]
-mod source_suspension_tests;

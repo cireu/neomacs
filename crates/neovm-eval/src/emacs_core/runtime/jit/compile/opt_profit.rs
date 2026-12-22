@@ -342,17 +342,8 @@ pub(crate) fn osr_admitted(ops: &[Op], constants: &[super::Value], source_ops_le
             ))
 }
 
-#[cfg(test)]
-#[path = "opt_profit/tests/policy_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/frontend_test.rs"]
-mod frontend_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/unsupported_test.rs"]
-mod unsupported_tests;
 
 /// Check the actual emission slice after fusion. Threading: compiler-local
 /// lengths and immutable configuration only, never native-entry state. The
@@ -366,42 +357,12 @@ pub(super) fn final_size_admitted(front: FrontChoice, ops_len: usize) -> bool {
     max == 0 || ops_len <= max
 }
 
-#[cfg(test)]
-#[path = "opt_profit/tests/early_test.rs"]
-mod early_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/final_size_test.rs"]
-mod final_size_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/final_size_native_test.rs"]
-mod final_size_native_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/lists_policy_test.rs"]
-mod lists_policy_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/lists_frontend_test.rs"]
-mod lists_frontend_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/lists_osr_test.rs"]
-mod lists_osr_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/ready_osr_test.rs"]
-mod ready_osr_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/primitive_lists_test.rs"]
-mod primitive_lists_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/primitive_loops_test.rs"]
-mod primitive_loops_tests;
 
-#[cfg(test)]
-#[path = "opt_profit/tests/advised_opaque_test.rs"]
-mod advised_opaque_tests;

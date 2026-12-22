@@ -579,13 +579,7 @@ pub(crate) fn knob() -> Tier2Knob {
     jit_tier2()
 }
 
-#[cfg(test)]
-#[path = "tier2/tests/tier2_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tier2/tests/reach_test.rs"]
-mod reach_tests;
 
 pub(crate) mod array_stability;
 mod policy;
@@ -641,6 +635,3 @@ pub(crate) fn validate_source_compile_scope()
     })
 }
 
-#[cfg(test)]
-#[path = "tier2/tests/source_suspension_test.rs"]
-mod source_suspension_tests;

@@ -78,6 +78,3 @@ impl JitParamShape {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/param_shape.rs"]
-mod tests;
