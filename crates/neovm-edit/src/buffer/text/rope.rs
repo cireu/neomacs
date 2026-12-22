@@ -48,16 +48,6 @@ const B_MAX: usize = 16;
 /// B+ 树非根内部节点最小分支因子。
 const B_MIN: usize = B_MAX / 2;
 
-/// 单趟 `Rope::export_or_collect_slab_range` 的导出结果。
-pub(in crate::buffer) enum RopeSlabExportOutcome {
-    Hit(
-        neovm_value::shared_slab::SharedSlabSlice,
-        neovm_value::text_meta::TextMeta,
-    ),
-    NeedsFreeze,
-    Collected(neovm_value::shared_slab::UniqueSlabBuf, bool),
-}
-
 /// 边界拼接最长行幺半群摘要（满足严格结合律，根节点 O(1) 直读最长行字节数）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LongestLineSummary {
@@ -317,76 +307,13 @@ fn count_newlines(bytes: &[u8]) -> usize {
     memchr::memchr_iter(b'\n', bytes).count()
 }
 
-/// 叶子字节存储载体：两态均由 `neovm-valloc::AuxiliaryHeap` 下的 `SharedByteSlab` 承载，
-/// 支持冷共享切片（`Contiguous`）与独占微 gap（`UniqueGap`）之间双向零拷贝转换。
-#[derive(Clone)]
-enum LeafStorage {
-    /// 冷连续共享切片（大串挂树、冻结后叶子或未开洞冷叶）。
-    Contiguous(neovm_value::shared_slab::SharedSlabSlice),
-    /// 独占微 gap 缓冲（底层仍为 `UniqueSlabBuf`，连续打字 0 重分配，按需零分配冻结回 `Contiguous`）。
-    UniqueGap(neovm_value::shared_slab::UniqueSlabBuf),
-    /// 仅在状态切换 `mem::replace` 期间瞬态占位，对外不可观测。
-    Transitioning,
-}
-
-impl std::ops::Deref for LeafStorage {
-    type Target = [u8];
-
-    #[inline(always)]
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Contiguous(s) => s.as_bytes(),
-            Self::UniqueGap(v) => v.as_bytes(),
-            Self::Transitioning => unreachable!("transient LeafStorage state"),
-        }
-    }
-}
-
-impl LeafStorage {
-    #[inline(always)]
-    fn is_shared_slice(&self) -> bool {
-        matches!(self, Self::Contiguous(_))
-    }
-
-    #[inline]
-    fn ensure_unique_gap_mut(
-        &mut self,
-        min_cap: usize,
-    ) -> &mut neovm_value::shared_slab::UniqueSlabBuf {
-        if matches!(self, Self::Contiguous(_)) {
-            let Self::Contiguous(slice) = std::mem::replace(self, Self::Transitioning) else {
-                unreachable!()
-            };
-            *self = Self::UniqueGap(slice.into_unique_buffer(min_cap));
-        }
-        match self {
-            Self::UniqueGap(v) => v,
-            Self::Contiguous(_) | Self::Transitioning => unreachable!(),
-        }
-    }
-
-    #[inline]
-    fn freeze_to_contiguous(&mut self) -> &neovm_value::shared_slab::SharedSlabSlice {
-        if matches!(self, Self::UniqueGap(_)) {
-            let Self::UniqueGap(ubuf) = std::mem::replace(self, Self::Transitioning) else {
-                unreachable!()
-            };
-            *self = Self::Contiguous(ubuf.freeze_to_slice());
-        }
-        match self {
-            Self::Contiguous(s) => s,
-            Self::UniqueGap(_) | Self::Transitioning => unreachable!(),
-        }
-    }
-}
-
-/// 叶子内置微型 Gap Buffer（`front = buf[..gap_start]`，`back = buf[gap_end..]`）。
+/// 叶子内置微型 Gap Buffer（`front = buf[..gap_start]`，`back = buf[gap_end..]`，底层由全局 `mimalloc` 托管 `Vec<u8>`）。
 ///
 /// 多字节且非 `raw_unibyte` 模式下，`gap_start` 始终保持在 Emacs 字符边界上，
 /// 因此 `front()` 与 `back()` 各自为完整字符序列，且 `gap_chars` 精确记录 `front()` 字符数。
 #[derive(Clone)]
 struct LeafGapChunk {
-    buf: LeafStorage,
+    buf: Vec<u8>,
     gap_start: u16,
     gap_end: u16,
     gap_chars: u16,
@@ -400,17 +327,18 @@ struct LeafGapChunk {
 }
 
 impl LeafGapChunk {
-    /// 零拷贝构造冷共享切片叶子（与大 `LispString` 共享同一 [`SharedByteSlab`] 物理页）。
-    fn from_shared_slab_slice(
-        slice: neovm_value::shared_slab::SharedSlabSlice,
+    /// 紧凑构造叶子（冷叶子与小临时 buffer 零空洞浪费；已知 `known_all_ascii` 时跳过 `is_ascii` 与字符数重扫）。
+    fn from_slice_with_ascii_hint(
+        bytes: &[u8],
         multibyte: bool,
         raw_unibyte: bool,
+        known_all_ascii: bool,
     ) -> Self {
-        let bytes = slice.as_bytes();
         debug_assert!(!bytes.is_empty());
         debug_assert!(bytes.len() <= MAX_LEAF_BYTES.get());
+        debug_assert!(!known_all_ascii || bytes.is_ascii());
         let effective_multibyte = multibyte && !raw_unibyte;
-        let all_ascii = bytes.is_ascii();
+        let all_ascii = known_all_ascii || bytes.is_ascii();
         let chars = if all_ascii || !effective_multibyte {
             bytes.len()
         } else {
@@ -419,7 +347,7 @@ impl LeafGapChunk {
         let (newlines, line) = compute_line_metrics_slice(bytes);
         let len_u16 = u16::try_from(bytes.len()).expect("leaf bytes fit in u16");
         Self {
-            buf: LeafStorage::Contiguous(slice),
+            buf: bytes.to_vec(),
             gap_start: len_u16,
             gap_end: len_u16,
             gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
@@ -435,37 +363,16 @@ impl LeafGapChunk {
 
     /// 紧凑构造叶子（冷叶子与小临时 buffer 零空洞浪费）。
     fn from_slice(bytes: &[u8], multibyte: bool, raw_unibyte: bool) -> Self {
-        debug_assert!(!bytes.is_empty());
-        debug_assert!(bytes.len() <= MAX_LEAF_BYTES.get());
-        let effective_multibyte = multibyte && !raw_unibyte;
-        let all_ascii = bytes.is_ascii();
-        let chars = if all_ascii || !effective_multibyte {
-            bytes.len()
-        } else {
-            emacs_char_count_bytes(bytes, true).get()
-        };
-        let (newlines, line) = compute_line_metrics_slice(bytes);
-        let len_u16 = u16::try_from(bytes.len()).expect("leaf bytes fit in u16");
-        Self {
-            buf: LeafStorage::UniqueGap(neovm_value::shared_slab::UniqueSlabBuf::from_bytes(bytes)),
-            gap_start: len_u16,
-            gap_end: len_u16,
-            gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
-            chars: u16::try_from(chars).expect("leaf chars fit in u16"),
-            newlines: u16::try_from(newlines).expect("leaf newlines fit in u16"),
-            prefix_bytes: line.prefix_bytes as u16,
-            suffix_bytes: line.suffix_bytes as u16,
-            max_line_bytes: line.max_line_bytes as u16,
-            all_ascii,
-            raw_unibyte,
-        }
+        Self::from_slice_with_ascii_hint(bytes, multibyte, raw_unibyte, false)
     }
 
     /// 合并两段字节构造紧凑叶子。
     fn from_two_slices(a: &[u8], b: &[u8], multibyte: bool, raw_unibyte: bool) -> Self {
         let total = a.len() + b.len();
         debug_assert!(total > 0 && total <= MAX_LEAF_BYTES.get());
-        let buf = neovm_value::shared_slab::UniqueSlabBuf::from_two_slices(a, b);
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(a);
+        buf.extend_from_slice(b);
         let effective_multibyte = multibyte && !raw_unibyte;
         let all_ascii = buf.is_ascii();
         let chars = if all_ascii || !effective_multibyte {
@@ -476,7 +383,7 @@ impl LeafGapChunk {
         let (newlines, line) = compute_line_metrics_slice(&buf);
         let len_u16 = u16::try_from(total).expect("leaf bytes fit in u16");
         Self {
-            buf: LeafStorage::UniqueGap(buf),
+            buf,
             gap_start: len_u16,
             gap_end: len_u16,
             gap_chars: u16::try_from(chars).expect("leaf chars fit in u16"),
@@ -952,7 +859,7 @@ impl LeafGapChunk {
             } else {
                 delta
             };
-            self.buf.ensure_unique_gap_mut(0).copy_within(local_pos..gs, ge - delta);
+            self.buf.copy_within(local_pos..gs, ge - delta);
             self.gap_start = local_pos as u16;
             self.gap_end = (ge - delta) as u16;
             self.gap_chars = (self.gap_chars as usize - moved_chars) as u16;
@@ -963,53 +870,42 @@ impl LeafGapChunk {
             } else {
                 delta
             };
-            self.buf.ensure_unique_gap_mut(0).copy_within(ge..ge + delta, gs);
+            self.buf.copy_within(ge..ge + delta, gs);
             self.gap_start = local_pos as u16;
             self.gap_end = (ge + delta) as u16;
             self.gap_chars = (self.gap_chars as usize + moved_chars) as u16;
         }
     }
 
-    /// 将当前热叶原地消除空洞并零分配冻结回连续 [`LeafStorage::Contiguous`]，供 `buffer-substring` 零拷贝共享。
-    fn freeze_to_contiguous(&mut self) -> &neovm_value::shared_slab::SharedSlabSlice {
-        let gs = self.gs();
-        let ge = self.ge();
-        if gs < ge {
-            let byte_len = self.byte_len();
-            let old_len = self.buf.len();
-            let ubuf = self.buf.ensure_unique_gap_mut(byte_len);
-            if ge < old_len {
-                ubuf.copy_within(ge..old_len, gs);
-            }
-            ubuf.truncate(byte_len);
-            self.gap_start = byte_len as u16;
-            self.gap_end = byte_len as u16;
-            self.gap_chars = self.chars;
-        }
-        self.buf.freeze_to_contiguous()
-    }
-
     /// 确保叶内空洞至少有 `need` 字节；仅在真正需要写入时才按需扩容。
     fn ensure_gap(&mut self, need: usize) {
-        if self.gap_len() >= need && !self.buf.is_shared_slice() {
+        if self.gap_len() >= need {
             return;
         }
         let byte_len = self.byte_len();
         let gs = self.gs();
         let ge = self.ge();
-        let back_len = self.buf.len() - ge;
+        let old_len = self.buf.len();
+        let back_len = old_len - ge;
         let min_total = byte_len + need;
         let desired = (min_total + LEAF_MIN_GROW_GAP)
             .next_power_of_two()
             .clamp(64, LEAF_MAX_PHYSICAL_CAP)
             .max(min_total);
         let new_len = desired.min(u16::MAX as usize);
+        debug_assert!(new_len >= min_total);
         let new_ge = new_len - back_len;
-        let old_len = self.buf.len();
-        let vec = self.buf.ensure_unique_gap_mut(new_len);
-        vec.resize(new_len, 0);
-        if back_len > 0 {
-            vec.copy_within(ge..old_len, new_ge);
+        if new_len >= old_len {
+            self.buf.resize(new_len, 0);
+            if back_len > 0 && new_ge != ge {
+                self.buf.copy_within(ge..old_len, new_ge);
+            }
+        } else {
+            // 防御性分支：缩容时必须先左移 back 再截断
+            if back_len > 0 && new_ge != ge {
+                self.buf.copy_within(ge..old_len, new_ge);
+            }
+            self.buf.truncate(new_len);
         }
         self.gap_start = gs as u16;
         self.gap_end = new_ge as u16;
@@ -1028,24 +924,11 @@ impl LeafGapChunk {
         let old_len = self.byte_len();
         let old_nl = self.newlines;
         let old_line = self.longest_line();
-        // 冷叶独占尾追快路径：直接利用 `AuxiliaryHeap::alloc_usable` 尾部余量原地写，无需开 gap 或重新分配。
-        let appended_in_contiguous = local_pos == old_len
-            && self.gap_start == self.gap_end
-            && match &mut self.buf {
-                LeafStorage::Contiguous(slice) => slice.try_append_in_place(bytes),
-                _ => false,
-            };
-        if appended_in_contiguous {
-            let new_len = old_len + bytes.len();
-            self.gap_start = new_len as u16;
-            self.gap_end = new_len as u16;
-        } else {
-            self.move_gap(local_pos, multibyte);
-            self.ensure_gap(bytes.len());
-            let gs = self.gs();
-            self.buf.ensure_unique_gap_mut(0)[gs..gs + bytes.len()].copy_from_slice(bytes);
-            self.gap_start = (gs + bytes.len()) as u16;
-        }
+        self.move_gap(local_pos, multibyte);
+        self.ensure_gap(bytes.len());
+        let gs = self.gs();
+        self.buf[gs..gs + bytes.len()].copy_from_slice(bytes);
+        self.gap_start = (gs + bytes.len()) as u16;
         let (added_nl, ins_line) = compute_line_metrics_slice(bytes);
         self.gap_chars = (self.gap_chars as usize + chars) as u16;
         self.chars = (self.chars as usize + chars) as u16;
@@ -1133,7 +1016,7 @@ impl LeafGapChunk {
             };
             let old_nl = count_newlines(&self.buf[phys_start..phys_start + old_len]);
             let new_nl = count_newlines(bytes);
-            self.buf.ensure_unique_gap_mut(0)[phys_start..phys_start + old_len].copy_from_slice(bytes);
+            self.buf[phys_start..phys_start + old_len].copy_from_slice(bytes);
             if in_front {
                 self.gap_chars = (self.gap_chars as usize + new_chars - old_chars) as u16;
             }
@@ -1172,22 +1055,6 @@ impl LeafGapChunk {
             "rope chunk split position {local_pos} is not an Emacs character boundary",
         );
         let gs = self.gs();
-        if let LeafStorage::Contiguous(ref slice) = self.buf
-            && gs == slice.len()
-            && self.ge() == slice.len()
-        {
-            let left = Self::from_shared_slab_slice(
-                slice.subslice(0, local_pos),
-                effective_multibyte,
-                self.raw_unibyte,
-            );
-            let right = Self::from_shared_slab_slice(
-                slice.subslice(local_pos, slice.len() - local_pos),
-                effective_multibyte,
-                self.raw_unibyte,
-            );
-            return (left, right);
-        }
         let left = if local_pos <= gs {
             Self::from_slice(&self.buf[..local_pos], effective_multibyte, self.raw_unibyte)
         } else {
@@ -1257,9 +1124,8 @@ impl LeafGapChunk {
         let gs = self.gs();
         let f = other.front();
         let b = other.back();
-        let dst = self.buf.ensure_unique_gap_mut(0);
-        dst[gs..gs + f.len()].copy_from_slice(f);
-        dst[gs + f.len()..gs + other_len].copy_from_slice(b);
+        self.buf[gs..gs + f.len()].copy_from_slice(f);
+        self.buf[gs + f.len()..gs + other_len].copy_from_slice(b);
         let combined_line = LongestLineSummary::combine(
             self.longest_line(),
             self.newlines > 0,
@@ -1608,32 +1474,6 @@ impl Rope {
             root: build_tree_from_bytes(bytes, multibyte, false),
             encoding: neovm_value::text_meta::TextEncoding::from_multibyte(multibyte),
         }
-    }
-
-    /// 零拷贝从跨线程 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice) 挂载只读冷叶构建 `Rope`
-    /// （单叶上限 2 KiB，与大 `LispString` 共享同一 [`SharedByteSlab`] 物理页，首次热编辑时仅升格单叶）。
-    pub fn from_shared_slab_slice(
-        slice: neovm_value::shared_slab::SharedSlabSlice,
-        multibyte: bool,
-    ) -> Self {
-        assert_within_buffer_limit(slice.len());
-        Self {
-            root: build_tree_from_shared_slab_slice(&slice, multibyte),
-            encoding: neovm_value::text_meta::TextEncoding::from_multibyte(multibyte),
-        }
-    }
-
-    /// 统计当前树中仍保持零拷贝 [`LeafStorage::Contiguous`] 态的冷叶子数（供性能/共享验证）。
-    pub fn shared_slab_leaf_count(&self) -> usize {
-        fn count_node(node: &RopeNode) -> usize {
-            match node {
-                RopeNode::Leaf(leaf) => usize::from(leaf.buf.is_shared_slice()),
-                RopeNode::Internal(internal) => (0..internal.len())
-                    .map(|i| count_node(internal.child(i)))
-                    .sum(),
-            }
-        }
-        self.root.as_deref().map_or(0, count_node)
     }
 
     /// 构造指向本 Rope 的轻量游标（栈上路径栈，零堆分配）。
@@ -2100,169 +1940,38 @@ impl Rope {
             }
         }
 
-        // 通用大块粘贴/raw-unibyte 边界路径
+        // 通用大块粘贴/raw-unibyte 边界路径（已知多字节纯 ASCII 时透传，免逐叶重扫）
         self.assert_char_boundary(byte_pos);
-        let insertion = build_tree_from_bytes(bytes, multibyte, false);
+        let known_all_ascii = multibyte && extent.emacs_bytes().get() == extent.chars().get();
+        let insertion = build_tree_from_bytes_with_hint(bytes, multibyte, false, known_all_ascii);
         let root = self.root.take();
         let (left, right) = split_tree_at_byte(root, pos, multibyte);
         let merged = concat_trees(left, insertion, multibyte);
         self.root = concat_trees(merged, right, multibyte);
     }
 
-    /// 零拷贝插入跨线程 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice)：
-    /// 当整树为空或切片长度 `>= MAX_LEAF_BYTES`（2 KiB）时直接按字符边界 `subslice` 挂为冷叶，
-    /// 与来源 `LispString` 共享同一 `AuxiliaryHeap` 物理块；小块退回单叶原地插入避免叶碎片。
-    pub(in crate::buffer) fn insert_shared_slab_slice(
-        &mut self,
-        pos: EmacsBytePos,
-        slice: neovm_value::shared_slab::SharedSlabSlice,
-        extent: TextExtent,
-    ) {
-        if slice.is_empty() {
-            return;
-        }
-        let byte_pos = pos;
-        let pos_u = byte_pos.get();
-        assert!(
-            pos_u <= self.len(),
-            "insert_shared_slab_slice: position {pos_u} out of range (len {})",
-            self.len()
-        );
-        assert_within_buffer_limit(self.len().saturating_add(slice.len()));
-        let multibyte = self.is_multibyte();
-        debug_assert_eq!(extent.emacs_bytes().get(), slice.len());
-        debug_assert_eq!(
-            extent.chars(),
-            emacs_char_count_bytes(slice.as_bytes(), multibyte)
-        );
-        if self.root.is_none() {
-            self.root = build_tree_from_shared_slab_slice(&slice, multibyte);
-            return;
-        }
-        if slice.len() < MAX_LEAF_BYTES.get() {
-            self.insert_measured_emacs_bytes(byte_pos, slice.as_bytes(), extent);
-            return;
-        }
-        self.assert_char_boundary(byte_pos);
-        let insertion = build_tree_from_shared_slab_slice(&slice, multibyte);
-        let root = self.root.take();
-        let (left, right) = split_tree_at_byte(root, pos_u, multibyte);
-        let merged = concat_trees(left, insertion, multibyte);
-        self.root = concat_trees(merged, right, multibyte);
-    }
-
-    /// 只读单叶零拷贝导出：若 `range` 完整落于单个连续冷叶（`Contiguous`）内，
-    /// 零拷贝 `subslice` 并直接继承该叶编码与 `all_ascii`/已知字符数元信息。
-    pub(in crate::buffer) fn try_export_contiguous_slab_slice(
-        &self,
-        range: EmacsByteRange,
-        known_chars: Option<usize>,
-    ) -> Option<(
-        neovm_value::shared_slab::SharedSlabSlice,
-        neovm_value::text_meta::TextMeta,
-    )> {
-        let start = range.start().get();
-        let end = range.end().get();
-        if start >= end || end > self.len() {
-            return None;
-        }
-        let len = end - start;
-        if len > MAX_LEAF_BYTES.get() {
-            return None;
-        }
-        let root = self.root.as_ref()?;
-        let (leaf, local_start) = find_leaf_at_byte(root, start);
-        if local_start + len > leaf.byte_len() || leaf.gs() != leaf.ge() {
-            return None;
-        }
-        let LeafStorage::Contiguous(ref slice) = leaf.buf else {
-            return None;
-        };
-        let sub = slice.subslice(local_start, len);
-        let encoding = if leaf.raw_unibyte {
-            neovm_value::text_meta::TextEncoding::Unibyte
-        } else {
-            self.encoding
-        };
-        let meta = if encoding.is_unibyte() {
-            neovm_value::text_meta::TextMeta::new(encoding, len, len, leaf.all_ascii)
-        } else if leaf.all_ascii {
-            neovm_value::text_meta::TextMeta::new(encoding, len, len, true)
-        } else if let Some(c) = known_chars {
-            neovm_value::text_meta::TextMeta::new(encoding, len, c, c == len)
-        } else {
-            neovm_value::text_meta::TextMeta::from_bytes(sub.as_bytes(), encoding)
-        };
-        Some((sub, meta))
-    }
-
-    /// 单趟 B+ 树提取（专为 `copy_emacs_byte_range_to_lisp_string` 消除多余树下降与 `leaf_cache` 失效）：
-    /// - 整段落于单个冷叶（`Contiguous`）且编码一致 → `Hit` 零拷贝直出；
-    /// - 整段落于单个热叶（`UniqueGap`）且 `>= SHARED_SLAB_PIN_THRESHOLD` 且编码一致 → `NeedsFreeze` 提示调用方原地冻结一次；
-    /// - 跨多叶、超单叶上限、短热叶或编码不一致 → 当场直接拷贝进单份 `UniqueSlabBuf` 返回 `Collected`，全程仅 1 次树下降！
-    pub(in crate::buffer) fn export_or_collect_slab_range(
-        &self,
-        range: EmacsByteRange,
-        target_encoding: neovm_value::text_meta::TextEncoding,
-        known_chars: Option<usize>,
-    ) -> RopeSlabExportOutcome {
+    /// 单趟沿最小覆盖子树收集 `range` 到精确容量的 `Vec<u8>`，并返回覆盖区域是否已知纯 ASCII
+    /// （不触发多余树下降，不使 `leaf_cache` 失效；调用方可经 `Vec::into_boxed_slice` 零二次拷贝转 `LispString`）。
+    pub(in crate::buffer) fn collect_range_to_vec(&self, range: EmacsByteRange) -> (Vec<u8>, bool) {
         let start = range.start().get();
         let end = range.end().get();
         debug_assert!(start < end && end <= self.len());
         let len = end - start;
         let Some(root) = self.root.as_ref() else {
-            return RopeSlabExportOutcome::Collected(
-                neovm_value::shared_slab::UniqueSlabBuf::with_capacity(0),
-                true,
-            );
+            return (Vec::new(), true);
         };
-        // 直接沿单路径下降至刚好覆盖 [start, end) 的最小子树节点
         let mut node: &RopeNode = root.as_ref();
         let mut cur_start = start;
         let mut cur_end = end;
         loop {
             match node {
                 RopeNode::Leaf(leaf) => {
-                    let leaf_encoding = if leaf.raw_unibyte {
-                        neovm_value::text_meta::TextEncoding::Unibyte
-                    } else {
-                        self.encoding
-                    };
-                    if leaf_encoding == target_encoding && leaf.gs() == leaf.ge() {
-                        if let LeafStorage::Contiguous(ref slice) = leaf.buf {
-                            let sub = slice.subslice(cur_start, len);
-                            let meta = if leaf_encoding.is_unibyte() {
-                                neovm_value::text_meta::TextMeta::new(
-                                    leaf_encoding,
-                                    len,
-                                    len,
-                                    leaf.all_ascii,
-                                )
-                            } else if leaf.all_ascii {
-                                neovm_value::text_meta::TextMeta::new(leaf_encoding, len, len, true)
-                            } else if let Some(c) = known_chars {
-                                neovm_value::text_meta::TextMeta::new(leaf_encoding, len, c, c == len)
-                            } else {
-                                neovm_value::text_meta::TextMeta::from_bytes(
-                                    sub.as_bytes(),
-                                    leaf_encoding,
-                                )
-                            };
-                            return RopeSlabExportOutcome::Hit(sub, meta);
-                        }
-                    }
-                    if leaf_encoding == target_encoding
-                        && len >= neovm_value::shared_slab::SHARED_SLAB_PIN_THRESHOLD
-                        && matches!(leaf.buf, LeafStorage::UniqueGap(_))
-                    {
-                        return RopeSlabExportOutcome::NeedsFreeze;
-                    }
-                    let mut ubuf = neovm_value::shared_slab::UniqueSlabBuf::with_capacity(len);
+                    let mut out = Vec::with_capacity(len);
                     let _ = leaf.for_each_slice(cur_start, cur_end, &mut |chunk| {
-                        ubuf.extend_from_slice(chunk);
+                        out.extend_from_slice(chunk);
                         Ok::<(), ()>(())
                     });
-                    return RopeSlabExportOutcome::Collected(ubuf, leaf.all_ascii);
+                    return (out, leaf.all_ascii);
                 }
                 RopeNode::Internal(internal) => {
                     let (idx, offset) = internal.locate_byte(cur_start, false);
@@ -2273,52 +1982,33 @@ impl Rope {
                         node = internal.child(idx).as_ref();
                         continue;
                     }
-                    // 跨多个子节点：就地从 idx 起一次扫描收集到 UniqueSlabBuf，绝不重回根节点二次下降
-                    let mut ubuf = neovm_value::shared_slab::UniqueSlabBuf::with_capacity(len);
+                    let mut out = Vec::with_capacity(len);
                     let mut pos = offset;
+                    let mut all_ascii = true;
                     for i in idx..internal.len() {
                         let c_len = internal.child_bytes[i];
                         let c_end = pos + c_len;
                         let local_s = cur_start.saturating_sub(pos);
                         let local_e = cur_end.min(c_end) - pos;
-                        let _ = for_each_range_in_node(internal.child(i), local_s, local_e, &mut |chunk| {
-                            ubuf.extend_from_slice(chunk);
-                            Ok::<(), ()>(())
-                        });
+                        all_ascii &= (internal.child_all_ascii & (1u16 << i)) != 0;
+                        let _ = for_each_range_in_node(
+                            internal.child(i),
+                            local_s,
+                            local_e,
+                            &mut |chunk| {
+                                out.extend_from_slice(chunk);
+                                Ok::<(), ()>(())
+                            },
+                        );
                         pos = c_end;
                         if pos >= cur_end {
                             break;
                         }
                     }
-                    return RopeSlabExportOutcome::Collected(ubuf, self.is_all_ascii());
+                    return (out, all_ascii);
                 }
             }
         }
-    }
-
-    /// 双向 CoW 冻结导出：若 `range` 完整落于单个独占热叶（`UniqueGap`）且长度足够共享
-    /// （`>= SHARED_SLAB_PIN_THRESHOLD`），原地消除空洞并零分配冻结为 `Contiguous`，
-    /// 随后零拷贝导出 `(SharedSlabSlice, TextMeta)`（纯内部存储整理，不改变任何逻辑文本）。
-    pub(in crate::buffer) fn try_freeze_and_export_slab_slice(
-        &mut self,
-        range: EmacsByteRange,
-        known_chars: Option<usize>,
-    ) -> Option<(
-        neovm_value::shared_slab::SharedSlabSlice,
-        neovm_value::text_meta::TextMeta,
-    )> {
-        let start = range.start().get();
-        let end = range.end().get();
-        if start >= end || end > self.len() {
-            return None;
-        }
-        let len = end - start;
-        if len < neovm_value::shared_slab::SHARED_SLAB_PIN_THRESHOLD || len > MAX_LEAF_BYTES.get() {
-            return None;
-        }
-        let encoding = self.encoding;
-        let root = self.root.as_mut()?;
-        try_freeze_single_leaf_and_export(root, start, len, encoding, known_chars)
     }
 
     pub(in crate::buffer) fn insert_measured_raw_unibyte_bytes(
@@ -3395,58 +3085,6 @@ fn find_leaf_at_byte(mut node: &RopeNode, mut byte_pos: usize) -> (&LeafGapChunk
     }
 }
 
-/// 仅当从根到目标叶整条路径完全独占（`Arc::strong_count == 1`）且 `[start, start+len)` 完整落在
-/// 单个热叶内时，原地消除空洞并零分配冻结为 `Contiguous(SharedSlabSlice)` 后导出子切片。
-fn try_freeze_single_leaf_and_export(
-    mut node: &mut Arc<RopeNode>,
-    mut start: usize,
-    len: usize,
-    rope_encoding: neovm_value::text_meta::TextEncoding,
-    known_chars: Option<usize>,
-) -> Option<(
-    neovm_value::shared_slab::SharedSlabSlice,
-    neovm_value::text_meta::TextMeta,
-)> {
-    loop {
-        let inner = Arc::get_mut(node)?;
-        match inner {
-            RopeNode::Leaf(leaf) => {
-                if start + len > leaf.byte_len() {
-                    return None;
-                }
-                let raw_unibyte = leaf.raw_unibyte;
-                let all_ascii = leaf.all_ascii;
-                let slice = leaf.freeze_to_contiguous();
-                let sub = slice.subslice(start, len);
-                let encoding = if raw_unibyte {
-                    neovm_value::text_meta::TextEncoding::Unibyte
-                } else {
-                    rope_encoding
-                };
-                let meta = if encoding.is_unibyte() {
-                    neovm_value::text_meta::TextMeta::new(encoding, len, len, all_ascii)
-                } else if all_ascii {
-                    neovm_value::text_meta::TextMeta::new(encoding, len, len, true)
-                } else if let Some(c) = known_chars {
-                    neovm_value::text_meta::TextMeta::new(encoding, len, c, c == len)
-                } else {
-                    neovm_value::text_meta::TextMeta::from_bytes(sub.as_bytes(), encoding)
-                };
-                return Some((sub, meta));
-            }
-            RopeNode::Internal(internal) => {
-                let (idx, offset) = internal.locate_byte(start, false);
-                let local_start = start - offset;
-                if local_start + len > internal.child_bytes[idx] {
-                    return None;
-                }
-                start = local_start;
-                node = internal.child_mut(idx);
-            }
-        }
-    }
-}
-
 /// 返回包含 `byte_pos` 的叶子 `Arc` 与该叶在整棵树中的起始字节偏移（供 `RopeByteReader` 零 `unsafe` 持有当前叶）。
 fn find_leaf_arc_with_base_at_byte(
     mut node: &Arc<RopeNode>,
@@ -4000,37 +3638,32 @@ fn build_tree_from_bytes(
     multibyte: bool,
     raw_unibyte: bool,
 ) -> Option<Arc<RopeNode>> {
+    build_tree_from_bytes_with_hint(bytes, multibyte, raw_unibyte, false)
+}
+
+fn build_tree_from_bytes_with_hint(
+    bytes: &[u8],
+    multibyte: bool,
+    raw_unibyte: bool,
+    known_all_ascii: bool,
+) -> Option<Arc<RopeNode>> {
     if bytes.is_empty() {
         return None;
     }
     let mut level: Vec<Arc<RopeNode>> = Vec::with_capacity(bytes.len() / MAX_LEAF_BYTES.get() + 1);
     let mut rest = bytes;
     let effective_multibyte = multibyte && !raw_unibyte;
+    let split_mb = effective_multibyte && !known_all_ascii;
     while !rest.is_empty() {
-        let take = split_leaf_len(rest, effective_multibyte).get();
-        let leaf = LeafGapChunk::from_slice(&rest[..take], effective_multibyte, raw_unibyte);
+        let take = split_leaf_len(rest, split_mb).get();
+        let leaf = LeafGapChunk::from_slice_with_ascii_hint(
+            &rest[..take],
+            effective_multibyte,
+            raw_unibyte,
+            known_all_ascii,
+        );
         level.push(Arc::new(RopeNode::Leaf(leaf)));
         rest = &rest[take..];
-    }
-    Some(build_bplus_from_level(level))
-}
-
-fn build_tree_from_shared_slab_slice(
-    slice: &neovm_value::shared_slab::SharedSlabSlice,
-    multibyte: bool,
-) -> Option<Arc<RopeNode>> {
-    if slice.is_empty() {
-        return None;
-    }
-    let bytes = slice.as_bytes();
-    let mut level: Vec<Arc<RopeNode>> = Vec::with_capacity(bytes.len() / MAX_LEAF_BYTES.get() + 1);
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let take = split_leaf_len(&bytes[offset..], multibyte).get();
-        let sub = slice.subslice(offset, take);
-        let leaf = LeafGapChunk::from_shared_slab_slice(sub, multibyte, false);
-        level.push(Arc::new(RopeNode::Leaf(leaf)));
-        offset += take;
     }
     Some(build_bplus_from_level(level))
 }

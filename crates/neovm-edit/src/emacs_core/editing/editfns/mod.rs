@@ -2322,13 +2322,10 @@ pub fn builtin_buffer_substring_no_properties<H: crate::emacs_core::edit_host::E
             neovm_value::heap_types::LispString::from_emacs_bytes(Vec::new()),
         ));
     };
-    let mut bytes = Vec::new();
-    buf.copy_emacs_byte_range_to(byte_range, &mut bytes);
-    Ok(Value::heap_string(if buf.get_multibyte() {
-        neovm_value::heap_types::LispString::from_emacs_bytes_with_chars(bytes, chars)
-    } else {
-        super::buffer::lisp_string_from_buffer_bytes(bytes, false)
-    }))
+    Ok(Value::heap_string(buf.export_lisp_string_for_range(
+        byte_range,
+        Some(CharLen::new(chars)),
+    )))
 }
 
 /// `(following-char)` — return character after point (0 if at end).

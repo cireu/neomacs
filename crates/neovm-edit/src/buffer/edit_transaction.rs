@@ -373,41 +373,6 @@ impl Buffer {
         self.apply_insert_text_plan(payload, plan)
     }
 
-    /// 零拷贝插入 [`SharedSlabSlice`](neovm_value::shared_slab::SharedSlabSlice) 计划（保留完整 undo、marker 与副作用语义）。
-    pub(in crate::buffer) fn execute_insert_shared_slab_slice_plan(
-        &mut self,
-        slice: neovm_value::shared_slab::SharedSlabSlice,
-        plan: InsertTextPlan,
-    ) -> TextInsertion {
-        let edit = plan.edit();
-        if edit.is_empty() {
-            return edit.insertion();
-        }
-        self.undo_prepare_change(edit.char_pos());
-        let mut ul = self.get_undo_list();
-        if !undo::undo_list_is_disabled(&ul) {
-            undo::undo_list_record_insert(&mut ul, edit.char_pos(), edit.char_len());
-            self.set_undo_list(ul);
-        }
-        if self.is_raw_unibyte_probe_active() && !self.get_multibyte() && self.text.is_multibyte() {
-            self.text
-                .insert_measured_raw_unibyte_bytes(edit.byte_pos(), slice.as_bytes(), edit.extent());
-        } else {
-            self.text
-                .insert_shared_slab_slice(edit.byte_pos(), slice, edit.extent());
-        }
-        self.apply_byte_insert_side_effects(edit, InsertSideEffectPolicy::current_buffer());
-        if edit.before_markers() {
-            self.text
-                .advance_markers_at_position(edit.byte_pos(), edit.extent());
-        }
-        if let Some(text_properties) = plan.text_properties() {
-            self.text
-                .text_props_append_shifted_at_emacs_byte_pos(text_properties, edit.byte_pos());
-        }
-        edit.insertion()
-    }
-
     /// Mutate storage for a fully measured insertion plan *without* recording
     /// undo.
     ///

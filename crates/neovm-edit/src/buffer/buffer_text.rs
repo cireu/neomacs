@@ -1127,9 +1127,8 @@ impl BufferText {
     }
 
     /// 导出 `range` 对应的无属性 [`LispString`]：
-    /// - `<= 15B` 走栈数组直建 15B SSO（零堆分配）；
-    /// - 单冷叶或可原地冻结的独占热叶（`>= 512B`）走 `SharedSlabSlice` 零拷贝共享并继承 `TextMeta`；
-    /// - 跨多叶直接收集到 `UniqueSlabBuf` 后零拷贝冻结为 `SharedSlabSlice`（消除临时 `Vec` 二次拷贝）。
+    /// - `<= 23B` 走栈数组直建 23B/22B SSO（零堆分配）；
+    /// - `> 23B` 单趟收集进精确容量 `Vec<u8>` 后经 `into_boxed_slice()` 零二次拷贝转为独占 `Box<[u8]>`。
     pub fn export_lisp_string_for_range(
         &self,
         range: EmacsByteRange,
@@ -1137,12 +1136,8 @@ impl BufferText {
         multibyte: bool,
     ) -> neovm_value::heap_types::LispString {
         use neovm_value::heap_types::LispString;
-        use crate::buffer::text::rope::RopeSlabExportOutcome;
-        use neovm_value::shared_slab::UniqueSlabBuf;
-        use neovm_value::text_meta::{TextEncoding, TextMeta};
 
         let len = range.len().get();
-        let target_encoding = TextEncoding::from_multibyte(multibyte);
         if len == 0 {
             return if multibyte {
                 LispString::from_utf8("")
@@ -1170,65 +1165,19 @@ impl BufferText {
             };
         }
 
-        // 2. 单趟 B+ 树导出或直收（单叶冷块零拷贝 / 跨多叶一次收集，零多余树下降、不误清 leaf_cache）
-        let known_c = known_chars.map(|c| c.get());
-        let outcome = self
-            .storage
-            .borrow()
-            .rope
-            .export_or_collect_slab_range(range, target_encoding, known_c);
-        let (ubuf, rope_all_ascii) = match outcome {
-            RopeSlabExportOutcome::Hit(slice, meta) => {
-                return LispString::from_shared_slab_with_meta(slice, meta);
-            }
-            RopeSlabExportOutcome::Collected(ubuf, all_ascii) => {
-                #[cfg(test)]
-                TEXT_BYTES_COPIED.with(|count| count.set(count.get() + len));
-                (ubuf, all_ascii)
-            }
-            RopeSlabExportOutcome::NeedsFreeze => {
-                // 仅当整段完整落于单个独占热叶且 >= 512B 时才借用可变原地冻结一次
-                {
-                    let mut storage = self.storage.borrow_mut();
-                    storage.leaf_cache.clear();
-                    if let Some((slice, meta)) = storage
-                        .rope
-                        .try_freeze_and_export_slab_slice(range, known_c)
-                    {
-                        if meta.encoding == target_encoding {
-                            return LispString::from_shared_slab_with_meta(slice, meta);
-                        }
-                    }
-                }
-                // 树节点存在外部快照共享无法原地冻结：单次拷贝兜底
-                #[cfg(test)]
-                TEXT_BYTES_COPIED.with(|count| count.set(count.get() + len));
-                let mut ubuf = UniqueSlabBuf::with_capacity(len);
-                let rope_all_ascii = {
-                    let storage = self.storage.borrow();
-                    let all_ascii = storage.rope.is_all_ascii();
-                    let _ = storage
-                        .rope
-                        .for_each_emacs_byte_range_chunk(range, |chunk| {
-                            ubuf.extend_from_slice(chunk);
-                            Ok::<(), ()>(())
-                        });
-                    all_ascii
-                };
-                (ubuf, rope_all_ascii)
-            }
-        };
-        let slice = ubuf.freeze_to_slice();
-        let meta = if !multibyte {
-            TextMeta::new(target_encoding, len, len, rope_all_ascii)
-        } else if rope_all_ascii {
-            TextMeta::new(target_encoding, len, len, true)
-        } else if let Some(c) = known_c {
-            TextMeta::new(target_encoding, len, c, c == len)
+        // 2. 单趟 B+ 树收集到精确容量 Vec<u8>，经 into_boxed_slice() 零二次拷贝转 Box<[u8]>
+        #[cfg(test)]
+        TEXT_BYTES_COPIED.with(|count| count.set(count.get() + len));
+        let (bytes, range_all_ascii) = self.storage.borrow().rope.collect_range_to_vec(range);
+        if !multibyte {
+            LispString::from_unibyte(bytes)
+        } else if range_all_ascii {
+            LispString::from_emacs_bytes_with_chars(bytes, len)
+        } else if let Some(c) = known_chars {
+            LispString::from_emacs_bytes_with_chars(bytes, c.get())
         } else {
-            TextMeta::from_bytes(slice.as_bytes(), target_encoding)
-        };
-        LispString::from_shared_slab_with_meta(slice, meta)
+            LispString::from_emacs_bytes(bytes)
+        }
     }
 
     pub(crate) fn for_each_emacs_byte_range_chunk<E>(
@@ -1384,29 +1333,6 @@ impl BufferText {
         storage
             .rope_mut()
             .insert_measured_emacs_bytes(pos, bytes, extent);
-        storage.wal.append(BufferChange::TextEdit {
-            old_bytes: EmacsByteRange::new(pos, pos),
-            new_byte_len: extent.emacs_bytes().get(),
-            old_chars: 0,
-            new_chars: extent.chars().get(),
-        });
-        Self::finish_content_mutation_at(&mut storage, pos);
-    }
-
-    pub(crate) fn insert_shared_slab_slice(
-        &mut self,
-        pos: EmacsBytePos,
-        slice: neovm_value::shared_slab::SharedSlabSlice,
-        extent: TextExtent,
-    ) {
-        if slice.is_empty() {
-            return;
-        }
-        let mut storage = self.storage.borrow_mut();
-        Self::note_virtual_gap_insert(&mut storage, pos, extent);
-        storage
-            .rope_mut()
-            .insert_shared_slab_slice(pos, slice, extent);
         storage.wal.append(BufferChange::TextEdit {
             old_bytes: EmacsByteRange::new(pos, pos),
             new_byte_len: extent.emacs_bytes().get(),
