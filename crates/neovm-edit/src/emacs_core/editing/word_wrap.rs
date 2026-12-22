@@ -6,7 +6,6 @@
 //! `EditHost::word_wrap_policy`; the value that crosses down is owned here,
 //! together with the mutator-local dependency cache it was projected from.
 
-use neovm_value::tagged::collection_reads::CollectionReads;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,14 +59,16 @@ struct WordWrapCategoryRange {
     categories: WordWrapCategories,
 }
 
-/// Mutator-local dependency metadata, kept outside the worker-safe policy.
-/// Identities are never dereferenced. Reclamation invalidates them before
-/// address reuse, and the certificate checks both mutation and World ownership.
+/// Mutator-local word-wrap projection cache, kept outside the worker-safe policy.
+/// Identities are never dereferenced. Reclamation invalidates table addresses
+/// before reuse, and `category_epoch` validates against `DomainWatchEpochs::category`
+/// with zero `CollectionReads` / `cert_pool` allocation.
 #[derive(Debug)]
 pub struct CachedWordWrapPolicy {
     source: CategoryProjectionSource,
-    dependencies: CollectionReads,
+    category_epoch: u64,
     policy: WordWrapPolicy,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,34 +131,27 @@ static_assertions::assert_impl_all!(WordWrapPolicy: Send, Sync);
 
 impl CachedWordWrapPolicy {
     /// Record one projection's table-level identity, reclamation epoch, and
-    /// collection dependencies.
+    /// `DomainWatchEpochs::category` epoch (zero `CollectionReads` certificate).
     pub fn new(
         table: usize,
         reclamation: u64,
-        mut dependencies: CollectionReads,
+        category_epoch: u64,
         policy: WordWrapPolicy,
     ) -> Self {
-        dependencies.mark_releasable_memo(
-            neovm_value::tagged::collection_reads::ReleasableMemoKind::WordWrap,
-        );
         Self {
             source: CategoryProjectionSource { table, reclamation },
-            dependencies,
+            category_epoch,
             policy,
+            _not_send_sync: std::marker::PhantomData,
         }
     }
 
-    /// Whether this cache entry belongs to the same category-table identity
-    /// and reclamation epoch. Table writes, parent writes, aliased sub-table
-    /// writes, and in-place category bool-vector writes are checked by
-    /// `dependencies_unchanged_and_observe()`.
-    pub fn matches(&self, table: usize, reclamation: u64) -> bool {
-        self.source.table == table && self.source.reclamation == reclamation
-    }
-
-    /// Observe and report whether the collected dependencies are unchanged.
-    pub fn dependencies_unchanged_and_observe(&self) -> bool {
-        self.dependencies.unchanged_and_observe()
+    /// Whether this cache entry still matches the active category-table identity,
+    /// reclamation epoch, and `DomainWatchEpochs::category` epoch.
+    pub fn matches(&self, table: usize, reclamation: u64, category_epoch: u64) -> bool {
+        self.source.table == table
+            && self.source.reclamation == reclamation
+            && self.category_epoch == category_epoch
     }
 
     pub fn policy(&self) -> WordWrapPolicy {

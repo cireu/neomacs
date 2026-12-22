@@ -1066,43 +1066,8 @@ const ALLOWED_TRANSITIVE_COLLECTION_READS_HOLDERS: &[(&str, &str, &str)] = &[
         "FrameVisualHistory",
         "cursor_sources",
     ),
-    // --- Buffer word-wrap caches (cleared at kill time in mark_killed_after_local_reset + BufferManager::clear_all_word_wrap_policy_caches) ---
-    (
-        "crates/neovm-edit/src/buffer/buffer.rs",
-        "Buffer",
-        "word_wrap_policy_cache",
-    ),
-    (
-        "crates/neovm-edit/src/buffer/buffer.rs",
-        "BufferManager",
-        "current_ptr",
-    ),
-    (
-        "crates/neovm-edit/src/buffer/buffer.rs",
-        "BufferStorage",
-        "buffers",
-    ),
-    (
-        "crates/neovm-edit/src/buffer/buffer.rs",
-        "BufferStorage",
-        "dead_buffers",
-    ),
-    (
-        "crates/neovm-edit/src/buffer/buffer.rs",
-        "LiveBuffers",
-        "slots",
-    ),
-    (
-        "crates/neovm-edit/src/emacs_core/editing/word_wrap.rs",
-        "CachedWordWrapPolicy",
-        "dependencies",
-    ),
-    // --- Explicit GC stack-local guard holding dead buffers (already cleared at kill time) ---
-    (
-        "crates/neovm-eval/src/emacs_core/runtime/eval/command_loop.rs",
-        "ExplicitEphemeronGcGuard",
-        "taken_buffers",
-    ),
+    // Phase 2: `CachedWordWrapPolicy` 已迁移至 `DomainWatchEpochs::category`，
+    // `Buffer` / `BufferManager` / `ExplicitEphemeronGcGuard` 不再持有任何 `CollectionReads` 证书。
 ];
 
 const ALLOWED_CERT_TYPE_ALIASES: &[(&str, &str)] = &[];
@@ -1598,12 +1563,8 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         "RedisplayRuntime::release_observation_certificates omits or fails to delegate certificate-bearing fields: {missing_redisplay:?}"
     );
 
-    // 4. `Buffer`'s certificate-bearing fields (derived from the closure, L1)
-    //    must be cleared at kill time (`Buffer::mark_killed_after_local_reset`
-    //    calling `self.store_word_wrap_policy_cache(None)` with literal `None`),
-    //    and `BufferManager::clear_all_word_wrap_policy_caches` must iterate
-    //    EVERY certificate-bearing field on `BufferStorage` (`buffers`,
-    //    `dead_buffers`) and call `.store_word_wrap_policy_cache(None)`.
+    // 4. Phase 2 迁移完成后，`Buffer` 不再持有任何 `CollectionReads` 证书字段；
+    //    同时仍验证 kill-time 清理 `word_wrap_policy_cache` 的防御性契约未被破坏。
     let buffer_rs = root.join("crates/neovm-edit/src/buffer/buffer.rs");
     let buffer_cert_fields: BTreeSet<String> = closure
         .holders
@@ -1611,10 +1572,9 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         .filter(|(f, ty, _)| f == "crates/neovm-edit/src/buffer/buffer.rs" && ty == "Buffer")
         .map(|(_, _, field)| field.clone())
         .collect();
-    assert_eq!(
-        buffer_cert_fields,
-        BTreeSet::from(["word_wrap_policy_cache".to_string()]),
-        "Buffer gained or lost certificate-bearing fields; update kill-time release audit: {buffer_cert_fields:?}"
+    assert!(
+        buffer_cert_fields.is_empty(),
+        "Buffer regained certificate-bearing fields after WordWrap migrated to DomainWatchEpochs: {buffer_cert_fields:?}"
     );
     let kill_block = find_impl_method_block(&buffer_rs, "Buffer", "mark_killed_after_local_reset");
     assert!(
@@ -1629,24 +1589,8 @@ fn root_certificate_holders_clear_every_certificate_field_in_release_methods() {
         .map(|(_, _, field)| field.clone())
         .collect();
     assert!(
-        !buffer_storage_cert_fields.is_empty(),
-        "expected non-empty BufferStorage certificate-bearing field set"
-    );
-    let mgr_clear_block = find_impl_method_block(
-        &buffer_rs,
-        "BufferManager",
-        "clear_all_word_wrap_policy_caches",
-    );
-    let mgr_cleared_fields = iterated_none_cleared_self_fields_in_block(
-        &mgr_clear_block,
-        "store_word_wrap_policy_cache",
-    );
-    let missing_buffer_storage_fields: Vec<_> = buffer_storage_cert_fields
-        .difference(&mgr_cleared_fields)
-        .collect();
-    assert!(
-        missing_buffer_storage_fields.is_empty(),
-        "BufferManager::clear_all_word_wrap_policy_caches fails to clear BufferStorage certificate-bearing fields with None: {missing_buffer_storage_fields:?}"
+        buffer_storage_cert_fields.is_empty(),
+        "BufferStorage regained certificate-bearing fields after WordWrap migrated to DomainWatchEpochs: {buffer_storage_cert_fields:?}"
     );
 }
 

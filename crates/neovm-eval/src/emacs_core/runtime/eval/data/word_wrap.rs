@@ -31,28 +31,29 @@ pub fn word_wrap_policy_for_buffer(buffer: &Buffer, mode: WordWrapMode) -> WordW
     };
     let table_bits = table.bits();
     let reclamation = gc::collection_observation_epoch();
+    let category_epoch = gc::current_category_watch_epoch();
     if let Some(cached) = buffer.cached_word_wrap_policy()
-        && cached.matches(table_bits, reclamation)
-        && cached.dependencies_unchanged_and_observe()
+        && cached.matches(table_bits, reclamation, category_epoch)
     {
+        // Phase 2 共存透传：若外层存在尚未迁移的旧 `CollectionReads` 捕获（Phase 3 前），
+        // 仅记录一次廉价的 table/category 依赖，自身绝不分配或持有 `CollectionReads`。
+        let _ = table.as_char_table_obj();
+        collection_reads::record_category_watched_dependency();
         return cached.policy();
     }
     #[cfg(test)]
     WORD_WRAP_POLICY_REBUILDS.with(|count| count.set(count.get() + 1));
-    let (runs, dependencies) =
-        collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::WordWrap, || {
-            category_bit_runs_in_table_masked(table, WordWrapCategories::BIT_MASK)
-                .unwrap_or_default()
-        });
+    let runs = category_bit_runs_in_table_masked(table, WordWrapCategories::BIT_MASK)
+        .unwrap_or_default();
+    let category_epoch_after = gc::current_category_watch_epoch();
     let policy = WordWrapPolicy::category_from_runs(runs);
-    buffer.store_word_wrap_policy_cache(dependencies.map(|dependencies| {
-        std::rc::Rc::new(CachedWordWrapPolicy::new(
-            table_bits,
-            reclamation,
-            dependencies,
-            policy.clone(),
-        ))
-    }));
+    if category_epoch_after == category_epoch {
+        buffer.store_word_wrap_policy_cache(Some(std::rc::Rc::new(
+            CachedWordWrapPolicy::new(table_bits, reclamation, category_epoch, policy.clone()),
+        )));
+    } else {
+        buffer.store_word_wrap_policy_cache(None);
+    }
     policy
 }
 

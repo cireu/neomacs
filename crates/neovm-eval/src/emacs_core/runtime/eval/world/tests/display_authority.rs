@@ -99,9 +99,6 @@ fn era_open_and_teardown_release_display_authority_and_word_wrap_certificates() 
     let (_, display_cert) =
         collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::Layout, || ());
     let display_cert = display_cert.expect("canonical pre-era display certificate");
-    let (_, wrap_cert) =
-        collection_reads::capture_for_memo(collection_reads::ReleasableMemoKind::WordWrap, || ());
-    let wrap_cert = wrap_cert.expect("canonical pre-era word-wrap certificate");
 
     let authority = Rc::new(CertAuthority {
         held: RefCell::new(Some(display_cert)),
@@ -120,7 +117,7 @@ fn era_open_and_teardown_release_display_authority_and_word_wrap_certificates() 
         .store_word_wrap_policy_cache(Some(Rc::new(CachedWordWrapPolicy::new(
             1,
             1,
-            wrap_cert,
+            0,
             WordWrapPolicy::default(),
         ))));
 
@@ -235,21 +232,18 @@ fn era_open_with_unreleased_stray_certificate_returns_distinct_permanent_error()
 #[test]
 fn era_open_and_teardown_admit_after_killing_category_word_wrapped_buffer() {
     use neovm_edit::emacs_core::word_wrap::{CachedWordWrapPolicy, WordWrapPolicy};
-    use neovm_value::tagged::collection_reads;
 
     let mut ctx =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     ctx.start_green_threads().expect("green runtime starts");
 
-    // 1. Pre-era: create a buffer, populate its word-wrap policy cache with a
-    //    live `CollectionReads` certificate, kill it (`dead_buffers`), then
-    //    open a parallel era -> MUST be admitted (not ObservationCertificatesHeld).
+    // 1. Pre-era: create a buffer, populate its word-wrap policy cache,
+    //    kill it (`dead_buffers`), then open a parallel era -> MUST be admitted.
     let buf_id = ctx.edit.buffers.create_buffer("*p3-n1-killed-pre-era*");
-    let (_, pre_reads) = collection_reads::capture(|| ());
     let pre_policy = Rc::new(CachedWordWrapPolicy::new(
         1,
         1,
-        pre_reads.expect("canonical pre-era CollectionReads"),
+        0,
         WordWrapPolicy::default(),
     ));
     ctx.edit
@@ -264,15 +258,13 @@ fn era_open_and_teardown_admit_after_killing_category_word_wrapped_buffer() {
     ctx.ensure_live_parallel_era()
         .expect("N1: killed category word-wrapped buffer must not block parallel era open");
 
-    // 2. In-era: create a second buffer, populate its word-wrap policy cache
-    //    with an era-minted `CollectionReads` certificate, kill it, and tear
-    //    down the parallel era -> `keeper era finished cleanly` must succeed.
+    // 2. In-era: create a second buffer, populate its word-wrap policy cache,
+    //    kill it, and tear down the parallel era -> `keeper era finished cleanly` must succeed.
     let era_buf_id = ctx.edit.buffers.create_buffer("*p3-n1-killed-in-era*");
-    let (_, era_reads) = collection_reads::capture(|| ());
     let era_policy = Rc::new(CachedWordWrapPolicy::new(
         1,
         1,
-        era_reads.expect("canonical era CollectionReads"),
+        0,
         WordWrapPolicy::default(),
     ));
     ctx.edit
@@ -319,7 +311,6 @@ fn teardown_certificate_release_reports_busy_helper_and_releases_real_cert_after
     // 1. Direct helper check under busy authority: returns typed
     //    `DisplayAuthorityBusy(EngineBusy)` while still clearing buffer caches.
     let buf_id = ctx.edit.buffers.create_buffer("*p3-n3-busy-teardown*");
-    let (_, era_reads) = collection_reads::capture(|| ());
     ctx.edit
         .buffers
         .get(buf_id)
@@ -327,7 +318,7 @@ fn teardown_certificate_release_reports_busy_helper_and_releases_real_cert_after
         .store_word_wrap_policy_cache(Some(Rc::new(CachedWordWrapPolicy::new(
             1,
             1,
-            era_reads.expect("canonical era CollectionReads"),
+            0,
             WordWrapPolicy::default(),
         ))));
     authority.busy.set(true);
@@ -380,7 +371,6 @@ fn teardown_certificate_release_reports_busy_helper_and_releases_real_cert_after
     let (_, authority_era_reads) = collection_reads::capture(|| ());
     *authority.held.borrow_mut() =
         Some(authority_era_reads.expect("canonical era CollectionReads"));
-    let (_, buf_era_reads) = collection_reads::capture(|| ());
     ctx.edit
         .buffers
         .get(buf_id)
@@ -388,7 +378,7 @@ fn teardown_certificate_release_reports_busy_helper_and_releases_real_cert_after
         .store_word_wrap_policy_cache(Some(Rc::new(CachedWordWrapPolicy::new(
             1,
             1,
-            buf_era_reads.expect("canonical era CollectionReads"),
+            0,
             WordWrapPolicy::default(),
         ))));
     let calls_before = authority.release_calls.get();

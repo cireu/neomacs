@@ -2519,8 +2519,6 @@ fn b16_medium2_held_cert_has_zero_keeper_spawns_unchanged_epoch_and_exponential_
         // Also prove post-release check catches a stray cert BEFORE keeper
         // spawn even when a buffer word-wrap cache is present (forcing the
         // full preflight path rather than the fast early return).
-        let (_, wrap_cert) = neovm_value::tagged::collection_reads::capture(|| ());
-        let wrap_cert = wrap_cert.expect("word-wrap certificate");
         let buf_id = ctx.edit.buffers.create_buffer("*b16-m2-wrap*");
         ctx.edit
             .buffers
@@ -2530,7 +2528,7 @@ fn b16_medium2_held_cert_has_zero_keeper_spawns_unchanged_epoch_and_exponential_
                 neovm_edit::emacs_core::word_wrap::CachedWordWrapPolicy::new(
                     1,
                     1,
-                    wrap_cert,
+                    0,
                     neovm_edit::emacs_core::word_wrap::WordWrapPolicy::default(),
                 ),
             )));
@@ -2625,13 +2623,6 @@ fn b16_medium2_r2_production_display_authority_pinned_vs_memo_rows() {
             display_memo.holder(),
             CertificateHolder::ReleasableMemo(ReleasableMemoKind::Layout)
         );
-        let (_, wrap_memo) =
-            collection_reads::capture_for_memo(ReleasableMemoKind::WordWrap, || ());
-        let wrap_memo = wrap_memo.expect("word-wrap memo");
-        assert_eq!(
-            wrap_memo.holder(),
-            CertificateHolder::ReleasableMemo(ReleasableMemoKind::WordWrap)
-        );
 
         let authority = Rc::new(FakeMemoDisplayAuthority {
             held: RefCell::new(Some(display_memo)),
@@ -2650,7 +2641,7 @@ fn b16_medium2_r2_production_display_authority_pinned_vs_memo_rows() {
                 neovm_edit::emacs_core::word_wrap::CachedWordWrapPolicy::new(
                     1,
                     1,
-                    wrap_memo,
+                    0,
                     neovm_edit::emacs_core::word_wrap::WordWrapPolicy::default(),
                 ),
             )));
@@ -2703,8 +2694,6 @@ fn b16_medium2_r2_production_display_authority_pinned_vs_memo_rows() {
 
         let (_, display_memo) =
             collection_reads::capture_for_memo(ReleasableMemoKind::Layout, || ());
-        let (_, wrap_memo) =
-            collection_reads::capture_for_memo(ReleasableMemoKind::WordWrap, || ());
         let authority = Rc::new(FakeMemoDisplayAuthority {
             held: RefCell::new(display_memo),
             release_calls: Cell::new(0),
@@ -2722,7 +2711,7 @@ fn b16_medium2_r2_production_display_authority_pinned_vs_memo_rows() {
                 neovm_edit::emacs_core::word_wrap::CachedWordWrapPolicy::new(
                     1,
                     1,
-                    wrap_memo.expect("wrap memo"),
+                    0,
                     neovm_edit::emacs_core::word_wrap::WordWrapPolicy::default(),
                 ),
             )));
