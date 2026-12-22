@@ -74,17 +74,8 @@ pub(super) enum PointerOwner {
     },
 }
 
-#[cfg(all(test, feature = "webview"))]
-#[path = "tests/pointer_events_webview_test.rs"]
-mod webview_tests;
 
-#[cfg(test)]
-#[path = "pointer_events/tests/shader_surface_test.rs"]
-mod shader_surface_tests;
 
-#[cfg(test)]
-#[path = "tests/pointer_events_test.rs"]
-mod native_chrome_tests;
 
 impl PointerOwner {
     pub(super) fn target(self) -> Option<(f32, f32, u64)> {

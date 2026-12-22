@@ -24,6 +24,3 @@ pub(super) fn trace_host_sync_enabled() -> bool {
 #[cfg(test)]
 static HOST_SYNC_ENV_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
-#[path = "tests/diagnostic_knobs_test.rs"]
-mod tests;

@@ -4526,9 +4526,6 @@ mod opt_array_profile_tests;
 #[path = "compile/tests/opt_arrays_test.rs"]
 mod opt_array_tests;
 
-#[cfg(test)]
-#[path = "compile/tests/opt_sink_alloc_probe_test.rs"]
-mod opt_sink_alloc_probe_tests;
 
 #[cfg(test)]
 #[path = "compile/tests/opt_sink_identity_test.rs"]

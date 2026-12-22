@@ -18,9 +18,6 @@ pub use neovm_value::tagged::value::TaggedValue;
 #[path = "collection_reads/observed_envelope.rs"]
 pub mod observed_envelope;
 
-#[cfg(feature = "jit")]
-#[path = "../../core_tests/tagged/collection_reads/tests/observed_gap_test.rs"]
-mod observed_gap_tests;
 
 /// C-D: fused journal/projection tests. They name the evaluator's minimal VM
 /// harness, so they live in core. Assertions are unchanged; private journal

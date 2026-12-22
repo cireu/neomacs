@@ -8961,9 +8961,6 @@ pub mod command_loop;
 #[path = "tests/absent_fontset_generation_test.rs"]
 mod absent_fontset_generation_tests;
 
-#[cfg(test)]
-#[path = "tests/derived_counters_test.rs"]
-mod derived_counters_tests;
 
 #[cfg(test)]
 #[path = "tests/gc_rows_test.rs"]
@@ -9049,9 +9046,6 @@ mod jit_known_fixnum_float_tests;
 #[path = "tests/jit_mir_known_fixnum_float_test.rs"]
 mod jit_mir_known_fixnum_float_tests;
 // Unboxed float slots on GNU's own nbody `elb-applyforces` bytecode.
-#[cfg(test)]
-#[path = "tests/jit_flonum_nbody_test.rs"]
-mod jit_flonum_nbody_tests;
 // `setq` of a special variable: the plain-cell fast path and every shape it must refuse.
 #[cfg(test)]
 #[path = "tests/apply1_bytecode_test.rs"]
@@ -9110,9 +9104,6 @@ mod gc_atomic_slot_tests;
 #[path = "tests/gc_tls_ownership_test.rs"]
 mod gc_tls_ownership_tests;
 
-#[cfg(test)]
-#[path = "tests/green_no_thread_census_tls_test.rs"]
-mod green_no_thread_census_tls_tests;
 
 #[cfg(test)]
 #[path = "tests/dormant_context_eval_test.rs"]

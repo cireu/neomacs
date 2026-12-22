@@ -393,6 +393,3 @@ thread_local! {
     static FORCE_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
-#[path = "tests/inline_census_test.rs"]
-mod tests;

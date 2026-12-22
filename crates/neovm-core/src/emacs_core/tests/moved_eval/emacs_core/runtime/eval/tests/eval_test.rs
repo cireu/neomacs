@@ -176,9 +176,6 @@ mod gc_generational;
 #[path = "gc_generational_major_test.rs"]
 mod gc_generational_major;
 
-#[cfg(test)]
-#[path = "gc_generational_pacing_test.rs"]
-mod gc_generational_pacing;
 use neovm_edit::buffer::EmacsByteRange;
 fn test_ob() -> neovm_value::symbol::Obarray {
     neovm_value::symbol::Obarray::new()

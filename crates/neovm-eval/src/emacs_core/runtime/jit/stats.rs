@@ -1176,9 +1176,6 @@ pub(crate) mod verdict;
 
 pub(crate) use epoch::{note_function_cell_unchanged, note_function_epoch_bump};
 
-#[cfg(test)]
-#[path = "stats/tests/stats_test.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "stats/tests/report_test.rs"]

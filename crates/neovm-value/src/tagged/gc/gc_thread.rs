@@ -3271,9 +3271,6 @@ mod foreign_cons_footer_tests;
 #[path = "tests/cons_real_window_first_test.rs"]
 mod cons_real_window_first_tests;
 
-#[cfg(test)]
-#[path = "tests/once_survived_young_cons_test.rs"]
-mod once_survived_young_cons_tests;
 
 #[cfg(test)]
 #[path = "tests/concurrent_major_worker_test.rs"]

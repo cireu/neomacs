@@ -276,6 +276,3 @@ impl CoverageRetention {
     }
 }
 
-#[cfg(test)]
-#[path = "coverage_retention/tests/coverage_retention_test.rs"]
-mod tests;

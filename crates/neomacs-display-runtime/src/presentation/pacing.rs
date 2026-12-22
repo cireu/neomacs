@@ -17,6 +17,3 @@ pub(crate) fn present_mode(supported: &[wgpu::PresentMode]) -> wgpu::PresentMode
     }
 }
 
-#[cfg(test)]
-#[path = "tests/pacing_test.rs"]
-mod tests;

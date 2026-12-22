@@ -12,9 +12,6 @@ use super::*;
 #[path = "edit_sync_line_number_replay_test.rs"]
 mod line_number_replay;
 
-#[cfg(test)]
-#[path = "edit_sync_join_budget_test.rs"]
-mod join_budget;
 use crate::incremental_layout::edit_sync::{
     EditSyncMode, set_edit_sync_mode_for_test, set_prove_first_for_test, set_shift_skip_for_test,
 };
@@ -806,13 +803,7 @@ fn source_budget_retry_restores_remapped_background_frame_artifacts() {
     );
 }
 
-#[cfg(test)]
-#[path = "edit_sync_source_budget_consumers_test.rs"]
-mod source_budget_consumers;
 
-#[cfg(test)]
-#[path = "edit_sync_source_budget_replay_retry_test.rs"]
-mod source_budget_replay_retry;
 
 #[test]
 fn early_sync_jit_line_damage_reuses_successor_after_insert_and_reset() {

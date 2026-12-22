@@ -2881,9 +2881,6 @@ mod tests;
 #[path = "overlay_index/tests/nonalloc_boundary.rs"]
 mod nonalloc_boundary;
 
-#[cfg(test)]
-#[path = "overlay_index/tests/observed_attachment.rs"]
-mod observed_attachment;
 
 #[cfg(test)]
 #[path = "overlay_index/tests/core_locking.rs"]

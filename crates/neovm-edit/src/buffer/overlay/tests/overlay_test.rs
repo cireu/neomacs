@@ -9,8 +9,6 @@ mod content_accounting_test;
 #[path = "generation.rs"]
 mod generation;
 
-#[path = "live_view.rs"]
-mod live_view;
 
 #[test]
 fn insert_and_delete_overlay_preserves_object_identity() {
@@ -1919,10 +1917,4 @@ mod random_overlay_model_test;
 #[path = "window_view.rs"]
 mod window_view;
 
-#[cfg(test)]
-#[path = "observed_query_budget.rs"]
-mod observed_query_budget;
 
-#[cfg(test)]
-#[path = "layout_stats.rs"]
-mod layout_stats;

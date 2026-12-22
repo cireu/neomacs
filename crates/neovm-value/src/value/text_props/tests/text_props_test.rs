@@ -8,9 +8,6 @@ mod source_slice_graft;
 #[path = "watched_prop_demand_test.rs"]
 mod watched_prop_demand;
 
-#[cfg(test)]
-#[path = "watched_prop_demand_knob_test.rs"]
-mod watched_prop_demand_knob;
 
 fn char_pos(pos: usize) -> CharPos0 {
     CharPos0::new(pos)

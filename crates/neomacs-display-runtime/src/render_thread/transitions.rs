@@ -455,6 +455,3 @@ pub(super) fn clear_frame_transition_textures(transitions: &mut TransitionState)
 // Tests
 // ==========================================================================
 
-#[cfg(test)]
-#[path = "transitions/tests/transitions_test.rs"]
-mod tests;

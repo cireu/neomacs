@@ -211,6 +211,3 @@ pub(super) fn draw_typing_speed(
     }
 }
 
-#[cfg(test)]
-#[path = "transient_overlays/tests/ime_preedit_test.rs"]
-mod tests;

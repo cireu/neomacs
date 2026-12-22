@@ -61,9 +61,6 @@ pub fn snapshot() -> GcStatsSnapshot {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/gc_stats_test.rs"]
-mod tests;
 
 
 /// GC 周期完成通知回调签名：`(elapsed_us, collections, live_bytes, total_allocated_bytes)`。

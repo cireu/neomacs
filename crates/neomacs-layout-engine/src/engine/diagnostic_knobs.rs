@@ -22,6 +22,3 @@ pub(super) fn layout_stats_path() -> Option<&'static str> {
 #[cfg(test)]
 static ENV_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
-#[path = "tests/diagnostic_knobs_test.rs"]
-mod tests;

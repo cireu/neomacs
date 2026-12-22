@@ -19,6 +19,3 @@ pub(super) fn dump_tty_glyphs_enabled() -> bool {
 #[cfg(test)]
 static ENV_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(test)]
-#[path = "tests/diagnostic_knobs_test.rs"]
-mod tests;

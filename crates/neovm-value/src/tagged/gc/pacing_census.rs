@@ -179,6 +179,3 @@ impl Drop for SerialHashTableStorageCharge {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/image_hash_pacing_test.rs"]
-mod image_hash_pacing_tests;

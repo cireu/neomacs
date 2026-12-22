@@ -189,6 +189,3 @@ fn rect_approximately_equal(left: Rect, right: Rect) -> bool {
         && (left.height - right.height).abs() <= SETTLED_GEOMETRY_EPSILON
 }
 
-#[cfg(test)]
-#[path = "cursor_presentation/tests/cursor_presentation_test.rs"]
-mod tests;

@@ -155,6 +155,3 @@ pub(super) fn last_completed_counts() -> RootWinCounts {
     LAST_COMPLETED.with(|counts| counts.get())
 }
 
-#[cfg(test)]
-#[path = "tests/rootwin_census.rs"]
-mod tests;

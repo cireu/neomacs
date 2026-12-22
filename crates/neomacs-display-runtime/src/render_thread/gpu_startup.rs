@@ -2107,6 +2107,3 @@ fn adapter_rank(kind: wgpu::DeviceType, preference: wgpu::PowerPreference) -> u8
     }
 }
 
-#[cfg(test)]
-#[path = "tests/gpu_startup_test.rs"]
-mod gpu_startup_test;

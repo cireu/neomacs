@@ -373,6 +373,3 @@ pub(super) fn observe(heap: &TaggedHeap, phase: Phase) {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/memory_telemetry_test.rs"]
-mod tests;

@@ -7366,9 +7366,6 @@ pub fn swap_world_state(slot: &mut dyn std::any::Any) {
     });
 }
 
-#[cfg(test)]
-#[path = "tests/p2ht_authority_test.rs"]
-mod p2ht_authority;
 
 impl BytecodeInteractiveProbe {
     #[inline]

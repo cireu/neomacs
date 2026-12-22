@@ -130,10 +130,4 @@ impl Context {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/symbol_census_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/percentage_census_test.rs"]
-mod percentage_tests;

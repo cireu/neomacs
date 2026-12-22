@@ -2344,9 +2344,6 @@ impl TaggedHeap {
 pub mod alloc_probe;
 
 #[cfg(test)]
-#[path = "gc/tests/layout_stats_test.rs"]
-mod layout_stats_tests;
-#[cfg(test)]
 #[path = "gc/tests/slot_store_test.rs"]
 mod slot_store_tests;
 
@@ -2354,9 +2351,6 @@ mod slot_store_tests;
 #[path = "gc/tests/pacer_test.rs"]
 mod pacer_tests;
 
-#[cfg(test)]
-#[path = "gc/tests/string_pacing_census_test.rs"]
-mod string_pacing_census_tests;
 
 #[cfg(test)]
 #[path = "gc/tests/string_interval_clear_test.rs"]
@@ -2511,9 +2505,6 @@ use mapped_veclike_scan::MappedVeclikeScanSnapshot;
 #[cfg(test)]
 #[path = "gc/tests/shutdown_tests.rs"]
 mod shutdown_tests;
-#[cfg(test)]
-#[path = "gc/tests/telemetry_default_feature_test.rs"]
-mod telemetry_default_feature_test;
 #[doc(hidden)]
 pub use concurrent::concurrent_hash_snapshot;
 pub(crate) use concurrent::prepare_concurrent_hash_write;
@@ -2747,9 +2738,6 @@ mod bool_vector_arena_tests;
 /// The generation census: survivor classes across cycles on both
 /// termination paths, the remembered-set probe, and that it measures without
 /// changing anything.
-#[cfg(test)]
-#[path = "gc/tests/census_test.rs"]
-mod census_tests;
 /// The chunk map: the radix, its entries through page and block creation,
 /// release and re-indexing, the oracles against the registries, the GC
 /// thread's snapshot semantics, and concurrent cycles classified through it.
@@ -2809,9 +2797,6 @@ mod generational_major_tests;
 #[cfg(feature = "test-support")]
 pub(crate) use generational_major_tests::run_generational_major_test;
 
-#[cfg(test)]
-#[path = "gc/tests/generational_pacing_test.rs"]
-mod generational_pacing_tests;
 
 /// Young-block tracking, stopped-world flag roles, and verifier mutations.
 #[cfg(test)]

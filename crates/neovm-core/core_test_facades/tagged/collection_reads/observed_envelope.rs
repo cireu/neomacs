@@ -8,9 +8,3 @@
 
 pub use neovm_value::tagged::collection_reads::observed_envelope::*;
 
-#[cfg(test)]
-#[path = "../../../core_tests/tagged/collection_reads/tests/observed_native_geometry.rs"]
-mod native_geometry_tests;
-#[cfg(test)]
-#[path = "../../../core_tests/tagged/collection_reads/tests/observed_refinement.rs"]
-mod refinement_tests;

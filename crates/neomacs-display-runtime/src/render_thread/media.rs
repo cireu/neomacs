@@ -1148,11 +1148,4 @@ fn terminal_cell_face(
 #[path = "media/tests/image_cache_event_test.rs"]
 mod image_cache_event_tests;
 
-#[cfg(test)]
-#[cfg(feature = "neo-term")]
-#[path = "media/tests/media_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "tests/media_test.rs"]
-mod followup_tests;

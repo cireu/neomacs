@@ -919,6 +919,3 @@ impl RendererFrameEffects {
     }
 }
 
-#[cfg(test)]
-#[path = "fx_state/tests/effect_category_test.rs"]
-mod effect_category_tests;

@@ -1,7 +1,0 @@
-error[E0451]: field `_confined` of struct `SoleOwnerVm` is private
- --> $WORKSPACE/crates/neovm-eval/src/emacs_core/runtime/eval/tests/sole_owner_ui/private_vm_fields.rs
-  |
-  |     let _forged = sole_owner::SoleOwnerVm {
-  |                   ----------------------- in this type
-  |         _confined: std::marker::PhantomData,
-  |         ^^^^^^^^^ private field

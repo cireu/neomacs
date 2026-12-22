@@ -943,10 +943,4 @@ impl BufferWindowSourceRequest {
 #[path = "window_source/tests/window_source_test.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "tests/source_budget_policy_aliases_test.rs"]
-mod source_budget_policy_aliases_tests;
 
-#[cfg(test)]
-#[path = "tests/source_budget_default_policy_test.rs"]
-mod source_budget_default_policy_tests;

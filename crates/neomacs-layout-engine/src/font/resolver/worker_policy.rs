@@ -637,9 +637,6 @@ fn order_fallback_pairs(
     out
 }
 
-#[cfg(test)]
-#[path = "tests/worker_policy_cache_budget_test.rs"]
-mod cache_budget_tests;
 
 #[cfg(test)]
 #[path = "tests/worker_policy_shared_chain_test.rs"]

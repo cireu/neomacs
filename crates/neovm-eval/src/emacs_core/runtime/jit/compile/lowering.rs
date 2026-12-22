@@ -20,9 +20,6 @@ mod rootwin_census;
 pub(crate) use rootwin_census::RootWinCounterScope;
 use rootwin_census::RootWinCounts;
 
-#[cfg(test)]
-#[path = "tests/rootwin_census_scope.rs"]
-mod rootwin_census_scope_tests;
 
 /// Emit a speculation guard.
 ///

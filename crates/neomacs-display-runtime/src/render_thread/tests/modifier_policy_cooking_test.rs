@@ -7,13 +7,29 @@
 //! from Lisp must change what Emacs sees on the very next key event.
 
 use super::RenderApp;
-use super::tests::make_test_app;
-use crate::thread_comm::ConfigCommand;
+use crate::thread_comm::{ConfigCommand, ThreadComms};
 use neomacs_display_protocol::{
     EmacsModifierKey, ModifierEventKind, ModifierPolicy, ModifierSideState, OptionAsAltShape,
     RawModifiers, TransportModifierBit,
 };
+use std::sync::{Arc, Mutex};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+
+fn make_test_app() -> RenderApp {
+    let comms = ThreadComms::new();
+    let (_emacs, render) = comms.split();
+    RenderApp::new(
+        render,
+        800,
+        600,
+        "test".to_string(),
+        Arc::new(crate::render_thread::ImageRenderState::default()),
+        Arc::new((Mutex::new(Vec::new()), std::sync::Condvar::new())),
+        true,
+        #[cfg(feature = "neo-term")]
+        crate::terminal::new_shared_terminals(),
+    )
+}
 
 /// Simulate the aggregate answer `ModifiersChanged` would install.
 fn set_aggregate(app: &mut RenderApp, shift: bool, ctrl: bool, alt: bool, meta: bool) {

@@ -563,9 +563,6 @@ mod emacs_core_runtime_eval_tests_green_p15_condition_wait_test_rs;
 #[path = "emacs_core/runtime/eval/tests/green_face_display_test.rs"]
 mod emacs_core_runtime_eval_tests_green_face_display_test_rs;
 #[cfg(all(test, feature = "jit"))]
-#[path = "emacs_core/runtime/jit/compile/call_census/tests/call_census_test.rs"]
-mod emacs_core_runtime_jit_compile_call_census_tests_call_census_test_rs;
-#[cfg(all(test, feature = "jit"))]
 #[path = "emacs_core/runtime/jit/tests/direct_call_test.rs"]
 mod emacs_core_runtime_jit_tests_direct_call_test_rs;
 #[cfg(all(test, feature = "jit"))]

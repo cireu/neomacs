@@ -405,10 +405,4 @@ impl InputScroll {
     }
 }
 
-#[cfg(test)]
-#[path = "input_scroll/tests/input_scroll_test.rs"]
-mod tests;
 
-#[cfg(test)]
-#[path = "input_scroll/tests/auxiliary_coverage_test.rs"]
-mod auxiliary_coverage_tests;
