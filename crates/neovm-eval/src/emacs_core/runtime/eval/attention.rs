@@ -122,14 +122,6 @@ pub(super) fn attention_of(quit_flag: Value, throw_on_input: Value, overrides: b
     if overrides {
         word |= AttentionBit::CompilerOverrides as u32;
     }
-    #[cfg(feature = "jit")]
-    if crate::emacs_core::jit::compile::jit_force_slow_spec() {
-        word |= AttentionBit::ForceSlowSpec as u32;
-    }
-    #[cfg(feature = "jit")]
-    if crate::emacs_core::jit::stats::inline_census::enabled() {
-        word |= AttentionBit::InlineCensus as u32;
-    }
     word
 }
 

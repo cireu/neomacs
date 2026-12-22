@@ -123,8 +123,6 @@ impl Drop for SerialParkedLease {
 #[derive(Debug)]
 struct SerialParkedRoots {
     lease: SerialParkedLease,
-    #[cfg(feature = "jit")]
-    jit: crate::emacs_core::jit::green_owner::ParkedJit,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -521,9 +519,6 @@ impl Context {
         //    collecting stop.
         self.tagged_heap.close_alloc_regions();
         // 2. Capture JIT pins before host-binding exchange.
-        #[cfg(feature = "jit")]
-        let parked_jit = crate::emacs_core::jit::green_owner::ParkedJit::prepare(self)
-            .expect("serial turn JIT root preparation must succeed before collect park");
         // 3. Swap in-place buffer bindings out into `specpdl`/slab BEFORE
         //    tracing private roots (Catch 2).
         let parked = self.park_owner();
@@ -536,8 +531,6 @@ impl Context {
         super::super::for_each_thread_local_root_source(heap_id, gc_epoch, scan, |_, collect| {
             collect(&mut roots);
         });
-        #[cfg(feature = "jit")]
-        roots.extend_from_slice(parked_jit.roots());
         // 5. Reserve, finalize, and publish `RootBatchLease` into the heap's
         //    `TransportRootTable` (traced by `EraCore::collect_stopped_kind`
         //    via `collect_shared_root_gc_roots`).
@@ -596,8 +589,6 @@ impl Context {
             world,
             parked_roots: Some(SerialParkedRoots {
                 lease: parked_lease,
-                #[cfg(feature = "jit")]
-                jit: parked_jit,
             }),
             saved_thread_id,
             sim_native_tables,
@@ -827,11 +818,6 @@ impl Context {
             // Restore JIT pins with explicit heap identity (`pin_redefined_function_for_heap`,
             // F1) while `lease` still roots them, before `resume_owner` swaps host bindings
             // back in (Catch 2).
-            #[cfg(feature = "jit")]
-            parked_roots
-                .jit
-                .resume(self)
-                .expect("the original serial owner resumes in its own heap");
             self.resume_owner(host.parked);
             let lease = match &mut parked_roots.lease {
                 SerialParkedLease::Green(id) => {

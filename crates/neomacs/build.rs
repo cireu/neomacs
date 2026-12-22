@@ -29,26 +29,6 @@ use build_support::{
 // macro feeds `include!` and the `rerun-if-changed` watcher in main(), so the
 // two can never disagree (a watch path that names nothing makes cargo treat
 // the file as changed on every invocation and rebuild this crate forever).
-macro_rules! shim_names_rel {
-    () => {
-        "../neovm-eval/src/emacs_core/runtime/jit/shim_names.rs"
-    };
-}
-include!(shim_names_rel!());
-
-/// R2-B5: export the `neovm_jit_*` shims into the `neomacs` binary's dynamic
-/// symbol table (Linux + `jit` only) so the AOT preload `.so` resolves them at
-/// dlopen. Targets ONLY the `neomacs` bin (`rustc-link-arg-bin=neomacs=`), not
-/// any test or example.
-fn export_jit_shims_for_aot(target_os: &str) {
-    if target_os != "linux" || env::var_os("CARGO_FEATURE_JIT").is_none() {
-        return;
-    }
-    println!("cargo:rustc-link-arg-bin=neomacs=-rdynamic");
-    for shim in NEOVM_JIT_SHIM_NAMES {
-        println!("cargo:rustc-link-arg-bin=neomacs=-Wl,--export-dynamic-symbol={shim}");
-    }
-}
 
 fn emit_build_provenance() -> Result<(), Box<dyn std::error::Error>> {
     // Only source- and toolchain-derived values belong in the binary. In
@@ -263,8 +243,6 @@ fn git_path(worktree_root: &Path, name: &str) -> io::Result<Option<PathBuf>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     emit_build_provenance()?;
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    println!("cargo:rerun-if-changed={}", shim_names_rel!());
-    export_jit_shims_for_aot(&target_os);
     if target_os == "windows" {
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         match target_env.as_str() {

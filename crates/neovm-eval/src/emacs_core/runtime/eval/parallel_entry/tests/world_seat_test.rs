@@ -567,8 +567,6 @@ fn with_live_full_green_era_pre_freeze_cons(
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     crate::emacs_core::eval::parallel_entry::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(
@@ -1615,8 +1613,6 @@ fn l67b_b43_lisp_cons_reaching_maybe_gc_while_entry0_frozen() {
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     crate::emacs_core::eval::parallel_entry::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(

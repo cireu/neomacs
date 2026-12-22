@@ -287,7 +287,7 @@ fn bytecode_lazy_iterative_admission_preserves_shared_layout_and_eager_fallback(
         closure_slot_count: usize,
         extra_slots: Vec<Value>,
         #[cfg(feature = "jit")]
-        runtime: Option<crate::emacs_core::jit::Runtime>,
+        runtime: Option<neovm_value::value::jit_runtime::Runtime>,
         lazy_gnu_code: Option<std::sync::Arc<LazyGnuCode>>,
     }
     assert_eq!(

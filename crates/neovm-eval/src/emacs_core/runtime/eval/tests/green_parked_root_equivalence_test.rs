@@ -104,10 +104,6 @@ fn parked_roots_equal_full_census_without_world_plus_parked_tls() {
             arg: Value::NIL,
             debug_on_exit: false,
         });
-        crate::emacs_core::jit::cache::pin_redefined_function(
-            intern("g3f-census-redefined"),
-            source,
-        );
         source
     };
 

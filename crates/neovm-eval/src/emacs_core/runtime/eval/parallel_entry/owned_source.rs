@@ -644,9 +644,6 @@ impl OwnedSourceCarriersClosed {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/owned_source_jit_cache_test.rs"]
-mod jit_cache_tests;
 
 type JitBackend = Effect<JitCache, super::source_jit_backend::SourceJitBackend>;
 
@@ -686,9 +683,6 @@ impl OwnedSourceCacheClosed {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/owned_source_jit_backend_test.rs"]
-mod jit_backend_tests;
 
 type JitCompiler = Effect<JitBackend, super::source_jit_compiler::SourceJitCompiler>;
 
@@ -742,6 +736,3 @@ pub(in crate::emacs_core::eval::parallel_entry) use keeper_service::{
 #[cfg(test)]
 pub(in crate::emacs_core::eval::parallel_entry) use bootstrap::era_fixture;
 
-#[cfg(test)]
-#[path = "tests/owned_source_jit_compiler_test.rs"]
-mod jit_compiler_tests;

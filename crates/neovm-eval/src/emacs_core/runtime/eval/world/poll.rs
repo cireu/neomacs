@@ -21,21 +21,9 @@ pub(crate) fn poll_vm_back_edge(
     owner: &mut Mutator<'_>,
     roots: impl FnOnce() -> Result<Vec<SharedRoot>, RendezvousError>,
 ) -> Result<PollOutcome, RendezvousError> {
-    crate::emacs_core::jit::parallel::assert_not_in_nmjit_leaf_call("poll_vm_back_edge");
     owner.poll(roots)
 }
 
-/// Called by the `nmjit` `CallConv::PreserveAll` safepoint slow path
-/// (`JIT-MODERN-r1` Q3) after linking `NativeFrameAnchor` into
-/// `OwnerRuntimeV2::last_native_frame`, so `roots` publishes BOTH the owner
-/// engine's roots and exact Cranelift `UserStackMap` native roots.
-pub(crate) fn poll_nmjit_safepoint(
-    owner: &mut Mutator<'_>,
-    roots: impl FnOnce() -> Result<Vec<SharedRoot>, RendezvousError>,
-) -> Result<PollOutcome, RendezvousError> {
-    crate::emacs_core::jit::parallel::assert_not_in_nmjit_leaf_call("poll_nmjit_safepoint");
-    owner.poll(roots)
-}
 
 /// Allocation-region refill. Requests a stop, then parks through [`Mutator::poll`].
 /// The closure is the complete `publish_scan` batch and runs only on that slow path.

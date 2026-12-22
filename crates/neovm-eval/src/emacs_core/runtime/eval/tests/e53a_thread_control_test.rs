@@ -90,8 +90,6 @@ where
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(
@@ -1334,8 +1332,6 @@ fn e53a_row6_parallel_only_deadlock_detected_by_parallel_owner_park_path() {
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(
@@ -1525,8 +1521,6 @@ fn e53a_row6_parallel_active_or_native_wait_blocks_false_deadlock() {
 #[test]
 fn e53a_row6_baton_only_deadlock_verdict_unchanged() {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut ev =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     ev.start_green_threads().expect("start Green threads");
@@ -1558,8 +1552,6 @@ fn e53a_row6_baton_only_deadlock_verdict_unchanged() {
 #[test]
 fn e53a_s_track_newborn_baton_signal_deferred_until_body_entry() {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut ev =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     ev.start_green_threads().expect("start Green threads");
@@ -1597,8 +1589,6 @@ fn e53a_s_track_newborn_baton_signal_deferred_until_body_entry() {
 #[test]
 fn e53a_active_serial_park_scope_refuses_foreign_context_with_exact_identity() {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
 
     struct NoopParkPort {
         home: SerialHome,

@@ -26,12 +26,6 @@ mod host_cfg;
 // the `rerun-if-changed` watcher, so the two can never disagree again (a watch
 // path that names nothing makes cargo treat the file as changed on every
 // invocation and rebuild this crate forever).
-macro_rules! shim_names_rel {
-    () => {
-        "../neovm-eval/src/emacs_core/runtime/jit/shim_names.rs"
-    };
-}
-include!(shim_names_rel!());
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
@@ -108,10 +102,6 @@ fn main() {
         manifest_dir
             .join("build_support/generated_lisp.rs")
             .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join(shim_names_rel!()).display()
     );
 }
 

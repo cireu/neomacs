@@ -267,8 +267,6 @@ fn c1_forgotten_run_access_pins_in_slice_and_blocks_all_stopped() {
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     crate::emacs_core::eval::parallel_entry::source_entry::install_inactive_source_module_probe_for_test();
 
@@ -368,8 +366,6 @@ fn c1_real_thread_stop_during_slab_lease_stretch_excludes_collector_until_drop()
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     crate::emacs_core::eval::parallel_entry::source_entry::install_inactive_source_module_probe_for_test();
 

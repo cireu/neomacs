@@ -1085,13 +1085,7 @@ mod parked_root_equivalence_tests;
 #[path = "../tests/green_root_lifecycle_test.rs"]
 mod root_lifecycle_tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "../tests/green_jit_switch_test.rs"]
-mod jit_switch_tests;
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "../tests/green_jit_inline2_test.rs"]
-mod jit_inline2_tests;
 
 #[cfg(test)]
 #[path = "../tests/green_signal_depth_test.rs"]

@@ -498,28 +498,6 @@ fn inhibit_quit_preserves_quit_requested_while_all_lisp_readers_see_t() {
     .expect("define bytecode reader functions");
     // Compile both bytecode readers to the native JIT tier when JIT is enabled,
     // and assert `is_compiled_for_test` so the test genuinely exercises JIT codegen.
-    #[cfg(feature = "jit")]
-    {
-        use crate::emacs_core::bytecode::chunk::ByteCodeFunctionExt;
-        use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        for name in ["qtest-read-qf-bc", "qtest-read-qf-alias-bc"] {
-            let bc_val = ctx
-                .eval_str(&format!("(symbol-function '{name})"))
-                .expect("symbol-function");
-            let bc = bc_val.get_bytecode_data().expect("bytecode function");
-            // SAFETY: this test owns the sole `Context` on this thread.
-            unsafe {
-                crate::emacs_core::jit::cache::prepare_entry_for_test(&mut ctx, bc);
-            }
-            assert!(
-                crate::emacs_core::jit::cache::is_compiled_for_test(
-                    bc.jit_runtime().compiled_id_or_assign()
-                ),
-                "{name} must reach JIT compiled tier so the test exercises JIT quit-flag reads"
-            );
-        }
-    }
     assert_eq!(ctx.eval_str("(qtest-read-qf-bc)").unwrap(), Value::NIL);
     assert_eq!(
         ctx.eval_str("(qtest-read-qf-alias-bc)").unwrap(),
@@ -1089,19 +1067,6 @@ fn s2_new_cg_during_unwind_cleanup_counts_as_one_not_two() {
 #[cfg(feature = "jit")]
 #[test]
 fn n1_jit_inline_varbind_refuses_quit_flag_and_clears_pending_request() {
-    let qf = neovm_value::intern::intern("quit-flag");
-    assert!(
-        crate::emacs_core::jit::compile::inline_vars::is_quit_flag_symbol(qf),
-        "N1: is_quit_flag_symbol must recognize quit-flag"
-    );
-    assert!(
-        crate::emacs_core::jit::compile::inline_vars::bind_site(qf.to_raw()).is_none(),
-        "N1: JIT inline bind_site must refuse quit-flag"
-    );
-    assert!(
-        crate::emacs_core::jit::compile::inline_vars::set_site(qf.to_raw()).is_none(),
-        "N1: JIT inline set_site must refuse quit-flag"
-    );
 
     let mut ctx = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
     ctx.set_inhibit_quit_value(Value::T);

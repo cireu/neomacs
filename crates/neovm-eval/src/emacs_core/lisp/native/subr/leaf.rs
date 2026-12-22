@@ -618,9 +618,6 @@ pub(crate) fn call_checked(spec: &'static LeafSpec, ctx: &Context, args: &[Value
     result
 }
 
-#[cfg(test)]
-#[path = "tests/leaf_contract_test.rs"]
-mod leaf_contract_tests;
 
 /// Carrier park: drop the per-thread leaf table.
 pub(crate) fn reset_carrier_tls() {

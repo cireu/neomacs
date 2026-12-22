@@ -38,12 +38,6 @@ impl Context {
         {
             return false;
         }
-        #[cfg(feature = "jit")]
-        if crate::emacs_core::jit::cache::native_depth() != 0
-            || crate::emacs_core::jit::bg::pending_count() != 0
-        {
-            return false;
-        }
         true
     }
 
@@ -378,9 +372,6 @@ mod tests;
 #[path = "tests/symbol_fixture.rs"]
 mod symbol_fixture;
 
-#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
-#[path = "tests/function_boundary.rs"]
-mod function_boundary;
 
 #[cfg(all(test, not(feature = "gc-memory-telemetry")))]
 #[path = "tests/intern_boundary.rs"]

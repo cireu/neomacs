@@ -61,45 +61,10 @@ impl Context {
     #[doc(hidden)]
     pub fn trace_jit_redefined_functions(
         &self,
-        heap_id: usize,
-        visit: &mut dyn FnMut(Value),
+        _heap_id: usize,
+        _visit: &mut dyn FnMut(Value),
         called: &mut Vec<SymId>,
     ) {
-        let symbol_mode = self.symbol_mode();
-        use crate::emacs_core::jit::cache;
-        called.clear();
-        if !cache::has_redefined_pins() {
-            return;
-        }
-        called.extend(
-            self.specpdl
-                .iter()
-                .chain(
-                    self.suspended_thread_bindings
-                        .iter()
-                        .flat_map(|state| state.specpdl.iter()),
-                )
-                .filter_map(|entry| match entry {
-                    SpecBinding::Backtrace { function, .. }
-                    | SpecBinding::Backtrace1 { function, .. }
-                    | SpecBinding::Backtrace2 { function, .. }
-                    | SpecBinding::BacktraceNative { function, .. } => {
-                        function.as_symbol_id(symbol_mode)
-                    }
-                    _ => None,
-                }),
-        );
-        called.sort_unstable_by_key(|sym| sym.to_raw());
-        called.dedup();
-        cache::trace_redefined_pins(
-            heap_id,
-            &|sym| {
-                called
-                    .binary_search_by_key(&sym.to_raw(), |s| s.to_raw())
-                    .is_ok()
-            },
-            visit,
-        );
         called.clear();
     }
 
@@ -251,38 +216,6 @@ impl Context {
                 "an unboxed-float tag word reached the JIT root window"
             );
             visit(root);
-        }
-        #[cfg(feature = "jit")]
-        if let Some(era_cache) = self.cached_nmjit_era.as_deref() {
-            let anchors = era_cache
-                .active_native_anchors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !anchors.is_empty() {
-                group("nmjit_native");
-                let mut live_ids = Vec::new();
-                for &anchor_addr in anchors.iter() {
-                    let anchor =
-                        anchor_addr as *const crate::emacs_core::jit::parallel::NativeFrameAnchor;
-                    // SAFETY: every anchor in `active_native_anchors` is pushed by
-                    // `MainNativeAnchorRootGuard` in `run_nmjit_dispatch_on_main`
-                    // before any GC-capable call inside `on_poll` and removed
-                    // before `nmjit_poll_slow_rust` unlinks `NativeFrameAnchor`.
-                    if let Err(err) = unsafe {
-                        crate::emacs_core::jit::parallel::push_native_roots(
-                            anchor,
-                            &era_cache.registry,
-                            &mut live_ids,
-                            &mut |_, val| visit(val),
-                        )
-                    } {
-                        eprintln!(
-                            "neomacs fatal: nmjit native root tracing failed during GC ({err:?}); aborting fail-closed"
-                        );
-                        std::process::abort();
-                    }
-                }
-            }
         }
         for frame in &self.bc_frames {
             if frame.fun.is_heap_object()

@@ -29,83 +29,9 @@ pub(crate) fn c5_function_epoch_probe() -> Option<fn() -> u64> {
 
 #[cfg(all(any(test, feature = "test-support"), feature = "jit"))]
 fn c5_jit_epoch_total() -> u64 {
-    crate::emacs_core::jit::stats::epoch::EpochCounters::snapshot().total()
+    0
 }
 
-/// Private origin for exact-tier fixtures. Own-crate tests call this directly;
-/// higher-crate callers retain the signed authority wrapper below.
-#[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-pub(crate) fn install_exact_tier_leaf_for_test(
-    context: &mut crate::emacs_core::eval::Context,
-    function: neovm_value::value::Value,
-    tier: crate::emacs_core::jit::compile::opt_census::SelectedTier,
-) -> std::rc::Rc<crate::emacs_core::jit::compile::CompiledLeaf> {
-    use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
-    use crate::emacs_core::jit::compile::lowering::RegallocPolicy;
-    use crate::emacs_core::jit::compile::opt_census::SelectedTier;
-    use crate::emacs_core::jit::compile::{
-        self, CompileRequest, OptAdmit, OptEarlyMode, OptMode, OptProfitMode,
-    };
-    use crate::emacs_core::jit::tier2::{CompileTier, T2Upgrade};
-    // This thread owns only compiler scalar overrides. The non-Send guard
-    // restores them on early return and assertion failures on this thread.
-    struct Settings(std::marker::PhantomData<std::rc::Rc<()>>);
-    static_assertions::assert_not_impl_any!(Settings: Send, Sync);
-    impl Drop for Settings {
-        fn drop(&mut self) {
-            compile::force_opt_for_test(None, None);
-            compile::force_opt_profit_for_test(None);
-            compile::force_opt_require_osr_for_test(None);
-            compile::force_opt_early_for_test(None);
-            crate::emacs_core::jit::stats::force_observe_for_test(Default::default());
-        }
-    }
-    let _settings = Settings(std::marker::PhantomData);
-    crate::emacs_core::jit::stats::force_observe_for_test(
-        crate::emacs_core::jit::stats::ObserveOverride {
-            entry_count: true,
-            ..Default::default()
-        },
-    );
-    let (mode, regalloc, request_tier, _selected) = match tier {
-        SelectedTier::Baseline => (
-            OptMode::Off,
-            RegallocPolicy::Auto,
-            CompileTier::Plain,
-            SelectedTier::Baseline,
-        ),
-        SelectedTier::Mir => (
-            OptMode::Legacy,
-            RegallocPolicy::Full,
-            CompileTier::Plain,
-            SelectedTier::Mir,
-        ),
-        SelectedTier::Opt => (
-            OptMode::Opt,
-            RegallocPolicy::Full,
-            CompileTier::Upgrade(T2Upgrade::Feedback),
-            SelectedTier::Opt,
-        ),
-        SelectedTier::Aot => panic!("exact-tier fixture cannot compile AOT"),
-    };
-    compile::force_opt_for_test(Some(mode), Some(OptAdmit::ALL));
-    compile::force_opt_profit_for_test(Some(OptProfitMode::Off));
-    compile::force_opt_require_osr_for_test(Some(false));
-    compile::force_opt_early_for_test(Some(OptEarlyMode::Off));
-    let source = function.get_bytecode_data().expect("rooted source");
-    let leaf = compile::compile_bytecode_function_requested(
-        source,
-        Some(context.obarray()),
-        CompileRequest {
-            regalloc,
-            bypass_profit_gate: true,
-            origin: crate::emacs_core::jit::stats::CompileOrigin::Direct,
-            tier: request_tier,
-        },
-    )
-    .expect("exact requested native tier compiles");
-    crate::emacs_core::jit::cache::install_leaf_for_test(context, source, leaf)
-}
 
 /// TA2 authority fence.
 pub mod authority {
@@ -150,12 +76,6 @@ pub mod authority {
         crate::emacs_core::builtins::run_inline_subr_kinds_follow_the_gnu_inline_opcode_shape_fixture(make_context);
     }
 
-    /// Peer 5701: force the spec-shim comparison policy and restore exact prior overrides.
-    /// The opaque guard stays on this thread; no effective-policy readers are exported.
-    #[cfg(all(feature = "test-support", feature = "jit"))]
-    pub fn spec_shim_policy_scope_for_test(slow: bool) -> impl Drop {
-        crate::emacs_core::jit::compile::spec_shim_policy_scope_for_test(slow)
-    }
 
     /// Peer 5699: run the private-state fixture with core's real Context factory.
     /// The driver retains the original assertions; no private handle escapes.
@@ -1064,62 +984,12 @@ pub mod authority {
         );
     }
 
-    /// Fence delegate: force the JIT profitability gate override. The
-    /// original writes a thread-local test override, so it is fence-only
-    /// (no static/Cell behind a VIS route). jit-only: the knob lives in the
-    /// cfg(feature = "jit") compiler module.
-    #[cfg(feature = "jit")]
-    pub fn force_profit_gate_for_test(on: bool) {
-        crate::emacs_core::jit::compile::force_profit_gate_for_test(on)
-    }
 
-    /// P2 test-target combo fence (N2 TLS write): force the AOT enabled seam
-    /// for the moved eval AOT benches.  The seam stays pub(crate) in its owning
-    /// module; this fence is its only cross-crate route.
-    #[cfg(feature = "jit")]
-    pub fn aot_set_forced_enabled_for_test(v: bool) {
-        crate::emacs_core::jit::aot::test_support::set_forced_enabled(v);
-    }
 
-    /// P2 test-target combo fence (N2 TLS write): inject a pre-loaded AOT unit
-    /// by content hash for the moved eval AOT benches.  The seam stays
-    /// pub(crate); the unit type is A-prime-widened as a read surface.
-    #[cfg(feature = "jit")]
-    pub fn aot_inject_unit_for_test(
-        content_hash: u128,
-        unit: std::sync::Arc<crate::emacs_core::jit::compile::LoadedUnit>,
-    ) {
-        crate::emacs_core::jit::aot::test_support::inject_unit(content_hash, unit);
-    }
 
-    /// P2 test-target combo fence (N2 TLS reset): clear every AOT test
-    /// override.  The raw reset stays pub(crate) with no A-prime.
-    #[cfg(feature = "jit")]
-    pub fn aot_reset_for_test() {
-        crate::emacs_core::jit::aot::test_support::reset();
-    }
 
-    /// P2 test-target combo fence (N2 TLS reset): drop the compiled-leaf
-    /// cache.  The raw clear stays pub(crate) with no A-prime.
-    #[cfg(feature = "jit")]
-    pub fn clear_jit_cache_for_test() {
-        crate::emacs_core::jit::cache::clear_with_serial_receipt().expect("serial jit grace");
-    }
 
-    /// P2 test-target combo fence (N2 TLS reset): zero this thread's
-    /// compile-stall aggregate.  The raw reset stays pub(crate) with no
-    /// A-prime.
-    #[cfg(feature = "jit")]
-    pub fn reset_compile_stats_for_test() {
-        crate::emacs_core::jit::stats::reset_compile_stats();
-    }
 
-    /// Fence delegate for the native-leaf depth counter. The counter stays
-    /// `pub(crate)` on the JIT cache; callers copy one `u32` out.
-    #[cfg(feature = "jit")]
-    pub fn native_depth_for_test() -> u32 {
-        crate::emacs_core::jit::cache::native_depth()
-    }
 
     /// Fence delegate: arm the next Main select park for one pending connect.
     /// `Control` and the park types stay crate-private. The channels and the
@@ -1156,28 +1026,8 @@ pub mod authority {
         context.main_select_peers_blocked_for_test()
     }
 
-    /// Fence delegates for the JIT tiering test knobs (writes to the
-    /// function's runtime state; no &mut Runtime escapes).
-    #[cfg(feature = "jit")]
-    pub fn jit_mark_hot_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction) {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).set_hot_for_test()
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn jit_mark_cold_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction) {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).set_cold_for_test()
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn jit_compiled_id_or_assign_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> u64 {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function)
-            .compiled_id_or_assign()
-    }
 
     /// Fence delegate for the pending-timer service (runs Lisp callbacks;
     /// state-changing, so it is fence-only).
@@ -1190,35 +1040,9 @@ pub mod authority {
     // ---- eval_test re-home providers (P1-CLASSES-ALL-CRATES; peer 19:17Z
     // early feedback applied: reads copy out, writes are FENCE). ----
 
-    /// FENCE delegate: value-side Tier-0 pin write (N2/N3; the Atomic stays in
-    /// value and is never handed out).
-    pub fn set_force_interpret_for_test(state: &crate::emacs_core::jit::RuntimeState, on: bool) {
-        neovm_value::test_support::authority::set_force_interpret_for_test(state, on);
-    }
 
-    /// Copied JIT tiering reads (C4: values copy out; no runtime reference
-    /// escapes the call).
-    #[cfg(feature = "jit")]
-    pub fn jit_patched_prefix_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> usize {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).patched_prefix()
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn jit_is_hot_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction) -> bool {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).is_hot()
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn jit_compiled_id_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> Option<u64> {
-        use crate::emacs_core::jit::RuntimeStateTieringExt;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).compiled_id()
-    }
 
     /// Data-only audited legacy value write on the Context's obarray view
     /// (N3 FENCE).
@@ -1271,43 +1095,10 @@ pub mod authority {
         );
     }
 
-    /// FENCE delegates for the JIT force knobs (thread-local test overrides;
-    /// N2: the writes go through the fence, no static/Cell is exposed).
-    #[cfg(feature = "jit")]
-    pub fn force_inline_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::inline::force_inline_for_test(on)
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_inline_predicates_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_inline_predicates_for_test(on)
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_inline_arith_for_test(on: bool) {
-        crate::emacs_core::jit::compile::force_inline_arith_for_test(on)
-    }
 
-    /// Drop-scope restore of the per-thread inline-arith override.
-    /// `jit_inline_arith_on` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[must_use = "inline arith returns to its previous value when the guard drops"]
-    pub fn inline_arith_scope_for_test(on: bool) -> impl Drop {
-        struct Guard(bool);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                crate::emacs_core::jit::compile::force_inline_arith_for_test(self.0);
-            }
-        }
-        let was_on = crate::emacs_core::jit::compile::jit_inline_arith_on();
-        crate::emacs_core::jit::compile::force_inline_arith_for_test(on);
-        Guard(was_on)
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_profit_defer_for_test(factor: Option<u32>) {
-        crate::emacs_core::jit::force_profit_defer_for_test(factor)
-    }
 
     /// FENCE delegate: set the eval-depth limit for the re-homed test (N2/N3
     /// write; the field stays private and the read copies out).
@@ -1331,30 +1122,8 @@ pub mod authority {
         ctx.noninteractive = noninteractive;
     }
 
-    /// FENCE delegate: arm the JIT background-compile test mode (mode-arming
-    /// guard constructor; N2 writes a thread-local override). `BgMode` is the
-    /// VIS plain enum; the scope type stays private.
-    #[cfg(feature = "jit")]
-    #[allow(private_interfaces)]
-    pub fn enter_test_mode_for_test(
-        mode: crate::emacs_core::jit::BgMode,
-    ) -> crate::emacs_core::jit::bg::TestModeScope {
-        crate::emacs_core::jit::bg::TestModeScope::enter(mode)
-    }
 
-    /// FENCE: whether inline-arith lowering is on (widening hub, #1871). The
-    /// knobs module stays private; this copies the boolean out.
-    #[cfg(feature = "jit")]
-    pub fn jit_inline_arith_on_for_test() -> bool {
-        crate::emacs_core::jit::compile::jit_inline_arith_on()
-    }
 
-    /// FENCE: the current JIT background-compile mode (widening hub, #1871).
-    /// The `bg` module stays private; `BgMode` is the public plain enum.
-    #[cfg(feature = "jit")]
-    pub fn bg_mode_for_test() -> crate::emacs_core::jit::BgMode {
-        crate::emacs_core::jit::bg::mode()
-    }
 
     /// FENCE delegate: publish a Rust-local fixture value as a GC root.
     ///
@@ -1432,60 +1201,8 @@ pub mod authority {
         Opt,
     }
 
-    /// Opaque witness for an installed exact-tier leaf. The compiler knob
-    /// types, the `CompiledLeaf` handle and the cache entry never leave eval;
-    /// only the copied tier identity and the entry counter are readable.
-    #[cfg(feature = "jit")]
-    pub struct ExactTierWitness {
-        selected: ExactTier,
-        leaf: std::rc::Rc<crate::emacs_core::jit::compile::CompiledLeaf>,
-    }
 
-    #[cfg(feature = "jit")]
-    impl ExactTierWitness {
-        /// The code producer the cache actually selected for this leaf.
-        pub fn selected(&self) -> ExactTier {
-            self.selected
-        }
 
-        /// Native entries observed by the installed leaf's prologue counter.
-        pub fn entry_count(&self) -> u64 {
-            self.leaf
-                .obs
-                .entry_counter()
-                .expect("native entry witness")
-                .get()
-        }
-    }
-
-    /// FENCE: compile `function` at exactly `tier`'s code producer, install
-    /// the leaf in `context`'s cache for the next call, and return the opaque
-    /// witness. Thread-local compiler overrides are restored on scope exit;
-    /// the compiler's knob types and the leaf handle never escape eval.
-    #[cfg(feature = "jit")]
-    pub fn install_exact_tier_for_test(
-        context: &mut crate::emacs_core::eval::Context,
-        function: neovm_value::value::Value,
-        tier: ExactTier,
-    ) -> ExactTierWitness {
-        use crate::emacs_core::jit::compile::opt_census::SelectedTier;
-        let requested = match tier {
-            ExactTier::Baseline => SelectedTier::Baseline,
-            ExactTier::Mir => SelectedTier::Mir,
-            ExactTier::Opt => SelectedTier::Opt,
-        };
-        let leaf = super::install_exact_tier_leaf_for_test(context, function, requested);
-        let observed = match leaf.selected_tier() {
-            SelectedTier::Baseline => ExactTier::Baseline,
-            SelectedTier::Mir => ExactTier::Mir,
-            SelectedTier::Opt => ExactTier::Opt,
-            other => panic!("unexpected selected tier: {other:?}"),
-        };
-        ExactTierWitness {
-            selected: observed,
-            leaf,
-        }
-    }
 
     /// P1-CLASSES-ALL-CRATES C3 FENCE (value wave-2 V1 r2): disjoint borrows
     /// of the Context's obarray and its mutable tagged-heap view, for the
@@ -1509,72 +1226,9 @@ pub mod authority {
         // SAFETY: the caller upholds the split-accessor contract above.
         unsafe { context.obarray_and_tagged_heap_mut() }
     }
-    /// Re-homed jit/tests BOOT-FULL batch: thread-local HOF-inline override
-    /// write (`NEOVM_JIT_HOF_INLINE` is a process knob).
-    #[cfg(feature = "jit")]
-    pub fn force_hof_inline_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_hof_inline_for_test(on);
-    }
-    /// Re-homed jit switch_dispatch BOOT-FULL batch: enter the LEGACY backend
-    /// scope (scalar per-thread compiler override; restored on drop).
-    #[cfg(feature = "jit")]
-    #[must_use = "the backend override ends when the returned guard is dropped"]
-    pub fn enter_legacy_opt_mode_for_test() -> impl Drop {
-        crate::emacs_core::jit::compile::opt_mode_scope_for_test(
-            crate::emacs_core::jit::compile::OptMode::Legacy,
-        )
-    }
 
-    /// Re-homed jit switch_dispatch BOOT-FULL batch: observe compile stats
-    /// (including the MIR verdict) for the duration of `f`, restoring the
-    /// thread override on exit (including panic).
-    #[cfg(feature = "jit")]
-    pub fn with_stats_observation_for_test<R>(f: impl FnOnce() -> R) -> R {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::emacs_core::jit::stats::force_observe_for_test(Default::default());
-            }
-        }
-        crate::emacs_core::jit::stats::force_observe_for_test(
-            crate::emacs_core::jit::stats::ObserveOverride {
-                stats: true,
-                naming: false,
-                entry_count: false,
-            },
-        );
-        let _restore = Restore;
-        f()
-    }
-    /// Re-homed jit fixture DRIVER: the ordered fixture protocol with early
-    /// per-form compilation. It evaluates forms and installs JIT cache
-    /// entries, so it is AUTHORITY rather than VIS; SAFE (`&mut Context`
-    /// proves ownership; the returned Value is standard).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn eval_fixture_program(
-        ev: &mut crate::emacs_core::eval::Context,
-        program: &str,
-    ) -> Result<neovm_value::value::Value, neovm_value::error::EvalError> {
-        super::jit_fixture::eval_fixture_program(ev, program)
-    }
 
-    /// Re-homed jit fixture DRIVER with an explicit prepared-function list;
-    /// same contract as [`eval_fixture_program`].
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn eval_fixture_program_named(
-        ev: &mut crate::emacs_core::eval::Context,
-        program: &str,
-        names: &[&str],
-    ) -> Result<neovm_value::value::Value, neovm_value::error::EvalError> {
-        super::jit_fixture::eval_fixture_program_named(ev, program, names)
-    }
 
-    /// Re-homed jit spec-pair batch: thread-local FORCE-SLOW-SPEC override
-    /// write (N2).
-    #[cfg(feature = "jit")]
-    pub fn force_slow_spec_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_slow_spec_for_test(on);
-    }
 
     /// P1 CCONV family N2: set the memo policy for one test context. The
     /// memo state stays private; the fence is the only cross-crate write.
@@ -1630,96 +1284,17 @@ pub mod authority {
         context.cconv_memo.trusted().trusted_cells().to_vec()
     }
 
-    /// FENCE: opaque identity of the compiled leaf cached for `id`.
-    /// Copy + Eq. The pointer stays on the pub(crate) cache helper.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn compiled_leaf_identity_for_test(id: u64) -> Option<LeafIdentity> {
-        crate::emacs_core::jit::cache::compiled_leaf_ptr_for_test(id)
-            .map(|ptr| LeafIdentity::from_address(ptr as usize))
-    }
 
-    /// FENCE: opaque identity of the installed OSR leaf at this header.
-    /// Copy + Eq. The pointer stays on the pub(crate) cache helper.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn osr_leaf_identity_for_test(
-        func: &crate::emacs_core::bytecode::ByteCodeFunction,
-        pc: usize,
-    ) -> Option<LeafIdentity> {
-        crate::emacs_core::jit::cache::osr_leaf_ptr_for_test(func, pc)
-            .map(|ptr| LeafIdentity::from_address(ptr as usize))
-    }
 
     /// Retained entry-code identity, copied without exposing an executable pointer.
     #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub struct NativeEntryIdentityForTest(usize);
 
-    /// Owned, owner-thread leaf capability. Private fields prevent construction
-    /// without retaining the real cache Rc; the Rc makes this handle !Send.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub struct RetainedLeafForTest {
-        leaf: std::rc::Rc<crate::emacs_core::jit::compile::CompiledLeaf>,
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    impl RetainedLeafForTest {
-        pub fn retired(&self) -> bool {
-            self.leaf.retired.get()
-        }
 
-        pub fn identity(&self) -> LeafIdentity {
-            LeafIdentity::from_address(std::rc::Rc::as_ptr(&self.leaf) as usize)
-        }
 
-        pub fn entry_identity(&self) -> NativeEntryIdentityForTest {
-            NativeEntryIdentityForTest(self.leaf.entry as usize)
-        }
 
-        /// Invoke retained code through the existing dormant-owner boundary.
-        ///
-        /// # Safety
-        /// `ctx` points to the live owner Context on this thread and stays
-        /// dormant throughout the call. The caller preserves the native
-        /// entry's argument, root, and heap-lifetime requirements.
-        pub unsafe fn call(
-            &self,
-            ctx: *mut u8,
-            args: &[neovm_value::value::Value],
-        ) -> crate::emacs_core::jit::compile::NativeRun {
-            unsafe { self.leaf.call(ctx, args) }
-        }
-    }
-
-    /// Retain the cache's current leaf before returning to the caller. The
-    /// compiled id is process-unique source provenance, not caller-forged data.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn retained_current_leaf_for_test(id: u64) -> Option<RetainedLeafForTest> {
-        let leaf = crate::emacs_core::jit::cache::retained_current_leaf_for_test(id)?;
-        Some(RetainedLeafForTest { leaf })
-    }
-
-    /// Resolve this source's armable entry, then retain the exact cached Rc.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn resolve_retained_leaf_for_test(
-        context: &mut Context,
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> Option<RetainedLeafForTest> {
-        use crate::emacs_core::bytecode::ByteCodeFunctionExt as _;
-        use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        let resolved =
-            unsafe { crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(context, function) }?;
-        let retained = retained_current_leaf_for_test(function.jit_runtime().compiled_id()?)?;
-        (std::rc::Rc::as_ptr(&retained.leaf) == resolved).then_some(retained)
-    }
-
-    /// Copy the resolved identity without granting the ability to arm a slot.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn resolve_compiled_leaf_identity_for_test(
-        context: &mut Context,
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> Option<LeafIdentity> {
-        resolve_retained_leaf_for_test(context, function).map(|leaf| leaf.identity())
-    }
 
     /// Copy the armed identity at the caller's observed epoch.
     #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
@@ -1732,47 +1307,9 @@ pub mod authority {
             .map(|word| LeafIdentity::from_address(word.get() as usize))
     }
 
-    /// Observation-only OSR capability. Its Rc pins the original allocation;
-    /// OSR entry requires an operand snapshot and uses the production OSR path.
-    /// This type deliberately has no function-entry invocation method.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub struct RetainedOsrLeafForTest {
-        leaf: std::rc::Rc<crate::emacs_core::jit::compile::CompiledLeaf>,
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    impl RetainedOsrLeafForTest {
-        pub fn retired(&self) -> bool {
-            self.leaf.retired.get()
-        }
 
-        pub fn identity(&self) -> LeafIdentity {
-            LeafIdentity::from_address(std::rc::Rc::as_ptr(&self.leaf) as usize)
-        }
-    }
 
-    /// Retain an OSR leaf before callback execution or eviction. The distinct
-    /// observation type cannot invoke its incompatible function-entry ABI.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn retained_osr_leaf_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        pc: usize,
-    ) -> Option<RetainedOsrLeafForTest> {
-        crate::emacs_core::jit::cache::retained_osr_leaf_for_test(function, pc)
-            .map(|leaf| RetainedOsrLeafForTest { leaf })
-    }
-
-    /// Keep the OSR Rc owned INSIDE the fence throughout the callback. Safe
-    /// callback code may evict or clear the cache without invalidating `leaf`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn with_osr_leaf_for_test<R>(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        pc: usize,
-        body: impl FnOnce(&crate::emacs_core::jit::compile::CompiledLeaf) -> R,
-    ) -> Option<R> {
-        let leaf = crate::emacs_core::jit::cache::retained_osr_leaf_for_test(function, pc)?;
-        Some(body(&leaf))
-    }
 
     /// P1 CCONV family C4 read: the `(t)` empty-environment value, copied.
     /// The caller inspects the copy immediately; it is never stored across a
@@ -1820,21 +1357,6 @@ pub mod authority {
         }
     }
 
-    /// FENCE: run the producer's real leaked-native-guard/reset probe on a
-    /// fresh joined OS thread. Guard construction, the writable TLS key, and
-    /// cleanup after capturing the observations stay private to the producer.
-    #[cfg(all(feature = "test-support", feature = "jit"))]
-    pub fn native_depth_reset_leak_probe_for_test() -> DepthResetProbe {
-        // The evidence scanner keeps an ungated counter only when this file
-        // names it. This read is the direct reference; the probe thread is below.
-        let _ = crate::emacs_core::jit::cache::NATIVE_DEPTH.with(std::cell::Cell::get);
-        let observation = crate::emacs_core::jit::cache::native_depth_reset_leak_probe_for_test();
-        DepthResetProbe {
-            panicked: observation.panicked,
-            retained_depth: observation.retained_depth,
-            normal_reset_depth: observation.normal_reset_depth,
-        }
-    }
     /// C1 copied observations of the real variable-cache carrier boundaries.
     #[cfg(all(feature = "test-support", feature = "vm-profile"))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1887,183 +1409,31 @@ pub mod authority {
         }
     }
 
-    /// Signed knob fences (peer V5, #274/#276/#278). Each delegates to the
-    /// `pub(crate)` original. `None` on an `Option` setter restores that
-    /// thread's process knob. A sticky setter (no `None`) relies on nextest's
-    /// process-per-test. Eval's own unit tests keep calling the originals.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_call_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_direct_call_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_memory_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_direct_memory_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_sites_for_test(
-        mode: Option<crate::emacs_core::jit::compile::DirectSitesMode>,
-    ) {
-        crate::emacs_core::jit::compile::force_direct_sites_for_test(mode);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_shapes_for_test(
-        knob: Option<crate::emacs_core::jit::compile::DirectShapesKnob>,
-    ) {
-        crate::emacs_core::jit::compile::force_direct_shapes_for_test(knob);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_self_kernel_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_direct_self_kernel_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_direct_self_heat_for_test(
-        mode: Option<crate::emacs_core::jit::compile::direct_call::DirectSelfHeat>,
-    ) {
-        crate::emacs_core::jit::compile::force_direct_self_heat_for_test(mode);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_register_abi_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_register_abi_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_call_census_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_call_census_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_inline2_for_test(mode: Option<crate::emacs_core::jit::compile::Inline2Mode>) {
-        crate::emacs_core::jit::compile::force_inline2_for_test(mode);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_inline_switch_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_inline_switch_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_inline_vars_for_test(
-        knob: Option<crate::emacs_core::jit::compile::InlineVarsKnob>,
-    ) {
-        crate::emacs_core::jit::compile::force_inline_vars_for_test(knob);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_switch_hoist_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_switch_hoist_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_mir_reach_for_test(reach: Option<crate::emacs_core::jit::compile::MirReach>) {
-        crate::emacs_core::jit::compile::force_mir_reach_for_test(reach);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_tail_unrooted_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::compile::force_tail_unrooted_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_opt_passes_for_test(passes: Option<crate::emacs_core::jit::compile::OptPasses>) {
-        crate::emacs_core::jit::compile::force_opt_passes_for_test(passes);
-    }
 
-    /// Sticky TLS store of the every-guard-fails harness. `None` is not a
-    /// value of this setter; isolation relies on nextest's process-per-test.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn force_deopt_for_test(on: bool) {
-        crate::emacs_core::jit::compile::force_deopt_for_test(on);
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    pub fn force_mode_for_test(mode: Option<crate::emacs_core::jit::BgMode>) {
-        crate::emacs_core::jit::bg::force_mode_for_test(mode);
-    }
 
-    /// Process-wide atomic stress knob. `None` restores the environment value.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn force_stress_for_test(on: Option<bool>) {
-        crate::emacs_core::jit::bg::force_stress_for_test(on);
-    }
 
-    /// Thread-local inline-instruction cap. `None` restores the production knob.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn force_inline_insts_for_test(limit: Option<u64>) {
-        crate::emacs_core::jit::bg::force_inline_insts_for_test(limit);
-    }
 
-    /// Effective background-compile mode name. Read only.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bg_mode_name_for_test() -> &'static str {
-        crate::emacs_core::jit::bg::bg_mode_name_for_test()
-    }
 
-    /// Effective inline-instruction threshold. Read only.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn in_line_insts_for_test() -> u64 {
-        crate::emacs_core::jit::bg::in_line_insts_for_test()
-    }
 
-    /// Runtime-field write of this function's heat. Sticky. Isolation relies
-    /// on nextest's process-per-test.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn set_heat_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction, heat: u32) {
-        use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function)
-            .set_heat_for_test(heat);
-    }
 
-    /// Runtime-field write that stores `HOT_THRESHOLD`. Sticky. Isolation
-    /// relies on nextest's process-per-test.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn set_hot_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction) {
-        use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).set_hot_for_test();
-    }
 
-    /// Drop-scope restore of the per-thread opt-mode override.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[allow(private_interfaces)]
-    #[must_use = "the backend override ends when the returned guard is dropped"]
-    pub fn opt_mode_scope_for_test(mode: crate::emacs_core::jit::compile::OptMode) -> impl Drop {
-        crate::emacs_core::jit::compile::opt_mode_scope_for_test(mode)
-    }
 
-    /// Thread lifecycle: wait until no background job is queued or running.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn quiesce_for_test(timeout: std::time::Duration) -> bool {
-        crate::emacs_core::jit::bg::quiesce_for_test(timeout)
-    }
 
-    /// Drop-scope restore: workers take no jobs until the guard drops.
-    /// `WorkerHold` stays private. `impl Drop` is the cross-crate route.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[must_use = "workers stay held until the guard drops"]
-    pub fn hold_workers_for_test() -> impl Drop {
-        crate::emacs_core::jit::bg::hold_workers_for_test()
-    }
 
     /// Copied background-compile counters. `BgStats` and `JobClass` stay
     /// crate-private. Discriminants match `JobClass`.
@@ -2104,113 +1474,15 @@ pub mod authority {
         }
     }
 
-    /// This thread's background-compile counters.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bg_stats_for_test() -> BgJobStatsCopy {
-        let stats = crate::emacs_core::jit::bg::stats_snapshot();
-        debug_assert_eq!(
-            crate::emacs_core::jit::bg::JobClass::Osr as u8,
-            BgJobClassCopy::Osr as u8
-        );
-        debug_assert_eq!(
-            crate::emacs_core::jit::bg::JobClass::FirstSight as u8,
-            BgJobClassCopy::FirstSight as u8
-        );
-        debug_assert_eq!(
-            crate::emacs_core::jit::bg::JobClass::Entry as u8,
-            BgJobClassCopy::Entry as u8
-        );
-        debug_assert_eq!(
-            crate::emacs_core::jit::bg::JobClass::Upgrade as u8,
-            BgJobClassCopy::Upgrade as u8
-        );
-        let mut enqueued = [0; 4];
-        let mut installed = [0; 4];
-        enqueued.copy_from_slice(&stats.enqueued);
-        installed.copy_from_slice(&stats.installed);
-        const _: () =
-            assert!(<crate::emacs_core::jit::bg::JobClass as strum::EnumCount>::COUNT == 4);
-        BgJobStatsCopy {
-            enqueued,
-            installed,
-            pending_probes: stats.pending_probes,
-        }
-    }
 
-    /// What this thread's cache holds for an already-assigned id.
-    /// `"none"` when the id was never assigned is the caller's branch.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn cache_entry_kind_for_test(id: u64) -> &'static str {
-        crate::emacs_core::jit::cache::cache_entry_kind_for_test(id)
-    }
 
-    /// Park this body's tier-up at `heat`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn defer_tier_up_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        heat: u32,
-    ) {
-        use crate::emacs_core::bytecode::ByteCodeFunctionExt as _;
-        use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        function.jit_runtime().defer_tier_up(heat);
-    }
 
-    /// `dispatch_sized` of this body's executable length is `Plan::Compiled`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn dispatch_sized_is_compiled_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> bool {
-        use crate::emacs_core::bytecode::ByteCodeFunctionExt as _;
-        use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-        matches!(
-            function
-                .jit_runtime()
-                .dispatch_sized(function.executable_ops().len()),
-            crate::emacs_core::jit::Plan::Compiled
-        )
-    }
 
-    /// Install every pending compile whose backend has finished.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn drain_ready_pending_for_test(ctx: Option<&crate::emacs_core::eval::Context>) {
-        crate::emacs_core::jit::cache::drain_ready_pending(ctx);
-    }
 
-    /// FENCE: evict one compiled cache id and its retired/OSR stores. The
-    /// cache structures stay crate-private; only the id crosses.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn evict_compiled_for_test(id: u64) {
-        crate::emacs_core::jit::cache::evict_compiled(id);
-    }
 
-    /// Whether resolving this function installs or finds a compiled leaf.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn compiled_leaf_resolved_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> bool {
-        unsafe { crate::emacs_core::jit::cache::resolve_compiled_leaf_ptr(ctx, function) }.is_some()
-    }
 
-    /// Upper bound of the soak's fake-running probes for one finished job.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn stress_probe_skip_max_for_test() -> u8 {
-        crate::emacs_core::jit::bg::stress_probe_skip_max_for_test().get()
-    }
 
-    /// Process-wide static reset of the call-census counters. The leaf is
-    /// renamed so it does not collide with `aot_reset_for_test`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn call_census_reset_for_test() {
-        crate::emacs_core::jit::compile::call_census::reset_for_test();
-    }
 
-    /// Sticky TLS store of the OSR override. Isolation relies on nextest's
-    /// process-per-test. The original in `jit` stays `pub(crate)`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn force_osr_for_test(on: bool) {
-        crate::emacs_core::jit::force_osr_for_test(on);
-    }
 
     /// Runtime-field write: fix a fresh Context to Green threading.
     ///
@@ -2826,289 +2098,40 @@ pub mod authority {
         Register { arity: u8 },
     }
 
-    #[cfg(feature = "jit")]
-    fn to_sites(mode: TestDirectSitesMode) -> crate::emacs_core::jit::compile::DirectSitesMode {
-        use crate::emacs_core::jit::compile::DirectSitesMode;
-        match mode {
-            TestDirectSitesMode::All => DirectSitesMode::All,
-            TestDirectSitesMode::Unbounded => DirectSitesMode::Unbounded,
-            TestDirectSitesMode::SelfOnly => DirectSitesMode::SelfOnly,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_shapes(knob: TestDirectShapes) -> crate::emacs_core::jit::compile::DirectShapesKnob {
-        crate::emacs_core::jit::compile::DirectShapesKnob {
-            optional: knob.optional,
-            rest: knob.rest,
-            constant: knob.constant,
-            framed: knob.framed,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_shapes(knob: crate::emacs_core::jit::compile::DirectShapesKnob) -> TestDirectShapes {
-        TestDirectShapes {
-            optional: knob.optional,
-            rest: knob.rest,
-            constant: knob.constant,
-            framed: knob.framed,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_heat(
-        mode: TestDirectSelfHeat,
-    ) -> crate::emacs_core::jit::compile::direct_call::DirectSelfHeat {
-        use crate::emacs_core::jit::compile::direct_call::DirectSelfHeat;
-        match mode {
-            TestDirectSelfHeat::Off => DirectSelfHeat::Off,
-            TestDirectSelfHeat::Seen => DirectSelfHeat::Seen,
-            TestDirectSelfHeat::Hot => DirectSelfHeat::Hot,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_inline2(mode: TestInline2Mode) -> crate::emacs_core::jit::compile::Inline2Mode {
-        use crate::emacs_core::jit::compile::Inline2Mode;
-        match mode {
-            TestInline2Mode::Off => Inline2Mode::Off,
-            TestInline2Mode::Named => Inline2Mode::Named,
-            TestInline2Mode::Closure => Inline2Mode::Closure,
-            TestInline2Mode::Hof => Inline2Mode::Hof,
-            TestInline2Mode::All => Inline2Mode::All,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_inline_vars(knob: TestInlineVars) -> crate::emacs_core::jit::compile::InlineVarsKnob {
-        crate::emacs_core::jit::compile::InlineVarsKnob {
-            read: knob.read,
-            set: knob.set,
-            bind: knob.bind,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_inline_vars(knob: crate::emacs_core::jit::compile::InlineVarsKnob) -> TestInlineVars {
-        TestInlineVars {
-            read: knob.read,
-            set: knob.set,
-            bind: knob.bind,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_reach(reach: TestMirReach) -> crate::emacs_core::jit::compile::MirReach {
-        crate::emacs_core::jit::compile::MirReach { dead: reach.dead }
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_reach(reach: crate::emacs_core::jit::compile::MirReach) -> TestMirReach {
-        TestMirReach { dead: reach.dead }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_opt_mode(mode: TestOptMode) -> crate::emacs_core::jit::compile::OptMode {
-        use crate::emacs_core::jit::compile::OptMode;
-        match mode {
-            TestOptMode::Legacy => OptMode::Legacy,
-            TestOptMode::Off => OptMode::Off,
-            TestOptMode::Opt => OptMode::Opt,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_admit(admit: TestOptAdmit) -> crate::emacs_core::jit::compile::OptAdmit {
-        crate::emacs_core::jit::compile::OptAdmit {
-            args: admit.args,
-            env: admit.env,
-            vars: admit.vars,
-            binds: admit.binds,
-            switch: admit.switch,
-            handlers: admit.handlers,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_passes(passes: TestOptPasses) -> crate::emacs_core::jit::compile::OptPasses {
-        use crate::emacs_core::jit::compile::OptPasses;
-        match passes {
-            TestOptPasses::All => OptPasses::ALL,
-            TestOptPasses::FoldBoolRepsReads => OptPasses::parse(Some("fold,bool,reps,reads")),
-            TestOptPasses::AllWithPrimitiveOverride { sink } => OptPasses {
-                sink,
-                ..OptPasses::ALL
-            },
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn to_policy(
-        policy: TestRegallocPolicy,
-    ) -> crate::emacs_core::jit::compile::lowering::RegallocPolicy {
-        use crate::emacs_core::jit::compile::lowering::RegallocPolicy;
-        match policy {
-            TestRegallocPolicy::Auto => RegallocPolicy::Auto,
-            TestRegallocPolicy::Full => RegallocPolicy::Full,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_abi(abi: crate::emacs_core::jit::compile::reg_abi::LeafAbi) -> TestLeafAbi {
-        use crate::emacs_core::jit::compile::reg_abi::LeafAbi;
-        match abi {
-            LeafAbi::Memory => TestLeafAbi::Memory,
-            LeafAbi::Register { arity } => TestLeafAbi::Register { arity },
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_direct_sites_token_for_test(mode: Option<TestDirectSitesMode>) {
-        force_direct_sites_for_test(mode.map(to_sites));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_direct_shapes_token_for_test(knob: Option<TestDirectShapes>) {
-        force_direct_shapes_for_test(knob.map(to_shapes));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn direct_shapes_parse_for_test(value: Option<&str>) -> TestDirectShapes {
-        from_shapes(crate::emacs_core::jit::compile::DirectShapesKnob::parse(
-            value,
-        ))
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_direct_self_heat_token_for_test(mode: Option<TestDirectSelfHeat>) {
-        force_direct_self_heat_for_test(mode.map(to_heat));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_inline2_token_for_test(mode: Option<TestInline2Mode>) {
-        force_inline2_for_test(mode.map(to_inline2));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_inline_vars_token_for_test(knob: Option<TestInlineVars>) {
-        force_inline_vars_for_test(knob.map(to_inline_vars));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn inline_vars_parse_for_test(value: Option<&str>) -> TestInlineVars {
-        from_inline_vars(crate::emacs_core::jit::compile::InlineVarsKnob::parse(
-            value,
-        ))
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_mir_reach_token_for_test(reach: Option<TestMirReach>) {
-        force_mir_reach_for_test(reach.map(to_reach));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn mir_reach_parse_for_test(value: Option<&str>) -> TestMirReach {
-        from_reach(crate::emacs_core::jit::compile::MirReach::parse(value))
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_opt_token_for_test(mode: Option<TestOptMode>, admit: Option<TestOptAdmit>) {
-        crate::emacs_core::jit::compile::force_opt_for_test(
-            mode.map(to_opt_mode),
-            admit.map(to_admit),
-        );
-    }
 
-    #[cfg(feature = "jit")]
-    #[must_use = "the backend override ends when the returned guard is dropped"]
-    pub fn opt_mode_token_scope_for_test(mode: TestOptMode) -> impl Drop {
-        opt_mode_scope_for_test(to_opt_mode(mode))
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn force_opt_passes_token_for_test(passes: Option<TestOptPasses>) {
-        force_opt_passes_for_test(passes.map(to_passes));
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn compile_with_regalloc_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        obarray: Option<&neovm_value::symbol::Obarray>,
-        policy: TestRegallocPolicy,
-    ) -> Result<
-        crate::emacs_core::jit::compile::CompiledLeaf,
-        crate::emacs_core::jit::compile::CompileError,
-    > {
-        crate::emacs_core::jit::compile::compile_bytecode_function_tiered(
-            function,
-            obarray,
-            to_policy(policy),
-        )
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn leaf_abi_for_test(leaf: &crate::emacs_core::jit::compile::CompiledLeaf) -> TestLeafAbi {
-        from_abi(leaf.abi)
-    }
 
-    /// The cache retains the leaf. Only the ABI word is copied out; the
-    /// pointer stays inside eval.
-    #[cfg(feature = "jit")]
-    pub fn cached_leaf_abi_for_test(id: u64) -> Option<TestLeafAbi> {
-        let ptr = crate::emacs_core::jit::cache::compiled_leaf_ptr_for_test(id)?;
-        // SAFETY: the calling test retains this cache entry and does not clear
-        // it across the read. The copy is a two-word ABI discriminant.
-        Some(from_abi(unsafe { (*ptr).abi }))
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn leaf_chains_empty_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        leaf.chains.is_empty()
-    }
 
-    #[cfg(feature = "jit")]
-    pub fn leaf_abi_for_build_for_test(
-        aot: bool,
-        osr: bool,
-        arity: usize,
-        frameless: bool,
-        dynamic_prefix: usize,
-        self_site: bool,
-    ) -> TestLeafAbi {
-        from_abi(
-            crate::emacs_core::jit::compile::reg_abi::LeafAbi::for_build(
-                aot,
-                osr,
-                arity,
-                frameless,
-                dynamic_prefix,
-                self_site,
-            ),
-        )
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn direct_sites_emitted_for_test() -> usize {
-        crate::emacs_core::jit::compile::direct_call::direct_sites_emitted_for_test()
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn rootwin_counters_for_test() -> (u32, u32) {
-        crate::emacs_core::jit::compile::lowering::rootwin_counters()
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn tail_calls_unrooted_for_test() -> usize {
-        crate::emacs_core::jit::compile::lowering::TAIL_CALLS_UNROOTED.with(std::cell::Cell::get)
-    }
 
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn stack_guards_emitted_for_test() -> usize {
-        crate::emacs_core::jit::compile::stack_guard::stack_guards_emitted_for_test()
-    }
 
     /// FENCE: bytecode-frame count. `bc_frames` stays pub(crate).
     pub fn bc_frames_len_for_test(ctx: &Context) -> usize {
@@ -3120,35 +2143,7 @@ pub mod authority {
         ctx.jit_bind_stack.len()
     }
 
-    /// FENCE: the three observability booleans. `ObserveOverride` stays
-    /// pub(crate); this is not a new mode type.
-    #[cfg(feature = "jit")]
-    pub fn force_observe_knobs_for_test(stats: bool, naming: bool, entry_count: bool) {
-        crate::emacs_core::jit::stats::force_observe_for_test(
-            crate::emacs_core::jit::stats::ObserveOverride {
-                stats,
-                naming,
-                entry_count,
-            },
-        );
-    }
 
-    /// FENCE: install named byte-compiled functions without running them.
-    /// `prepare_entry_for_test` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn prepare_named_for_test(ctx: &mut Context, names: &[&str]) {
-        use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
-        for name in names {
-            let value = ctx
-                .obarray()
-                .symbol_function_id(neovm_value::intern::intern(name))
-                .expect("fixture function defined");
-            let function = value
-                .get_bytecode_data()
-                .expect("fixture function bytecompiled");
-            unsafe { crate::emacs_core::jit::cache::prepare_entry_for_test(ctx, function) };
-        }
-    }
 
     /// FENCE: run `body` on a fresh stack segment and restore the caller's
     /// limit. `grow_tracking_jit_limit` stays pub(crate).
@@ -3175,23 +2170,7 @@ pub mod authority {
         crate::emacs_core::eval::native_stack::jit_stack_limit_here()
     }
 
-    /// FENCE: address identity of a compiled leaf. The pointer stays here.
-    #[cfg(feature = "jit")]
-    pub fn leaf_identity_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> LeafIdentity {
-        LeafIdentity::from_address(
-            leaf as *const crate::emacs_core::jit::compile::CompiledLeaf as usize,
-        )
-    }
 
-    /// FENCE: address identity of a leaf's raw entry word.
-    #[cfg(feature = "jit")]
-    pub fn leaf_entry_identity_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> LeafIdentity {
-        LeafIdentity::from_address(leaf.entry as usize)
-    }
 
     /// FENCE: the identity of a null entry or leaf pointer.
     #[cfg(feature = "jit")]
@@ -3199,107 +2178,12 @@ pub mod authority {
         LeafIdentity::from_address(0)
     }
 
-    /// FENCE: index in the bytecode spec-slot list of the slot whose leaf
-    /// pointer is `callee`. `SpecSlot` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn bytecode_slot_index_for_callee_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        callee: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> Option<usize> {
-        caller
-            .bytecode_spec_slots()
-            .position(|slot| std::ptr::eq(slot.leaf_ptr(), callee))
-    }
 
-    /// FENCE: direct-entry identity of bytecode spec slot `index`.
-    #[cfg(feature = "jit")]
-    pub fn bytecode_slot_direct_entry_identity_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) -> LeafIdentity {
-        let slot = caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot");
-        LeafIdentity::from_address(slot.direct_entry_ptr_for_test() as usize)
-    }
 
-    /// FENCE: leaf-pointer identity of bytecode spec slot `index`.
-    #[cfg(feature = "jit")]
-    pub fn bytecode_slot_leaf_identity_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) -> LeafIdentity {
-        let slot = caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot");
-        LeafIdentity::from_address(slot.leaf_ptr() as usize)
-    }
 
-    /// FENCE: entry identity of the leaf a bytecode spec slot points at.
-    /// A null leaf pointer is the null identity. The pointer is not returned.
-    #[cfg(feature = "jit")]
-    pub fn bytecode_slot_pointed_entry_identity_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) -> LeafIdentity {
-        let slot = caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot");
-        let ptr = slot.leaf_ptr();
-        if ptr.is_null() {
-            return LeafIdentity::from_address(0);
-        }
-        // SAFETY: a non-null spec-slot leaf word addresses a cache-retained
-        // CompiledLeaf. The calling test keeps that cache entry alive across
-        // this read. Only the entry address is copied out.
-        LeafIdentity::from_address(unsafe { (*ptr).entry } as usize)
-    }
 
-    /// FENCE: every armed bytecode slot's direct entry equals the entry of
-    /// the leaf it points at, and that direct entry is non-null.
-    #[cfg(feature = "jit")]
-    pub fn bytecode_slots_direct_entries_match_pointed_leaves_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        caller.bytecode_spec_slots().all(|slot| {
-            let direct = slot.direct_entry_ptr_for_test();
-            // SAFETY: the predicate only runs when the direct entry is
-            // non-null, and an armed slot's leaf word then addresses a
-            // cache-retained CompiledLeaf. The calling test retains it.
-            !direct.is_null() && unsafe { (*slot.leaf_ptr()).entry } == direct
-        })
-    }
 
-    /// The cache retains the leaf. The closure sees it by reference; the
-    /// pointer is not returned.
-    #[cfg(feature = "jit")]
-    pub fn with_cached_leaf_for_test<R>(
-        id: u64,
-        body: impl FnOnce(&crate::emacs_core::jit::compile::CompiledLeaf) -> R,
-    ) -> Option<R> {
-        let ptr = crate::emacs_core::jit::cache::compiled_leaf_ptr_for_test(id)?;
-        // SAFETY: the calling test retains this cache entry and does not clear
-        // it across `body`. The reference does not outlive the closure.
-        Some(body(unsafe { &*ptr }))
-    }
 
-    /// FENCE: resume a precise deopt on the Tier-0 interpreter.
-    /// `resume_deopt` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn resume_deopt_for_test(
-        ctx: &mut Context,
-        func: &crate::emacs_core::bytecode::ByteCodeFunction,
-        func_value: neovm_value::value::Value,
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-        resume: crate::emacs_core::jit::compile::DeoptResume,
-    ) -> Result<neovm_value::value::Value, neovm_value::error::Flow> {
-        crate::emacs_core::jit::compile::resumed_chain::resume_deopt(
-            ctx, func, func_value, leaf, resume,
-        )
-    }
 
     /// FENCE: whether this mutex Value is owned by the current thread.
     /// `MutexHandle` stays pub(crate).
@@ -3314,57 +2198,12 @@ pub mod authority {
         ctx.threads().mutex_owned_by_current_thread(handle)
     }
 
-    /// FENCE: var-shim census. The counters stay pub(crate). Order is
-    /// varref, varset, varbind, unbind.
-    #[cfg(feature = "jit")]
-    pub fn var_shim_calls_for_test() -> (usize, usize, usize, usize) {
-        crate::emacs_core::jit::compile::var_shim_calls()
-    }
 
-    /// FENCE: forget the inline-var site census. The counter stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn reset_inline_var_sites_for_test() {
-        crate::emacs_core::jit::compile::inline_vars::reset_inline_var_sites();
-    }
 
-    /// FENCE: inline varref sites since the last reset. No new op type.
-    #[cfg(feature = "jit")]
-    pub fn inline_var_read_sites_for_test() -> u32 {
-        crate::emacs_core::jit::compile::inline_vars::inline_var_sites(
-            crate::emacs_core::jit::compile::inline_vars::InlineVarOp::Read,
-        )
-    }
 
-    /// FENCE: inline varset sites since the last reset.
-    #[cfg(feature = "jit")]
-    pub fn inline_var_set_sites_for_test() -> u32 {
-        crate::emacs_core::jit::compile::inline_vars::inline_var_sites(
-            crate::emacs_core::jit::compile::inline_vars::InlineVarOp::Set,
-        )
-    }
 
-    /// FENCE: inline varbind sites since the last reset.
-    #[cfg(feature = "jit")]
-    pub fn inline_var_bind_sites_for_test() -> u32 {
-        crate::emacs_core::jit::compile::inline_vars::inline_var_sites(
-            crate::emacs_core::jit::compile::inline_vars::InlineVarOp::Bind,
-        )
-    }
 
-    /// FENCE: inline unbind sites since the last reset.
-    #[cfg(feature = "jit")]
-    pub fn inline_var_unbind_sites_for_test() -> u32 {
-        crate::emacs_core::jit::compile::inline_vars::inline_var_sites(
-            crate::emacs_core::jit::compile::inline_vars::InlineVarOp::Unbind,
-        )
-    }
 
-    /// FENCE: enter the compile environment for a direct `lower_leaf`.
-    /// `with_compile_env_for_test` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn with_compile_env_for_test<R>(ctx: &Context, body: impl FnOnce() -> R) -> R {
-        crate::emacs_core::jit::compile::inline_vars::with_compile_env_for_test(ctx, body)
-    }
     /// FENCE: optional count of a stack parameter shape.
     /// `StackParamShapeExt` stays pub(crate).
     #[cfg(any(test, feature = "test-support"))]
@@ -3416,21 +2255,7 @@ pub mod authority {
         ctx.jit_root_stack_top
     }
 
-    /// FENCE: whether a body may re-enter Lisp. The predicate stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn body_may_reenter_lisp_for_test(ops: &[crate::emacs_core::bytecode::Op]) -> bool {
-        crate::emacs_core::jit::compile::stack_guard::body_may_reenter_lisp(ops)
-    }
 
-    /// FENCE: current opt-mode token. `OptMode` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn jit_opt_mode_token_for_test() -> TestOptMode {
-        match crate::emacs_core::jit::compile::jit_opt_mode() {
-            crate::emacs_core::jit::compile::OptMode::Legacy => TestOptMode::Legacy,
-            crate::emacs_core::jit::compile::OptMode::Off => TestOptMode::Off,
-            crate::emacs_core::jit::compile::OptMode::Opt => TestOptMode::Opt,
-        }
-    }
 
     /// Widening-hub token (#1871/#1877(1)): the flonum compile mode.
     #[cfg(feature = "jit")]
@@ -3442,22 +2267,7 @@ pub mod authority {
         Resident,
     }
 
-    #[cfg(feature = "jit")]
-    fn to_flonum(mode: TestFlonumMode) -> crate::emacs_core::jit::compile::FlonumMode {
-        use crate::emacs_core::jit::compile::FlonumMode;
-        match mode {
-            TestFlonumMode::Off => FlonumMode::Off,
-            TestFlonumMode::OpLocal => FlonumMode::OpLocal,
-            TestFlonumMode::Resident => FlonumMode::Resident,
-        }
-    }
 
-    /// FENCE: force the flonum compile mode for this thread; the private
-    /// `FlonumMode` stays crate-private.
-    #[cfg(feature = "jit")]
-    pub fn force_flonum_mode_token_for_test(mode: Option<TestFlonumMode>) {
-        crate::emacs_core::jit::compile::force_flonum_mode_for_test(mode.map(to_flonum));
-    }
 
     /// Widening-hub token (#1871/#1877(1)): the profit-gate test policy.
     #[cfg(feature = "jit")]
@@ -3469,58 +2279,10 @@ pub mod authority {
         Bypass,
     }
 
-    #[cfg(feature = "jit")]
-    fn to_profit_policy(
-        policy: TestProfitPolicy,
-    ) -> crate::emacs_core::jit::compile::ProfitGateTestPolicy {
-        use crate::emacs_core::jit::compile::ProfitGateTestPolicy;
-        match policy {
-            TestProfitPolicy::Runtime => ProfitGateTestPolicy::Runtime,
-            TestProfitPolicy::Enforce => ProfitGateTestPolicy::Enforce,
-            TestProfitPolicy::Bypass => ProfitGateTestPolicy::Bypass,
-        }
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_profit_policy(
-        policy: crate::emacs_core::jit::compile::ProfitGateTestPolicy,
-    ) -> TestProfitPolicy {
-        use crate::emacs_core::jit::compile::ProfitGateTestPolicy;
-        match policy {
-            ProfitGateTestPolicy::Runtime => TestProfitPolicy::Runtime,
-            ProfitGateTestPolicy::Enforce => TestProfitPolicy::Enforce,
-            ProfitGateTestPolicy::Bypass => TestProfitPolicy::Bypass,
-        }
-    }
 
-    /// FENCE: replace the profit-gate test policy and return the previous
-    /// one, the caller's restore token. The private enum stays crate-private.
-    #[cfg(feature = "jit")]
-    #[must_use = "the previous policy is the caller's restore token"]
-    pub fn replace_profit_gate_token_for_test(policy: TestProfitPolicy) -> TestProfitPolicy {
-        from_profit_policy(
-            crate::emacs_core::jit::compile::replace_profit_gate_for_test(to_profit_policy(policy)),
-        )
-    }
 
-    #[cfg(feature = "jit")]
-    fn from_inline2(mode: crate::emacs_core::jit::compile::Inline2Mode) -> TestInline2Mode {
-        use crate::emacs_core::jit::compile::Inline2Mode;
-        match mode {
-            Inline2Mode::Off => TestInline2Mode::Off,
-            Inline2Mode::Named => TestInline2Mode::Named,
-            Inline2Mode::Closure => TestInline2Mode::Closure,
-            Inline2Mode::Hof => TestInline2Mode::Hof,
-            Inline2Mode::All => TestInline2Mode::All,
-        }
-    }
 
-    /// FENCE: the current inline-v2 mode as the signed token. `Inline2Mode`
-    /// stays crate-private.
-    #[cfg(feature = "jit")]
-    pub fn jit_inline2_mode_token_for_test() -> TestInline2Mode {
-        from_inline2(crate::emacs_core::jit::compile::jit_inline2_mode())
-    }
 
     /// FENCE: force the interpreter-only tier policy on a borrowed VM. The
     /// VM is exclusively borrowed for the call; the policy field never
@@ -3530,453 +2292,47 @@ pub mod authority {
         vm.force_interpreter_only_for_test();
     }
 
-    /// Opaque handle holding the numeric-feedback TLS scope alive for the
-    /// test's lifetime. The scope type stays crate-private and no field is
-    /// reachable.
-    #[cfg(feature = "jit")]
-    pub struct NumericFeedbackScopeHandle(
-        #[allow(dead_code)] crate::emacs_core::jit::compile::NumericFeedbackScope,
-    );
 
-    /// FENCE: publish the numeric feedback `f` observed for the handle's
-    /// lifetime; the TLS scope type never crosses the fence.
-    #[cfg(feature = "jit")]
-    pub fn publish_numeric_feedback_scope_for_test(
-        f: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) -> NumericFeedbackScopeHandle {
-        NumericFeedbackScopeHandle(crate::emacs_core::jit::compile::publish_numeric_feedback(f))
-    }
 
-    /// FENCE: prepare the cache entry for `f`. The internal entry point takes
-    /// a raw Context pointer and uses it only for the duration of the call;
-    /// the caller's exclusive borrow keeps it valid.
-    #[cfg(feature = "jit")]
-    pub fn prepare_entry_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-        f: &crate::emacs_core::bytecode::ByteCodeFunction,
-    ) {
-        unsafe { crate::emacs_core::jit::cache::prepare_entry_for_test(ctx as *mut _, f) };
-    }
 
-    /// FENCE: cold-exit counter. The atomic stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn direct_cold_exits_for_test() -> u64 {
-        crate::emacs_core::jit::compile::direct_call::DIRECT_COLD_EXITS
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// FENCE: framed-call counter. The atomic stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn direct_framed_calls_for_test() -> u64 {
-        crate::emacs_core::jit::compile::direct_call::DIRECT_FRAMED_CALLS
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// FENCE: whether a shim panic is still pending.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn shim_panic_pending_for_test() -> bool {
-        crate::emacs_core::jit::compile::shim_panic_pending()
-    }
 
-    /// FENCE: the framed direct trampoline. The extern stays pub(crate).
-    /// The bits are the test's existing call words. No pointer is returned.
-    ///
-    /// # Safety
-    /// The same contract as `neovm_jit_direct_framed`: `ctx` is the dormant
-    /// Context, `leaf_bits` names the live entered leaf, `args_ptr` addresses
-    /// `nargs` live call words, and `out` is a writable slot.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub unsafe fn direct_framed_call_for_test(
-        ctx: *mut u8,
-        callee_bits: i64,
-        leaf_bits: i64,
-        const_base: i64,
-        args_ptr: *const i64,
-        nargs: i64,
-        bt_count: i64,
-        out: *mut i64,
-    ) -> i64 {
-        unsafe {
-            crate::emacs_core::jit::compile::direct_call::neovm_jit_direct_framed(
-                ctx,
-                callee_bits,
-                leaf_bits,
-                const_base,
-                args_ptr,
-                nargs,
-                bt_count,
-                out,
-            )
-        }
-    }
 
-    /// FENCE: `direct_consts` register-ABI flag of bytecode spec slot `index`.
-    /// The key constant stays pub(crate). The returned word is the masked flag.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_slot_register_key_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) -> u64 {
-        use crate::emacs_core::jit::compile::spec_slot::SpecSlot;
-        let slot = caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot");
-        slot.direct_consts_for_test() & SpecSlot::KEY_REGISTER
-    }
 
-    /// FENCE: drop the cached leaf of bytecode spec slot `index`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_slot_clear_leaf_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) {
-        caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot")
-            .clear_leaf();
-    }
 
-    /// FENCE: whether bytecode spec slot `index` holds the framed dispatch tag.
-    /// `DirectEntryTag` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_slot_direct_entry_is_framed_tag_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-        index: usize,
-    ) -> bool {
-        use crate::emacs_core::jit::compile::spec_slot::DirectEntryTag;
-        let slot = caller
-            .bytecode_spec_slots()
-            .nth(index)
-            .expect("bytecode spec slot");
-        slot.direct_entry_ptr_for_test() as usize == DirectEntryTag::Framed as usize
-    }
 
-    /// FENCE: entry-shape discriminant. `EntryShape` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_entry_shape_name_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> &'static str {
-        use crate::emacs_core::jit::compile::EntryShape;
-        match leaf.entry_shape {
-            EntryShape::RawMemory => "RawMemory",
-            EntryShape::RawRegister => "RawRegister",
-            EntryShape::Framed => "Framed",
-        }
-    }
 
-    /// FENCE: whether the leaf's entry shape is framed.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_entry_shape_is_framed_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        use crate::emacs_core::jit::compile::EntryShape;
-        matches!(leaf.entry_shape, EntryShape::Framed)
-    }
 
-    /// FENCE: whether the leaf has dynamic bindings. The flag stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_has_binds_for_test(leaf: &crate::emacs_core::jit::compile::CompiledLeaf) -> bool {
-        leaf.has_binds
-    }
 
-    /// FENCE: whether the leaf has condition handlers. The flag stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_has_handlers_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        leaf.has_handlers
-    }
 
-    /// FENCE: whether the leaf's entry guards read Context. The flag stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_needs_vmctx_for_test(leaf: &crate::emacs_core::jit::compile::CompiledLeaf) -> bool {
-        leaf.needs_vmctx
-    }
 
-    /// FENCE: how many bytecode spec slots this leaf has. `SpecSlot` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_spec_slot_count_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> usize {
-        leaf.bytecode_spec_slots().count()
-    }
 
-    /// FENCE: every bytecode spec slot's leaf word is null.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_spec_slots_all_unarmed_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        leaf.bytecode_spec_slots()
-            .all(|slot| slot.leaf_ptr().is_null())
-    }
 
-    /// FENCE: every bytecode spec slot's fast-path key is armed (nonzero).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_spec_slots_all_consts_armed_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        leaf.bytecode_spec_slots()
-            .all(|slot| slot.direct_consts_for_test() != 0)
-    }
 
-    /// FENCE: some source spec slot's direct entry is the entry of the leaf
-    /// it points at, and that entry is non-null. No pointer is returned.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn source_slots_any_direct_entry_matches_pointed_leaf_for_test(
-        caller: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        caller.source_spec_slots().any(|slot| {
-            let direct = slot.direct_entry_ptr_for_test();
-            // SAFETY: the predicate only runs when the direct entry is
-            // non-null, and an armed source slot's leaf word then addresses
-            // a cache-retained CompiledLeaf. The calling test retains it.
-            !direct.is_null() && unsafe { (*slot.leaf_ptr()).entry } == direct
-        })
-    }
 
-    /// FENCE: clear every bytecode spec slot that caches `leaf`. The pointer
-    /// stays inside. Returns how many slots were cleared.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn unlink_spec_slots_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> usize {
-        crate::emacs_core::jit::cache::unlink_spec_slots(leaf)
-    }
 
-    /// FENCE: nonzero call-census cells, `(site, shape, calls)`.
-    /// `CallShape` stays pub(crate). Shape names are `CallShape::name`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn census_counts_for_test() -> Vec<(&'static str, &'static str, u64)> {
-        crate::emacs_core::jit::compile::call_census::census_counts()
-    }
 
-    /// FENCE: spec-fast census `(armed, framed)`. The atomics stay pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn call_census_spec_fast_counts_for_test() -> (u64, u64) {
-        crate::emacs_core::jit::compile::call_census::spec_fast_counts_for_test()
-    }
 
-    /// FENCE: record one accepted spec-fast entry. `framed` counts a frame.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn record_spec_fast_for_census_for_test(framed: bool) {
-        crate::emacs_core::jit::compile::call_census::record_spec_fast_for_census_for_test(framed);
-    }
 
-    /// FENCE: sidecar, then bind, then handler, as census shape names.
-    /// Returns `(still_direct_eligible, exact, after_binds, after_handlers)`.
-    /// `LeafSidecar` and `CallShape` stay pub(crate). The names are
-    /// `CallShape::name` (`exact`, `framed`).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn sidecar_census_shape_names_for_test(
-        leaf: &mut crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> (bool, &'static str, &'static str, &'static str) {
-        use crate::emacs_core::jit::compile::LeafSidecar;
-        use crate::emacs_core::jit::compile::call_census::named_shape_name_for_test;
-        use crate::emacs_core::jit::compile::spec_slot::SpecSlot;
-        leaf.sidecar = Some(Box::new(LeafSidecar {
-            reloc_base: core::ptr::null(),
-            spill_base: core::ptr::null(),
-            meta_pc: core::ptr::null(),
-            meta_depth: core::ptr::null(),
-            meta_handlers: core::ptr::null(),
-            spec_slot_base: core::ptr::null(),
-            spec_expected_base: core::ptr::null(),
-        }));
-        let eligible = leaf.direct_call_eligible();
-        let slot = SpecSlot::at_epoch(0);
-        let consts = [neovm_value::value::Value::NIL];
-        // SAFETY: `leaf` and `consts` live for the duration of `slot` in this test helper.
-        unsafe {
-            slot.arm_leaf(leaf, consts.as_ptr(), false, true, false);
-        }
-        let exact = named_shape_name_for_test(&slot);
-        leaf.has_binds = true;
-        let binds = named_shape_name_for_test(&slot);
-        leaf.has_binds = false;
-        leaf.has_handlers = true;
-        let handlers = named_shape_name_for_test(&slot);
-        let _keep_consts = consts;
-        (eligible, exact, binds, handlers)
-    }
 
-    /// FENCE: deopt-cause discriminant. `DeoptCause` stays pub(crate).
-    /// `None` is a deopt whose cold block stored no reason.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn deopt_cause_name_for_test(
-        resume: &crate::emacs_core::jit::compile::DeoptResume,
-    ) -> Option<&'static str> {
-        use crate::emacs_core::jit::reopt::DeoptCause;
-        resume.cause.map(|cause| match cause {
-            DeoptCause::ArithOperands(_) => "ArithOperands",
-            DeoptCause::ArithOverflow => "ArithOverflow",
-            DeoptCause::InlinedCall => "InlinedCall",
-            DeoptCause::InlineEpochMoved => "InlineEpochMoved",
-            DeoptCause::TypeError => "TypeError",
-            DeoptCause::OsrEntry => "OsrEntry",
-            DeoptCause::Rerun => "Rerun",
-            DeoptCause::Unattributed => "Unattributed",
-            DeoptCause::EntryGuard(_) => "EntryGuard",
-            DeoptCause::Unreached => "Unreached",
-            DeoptCause::InlineIdentity => "InlineIdentity",
-            DeoptCause::InlineAttention => "InlineAttention",
-            DeoptCause::DepthLimit => "DepthLimit",
-            DeoptCause::ColdFlagged => "ColdFlagged",
-        })
-    }
 
-    /// FENCE: the deopt has no inlined-frame chain.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn deopt_inlined_is_none_for_test(
-        resume: &crate::emacs_core::jit::compile::DeoptResume,
-    ) -> bool {
-        resume.inlined.is_none()
-    }
 
-    /// FENCE: how many inlined frames the deopt read back. `None` when the
-    /// chain itself is absent. `InlinedResume` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn deopt_inlined_frame_count_for_test(
-        resume: &crate::emacs_core::jit::compile::DeoptResume,
-    ) -> Option<usize> {
-        resume.inlined.as_ref().map(|chain| chain.frames.len())
-    }
 
-    /// FENCE: pc of inlined frame `index`. The frame type stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn deopt_inlined_frame_pc_for_test(
-        resume: &crate::emacs_core::jit::compile::DeoptResume,
-        index: usize,
-    ) -> usize {
-        resume.inlined.as_ref().expect("inlined chain").frames[index].pc
-    }
 
-    /// FENCE: operand stack of inlined frame `index`, copied out.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn deopt_inlined_frame_stack_for_test(
-        resume: &crate::emacs_core::jit::compile::DeoptResume,
-        index: usize,
-    ) -> Vec<neovm_value::value::Value> {
-        resume.inlined.as_ref().expect("inlined chain").frames[index]
-            .stack
-            .clone()
-    }
 
-    /// FENCE: OSR transfers taken. The atomic stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn osr_transfer_count_for_test() -> u64 {
-        crate::emacs_core::jit::cache::OSR_TRANSFER_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-    }
 
-    /// FENCE: compile and install an OSR entry without transferring.
-    /// `prepare_osr_for_test` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn prepare_osr_for_test(
-        ctx: &mut Context,
-        func: &crate::emacs_core::bytecode::ByteCodeFunction,
-        pc: usize,
-    ) {
-        unsafe { crate::emacs_core::jit::cache::prepare_osr_for_test(ctx, func, pc) };
-    }
 
-    /// FENCE: transfer into a prepared OSR entry. `try_run_osr` stays
-    /// pub(crate).
-    ///
-    /// # Safety
-    /// `ctx` is the live owner `Context` on this thread and stays valid for
-    /// the call. The caller holds the dormant-Context contract of
-    /// `try_run_osr`.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub unsafe fn try_run_osr_for_test(
-        ctx: &mut Context,
-        func: &crate::emacs_core::bytecode::ByteCodeFunction,
-        osr_pc: usize,
-        stack: &[neovm_value::value::Value],
-        binds: &[usize],
-    ) -> Option<crate::emacs_core::jit::compile::NativeRun> {
-        // SAFETY: the caller upholds the dormant-Context contract above.
-        unsafe { crate::emacs_core::jit::cache::try_run_osr(ctx, func, osr_pc, stack, binds) }
-    }
 
-    /// FENCE: CLIF text of every function `compile` lowers on this thread.
-    /// The dump override stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn captured_clif_for_test(compile: impl FnOnce()) -> Vec<String> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("leaves.clif");
-        crate::emacs_core::jit::compile::lowering::force_clif_dump_for_test(Some(
-            path.to_string_lossy().into_owned(),
-        ));
-        compile();
-        crate::emacs_core::jit::compile::lowering::force_clif_dump_for_test(None);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        text.split("\n;; ")
-            .filter(|chunk| !chunk.trim().is_empty())
-            .map(str::to_string)
-            .collect()
-    }
 
-    /// FENCE: hold the self-source compiler token. `SelfSourceScope` stays
-    /// pub(crate). The guard restores the previous token on drop.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    #[must_use = "the self-source token ends when the guard drops"]
-    pub fn self_source_scope_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        may_call_self: bool,
-        call_heavy: bool,
-    ) -> impl Drop {
-        // `SelfSourceScope` restores its token through the field drop glue.
-        // That glue does not implement `Drop`, so the opaque guard does.
-        struct Hold(crate::emacs_core::jit::compile::direct_call::SelfSourceScope);
-        impl Drop for Hold {
-            fn drop(&mut self) {}
-        }
-        Hold(
-            crate::emacs_core::jit::compile::direct_call::SelfSourceScope::enter_for(
-                function,
-                may_call_self,
-                call_heavy,
-            ),
-        )
-    }
 
     /// FENCE: write the JIT stack-limit word. The field stays pub(crate).
     pub fn set_jit_stack_limit_for_test(ctx: &mut Context, limit: usize) {
         ctx.jit_stack_limit = limit;
     }
 
-    /// FENCE: `(compiled id, entry-counted, native entries)` for every leaf
-    /// the report still holds. `LeafRow` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn leaf_report_entry_rows_for_test() -> Vec<(u64, bool, u64)> {
-        let (rows, _) = crate::emacs_core::jit::cache::leaf_report_rows();
-        rows.into_iter()
-            .map(|row| (row.id, row.obs.entry_counted, row.obs.entries))
-            .collect()
-    }
 
-    /// FENCE: how many source spec slots this leaf has. `SpecSlot` stays
-    /// private to the compile module. The count is the only word returned.
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn source_spec_slot_count_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> usize {
-        leaf.source_spec_slots().count()
-    }
 
-    /// FENCE: MIR census `(build_failed, reach_dead, taken, dead_leaders)`.
-    /// `CompileStats` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn compile_stats_mir_census_for_test() -> (u64, u64, u64, u64) {
-        let stats = crate::emacs_core::jit::stats::compile_stats_snapshot();
-        (
-            stats.mir_build_failed,
-            stats.mir_reach_dead,
-            stats.mir_taken,
-            stats.mir_dead_leaders,
-        )
-    }
 
     /// FENCE: owned GNU byte-offset map. The trait that reads it stays
     /// pub(crate). `GnuByteOffsetMapEntry` is the existing public entry.
@@ -3990,15 +2346,6 @@ pub mod authority {
             .map(|map| map.to_vec())
     }
 
-    /// FENCE: every bytecode spec slot's direct-entry word is null.
-    /// `SpecSlot` stays pub(crate).
-    #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
-    pub fn bytecode_spec_slots_all_direct_entries_null_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> bool {
-        leaf.bytecode_spec_slots()
-            .all(|slot| slot.direct_entry_ptr_for_test().is_null())
-    }
 
     /// FENCE: shipped alias rows as `(name, source, authority is World)`.
     /// `InventoryEntry` and `AliasTarget` stay pub(crate).
@@ -4025,257 +2372,30 @@ pub mod authority {
         crate::emacs_core::subr::effect_catalog::primitive_inventory_names_for_test()
     }
 
-    /// FENCE: parse an opt-pass spec (`sink`, `all`, `fold,bool,reps,reads`).
-    /// `OptPasses` stays pub(crate). `None` clears the override.
-    #[cfg(feature = "jit")]
-    pub fn force_opt_passes_spec_for_test(spec: Option<&str>) {
-        crate::emacs_core::jit::compile::force_opt_passes_for_test(
-            spec.map(|spec| crate::emacs_core::jit::compile::OptPasses::parse(Some(spec))),
-        );
-    }
 
-    /// FENCE: `(fold, bool_rep, reps, gvn, reads, range, licm, sink)`.
-    #[cfg(feature = "jit")]
-    pub fn opt_passes_flags_for_test() -> (bool, bool, bool, bool, bool, bool, bool, bool) {
-        crate::group1_startup_drivers::opt_passes_flags_for_test()
-    }
 
-    /// FENCE: parse a profit token (`loops`, `primitive-loops`, `off`).
-    /// `OptProfitMode` stays pub(crate). `None` clears the override.
-    #[cfg(feature = "jit")]
-    pub fn force_opt_profit_name_for_test(name: Option<&str>) {
-        crate::emacs_core::jit::compile::force_opt_profit_for_test(
-            name.map(|name| crate::emacs_core::jit::compile::OptProfitMode::parse(Some(name))),
-        );
-    }
 
-    /// FENCE: the profit variant ident (`PrimitiveLoops`, not the parse token).
-    #[cfg(feature = "jit")]
-    pub fn opt_profit_name_for_test() -> &'static str {
-        crate::group1_startup_drivers::opt_profit_name_for_test()
-    }
 
-    /// FENCE: parse an early-mode token. `OptEarlyMode` stays pub(crate).
-    /// `None` clears the override.
-    #[cfg(feature = "jit")]
-    pub fn force_opt_early_name_for_test(name: Option<&str>) {
-        crate::emacs_core::jit::compile::force_opt_early_for_test(
-            name.map(|name| crate::emacs_core::jit::compile::OptEarlyMode::parse(Some(name))),
-        );
-    }
 
-    /// FENCE: force the opt op ceiling. `None` clears the override.
-    #[cfg(feature = "jit")]
-    pub fn force_opt_max_ops_for_test(value: Option<usize>) {
-        crate::emacs_core::jit::compile::force_opt_max_ops_for_test(value);
-    }
 
-    /// FENCE: the live opt op ceiling.
-    #[cfg(feature = "jit")]
-    pub fn opt_max_ops_for_test() -> usize {
-        crate::emacs_core::jit::compile::jit_opt_max_ops()
-    }
 
-    /// FENCE: force the OSR admission prerequisite. `None` clears the override.
-    #[cfg(feature = "jit")]
-    pub fn force_opt_require_osr_for_test(value: Option<bool>) {
-        crate::emacs_core::jit::compile::force_opt_require_osr_for_test(value);
-    }
 
-    /// FENCE: the live OSR admission prerequisite.
-    #[cfg(feature = "jit")]
-    pub fn opt_require_osr_for_test() -> bool {
-        crate::emacs_core::jit::compile::jit_opt_require_osr()
-    }
 
-    /// FENCE: Plain compile, origin Direct, profit gate bypassed.
-    /// `CompileRequest` fields stay pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn compile_plain_bypassing_profit_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        obarray: Option<&neovm_value::symbol::Obarray>,
-        policy: TestRegallocPolicy,
-    ) -> Result<
-        crate::emacs_core::jit::compile::CompiledLeaf,
-        crate::emacs_core::jit::compile::CompileError,
-    > {
-        use crate::emacs_core::jit::compile::CompileRequest;
-        crate::emacs_core::jit::compile::compile_bytecode_function_requested(
-            function,
-            obarray,
-            CompileRequest {
-                regalloc: to_policy(policy),
-                bypass_profit_gate: true,
-                origin: crate::emacs_core::jit::stats::CompileOrigin::Direct,
-                tier: crate::emacs_core::jit::tier2::CompileTier::Plain,
-            },
-        )
-    }
 
-    /// FENCE: feedback upgrade, origin Direct, profit gate bypassed, full
-    /// regalloc. `CompileTier` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn compile_feedback_upgrade_for_test(
-        function: &crate::emacs_core::bytecode::ByteCodeFunction,
-        obarray: Option<&neovm_value::symbol::Obarray>,
-        policy: TestRegallocPolicy,
-    ) -> Result<
-        crate::emacs_core::jit::compile::CompiledLeaf,
-        crate::emacs_core::jit::compile::CompileError,
-    > {
-        use crate::emacs_core::jit::compile::CompileRequest;
-        crate::emacs_core::jit::compile::compile_bytecode_function_requested(
-            function,
-            obarray,
-            CompileRequest {
-                regalloc: to_policy(policy),
-                bypass_profit_gate: true,
-                origin: crate::emacs_core::jit::stats::CompileOrigin::Direct,
-                tier: crate::emacs_core::jit::tier2::CompileTier::Upgrade(
-                    crate::emacs_core::jit::tier2::T2Upgrade::Feedback,
-                ),
-            },
-        )
-    }
 
-    /// FENCE: selected-tier name (`baseline`, `mir`, `aot`, `opt`).
-    /// `SelectedTier` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn compiled_leaf_selected_tier_name_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> &'static str {
-        crate::group1_startup_drivers::compiled_leaf_selected_tier_name_for_test(leaf)
-    }
 
-    /// FENCE: `(cons_sources, cons_reads_elided)` when the sink pass ran.
-    /// `SinkStats` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn compiled_leaf_opt_sink_counts_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> Option<(usize, usize)> {
-        crate::group1_startup_drivers::compiled_leaf_opt_sink_counts_for_test(leaf)
-    }
 
-    /// FENCE: `(MaterializeCons count, every such pc is after Baset)`.
-    /// The IR walk stays inside eval.
-    #[cfg(feature = "jit")]
-    pub fn sink_only_materialize_at_aset_for_test(
-        source: &crate::emacs_core::bytecode::ByteCodeFunction,
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> (u32, bool) {
-        crate::group1_startup_drivers::sink_only_materialize_at_aset_for_test(source, leaf)
-    }
 
-    /// FENCE: required-parameter count. The field stays pub(crate). Arity
-    /// uses [`CompiledLeaf::arity`].
-    #[cfg(feature = "jit")]
-    pub fn compiled_leaf_required_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-    ) -> usize {
-        crate::group1_startup_drivers::compiled_leaf_required_for_test(leaf)
-    }
 
-    /// FENCE: register-ABI argument ceiling. `MAX_REG_ARGS` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn max_reg_args_for_test() -> usize {
-        crate::group1_startup_drivers::max_reg_args_for_test()
-    }
 
-    /// FENCE: lists48-osr profile plus the surrounding Opt stack. The profile
-    /// TLS stays pub(super).
-    #[cfg(feature = "jit")]
-    #[must_use = "the lists48-osr profile ends when the guard is dropped"]
-    pub fn enter_lists48_osr_profile_for_test() -> impl Drop {
-        crate::emacs_core::jit::compile::enter_lists48_osr_profile_for_test()
-    }
 
-    /// FENCE: redefining-callback map snapshot. `MapCallee` stays pub(crate).
-    pub fn map_resume_redefining_snapshot_for_test(
-        eval: &mut crate::emacs_core::eval::Context,
-        split: usize,
-    ) -> String {
-        crate::group1_startup_drivers::map_resume_redefining_snapshot_for_test(eval, split)
-    }
 
-    /// FENCE: debug-on-entry mapcar observations. Depth and the specpdl
-    /// stay pub(crate); the test compares the returned words.
-    #[cfg(feature = "jit")]
-    pub fn mapcar_debug_entry_obs_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-    ) -> (
-        Option<i64>,
-        String,
-        usize,
-        usize,
-        usize,
-        usize,
-        bool,
-        bool,
-        String,
-    ) {
-        crate::group1_startup_drivers::mapcar_debug_entry_obs_for_test(ctx)
-    }
 
-    /// FENCE: mid-callback mapcar backtrace words. `HofResume` stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn inline_hof_mapcar_backtrace_obs_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-    ) -> (usize, usize, Option<i64>, usize, bool) {
-        crate::group1_startup_drivers::inline_hof_mapcar_backtrace_obs_for_test(ctx)
-    }
 
-    /// FENCE: switch-hoist mutation answer. The plan and the lower stay in eval.
-    #[cfg(feature = "jit")]
-    pub fn opt_switch_hoist_call_mutation_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-    ) -> (bool, bool, String) {
-        crate::group1_startup_drivers::opt_switch_hoist_call_mutation_for_test(ctx)
-    }
 
-    /// FENCE: raw frameless entry of either ABI. `EntryShape` stays pub(crate).
-    ///
-    /// # Safety
-    /// `args_ptr` addresses `leaf`'s arity in tagged words, `vmctx` is the
-    /// dormant owner `Context` for the call, and `out` is a writable slot.
-    #[cfg(feature = "jit")]
-    pub unsafe fn entry_call_raw_consts_for_test(
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-        vmctx: *mut u8,
-        consts: *const neovm_value::value::Value,
-        args_ptr: *const i64,
-        out: &mut i64,
-    ) -> i64 {
-        unsafe { leaf.entry_call_raw_consts(vmctx, consts, args_ptr, out) }
-    }
 
-    /// FENCE: lists48-osr aset observations. The OSR entry stays pub(crate).
-    #[cfg(feature = "jit")]
-    pub fn lists48_osr_aset_advice_obs_for_test(
-        ctx: &mut crate::emacs_core::eval::Context,
-    ) -> (
-        usize,
-        bool,
-        &'static str,
-        bool,
-        bool,
-        bool,
-        &'static str,
-        bool,
-        bool,
-        Option<i64>,
-        usize,
-        String,
-        Option<i64>,
-    ) {
-        crate::group1_startup_drivers::lists48_osr_aset_advice_obs_for_test(ctx)
-    }
 }
 
-/// Re-homed jit switch_dispatch BOOT-FULL batch: copied inline-switch census.
-#[cfg(feature = "jit")]
-pub fn switch_inline_sites_for_test() -> usize {
-    crate::emacs_core::jit::compile::switch_dispatch::inline_switch_sites_for_test()
-}
 
 /// Re-homed jit switch_dispatch BOOT-FULL batch: copied MIR-build verdict.
 #[cfg(feature = "jit")]
@@ -4298,43 +2418,6 @@ pub struct MirBuildCopy {
     pub without_map: MirBuildVerdictCopy,
 }
 
-/// Re-homed jit switch_dispatch BOOT-FULL batch: rebuild the body's MIR from
-/// its own ops/constants/offset map/arity and report both verdicts as copies.
-#[cfg(feature = "jit")]
-pub fn mir_build_copy_for_test(
-    function: &crate::emacs_core::bytecode::ByteCodeFunction,
-) -> MirBuildCopy {
-    use crate::emacs_core::bytecode::ByteCodeFunctionExt;
-    use crate::emacs_core::bytecode::function_slots::FunctionParamsExt as _;
-    let ops = function.executable_ops();
-    let map = function.executable_gnu_byte_offset_map();
-    let arity = function
-        .params()
-        .stack_shape()
-        .expect("fixture stack parameters")
-        .required();
-    let constants: Vec<neovm_value::value::Value> = function.constants().iter().copied().collect();
-    let verdict = |offset_map| match crate::emacs_core::jit::mir::build_mir(
-        ops, &constants, offset_map, arity,
-    ) {
-        Ok(_) => MirBuildVerdictCopy::Ok,
-        Err(crate::emacs_core::jit::compile::CompileError::BadOperand) => {
-            MirBuildVerdictCopy::BadOperand
-        }
-        Err(crate::emacs_core::jit::compile::CompileError::StackUnderflow) => {
-            MirBuildVerdictCopy::StackUnderflow
-        }
-        Err(crate::emacs_core::jit::compile::CompileError::UnsupportedOp(what)) => {
-            MirBuildVerdictCopy::Unsupported(what)
-        }
-        Err(other) => MirBuildVerdictCopy::Other(format!("{other:?}")),
-    };
-    MirBuildCopy {
-        has_offset_map: map.is_some(),
-        with_map: verdict(map),
-        without_map: verdict(None),
-    }
-}
 
 /// Re-homed jit switch_dispatch BOOT-FULL batch: copied leaf observations.
 #[cfg(feature = "jit")]
@@ -4344,43 +2427,10 @@ pub struct CompiledLeafCopy {
     pub mir_verdict: Option<String>,
 }
 
-/// Re-homed jit switch_dispatch BOOT-FULL batch: copied tier + MIR-verdict
-/// read; the leaf and its observation box stay private.
-#[cfg(feature = "jit")]
-pub fn compiled_leaf_copy_for_test(
-    leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-) -> CompiledLeafCopy {
-    CompiledLeafCopy {
-        tier_name: leaf.tier().name(),
-        mir_verdict: leaf.obs.mir_verdict.as_deref().map(str::to_owned),
-    }
-}
 
-/// Re-homed jit/tests BOOT-FULL batch: copied invocation-heat read.
-#[cfg(feature = "jit")]
-pub fn jit_heat_for_test(function: &crate::emacs_core::bytecode::ByteCodeFunction) -> u32 {
-    use crate::emacs_core::jit::RuntimeStateTieringExt as _;
-    crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(function).heat()
-}
 
-/// Re-homed jit spec-pair batch: copied inline-spec call census (u64).
-#[cfg(feature = "jit")]
-pub fn spec_call_count_for_test() -> u64 {
-    crate::emacs_core::jit::compile::SPEC_CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-}
 
-/// Re-homed jit spec-pair batch: copied rest-shim fast-path census (u64).
-#[cfg(feature = "jit")]
-pub fn spec_shim_fast_count_for_test() -> u64 {
-    crate::emacs_core::jit::compile::SPEC_SHIM_FAST_COUNT.load(std::sync::atomic::Ordering::Relaxed)
-}
 
-/// Re-homed jit spec-pair batch: copied redefinition-pin presence predicate
-/// (`!pins.is_empty()`, the same test predicate the origin used).
-#[cfg(feature = "jit")]
-pub fn redefined_pins_present_for_test() -> bool {
-    !crate::emacs_core::jit::cache::redefined_pins_for_test().is_empty()
-}
 
 /// Re-homed jit fixture body (V1 one-home; nine eval test files plus the
 /// moved spec pair use it). Crate-private: the only cross-crate route is the
@@ -4413,107 +2463,8 @@ pub(crate) mod jit_fixture {
         }
     }
 
-    /// Prepare only source-listed fixture functions and their immutable
-    /// bytecode constants. No caller/callee body executes here, and no
-    /// compilation mode is overridden. Loaded runtime functions are outside
-    /// this protocol.
-    fn prepare_fixture_functions(ev: &mut Context, names: &[&str]) {
-        let roots = FixtureRoots::new(ev);
-        let mut pending: Vec<_> = names
-            .iter()
-            .filter_map(|name| roots.ev.obarray.symbol_function_id(intern(name)))
-            .filter(|value| value.is_bytecode())
-            .collect();
-        for value in &pending {
-            roots.ev.push_specpdl_root(*value);
-        }
-        let mut seen = std::collections::HashSet::new();
-        while let Some(value) = pending.pop() {
-            if !seen.insert(value.bits()) {
-                continue;
-            }
-            let function = value.get_bytecode_data().expect("fixture bytecode");
-            for constant in function
-                .constants()
-                .iter()
-                .copied()
-                .filter(|v| v.is_bytecode())
-            {
-                roots.ev.push_specpdl_root(constant);
-                pending.push(constant);
-            }
-            // SAFETY: the fixture owns `roots.ev` exclusively for this
-            // preparation and the cache entry stays on this thread.
-            unsafe {
-                crate::emacs_core::jit::cache::prepare_entry_for_test(
-                    roots.ev as *mut Context,
-                    function,
-                );
-            }
-        }
-    }
 
-    /// Test-only early compilation between existing top-level fixture forms.
-    /// In particular, code is installed before the ORIGINAL warm loops
-    /// execute; preparation never replays those loops or the later semantic
-    /// observation. Only an outer `progn` is expanded: lexical binding
-    /// wrappers stay intact.
-    pub(crate) fn eval_fixture_program(
-        ev: &mut Context,
-        program: &str,
-    ) -> Result<Value, neovm_value::error::EvalError> {
-        let names: std::collections::BTreeSet<_> = program
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-            .filter(|name| name.starts_with("neovm--"))
-            .collect();
-        eval_fixture_program_named(ev, program, &names.into_iter().collect::<Vec<_>>())
-    }
 
-    /// The same ordered protocol for a fixture with explicitly named
-    /// functions outside the `neovm--` namespace. Only those function cells
-    /// are prepared.
-    pub(crate) fn eval_fixture_program_named(
-        ev: &mut Context,
-        program: &str,
-        names: &[&str],
-    ) -> Result<Value, neovm_value::error::EvalError> {
-        ev.setup_thread_locals();
-        let forms = crate::emacs_core::value_reader::read_all(program, ev.variables()).map_err(
-            |error| {
-                neovm_value::error::EvalError::signal(
-                    intern("error"),
-                    vec![Value::string(format!("Read error: {}", error.message))],
-                    None,
-                )
-            },
-        )?;
-        let roots = FixtureRoots::new(ev);
-        for form in &forms {
-            roots.ev.push_specpdl_root(*form);
-        }
-        let mut ordered = Vec::new();
-        for form in forms {
-            if let Some(parts) = neovm_value::value::list_to_vec(&form)
-                && parts.first().and_then(|head| head.as_bare_symbol_name()) == Some("progn")
-            {
-                ordered.extend(parts.into_iter().skip(1));
-            } else {
-                ordered.push(form);
-            }
-        }
-        let last_root = roots.ev.push_specpdl_root_slot(Value::NIL);
-        let mut result = Value::NIL;
-        for form in ordered {
-            // The previous form's discarded result must not become a new GC
-            // root during the next effectful form (e.g. a weak-key collection).
-            roots.ev.set_specpdl_root_slot(&last_root, Value::NIL);
-            prepare_fixture_functions(roots.ev, names);
-            result = roots.ev.eval_form(form)?;
-            roots.ev.set_specpdl_root_slot(&last_root, result);
-        }
-        prepare_fixture_functions(roots.ev, names);
-        Ok(result)
-    }
 }
 
 /// Test-support `aset` over a caller-owned Bare argument slice (K1 fence-ask
@@ -4635,11 +2586,3 @@ pub fn raw_section_inventory_for_test(
     }
 }
 
-/// The JIT leaf census (`[neovm-jit-final-builtin-leaves]` format) for tests
-/// that must prove a call site took a Bcall leaf and that the leaf's guard
-/// bounced on a redefinition.  Behind `test-support`, like this module;
-/// JIT-only: the census lives in the cfg(feature = "jit") compiler module.
-#[cfg(feature = "jit")]
-pub fn leaf_census_for_test() -> String {
-    crate::emacs_core::jit::compile::leaf_abi::render_leaf_stats()
-}

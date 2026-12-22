@@ -568,6 +568,3 @@ impl<'a> Vm<'a> {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/osr_chain_test.rs"]
-mod osr_tests;

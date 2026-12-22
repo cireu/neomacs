@@ -11,7 +11,6 @@ use crate::emacs_core::bytecode::ByteCodeFunctionExt;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::bytecode::value_api::TaggedValueBytecodePolicyExt;
 use crate::emacs_core::eval::Context;
-use crate::emacs_core::jit::RuntimeStateTieringExt;
 use neovm_value::tagged::header::ByteCodeSlotObject;
 use neovm_value::value::Value;
 
@@ -219,23 +218,8 @@ fn aset_into_the_constants_vector_is_not_seen_by_either_tier() {
             eval(&mut ctx, &format!("(setq csi-f {source})"));
             let f = eval(&mut ctx, "csi-f");
             let bc = f.get_bytecode_data().expect("byte code");
-            #[cfg(feature = "jit")]
-            {
-                if jit {
-                    bc.jit_runtime().set_hot_for_test();
-                } else {
-                    bc.jit_runtime().set_cold_for_test();
-                }
-            }
+            let _ = (jit, bc);
             assert_eq!(eval(&mut ctx, "(funcall csi-f 1)"), Value::fixnum(4));
-            #[cfg(feature = "jit")]
-            assert_eq!(
-                bc.jit_runtime()
-                    .compiled_id()
-                    .is_some_and(crate::emacs_core::jit::cache::is_compiled_for_test),
-                jit,
-                "{source}: the function must run on the tier under test"
-            );
             assert_eq!(
                 printed(
                     &mut ctx,

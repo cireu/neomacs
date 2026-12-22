@@ -18,8 +18,6 @@ fn eval(ev: &mut Context, src: &str) -> String {
 
 fn green() -> Context {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime())
 }
 
@@ -780,8 +778,6 @@ const ALL_BLOCKED: &str = "\"All threads are blocked: this one would wait foreve
 
 fn context(mode: ThreadingMode) -> Context {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     Context::new_with_threading(mode, crate::test_utils::unit_runtime())
 }
 

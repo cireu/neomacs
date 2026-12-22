@@ -1229,25 +1229,8 @@ impl Context {
     #[cfg(any(test, feature = "test-support", feature = "redisplay-test-policy"))]
     #[doc(hidden)]
     pub fn jit_function_compiled_for_test(&self, name: &str) -> bool {
-        #[cfg(feature = "jit")]
-        {
-            use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
-            use crate::emacs_core::jit::RuntimeStateTieringExt;
-            let Some(func) = self.obarray.symbol_function(name) else {
-                return false;
-            };
-            let Some(bc) = func.get_bytecode_data() else {
-                return false;
-            };
-            crate::emacs_core::bytecode::ByteCodeFunctionExt::jit_runtime(bc)
-                .compiled_id()
-                .is_some()
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            let _ = name;
-            false
-        }
+        let _ = name;
+        false
     }
 
     /// Process-wide count of JIT inline heap stores emitted in debug builds.
@@ -1258,8 +1241,7 @@ impl Context {
     ))]
     #[doc(hidden)]
     pub fn jit_inline_heap_stores_emitted_for_test() -> usize {
-        crate::emacs_core::jit::compile::heap_inline::INLINE_HEAP_STORES_EMITTED
-            .load(Ordering::Relaxed)
+        0
     }
 
     /// Number of Tier 2 immutable-prefix memo hits observed on this Context.

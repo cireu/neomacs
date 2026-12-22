@@ -100,21 +100,10 @@ impl FunctionWriteHooks for Baton {
     }
 
     fn check_compiler_quiescent(&self) -> Result<(), CompilerActivity> {
-        #[cfg(feature = "jit")]
-        {
-            if crate::emacs_core::jit::cache::native_depth() != 0 {
-                return Err(CompilerActivity::NativeActivation);
-            }
-            if crate::emacs_core::jit::bg::pending_count() != 0 {
-                return Err(CompilerActivity::BackgroundCompilation);
-            }
-        }
         Ok(())
     }
 
     unsafe fn reconcile_function_write(&self, symbol: SymId, _keeper: &KeeperSymbols<'_>) {
-        #[cfg(feature = "jit")]
-        crate::emacs_core::jit::cache::evict_inline_dependents(symbol);
         super::super::note_function_epoch_move(FunctionEpochBump::InternalCellWrite, Some(symbol));
     }
 }

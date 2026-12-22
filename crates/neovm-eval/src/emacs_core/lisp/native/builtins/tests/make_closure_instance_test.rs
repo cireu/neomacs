@@ -9,7 +9,6 @@ use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::bytecode::{ByteCodeFunction, Op};
 use crate::emacs_core::eval::Context;
 use crate::emacs_core::eval::subr_abi::SubrFn;
-use crate::emacs_core::jit::RuntimeStateTieringExt;
 use neovm_value::error::FlowResultExt as _;
 use neovm_value::intern::intern;
 use neovm_value::value::{LambdaParams, Value};
@@ -125,122 +124,7 @@ fn data(v: Value) -> &'static ByteCodeFunction {
     v.get_bytecode_data().expect("a byte-code function")
 }
 
-#[test]
-fn make_closure_instance_patches_the_prefix_and_keeps_every_other_slot() {
-    let mut ctx = Context::new(crate::test_utils::unit_runtime());
-    let proto = eval(
-        &mut ctx,
-        "(make-byte-code 0 \"\\300\\301\\302E\\207\" [V0 V1 mci-tail] 3 \
-         \"Doc.\" \"p\" 'mci-x1 'mci-x2)",
-    );
-    let before: Vec<Value> = data(proto).constants().to_vec();
-    let a = make_closure(proto, &[Value::fixnum(1), Value::symbol("one")]);
-    let b = make_closure(proto, &[Value::fixnum(2), Value::symbol("two")]);
 
-    for (instance, first, second) in [
-        (a, Value::fixnum(1), Value::symbol("one")),
-        (b, Value::fixnum(2), Value::symbol("two")),
-    ] {
-        let (p, i) = (data(proto), data(instance));
-        assert_eq!(
-            i.constants().as_slice(),
-            &[first, second, Value::symbol("mci-tail")]
-        );
-        // A fresh object with a fresh constant vector.
-        assert_ne!(instance.bits(), proto.bits());
-        assert_ne!(
-            i.constants().as_slice().as_ptr(),
-            p.constants().as_slice().as_ptr()
-        );
-        // Every other slot is the prototype's.
-        assert_eq!(i.source_id(), p.source_id());
-        assert_eq!(i.arglist(), p.arglist());
-        assert_eq!(i.lexical(), p.lexical());
-        assert_eq!(i.max_stack(), p.max_stack());
-        assert_eq!(i.params(), p.params());
-        assert_eq!(i.env(), p.env());
-        assert_eq!(
-            i.gnu_bytecode_bytes().map(|bytes| bytes.as_slice()),
-            p.gnu_bytecode_bytes().map(|bytes| bytes.as_slice())
-        );
-        assert_eq!(
-            i.docstring.as_ref().map(|d| d.as_bytes().to_vec()),
-            p.docstring.as_ref().map(|d| d.as_bytes().to_vec())
-        );
-        assert_eq!(i.doc_form, p.doc_form);
-        assert_eq!(i.interactive, p.interactive);
-        assert_eq!(i.closure_slot_count, p.closure_slot_count);
-        assert_eq!(i.extra_slots, p.extra_slots);
-        assert_eq!(i.ops_sealed(), p.ops_sealed());
-        assert_eq!(i.stack_verified(), p.stack_verified());
-        assert_eq!(i.lazy_gnu_code().is_some(), p.lazy_gnu_code().is_some());
-        if let (Some(il), Some(pl)) = (i.lazy_gnu_code(), p.lazy_gnu_code()) {
-            assert!(std::sync::Arc::ptr_eq(il, pl), "one deferred decode");
-        }
-        #[cfg(feature = "jit")]
-        assert!(
-            std::ptr::eq(&**i.jit_runtime(), &**p.jit_runtime()),
-            "one shared tiering state"
-        );
-    }
-    assert_ne!(a.bits(), b.bits());
-    // The prototype is untouched.
-    assert_eq!(data(proto).constants().to_vec(), before);
-    #[cfg(feature = "jit")]
-    assert_eq!(data(proto).jit_runtime().patched_prefix(), 2);
-
-    // The Lisp view: the instances run with their own captures, and the
-    // slots GNU exposes are the prototype's.
-    ctx.set_variable("mci-proto", proto);
-    ctx.set_variable("mci-a", a);
-    ctx.set_variable("mci-b", b);
-    assert_eq!(
-        eval(&mut ctx, "(list (funcall mci-a) (funcall mci-b))"),
-        eval(&mut ctx, "'((1 one mci-tail) (2 two mci-tail))")
-    );
-    assert_eq!(
-        eval(
-            &mut ctx,
-            "(list (equal (aref mci-a 1) (aref mci-proto 1)) (aref mci-a 2) \
-             (length mci-a) (aref mci-a 4) (aref mci-a 5) (aref mci-a 6) \
-             (aref mci-a 7) (func-arity mci-a) (equal mci-a mci-b) \
-             (equal mci-a (make-closure mci-proto 1 'one)))"
-        ),
-        eval(
-            &mut ctx,
-            "'(t [1 one mci-tail] 8 \"Doc.\" \"p\" mci-x1 mci-x2 (0 . 0) nil t)"
-        )
-    );
-}
-
-#[test]
-fn make_closure_widening_the_prefix_is_monotone() {
-    let mut ctx = Context::new(crate::test_utils::unit_runtime());
-    let proto = eval(&mut ctx, "(make-byte-code 0 \"\\300\\207\" [V0 V1 V2] 1)");
-    make_closure(proto, &[Value::fixnum(1)]);
-    #[cfg(feature = "jit")]
-    assert_eq!(data(proto).jit_runtime().patched_prefix(), 1);
-    make_closure(
-        proto,
-        &[Value::fixnum(1), Value::fixnum(2), Value::fixnum(3)],
-    );
-    #[cfg(feature = "jit")]
-    assert_eq!(data(proto).jit_runtime().patched_prefix(), 3);
-    let narrow = make_closure(proto, &[Value::fixnum(9)]);
-    #[cfg(feature = "jit")]
-    assert_eq!(data(proto).jit_runtime().patched_prefix(), 3);
-    assert_eq!(
-        data(narrow).constants().as_slice(),
-        &[Value::fixnum(9), Value::symbol("V1"), Value::symbol("V2")]
-    );
-    // No captures at all: a fresh copy of the prototype.
-    let bare = make_closure(proto, &[]);
-    assert_ne!(bare.bits(), proto.bits());
-    assert_eq!(
-        data(bare).constants().as_slice(),
-        data(proto).constants().as_slice()
-    );
-}
 
 #[test]
 fn make_closure_rejects_more_captures_than_constants() {

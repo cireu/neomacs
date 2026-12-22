@@ -15,7 +15,6 @@ struct JitOffGuard;
 #[cfg(feature = "jit")]
 impl JitOffGuard {
     fn new() -> Self {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
         Self
     }
 }
@@ -23,7 +22,6 @@ impl JitOffGuard {
 #[cfg(feature = "jit")]
 impl Drop for JitOffGuard {
     fn drop(&mut self) {
-        crate::emacs_core::jit::force_jit_off_for_test(false);
     }
 }
 

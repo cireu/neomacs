@@ -24,8 +24,6 @@ use std::time::Duration;
 /// rather than letting every row pass without running.
 pub(in crate::emacs_core::eval::parallel_entry) fn ready()
 -> Box<super::super::super::super::Context> {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::cache::reset_carrier_tls();
     install_inactive_source_module_probe_for_test();
     let mut source = Box::new(super::super::super::super::Context::new_minimal_vm_harness(
         crate::test_utils::unit_harness(),

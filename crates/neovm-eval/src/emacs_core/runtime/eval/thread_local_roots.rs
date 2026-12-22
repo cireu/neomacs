@@ -48,12 +48,6 @@ pub(crate) fn for_each_thread_local_root_source(
     scan: neovm_value::tagged::gc::CacheRootScan,
     mut sink: impl FnMut(&'static str, &mut dyn FnMut(&mut Vec<Value>)),
 ) {
-    // R1a: heap-object constants loaded by JIT-compiled leaves through their reloc
-    // vectors — generated code holds only indices, so these must be rooted here.
-    #[cfg(feature = "jit")]
-    sink("jit-reloc-thread-local", &mut |group| {
-        super::super::jit::cache::collect_jit_reloc_gc_roots_for_heap(group, heap_id)
-    });
     sink("syntax-thread-local", &mut |group| {
         neovm_text::emacs_core::syntax::collect_syntax_gc_roots(group, heap_id)
     });

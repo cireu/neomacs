@@ -56,7 +56,6 @@ use super::thread_control::{
     finish_live_turn_for_retire, with_park_scope_on_frame,
 };
 use super::world_seat::{ParkedWorldSeat, prove_stowed_for_era_switch};
-use crate::emacs_core::jit::parallel::NmjitCodeRegistry;
 use neovm_value::error::Flow;
 use neovm_value::tagged::collection_reads::SourceObservationError;
 use neovm_value::tagged::gc::heap_transfer::{PendingHeapReturn, TransferError};
@@ -192,7 +191,6 @@ type KeeperJoinHandle = std::thread::JoinHandle<Result<Option<ReturnedEraEnd>, K
 type KeeperReadyPayload = (
     GroupPort,
     mpsc::Sender<KeeperMsg>,
-    Arc<NmjitCodeRegistry>,
     Arc<EraGraceStats>,
     Arc<OwnerReserveStats>,
 );
@@ -227,7 +225,6 @@ pub(crate) struct LiveEraRuntime {
     next_owner_id: AtomicU64,
     /// Era-scoped `nmjit` executable code registry shared between Main,
     /// admitted owners, and the keeper's stop-bound grace reclamation (`B18`).
-    nmjit_registry: Arc<NmjitCodeRegistry>,
     /// Production counters for keeper `EraGraceReceipt` reclamation (`B18`).
     grace_stats: Arc<EraGraceStats>,
     /// Production counters for per-era `OwnerReserveHub` grants/refusals (A2b).
@@ -483,7 +480,6 @@ struct KeeperStarted {
     driver_drained: Arc<AtomicBool>,
     turn_stats: Arc<TurnStats>,
     inbox: mpsc::Sender<KeeperMsg>,
-    nmjit_registry: Arc<NmjitCodeRegistry>,
     grace_stats: Arc<EraGraceStats>,
     owner_reserve_stats: Arc<OwnerReserveStats>,
     world_handle: EraWorldHandle,
@@ -499,7 +495,6 @@ impl<'a> OpenPhaseRollback<'a> for KeeperStarted {
             driver_drained: _,
             turn_stats: _,
             inbox,
-            nmjit_registry: _,
             grace_stats: _,
             owner_reserve_stats: _,
             world_handle,
@@ -546,7 +541,6 @@ struct EraOpened {
     driver_drained: Arc<AtomicBool>,
     turn_stats: Arc<TurnStats>,
     inbox: mpsc::Sender<KeeperMsg>,
-    nmjit_registry: Arc<NmjitCodeRegistry>,
     grace_stats: Arc<EraGraceStats>,
     owner_reserve_stats: Arc<OwnerReserveStats>,
 }
@@ -560,7 +554,6 @@ impl<'a> OpenPhaseRollback<'a> for EraOpened {
             driver_drained: _,
             turn_stats: _,
             inbox,
-            nmjit_registry: _,
             grace_stats: _,
             owner_reserve_stats: _,
         } = self;
@@ -665,7 +658,6 @@ impl<'a> LiveEraOpenGuard<'a, SoloSurrendered> {
                             .send(Ok((
                                 group_port,
                                 inbox_tx,
-                                Arc::clone(era.nmjit_registry()),
                                 Arc::clone(era.grace_stats()),
                                 Arc::clone(era.owner_reserve_stats()),
                             )))
@@ -878,7 +870,7 @@ impl<'a> LiveEraOpenGuard<'a, KeeperStarting> {
         mut self,
         ready_rx: mpsc::Receiver<Result<KeeperReadyPayload, KeeperStartNotice>>,
     ) -> Result<LiveEraOpenGuard<'a, KeeperStarted>, LiveEraOpenError> {
-        let (group_port, inbox, nmjit_registry, grace_stats, owner_reserve_stats) = match self
+        let (group_port, inbox, grace_stats, owner_reserve_stats) = match self
             .inner
             .0
             .ctx
@@ -915,7 +907,6 @@ impl<'a> LiveEraOpenGuard<'a, KeeperStarting> {
                 driver_drained,
                 turn_stats,
                 inbox,
-                nmjit_registry,
                 grace_stats,
                 owner_reserve_stats,
                 world_handle,
@@ -937,7 +928,6 @@ impl<'a> LiveEraOpenGuard<'a, KeeperStarted> {
                 driver_drained,
                 turn_stats,
                 inbox,
-                nmjit_registry,
                 grace_stats,
                 owner_reserve_stats,
                 world_handle,
@@ -966,7 +956,6 @@ impl<'a> LiveEraOpenGuard<'a, KeeperStarted> {
                         driver_drained,
                         turn_stats,
                         inbox,
-                        nmjit_registry,
                         grace_stats,
                         owner_reserve_stats,
                     },
@@ -984,7 +973,6 @@ impl<'a> LiveEraOpenGuard<'a, KeeperStarted> {
                         driver_drained,
                         turn_stats,
                         inbox,
-                        nmjit_registry,
                         grace_stats,
                         owner_reserve_stats,
                         world_handle,
@@ -1064,18 +1052,6 @@ impl<'a> LiveEraOpenGuard<'a, EraOpened> {
                 let proof = prove_stowed_for_era_switch(self.inner.0.ctx);
                 era_right.set_stowed_for_return(proof);
                 self.inner.0.control.release_era_turn_to_idle(era_right);
-                #[cfg(feature = "jit")]
-                {
-                    use crate::emacs_core::jit::cache::source_detachment::SourceCacheError;
-                    return Err(match err {
-                        SourceCacheError::NativeActivation => LiveEraOpenError::NativeActivation,
-                        SourceCacheError::PendingJobs | SourceCacheError::Borrowed(_) => {
-                            LiveEraOpenError::LegacyJitBusy
-                        }
-                        _ => LiveEraOpenError::LegacyJitWithdrawalFailed,
-                    });
-                }
-                #[cfg(not(feature = "jit"))]
                 match err {}
             }
         };
@@ -1121,7 +1097,6 @@ impl<'a> LiveEraOpenGuard<'a, EraOpened> {
                 driver_drained,
                 turn_stats,
                 inbox,
-                nmjit_registry,
                 grace_stats,
                 owner_reserve_stats,
             },
@@ -1138,7 +1113,6 @@ impl<'a> LiveEraOpenGuard<'a, EraOpened> {
             inbox: Some(inbox),
             pending_spawns,
             next_owner_id: AtomicU64::new(1),
-            nmjit_registry,
             grace_stats,
             owner_reserve_stats,
             _withdrawn_legacy_jit: Some(Box::new(withdrawn_legacy_jit) as Box<dyn std::any::Any>),
@@ -1213,7 +1187,6 @@ fn drain_pending_spawns<'scope, 'k, 'service, 'heap>(
         driver.enroll(req.owner_id, key, grants_tx);
         let publishing_owners = driver.publishing_owners_counter();
         let turn_stats = driver.turn_stats();
-        let nmjit_registry = Arc::clone(era.nmjit_registry());
         let owner_reserves = Arc::clone(era.owner_reserves());
         let thread_name = format!("neomacs-par-{}", req.owner_id);
         let exit_inbox = req.owner_inbox.clone();
@@ -1230,7 +1203,6 @@ fn drain_pending_spawns<'scope, 'k, 'service, 'heap>(
                         req.world_handle,
                         req.registered,
                         turn_stats,
-                        nmjit_registry,
                         owner_reserves,
                     );
                 });
@@ -1398,7 +1370,6 @@ fn run_parallel_opt_in_owner<'era>(
     world_handle: EraWorldHandle,
     registered: RegisteredParallelOwner,
     turn_stats: Option<Arc<TurnStats>>,
-    nmjit_registry: Arc<NmjitCodeRegistry>,
     owner_reserves: Arc<OwnerReserveHub>,
 ) {
     let mut owner = ParallelOwnerControl::from_registered(registered);
@@ -1539,7 +1510,6 @@ fn run_parallel_opt_in_owner<'era>(
                                 thread_key,
                                 &signal_hint,
                                 turn_stats.as_ref(),
-                                Some(&nmjit_registry),
                                 Some(&owner_reserves),
                             )
                         })
@@ -1597,7 +1567,6 @@ fn run_opt_in_owner_lisp_body<A>(
     key: ThreadKey,
     signal_hint: &SignalHint,
     turn_stats: Option<&Arc<TurnStats>>,
-    nmjit_registry: Option<&Arc<NmjitCodeRegistry>>,
     owner_reserves: Option<&Arc<OwnerReserveHub>>,
 ) -> crate::emacs_core::threads::CompletionExit {
     let thread_id = key.id();
@@ -1632,7 +1601,6 @@ fn run_opt_in_owner_lisp_body<A>(
         control,
         signal_hint,
         turn_stats,
-        nmjit_registry,
         owner_reserves,
     );
     // Unwind any dynamic bindings introduced by `function` before recording
@@ -1791,19 +1759,6 @@ impl Context {
         let control = Arc::clone(seat.control());
         if control.lifecycle() != Lifecycle::Running {
             return Err(LiveEraOpenError::Closing);
-        }
-        #[cfg(feature = "jit")]
-        {
-            let parked_worker_in_native = self.with_green_runtime(|runtime| {
-                runtime.parked.borrow().has_parked_owner_in_native_jit()
-            });
-            if crate::emacs_core::jit::cache::native_depth() != 0
-                || crate::emacs_core::jit::compile::is_inside_native_extent()
-                || parked_worker_in_native
-            {
-                return Err(LiveEraOpenError::NativeActivation);
-            }
-            crate::emacs_core::jit::cache::drain_ready_pending(Some(self));
         }
 
         // B16 / MEDIUM-2 pre-side-effect pinned-certificate check: if any
@@ -1993,15 +1948,6 @@ impl Context {
 
         let era_right = guard.acquire_initial_era_turn()?;
         let live_era = guard.commit(era_right, pending_spawns)?;
-        #[cfg(feature = "jit")]
-        {
-            self.cached_nmjit_era = Some(Box::new(super::super::NmjitMainEraCache {
-                registry: Arc::clone(&live_era.nmjit_registry),
-                ring_waiter: control.era_ring_waiter_handle(),
-                turn_stats: Arc::clone(&live_era.turn_stats),
-                active_native_anchors: Arc::new(std::sync::Mutex::new(Vec::new())),
-            }));
-        }
 
         self.with_green_runtime(|runtime| {
             *runtime.live_era.borrow_mut() = Some(live_era);
@@ -2049,15 +1995,6 @@ impl Context {
             .as_ref()
             .and_then(|rt| rt.live_era.borrow_mut().take())
         else {
-            #[cfg(feature = "jit")]
-            {
-                if let Some(cache) = self.cached_nmjit_era.take() {
-                    self.with_reclaim_suspended_for_os_wait(
-                        "teardown_live_parallel_era::shutdown_bg_worker_no_era",
-                        |_| cache.registry.shutdown_bg_worker(),
-                    );
-                }
-            }
             self.reset_parallel_activation_on_teardown();
             return;
         };
@@ -2204,15 +2141,6 @@ impl Context {
         // while Main is parked still traces `active_native_anchors`, while still
         // releasing the era's `NmjitCodeRegistry` and `RingWaiter` cleanly with
         // 0 B retained on teardown (`N-b`).
-        #[cfg(feature = "jit")]
-        {
-            if let Some(cache) = self.cached_nmjit_era.take() {
-                self.with_reclaim_suspended_for_os_wait(
-                    "teardown_live_parallel_era::shutdown_bg_worker",
-                    |_| cache.registry.shutdown_bg_worker(),
-                );
-            }
-        }
         // Session-lifetime withdrawal contract (P2): `World::legacy_jit_withdrawn`
         // remains `true` after `teardown_live_parallel_era()` because
         // `live_era._withdrawn_legacy_jit` drops its one-way `ManuallyDrop`
@@ -2223,17 +2151,6 @@ impl Context {
         let _ = super::super::green::retire_transfer_publication_on_main(self, transfer_pub);
     }
 
-    /// Era-scoped `nmjit` executable code registry for the currently open
-    /// parallel era (`B18`), or `None` outside an open era.
-    #[cfg_attr(not(any(test, feature = "jit")), allow(dead_code))]
-    pub(crate) fn live_era_nmjit_registry(&self) -> Option<Arc<NmjitCodeRegistry>> {
-        self.with_green_runtime(|rt| {
-            rt.live_era
-                .borrow()
-                .as_ref()
-                .map(|era| Arc::clone(&era.nmjit_registry))
-        })
-    }
 
     /// Open-era `RingWaiter` handle for Main's `nmjit` safepoint poll (`S1`),
     /// carrying `RING_WAITER_BIT | CLOSING_BIT | QUIT_BIT`.
@@ -2245,19 +2162,6 @@ impl Context {
         })
     }
 
-    /// Increment `TurnStats::nmjit_dispatches` for the currently open live
-    /// parallel era (called when Main executes a compiled `nmjit` kernel under
-    /// `BatonWorldTurn`).
-    #[cfg(feature = "jit")]
-    pub(crate) fn record_live_era_nmjit_dispatch(&self) {
-        self.with_green_runtime(|rt| {
-            if let Some(era) = rt.live_era.borrow().as_ref() {
-                era.turn_stats
-                    .nmjit_dispatches
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-    }
 
     /// Snapshot of production keeper `EraGraceReceipt` reclamation counters
     /// for the currently open parallel era (`B18`), or `None` outside an era.

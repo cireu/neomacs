@@ -204,11 +204,6 @@ pub fn builtin_neomacs_parallel_stats(eval: &mut Context, args: Vec<Value>) -> E
     );
     // Main's `DirectCall`-only leaves installed and evicted (#45 step 1);
     // `:nmjit-direct-call-compiles` counts installs, not attempts.
-    #[cfg(feature = "jit")]
-    let (direct_call_compiles, direct_call_evictions) = eval
-        .live_era_nmjit_registry()
-        .map_or((0, 0), |registry| registry.direct_call_target_counts());
-    #[cfg(not(feature = "jit"))]
     let (direct_call_compiles, direct_call_evictions) = (0usize, 0usize);
     let usize_count = |n: usize| Value::fixnum(i64::try_from(n).unwrap_or(i64::MAX));
     let class_plist = |values: &[u64; crate::emacs_core::eval::parallel_entry::driver_core::TicketEscapeClass::COUNT]| {

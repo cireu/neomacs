@@ -1782,9 +1782,6 @@ impl Context {
     #[doc(hidden)]
     pub fn gc_collect_from_current_roots_body(&mut self, force_complete: bool) -> Result<(), Flow> {
         let _pause_log_guard = GcPauseLogGuard::enter();
-        crate::emacs_core::jit::parallel::assert_not_in_nmjit_leaf_call(
-            "gc_collect_from_current_roots_body",
-        );
         // GNU `garbage_collect' shortens every live buffer's undo list before
         // it marks anything: "Don't keep undo information around forever. Do
         // this early on, so it is no problem if the user quits."
@@ -2586,18 +2583,6 @@ impl Context {
         // gensyms are reclaimed in the same GC cycle (GNU alloc.c:6997).
         unsafe { (*heap_ptr).arm_collectable_symbol_cell_ephemerons(&self.obarray) };
         let mut groups = groups.into_inner();
-        // A JIT leaf may keep addresses inside the obarray it was compiled
-        // against; drop the cache before its roots are walked if this
-        // Context's obarray is not that one (P1.4 §3.6).
-        #[cfg(feature = "jit")]
-        if let Err(refused) =
-            crate::emacs_core::jit::cache::sync_cache_to_obarray(self.obarray.generation())
-        {
-            tracing::debug!(
-                depth = refused.depth,
-                "obarray sync refused a jit grace receipt"
-            );
-        }
         // Exact GC can finish an older sweep after activation. Read the epoch
         // here, before any TLS cache reconstructs Values from address keys.
         let collection_epoch = unsafe { (*heap_ptr).gc_collections() };
@@ -2724,9 +2709,6 @@ impl Context {
         let pace_lead = self.tagged_heap.pace_probe();
         let pace_bytes = self.tagged_heap.bytes_since_gc();
         let pace_thr = self.tagged_heap.gc_threshold();
-        #[cfg(feature = "jit")]
-        let (jit_entries, jit_slots) = crate::emacs_core::jit::cache::compiled_cache_probe();
-        #[cfg(not(feature = "jit"))]
         let (jit_entries, jit_slots) = (0usize, 0usize);
         let bc_depth = self.bc_buf.len();
         let specpdl_depth = self.specpdl.len();
@@ -2889,9 +2871,6 @@ impl Context {
             );
         }
         // Pause work done; stats bookkeeping + probes below are off-pause.
-        #[cfg(feature = "jit")]
-        let (jit_entries, jit_slots) = crate::emacs_core::jit::cache::compiled_cache_probe();
-        #[cfg(not(feature = "jit"))]
         let (jit_entries, jit_slots) = (0usize, 0usize);
         let bc_depth = self.bc_buf.len();
         let specpdl_depth = self.specpdl.len();

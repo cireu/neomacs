@@ -1026,8 +1026,6 @@ fn backtrace_locals_lists_bindings_in_sim_and_green() {
         ),
     ];
     for mode in [ThreadingMode::Sim, ThreadingMode::Green] {
-        #[cfg(feature = "jit")]
-        crate::emacs_core::jit::force_jit_off_for_test(true);
         let mut context = Context::new_with_threading(mode, crate::test_utils::unit_runtime());
         // Keep one World after admission: every Green case below must inspect
         // owner entries, including lexical/default/buffer-local combinations.
@@ -1048,8 +1046,6 @@ fn backtrace_locals_lists_bindings_in_sim_and_green() {
 #[test]
 fn backtrace_locals_preserves_the_original_owner_alias_symbol() {
     use crate::emacs_core::eval::ThreadingMode;
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut context =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     let value = context

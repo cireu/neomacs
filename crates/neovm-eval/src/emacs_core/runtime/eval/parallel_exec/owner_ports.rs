@@ -22,12 +22,10 @@ use super::dispatch::{
     AdmissionContext, admits_owner_slot, opcode_slot, primitive_slot_by_name, ready_bytecode_ops,
 };
 use super::fixnum_kernel::{ConsFieldKernel, IntKernel, PrimitiveArm};
-use super::frames::NmjitRootSource;
 use crate::emacs_core::bytecode::{ByteCodeFunction, Op};
 use crate::emacs_core::eval::Context;
 use crate::emacs_core::eval::parallel_entry::owner_book::RegionClosed;
-use crate::emacs_core::eval::world::poll::{PollOutcome, poll_nmjit_safepoint};
-use crate::emacs_core::jit::parallel::NmjitPollStatus;
+use crate::emacs_core::eval::world::poll::PollOutcome;
 use crate::emacs_core::subr::effect_schema::{ParallelArm, SealedAuthority, WorldSplit};
 use neovm_value::error::Flow;
 use neovm_value::intern::SymId;
@@ -280,86 +278,6 @@ impl<S: OwnerSerial> OwnerPoll<S> {
     }
 }
 
-/// Object-safe bridge combining safepoint polling and outside-`RunAccess`
-/// compilation for [`OwnerNmjitDispatch`].
-pub(crate) trait OwnerNmjitPoll {
-    /// Safepoint invoked by `nmjit_poll_slow_rust` (`JIT-MODERN-r1` Q3) after
-    /// `NativeFrameAnchor` has been published on
-    /// `OwnerRuntimeV2::last_native_frame`.
-    fn safepoint(
-        &mut self,
-        build_roots: &mut dyn FnMut(HeapIdentity) -> Result<Vec<SharedRoot>, RendezvousError>,
-    ) -> Result<NmjitPollStatus, RendezvousError>;
-
-    /// Execute pointer-free work (e.g., `nmjit` Cranelift compilation) outside
-    /// `RunAccess` (`Mode::NativeStopped`, publishing `roots`' engine roots) so
-    /// concurrent GC STW never blocks on compilation (`R6`). An implementation
-    /// that cannot leave `RunAccess` refuses (`Err`) and never runs `body`
-    /// inline.
-    fn run_outside_run_access(
-        &mut self,
-        roots: &dyn NmjitRootSource,
-        body: &mut dyn FnMut(),
-    ) -> Result<(), RendezvousError>;
-}
-
-impl<S: OwnerSerial> OwnerNmjitPoll for OwnerPoll<S> {
-    fn safepoint(
-        &mut self,
-        build_roots: &mut dyn FnMut(HeapIdentity) -> Result<Vec<SharedRoot>, RendezvousError>,
-    ) -> Result<NmjitPollStatus, RendezvousError> {
-        let mut section = self.section.borrow_mut();
-        let heap = section.heap();
-        let closed = section.close_book()?;
-        let outcome = section.poll_running(
-            &closed,
-            |mutator, roots| poll_nmjit_safepoint(mutator, roots),
-            || build_roots(heap),
-        );
-        #[cfg(test)]
-        note_park_for_test(ParkSiteForTest::Nmjit, &outcome);
-        let _outcome = outcome?;
-        let word = section.poll_word_load()?;
-        if word
-            & (neovm_value::tagged::gc::MutatorEntry::POLL_SIGNAL_PENDING
-                | neovm_value::tagged::gc::MutatorEntry::POLL_CLOSING)
-            != 0
-            || section.has_pending_quit_for_nmjit()
-        {
-            return Ok(NmjitPollStatus::Deopt);
-        }
-        Ok(NmjitPollStatus::Continue)
-    }
-
-    fn run_outside_run_access(
-        &mut self,
-        roots: &dyn NmjitRootSource,
-        body: &mut dyn FnMut(),
-    ) -> Result<(), RendezvousError> {
-        let mut section = self.section.borrow_mut();
-        let heap = section.heap();
-        let closed = section.close_book()?;
-        let roots = roots.engine_roots(heap)?;
-        section.native_extent_running(&closed, &roots, body)
-    }
-}
-
-/// Optional Slice 3.1 `nmjit` loop execution hook attached to the serial
-/// owner port, so this module remains `#![forbid(unsafe_code)]`.
-pub(crate) trait OwnerNmjitDispatch {
-    /// ROOTS is the calling engine's root source (the serial owner's
-    /// `Context`). DEPTH_ROOM is the `max-lisp-eval-depth` room left at this
-    /// call (the limit minus the calling engine's current depth), the budget
-    /// the native code's calls would charge.
-    fn try_run_loop(
-        &self,
-        callee_code: Value,
-        args: &[Value],
-        depth_room: u32,
-        roots: &dyn NmjitRootSource,
-        poll: &mut dyn OwnerNmjitPoll,
-    ) -> Option<Result<Value, RendezvousError>>;
-}
 
 /// The owner-local arm of each subr an owner calls, resolved from the
 /// catalog once per callee per run.

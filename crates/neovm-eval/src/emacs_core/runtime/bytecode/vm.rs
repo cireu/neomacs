@@ -9,9 +9,6 @@ use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt;
 use crate::emacs_core::eval::subr_abi::SubrValueExt;
 use std::sync::OnceLock;
 
-use crate::emacs_core::jit::NumericFeedbackExt;
-use crate::emacs_core::jit::RuntimeStateTieringExt;
-use crate::emacs_core::jit::feedback::RuntimeFeedbackExt;
 use smallvec::SmallVec;
 
 #[path = "frame_bindings.rs"]
@@ -2670,18 +2667,6 @@ impl OwnerPlanStamp {
 const OWNER_NMJIT_MAX_ARGS: usize =
     crate::emacs_core::eval::parallel_entry::owner_local::OWNER_NMJIT_MAX_ARGS;
 
-/// A refused native safepoint or compile extent while detached: a
-/// stop-protocol fault. The owner has no heap for a signal's data between
-/// tickets, so this fails closed, as the owner poll's refusal does.
-#[cfg(feature = "jit")]
-#[cold]
-#[inline(never)]
-fn owner_nmjit_refused(error: neovm_value::tagged::gc::RendezvousError) -> ! {
-    panic!(
-        "neovm internal error: owner-mode nmjit safepoint refused between tickets \
-         (carrier TLS parked): {error:?}"
-    )
-}
 
 /// What an owner-mode `Call` resolved its designator to, without a ticket.
 #[derive(Clone, Copy)]
@@ -3527,8 +3512,8 @@ impl VmProcessKnobs {
         static KNOBS: std::sync::OnceLock<VmProcessKnobs> = std::sync::OnceLock::new();
         *KNOBS.get_or_init(|| Self {
             tier_policy: BytecodeTierPolicy::for_process(),
-            bcall_tier_skipped: crate::emacs_core::jit::jit_bcall_tier_skipped(),
-            bcall_cache_forced: crate::emacs_core::jit::jit_bcall_cache_forced(),
+            bcall_tier_skipped: false,
+            bcall_cache_forced: false,
         })
     }
 }
@@ -3540,28 +3525,12 @@ impl<'a> Vm<'a> {
         let knobs = VmProcessKnobs::get();
         #[cfg(all(feature = "jit", any(test, feature = "test-support")))]
         let knobs = VmProcessKnobs {
-            tier_policy: if crate::emacs_core::jit::jit_forced_off_for_test() {
-                BytecodeTierPolicy::InterpreterOnly
-            } else {
-                knobs.tier_policy.with_test_feedback_override()
-            },
+            tier_policy: knobs.tier_policy,
             ..knobs
         };
         let sole_owner = ctx.obarray.sole_owner_registration().into_vm();
         #[cfg(feature = "jit")]
-        let tier_policy = if ctx.legacy_jit_withdrawn() {
-            if ctx.cached_nmjit_era.is_some()
-                && !knobs.bcall_cache_forced
-                && knobs.tier_policy != BytecodeTierPolicy::InterpreterOnly
-                && super::super::eval::parallel_entry::owner_local::nmjit_enabled()
-            {
-                BytecodeTierPolicy::OpenEraNmjit
-            } else {
-                BytecodeTierPolicy::InterpreterOnly
-            }
-        } else {
-            knobs.tier_policy
-        };
+        let tier_policy = knobs.tier_policy;
         Self {
             ctx,
             sole_owner,
@@ -3595,26 +3564,7 @@ impl<'a> Vm<'a> {
         vm
     }
 
-    /// Whether the next `run_loop` entry runs the owner monomorph: a port is
-    /// installed and the owner is between tickets.
-    /// Whether the installed owner port runs `nmjit` (INTERPRETER step (3)).
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    fn owner_has_nmjit(&self) -> bool {
-        self.owner.as_ref().is_some_and(|port| port.has_nmjit())
-    }
 
-    /// The owner port's compiled-loop call (INTERPRETER step (3) S3b).
-    #[cfg(feature = "jit")]
-    #[inline(never)]
-    fn owner_try_nmjit(
-        &mut self,
-        callee: Value,
-        args: &[Value],
-    ) -> Option<Result<Value, neovm_value::tagged::gc::RendezvousError>> {
-        let ctx: &crate::emacs_core::eval::Context = self.ctx;
-        self.owner.as_mut()?.try_nmjit(ctx, callee, args)
-    }
 
     #[inline(always)]
     fn owner_mode_active(&self) -> bool {
@@ -7087,389 +7037,7 @@ impl<'a> Vm<'a> {
             .dispatch_bytecode_call_from_stack(func, args_start, nargs, callee)
     }
 
-    /// OSR at a hot back-edge of the frame at `frame_base`: transfer the rest
-    /// of the call into native code entered at the loop header `target`, the
-    /// frame's published operand stack and current auxiliary bindings as its
-    /// entry state. Out of line: the driver expands its branch macro at several
-    /// sites, and this cold path inlined at each of them cost the hot loop
-    /// its register allocation.
-    ///
-    /// A precise deopt means a guard failed after the native loop had run
-    /// iterations -- buffer edits, variable stores, calls -- so the frame's
-    /// pre-transfer stack is stale and interpreting on from it would run those
-    /// iterations again. OSR captures the operand stack, binding stack and pc
-    /// of this frame. Either driver installs both stacks in place and
-    /// continues at the pc when the handler shape is unchanged. The verified
-    /// driver also requires the live depth to equal the proof at that pc:
-    /// it has no frame-depth check. A HOF resume continues at the next
-    /// instruction, two slots down, so it also requires `Call(2)` and the
-    /// proof at that post-call depth. A stack that fails either check finishes
-    /// through [`Self::run_resumed_frame_latched`] on the checked driver. The
-    /// suspended interpreter frame retains final
-    /// cleanup ownership on the in-place path. State the checked driver
-    /// could not adopt finishes in a resumed frame on a guarded stack. That
-    /// frame stays latched while the leaf is still cached, and may transfer
-    /// again when the deopt retired it.
-    #[cfg(feature = "jit")]
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    fn osr_transfer<const VERIFIED: bool>(
-        &mut self,
-        func: &ByteCodeFunction,
-        frame_base: usize,
-        target: usize,
-        aux_stack: &mut InterpreterFrameAuxStack,
-    ) -> OsrOutcome {
-        use crate::emacs_core::jit::cache::OsrProbe;
-        use crate::emacs_core::jit::compile::{DeoptResume, NativeRun, take_pending_flow};
-        // The OSR leaf is compiling in the background (`jit::bg`): interpret
-        // on, and look again at the next hot wrap; no snapshot, no latch.
-        if crate::emacs_core::jit::cache::osr_compile_in_flight(func, target) {
-            return OsrOutcome::Interpret {
-                pc: target,
-                retry: OsrRetry::Allowed,
-            };
-        }
-        // Publishing the active cursor makes the buffer's end authoritative.
-        // Derive its depth and borrow the bindings here, keeping both out of
-        // the branch macro's hot register allocation.
-        let snapshot: Vec<Value> = self.ctx.bc_buf[frame_base..].to_vec();
-        let bind_stack = &mut aux_stack.current_mut().bind_stack;
-        let entry_spec_depth = self.ctx.specpdl.len();
-        let ctx_ptr: *mut crate::emacs_core::eval::Context = &mut *self.ctx;
-        // SAFETY: `ctx_ptr` is this live `Context`; the probe runs in this
-        // thread under the dormant-Context contract.
-        let resume = match unsafe {
-            crate::emacs_core::jit::cache::try_run_osr_probe(
-                ctx_ptr,
-                func,
-                target,
-                &snapshot,
-                bind_stack.as_slice(),
-            )
-        } {
-            OsrProbe::Ran(NativeRun::Ok(bits)) => {
-                return OsrOutcome::Returned(unsafe {
-                    /* SAFETY: bytecode word */
-                    Value::from_bits(bits)
-                });
-            }
-            OsrProbe::Ran(NativeRun::Signal) => {
-                return OsrOutcome::Flow(
-                    take_pending_flow().expect("an OSR exit stashes its flow"),
-                );
-            }
-            OsrProbe::Ran(NativeRun::DeoptAt(resume)) => resume,
-            OsrProbe::Ran(NativeRun::Deopt) | OsrProbe::NoTransfer => {
-                return OsrOutcome::Interpret {
-                    pc: target,
-                    retry: OsrRetry::Latch,
-                };
-            }
-            // The compile just went to the background: as above.
-            OsrProbe::Pending => {
-                return OsrOutcome::Interpret {
-                    pc: target,
-                    retry: OsrRetry::Allowed,
-                };
-            }
-        };
-        let DeoptResume {
-            pc,
-            stack,
-            handlers,
-            binds,
-            spec_base,
-            cond_base,
-            inlined,
-            ..
-        } = *resume;
-        // A test may name another instruction at the same proven depth as
-        // the call the leaf recorded. Production leaves the cell empty.
-        #[cfg(test)]
-        let pc = HOF_DEOPT_PC_OVERRIDE.with(|slot| slot.take().unwrap_or(pc));
-        // In place only when the handler shape still matches this frame.
-        // The verified monomorph also requires the one O(1) depth proof:
-        // a short or deep deopt stack must not run without the frame check.
-        let handler_shape_matches = handlers == 0
-            && spec_base == entry_spec_depth
-            && cond_base == self.ctx.condition_stack_len()
-            && stack.len() <= func.max_stack().get();
-        let depth_matches =
-            !VERIFIED || Self::resume_trusts_stack_proof(func, pc, stack.len(), handlers);
-        // A verified HOF resume continues at `pc + 1` with two fewer slots.
-        // That is sound only for `Call(2)` whose post-call depth is proven.
-        // A deopt map that names another op falls through to the latched
-        // checked resume, which rechecks `(pc + 1, len - 2)` itself.
-        let hof_post_call_ok = !VERIFIED
-            || inlined.as_ref().is_none_or(|inlined| {
-                inlined.hof.is_none() || Self::verified_hof_in_place_ok(func, pc, stack.len())
-            });
-        if handler_shape_matches && depth_matches && hof_post_call_ok {
-            #[cfg(test)]
-            if VERIFIED {
-                VERIFIED_RESUME_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            bind_stack.clear();
-            bind_stack.extend_from_slice(&binds);
-            if let Some(inlined) = inlined {
-                let result = self.ctx.grow_eval_stack(|ctx| {
-                    if let Some(hof) = &inlined.hof {
-                        // Mapping owns its active root frame and backtrace.
-                        // The physical interpreter retains its own frame;
-                        // root its evolved pre-call stack before Tier-0 runs
-                        // the current callback and completes the mapping.
-                        ctx.bc_buf.truncate(frame_base);
-                        ctx.bc_buf.extend_from_slice(&stack);
-                        let callback = inlined.frames.first().expect("validated HOF callback");
-                        let value = crate::emacs_core::jit::compile::hof_runtime::resume_mapping(
-                            ctx, hof, callback, cond_base,
-                        )?;
-                        ctx.bc_buf.truncate(frame_base + stack.len() - 3);
-                        ctx.bc_buf.push(value);
-                        return Ok(pc + 1);
-                    }
-                    let frames: Vec<_> = inlined
-                        .frames
-                        .iter()
-                        .map(|frame| InlinedChainFrame {
-                            frame: ChainFrame {
-                                function: frame.function,
-                                pc: frame.pc,
-                                stack: &frame.stack,
-                                handlers: 0,
-                                binds: &frame.binds,
-                            },
-                            link: frame.link,
-                            backtrace: frame.backtrace,
-                        })
-                        .collect();
-                    Vm::from_context(ctx).run_resumed_chain_in_place(
-                        func,
-                        ChainFrame {
-                            function: Value::NIL,
-                            pc,
-                            stack: &stack,
-                            handlers,
-                            binds: &binds,
-                        },
-                        &frames,
-                        frame_base,
-                        spec_base,
-                        cond_base,
-                    )
-                });
-                return match result {
-                    Ok(pc) => OsrOutcome::Interpret {
-                        pc,
-                        retry: if crate::emacs_core::jit::cache::osr_entry_cached(func, target) {
-                            OsrRetry::Latch
-                        } else {
-                            OsrRetry::Allowed
-                        },
-                    },
-                    Err(flow) => OsrOutcome::Flow(flow),
-                };
-            }
-            self.ctx.bc_buf.truncate(frame_base);
-            self.ctx.bc_buf.extend_from_slice(&stack);
-            // The frame owns its evolved state again, so a later transfer is
-            // the same operation as a first one; allowed only when the deopt
-            // retired the OSR leaf it ran.
-            let retry = if crate::emacs_core::jit::cache::osr_entry_cached(func, target) {
-                OsrRetry::Latch
-            } else {
-                OsrRetry::Allowed
-            };
-            return OsrOutcome::Interpret { pc, retry };
-        }
-        match self.ctx.grow_eval_stack(|ctx| {
-            if let Some(inlined) = inlined {
-                if let Some(hof) = &inlined.hof {
-                    let callback = inlined.frames.first().expect("validated HOF callback");
-                    let value = crate::emacs_core::jit::compile::hof_runtime::resume_mapping(
-                        ctx, hof, callback, cond_base,
-                    )?;
-                    let mut physical_stack = stack;
-                    physical_stack.truncate(physical_stack.len() - 3);
-                    physical_stack.push(value);
-                    return Vm::from_context(ctx).run_resumed_frame_latched(
-                        func,
-                        Value::NIL,
-                        pc + 1,
-                        &physical_stack,
-                        handlers,
-                        &binds,
-                        spec_base,
-                        cond_base,
-                        true,
-                    );
-                }
-                let frames: Vec<_> = inlined
-                    .frames
-                    .iter()
-                    .map(|frame| InlinedChainFrame {
-                        frame: ChainFrame {
-                            function: frame.function,
-                            pc: frame.pc,
-                            stack: &frame.stack,
-                            handlers: 0,
-                            binds: &frame.binds,
-                        },
-                        link: frame.link,
-                        backtrace: frame.backtrace,
-                    })
-                    .collect();
-                return Vm::from_context(ctx).run_resumed_chain(
-                    func,
-                    ChainFrame {
-                        function: Value::NIL,
-                        pc,
-                        stack: &stack,
-                        handlers,
-                        binds: &binds,
-                    },
-                    &frames,
-                    spec_base,
-                    cond_base,
-                );
-            }
-            // The verified driver cannot adopt a stack the proof does not
-            // name. The checked frame still runs the rest of the loop. Latch
-            // another transfer only while the leaf that just deopted is
-            // cached; a retired leaf (the float widening) is free to re-enter
-            // at the next header. Each re-entry is one more `run_loop` on
-            // the Rust stack, and it happens only after `invalidate_for_reopt`
-            // retired the leaf. That stops at `max_reopts + 4`, when the
-            // level reaches Interpreter and the next probe is a refusal
-            // that latches this frame.
-            let latch = crate::emacs_core::jit::cache::osr_entry_cached(func, target);
-            Vm::from_context(ctx).run_resumed_frame_latched(
-                func,
-                Value::NIL,
-                pc,
-                &stack,
-                handlers,
-                &binds,
-                spec_base,
-                cond_base,
-                latch,
-            )
-        }) {
-            Ok(value) => OsrOutcome::Returned(value),
-            Err(flow) => OsrOutcome::Flow(flow),
-        }
-    }
 
-    /// Main-side `nmjit` OSR transfer at hot back-edge `target` (`Slice 3.3b`).
-    ///
-    /// Called ONLY from `!OWNER` (`Main`) under an open parallel era when the
-    /// active frame has empty `bind_stack` and `handlers`. Probes the OSR
-    /// registry BEFORE allocating any operand snapshot, executes the compiled
-    /// OSR leaf via `Context::run_nmjit_osr_on_main`, and returns `OsrOutcome`
-    /// directly without legacy TLS.
-    #[cfg(feature = "jit")]
-    #[cold]
-    #[inline(never)]
-    fn nmjit_osr_transfer<const VERIFIED: bool>(
-        &mut self,
-        func: &ByteCodeFunction,
-        frame_base: usize,
-        target: usize,
-        aux_stack: &InterpreterFrameAuxStack,
-        callers: &InterpreterCallerStack,
-    ) -> OsrOutcome {
-        use super::super::eval::NmjitOsrMainRun;
-
-        if !aux_stack.current_is_empty() {
-            return OsrOutcome::Interpret {
-                pc: target,
-                retry: OsrRetry::Latch,
-            };
-        }
-        let mut func_value = if callers.suspended_len() == 0 {
-            self.ctx
-                .bc_frames
-                .last()
-                .map(|f| f.fun)
-                .unwrap_or(Value::NIL)
-        } else {
-            let slot = callers.active().caller_return.stack_after_call();
-            self.ctx.bc_buf.get(slot).copied().unwrap_or(Value::NIL)
-        };
-        if !func_value
-            .get_bytecode_data()
-            .is_some_and(|b| std::ptr::eq(b, func))
-        {
-            return OsrOutcome::Interpret {
-                pc: target,
-                retry: OsrRetry::Latch,
-            };
-        }
-        let entry_spec_depth = self.ctx.specpdl.len();
-        let entry_cond_depth = self.ctx.condition_stack_len();
-        let (pc, operands, handler_depth, retry_allowed) =
-            match self
-                .ctx
-                .run_nmjit_osr_on_main(func, target, frame_base, &mut func_value)
-            {
-                NmjitOsrMainRun::Pending => {
-                    return OsrOutcome::Interpret {
-                        pc: target,
-                        retry: OsrRetry::Allowed,
-                    };
-                }
-                NmjitOsrMainRun::NoTransfer => {
-                    return OsrOutcome::Interpret {
-                        pc: target,
-                        retry: OsrRetry::Latch,
-                    };
-                }
-                NmjitOsrMainRun::Returned(val) => return OsrOutcome::Returned(val),
-                NmjitOsrMainRun::Flow(flow) => return OsrOutcome::Flow(flow),
-                NmjitOsrMainRun::DeoptAt {
-                    pc,
-                    operands,
-                    handler_depth,
-                    retry_allowed,
-                } => (pc, operands, handler_depth, retry_allowed),
-            };
-        let handler_shape_matches = handler_depth == 0
-            && self.ctx.specpdl.len() == entry_spec_depth
-            && self.ctx.condition_stack_len() == entry_cond_depth
-            && operands.len() <= func.max_stack().get();
-        let depth_matches =
-            !VERIFIED || Self::resume_trusts_stack_proof(func, pc, operands.len(), handler_depth);
-        if handler_shape_matches && depth_matches {
-            self.ctx.bc_buf.truncate(frame_base);
-            self.ctx.bc_buf.extend_from_slice(&operands);
-            return OsrOutcome::Interpret {
-                pc,
-                retry: if retry_allowed {
-                    OsrRetry::Allowed
-                } else {
-                    OsrRetry::Latch
-                },
-            };
-        }
-        match self.ctx.grow_eval_stack(|ctx| {
-            Vm::from_context(ctx).run_resumed_frame_latched(
-                func,
-                func_value,
-                pc,
-                &operands,
-                handler_depth,
-                &[],
-                entry_spec_depth,
-                entry_cond_depth,
-                !retry_allowed,
-            )
-        }) {
-            Ok(val) => OsrOutcome::Returned(val),
-            Err(flow) => OsrOutcome::Flow(flow),
-        }
-    }
 
     /// Whether a resume at `start_pc` may run the verified driver.
     ///
@@ -8209,8 +7777,6 @@ impl<'a> Vm<'a> {
                             // toward tier-up, so a hot INNER LOOP in a rarely-called
                             // body still goes native on its next entry. Piggybacks on
                             // the existing per-wrap cold path; no per-iteration cost.
-                            #[cfg(feature = "jit")]
-                            func.jit_runtime().note_loop_work();
                             // A GC/quit safepoint can run Lisp (and thus
                             // re-enter bytecode through the mirror): publish
                             // the active frame's position first.
@@ -8228,39 +7794,6 @@ impl<'a> Vm<'a> {
                             // Gates ordered cheapest-first: a local bool, then the
                             // knob (`NEOVM_JIT_OSR`, default on), then the kill
                             // switch, then the heat load.
-                            #[cfg(feature = "jit")]
-                            if !osr_tried
-                                && crate::emacs_core::jit::jit_osr_on()
-                                && func.jit_runtime().is_hot()
-                            {
-                                // 旧 Cranelift OSR 与 nmjit OSR 已在 Phase R1 退役切断
-                                let legacy_ok = false;
-                                let nmjit_ok = false;
-                                if legacy_ok || nmjit_ok {
-                                    publish_phase!();
-                                    let outcome = if legacy_ok {
-                                        self.osr_transfer::<VERIFIED>(
-                                            func, frame_base, target, aux_stack,
-                                        )
-                                    } else {
-                                        self.nmjit_osr_transfer::<VERIFIED>(
-                                            func, frame_base, target, aux_stack, callers,
-                                        )
-                                    };
-                                    match outcome {
-                                        OsrOutcome::Interpret { pc, retry } => {
-                                            osr_tried = retry == OsrRetry::Latch;
-                                            rejoin_phase_checked!();
-                                            pc_local = pc;
-                                        }
-                                        OsrOutcome::Returned(value) => {
-                                            rejoin_phase!();
-                                            complete_value!(value);
-                                        }
-                                        OsrOutcome::Flow(flow) => resume_flow!(flow),
-                                    }
-                                }
-                            }
                         }
                     }
                 }};
@@ -8781,23 +8314,6 @@ impl<'a> Vm<'a> {
                         // GC-safe: the table holds symbol ids and source
                         // identities, never a Value. Off unless
                         // `NEOVM_JIT_FEEDBACK` records (one field compare).
-                        #[cfg(feature = "jit")]
-                        if !OWNER
-                            && self.bytecode_tier_policy.records_call_feedback()
-                            && !self.ctx.legacy_jit_withdrawn()
-                        {
-                            let arg0 = if n > 0 {
-                                stk!()[args_start]
-                            } else {
-                                Value::NIL
-                            };
-                            func.jit_runtime().record_call_target(
-                                pc_local - 1,
-                                func,
-                                func_val,
-                                arg0,
-                            );
-                        }
                         // Round-2 profiling: attribute this Op::Call to its callee
                         // symbol (the find_spec_sites entry population). Resolve a
                         // subr-object callee to its SymId so both `(f x)` (symbol
@@ -8909,50 +8425,6 @@ impl<'a> Vm<'a> {
                         // first instruction.
                         #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
                         let mut owner_nmjit_value: Option<Value> = None;
-                        #[cfg(feature = "jit")]
-                        if OWNER
-                            && !debug_armed
-                            && let ResolvedStackCallTarget::Interpreter { call } = target
-                            && n <= OWNER_NMJIT_MAX_ARGS
-                            && self.ctx.depth < self.ctx.max_depth
-                            && self.owner_has_nmjit()
-                        {
-                            // Copied, not borrowed: the call needs the Context
-                            // whole (G2).
-                            let mut nmjit_args = [Value::NIL; OWNER_NMJIT_MAX_ARGS];
-                            nmjit_args[..n].copy_from_slice(&stk!()[args_start..args_start + n]);
-                            publish_phase!();
-                            let outcome =
-                                self.owner_try_nmjit(call.callee().value(), &nmjit_args[..n]);
-                            rejoin_phase_checked!();
-                            match outcome {
-                                Some(Ok(value)) => owner_nmjit_value = Some(value),
-                                Some(Err(error)) => owner_nmjit_refused(error),
-                                None => {
-                                    #[cfg(test)]
-                                    super::super::eval::parallel_entry::owner_local::run_after_owner_nmjit_none_hook_for_test(
-                                        owner_words.as_ref(),
-                                    );
-                                    // `#21864` finding 1: NEVER run `owner_poll!`
-                                    // while holding `target` (`PreparedInterpreterCall`,
-                                    // which is not rooted across a safepoint). If a
-                                    // stop, `thread-signal`, or claimed `C-g`
-                                    // (`POLL_QUIT_PENDING`) is pending after `nmjit`
-                                    // deopts or declines, drop `target` and rewind
-                                    // `pc_local` to `Op::Call` so `poll_quit!` and
-                                    // function-cell resolution both rerun cleanly
-                                    // (matching GNU `Bcall`).
-                                    if owner_words
-                                        .as_ref()
-                                        .is_some_and(super::owner_mode::OwnerPollWords::pending)
-                                    {
-                                        pc_local -= 1;
-                                        owner_dispatches -= 1;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
                         if !debug_armed
                             && owner_nmjit_value.is_none()
                             && let ResolvedStackCallTarget::Interpreter { call } = target
@@ -12172,753 +11644,6 @@ impl<'a> Vm<'a> {
         })
     }
 
-    /// V3 + native-to-native speculated direct call: the caller's spec site is
-    /// armed, so `callee` is the compile-time bytecode object the symbol
-    /// `called` (a symbol `Value`) still names, and `args_ptr` addresses
-    /// `nargs` pre-marshaled argument words (the caller's native call-args
-    /// slot). The callee's backtrace frame records `called`, as GNU's
-    /// `Bcall` does. Resolve and cache the callee's compiled leaf in
-    /// `leaf_slot`, then run it DIRECTLY under the recursion-depth guard —
-    /// skipping the `funcall_general` dispatch and the compiled-cache hash
-    /// lookup that `call_for_jit_stack` would pay.
-    ///
-    /// When the callee is a pure pass-through for this argument count (simple
-    /// fixed arity, no `&optional` nil-pad / `&rest` list), the args go
-    /// STRAIGHT to the callee's native entry — no `LispArgVec`, no per-arg
-    /// scratch rooting, no re-marshal (the per-call cost that dominates
-    /// call-heavy compiled code). Otherwise the args are marshaled and rooted
-    /// (still skipping dispatch + hash lookup). Returns `None` when the callee
-    /// can't be fast-pathed (body `NotCompilable`, or an arity mismatch the
-    /// strict path must signal), leaving the shim to fall back to
-    /// `call_for_jit_stack`.
-    ///
-    /// The recursion-depth guard is applied exactly as `call_for_jit_stack` applies
-    /// it (one increment per call) so deeply recursive compiled functions
-    /// signal `max-lisp-eval-depth` instead of overflowing the native stack.
-    /// The cached leaf handle is sound because the per-thread `COMPILED` cache
-    /// never evicts. The native pass-through needs no arg rooting: the caller's
-    /// `maybe_quit` already returned Ok (which does not collect) and nothing
-    /// allocates on a lisp heap before the callee's entry reads its args.
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs` valid tagged words (the caller's
-    /// call-args slot, populated immediately before the spec shim was called)
-    /// and remain valid for the entire call.
-    ///
-    /// Only ever called from the JIT spec shim (`jit::compile`, itself
-    /// `#[cfg(feature = "jit")]`) and references `jit::compile`/`jit::cache`
-    /// types, so it must be gated too — otherwise the no-jit production build
-    /// (workspace `neovm-core` is `default-features = false`) fails to compile.
-    #[cfg(feature = "jit")]
-    /// Takes the CONTEXT, not a `Vm`: this is the JIT shim's per-call fast
-    /// path, and `Vm::from_context` eagerly zero-fills its call caches — a
-    /// measured ~22 Ir/call tax the armed path must not pay. Only the cold
-    /// defensive deopt fallback below builds a `Vm`.
-    #[doc(hidden)]
-    pub(crate) unsafe fn call_armed_callee_native(
-        ctx: &mut crate::emacs_core::eval::Context,
-        called: Value,
-        callee: Value,
-        slot: &crate::emacs_core::jit::compile::SpecSlot,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        // GNU `bytecode.c:798`: a `Bcall` with `debug_on_next_call` set must
-        // record a frame and enter the entry debugger.  This native-to-native
-        // fast path has no way to run Lisp mid-call, so it deopts exactly the
-        // way a wrong arg count does -- `None` sends the call to the strict
-        // `call_for_jit_stack` path, which arms it.  Cold: the
-        // flag is down in every non-debugging process.
-        if ctx.debug_on_next_call_is_armed() {
-            return None;
-        }
-        let mut ptr = slot.leaf_ptr();
-        let bc = if ptr.is_null() {
-            let bc = callee.get_bytecode_data()?;
-            let ctx_ptr = core::ptr::from_mut(&mut *ctx);
-            // SAFETY: ctx_ptr comes from this live owner-thread Context. The
-            // mutable borrow stays dormant until cache resolution completes.
-            match unsafe { crate::emacs_core::jit::cache::resolve_spec_call_leaf(ctx_ptr, bc) }? {
-                crate::emacs_core::jit::cache::SpecCallLeaf::Armable(ready) => ptr = ready,
-                crate::emacs_core::jit::cache::SpecCallLeaf::RetainedUpgrade(leaf) => {
-                    // SAFETY: forwarded from caller.
-                    return unsafe {
-                        Self::run_retained_upgrade_from_spec(
-                            ctx, called, callee, bc, &leaf, args_ptr, nargs,
-                        )
-                    };
-                }
-            }
-            // Arm the shim's fast-path key with the leaf: this site's
-            // argument count is fixed, so how the leaf takes the call is
-            // decided here, once -- as laid out, or normalized into a frame
-            // buffer of the leaf's arity: missing `&optional` slots
-            // nil-filled, a `&rest` tail consed into its last slot.
-            // SAFETY: `ptr` names a cache-held leaf (see below).
-            let leaf = unsafe { &*ptr };
-            // The arity bound is the frame buffer's: an exact-arity call
-            // passes its slot through at any width.
-            let passthrough = leaf.is_pure_passthrough(nargs);
-            let direct = if leaf.accepts(nargs)
-                && (passthrough
-                    || leaf.arity <= crate::emacs_core::jit::compile::FAST_PATH_MAX_ARITY)
-            {
-                bc.jit_constant_base()
-            } else {
-                core::ptr::null()
-            };
-            // SAFETY: `ptr` is a live cache leaf resolved from `callee`,
-            // `direct` is either null or `bc`'s 8-byte-aligned constants base,
-            // and the flags match `leaf`'s ABI/eligibility.
-            unsafe {
-                slot.arm_leaf(
-                    ptr,
-                    direct,
-                    !passthrough,
-                    !leaf.direct_call_eligible(),
-                    leaf.entry_shape == crate::emacs_core::jit::compile::EntryShape::RawRegister,
-                );
-            }
-            // A compiled site may then call the leaf itself (S2.1b): its
-            // register entry, armed last, for an exact-arity call of a
-            // frameless body the shim would enter raw (the key's flags
-            // clear). Knob-gated; nothing reads it but a direct site.
-            if crate::emacs_core::jit::compile::jit_direct_call_on() {
-                // SAFETY: `slot` was just armed above via `slot.arm_leaf` with
-                // this cache-resident `leaf`, which stays live in the active or
-                // retired JIT cache for the slot's lifetime.
-                unsafe {
-                    crate::emacs_core::jit::compile::arm_direct_entry_if_eligible(
-                        slot, leaf, nargs,
-                    );
-                }
-            }
-            bc
-        } else {
-            // A cached leaf is the proof that `get_bytecode_data` once ran
-            // on these bits (it is resolved from the instruction stream that
-            // call returned, materializing a mapped stub in place, once, for
-            // good), and the epoch proof above says `callee` -- the site's
-            // baked `expected` bits -- is what the binding holds now, so the
-            // object is alive. That it is bytecode and filled rests on the
-            // heap, not on identity: bytecode lives in a typed arena whose
-            // recycled slots only ever hold a whole `ByteCodeFunction`, and
-            // mapped stubs are never freed. (Identity is NOT proved -- see
-            // the re-validate arm's bits compare in `neovm_jit_call_spec`;
-            // this read is the same the old type-checked one made.) The
-            // type check and stub probe were six instructions per armed call.
-            // SAFETY: as argued.
-            unsafe { callee.bytecode_data_materialized_by_caller() }
-        };
-        // SAFETY: `ptr` names a cache-held leaf, valid here because the tagged-heap
-        // identity is STABLE during native execution (the only thing that drops
-        // cache leaves is `cache::clear()` on a heap-identity change, and the heap
-        // is only swapped by top-level entry points, never nested inside a running
-        // native leaf — so no `clear()` fires while this spec-slot pointer is live
-        // on the native stack). See `resolve_compiled_leaf_ptr` for the full
-        // invariant. (NOT "the cache never evicts" — it can; audit #1.)
-        let leaf = unsafe { &*ptr };
-        // Test/debug-build evidence that the fast path actually fires (vs silently
-        // falling back to call_for_jit_stack on every call). Counted here rather
-        // than in the shared runner below so it stays a count of SPECULATED
-        // calls, not of every native-to-native call.
-        //
-        // CFG CONTRACT (RELEASE-TEST-SUPPORT-CFG): the counter's reader is
-        // compiled under `test-support`, which a unified release workspace
-        // test build enables on this LIB while `cfg(test)` and
-        // `debug_assertions` are both off for the dependency. The callee gate
-        // must include `feature = "test-support"` so it stays a superset of
-        // the reader; never narrow the reader instead.
-        #[cfg(any(test, debug_assertions, feature = "test-support"))]
-        if leaf.accepts(nargs) {
-            crate::emacs_core::jit::compile::SPEC_FAST_CALL_COUNT
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-        // SAFETY: forwarded from caller.
-        unsafe {
-            Self::run_leaf_native_to_native(
-                ctx,
-                called,
-                callee,
-                bc,
-                leaf,
-                args_ptr,
-                nargs,
-                CalleeFrameArgs::CallerSlot,
-            )
-        }
-    }
-
-    /// Pending upgrades retain executable T1 without publishing it into the
-    /// spec slot. Keep this rare route out of the ordinary arming path; the
-    /// owning handle survives any replacement during the activation.
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs` valid tagged words that remain valid
-    /// for the entire call.
-    #[cfg(feature = "jit")]
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    pub(crate) unsafe fn run_retained_upgrade_from_spec(
-        ctx: &mut crate::emacs_core::eval::Context,
-        called: Value,
-        callee: Value,
-        bc: &ByteCodeFunction,
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        #[cfg(any(test, debug_assertions, feature = "test-support"))]
-        if leaf.accepts(nargs) {
-            crate::emacs_core::jit::compile::SPEC_FAST_CALL_COUNT
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        }
-        // SAFETY: forwarded from caller.
-        unsafe {
-            Self::run_leaf_native_to_native(
-                ctx,
-                called,
-                callee,
-                bc,
-                leaf,
-                args_ptr,
-                nargs,
-                CalleeFrameArgs::CallerSlot,
-            )
-        }
-    }
-
-    /// Native-to-native call of a callee that is ALREADY a bytecode value —
-    /// no symbol, so nothing to speculate on and nothing to re-validate.
-    ///
-    /// This is the shape the byte compiler produces for every function that is
-    /// named only lexically: `cl-flet`/`cl-labels` locals, `lambda` literals
-    /// passed to `mapcar`/`sort`, a closure held in a variable. The compiler
-    /// puts the bytecode object straight into the constants vector and emits
-    /// `Bcall` on it, so the callee is a *compile-time literal* — more
-    /// statically known than a symbol, which still needs an obarray epoch
-    /// check. Yet [`find_spec_sites`](crate::emacs_core::jit::compile) tags
-    /// only SYMBOL constants, so before this entry every such call took the
-    /// fully generic shim: six frames, two argument copies and two scratch-root
-    /// scopes to reach a leaf that
-    /// [`call_armed_callee_native`](Self::call_armed_callee_native) reaches in
-    /// one.
-    ///
-    /// The leaf comes from the callee function's OWN armed slot
-    /// (`cache::armed_leaf_for_stack_call`) rather than a per-call-site cache:
-    /// that is the same epoch-checked, heat-advancing probe the tier
-    /// dispatcher uses, so re-tiering and slot retirement keep working, and a
-    /// callee that has not tiered up yet simply returns `None` and warms up
-    /// through the generic path.
-    ///
-    /// `None` = not fast-pathable (debugger armed, not bytecode, no armed
-    /// leaf, wrong arity); the caller must take the strict path.
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs` valid tagged words (the caller's native
-    /// call-args slot) that remain valid for the entire call.
-    #[cfg(feature = "jit")]
-    #[doc(hidden)]
-    pub(crate) unsafe fn call_armed_bytecode_value_native(
-        ctx: &mut crate::emacs_core::eval::Context,
-        callee: Value,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        // GNU `bytecode.c:798`, as in `call_armed_callee_native`: an armed
-        // `debug_on_next_call` must enter the entry debugger, which this path
-        // cannot do mid-call, so it deopts to the strict path.
-        if ctx.debug_on_next_call_is_armed() {
-            return None;
-        }
-        let bc = callee.get_bytecode_data()?;
-        let ptr = crate::emacs_core::jit::cache::armed_leaf_for_native_call(bc, nargs)?;
-        // SAFETY: `armed_leaf_for_native_call` returns a leaf armed under the
-        // current `leaf_slot_epoch` — see its own contract.
-        let leaf = unsafe { &*ptr };
-        // SAFETY: forwarded from caller.
-        unsafe {
-            Self::run_leaf_native_to_native(
-                ctx,
-                callee,
-                callee,
-                bc,
-                leaf,
-                args_ptr,
-                nargs,
-                CalleeFrameArgs::CallerSlot,
-            )
-        }
-    }
-
-    /// Native-to-native entry for a bare symbol whose cached function cell
-    /// resolved to a bytecode object: records `frame_function` (the called
-    /// symbol, GNU `Bcall`'s `call_fun`, `src/bytecode.c:792-796`) in the
-    /// backtrace frame and runs the armed leaf straight from `args_ptr`.
-    /// `callee` stays alive through the symbol's function cell, or past a
-    /// mid-call redefinition through `cache::pin_redefined_function`.
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs` valid tagged words (the caller's native
-    /// call-args slot) that remain valid for the entire call.
-    #[cfg(feature = "jit")]
-    #[doc(hidden)]
-    pub(crate) unsafe fn call_armed_symbol_bytecode_native(
-        ctx: &mut crate::emacs_core::eval::Context,
-        frame_function: Value,
-        callee: Value,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        if ctx.debug_on_next_call_is_armed() {
-            return None;
-        }
-        let bc = callee.get_bytecode_data()?;
-        let ptr = crate::emacs_core::jit::cache::armed_leaf_for_native_call(bc, nargs)?;
-        // SAFETY: `armed_leaf_for_native_call` returns a leaf armed under the
-        // current `leaf_slot_epoch` — see its own contract.
-        let leaf = unsafe { &*ptr };
-        // SAFETY: forwarded from caller.
-        unsafe {
-            Self::run_leaf_native_to_native(
-                ctx,
-                frame_function,
-                callee,
-                bc,
-                leaf,
-                args_ptr,
-                nargs,
-                CalleeFrameArgs::CallerSlot,
-            )
-        }
-    }
-
-    /// `(apply F ARG... LIST)` from compiled code where F is a bytecode object
-    /// with an armed leaf, entered without leaving native code: the builtin
-    /// call, `Fapply`'s spread into a vector, `funcall`'s dispatch and the
-    /// callee's argument normalization were four layers and ~1,000
-    /// instructions per call, and every `cl-generic` dispatcher applies its
-    /// method (600 per elb-eieio repeat). Same frames as that path: `apply`'s,
-    /// then the callee's with the spread arguments, one level of depth.
-    ///
-    /// `None` = take the builtin path: `apply` redefined or advised, compiler
-    /// overrides active, the debugger armed, F not an armed bytecode leaf
-    /// (a symbol, an interpreted closure, a subr), a LIST that is dotted,
-    /// circular or longer than the spread buffer, or an arity the leaf
-    /// rejects — each of which the builtin handles (and signals) as before.
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs >= 2` valid tagged words (the caller's
-    /// native call-args slot) that remain valid for the entire call.
-    #[cfg(feature = "jit")]
-    #[inline(never)]
-    #[doc(hidden)]
-    pub(crate) unsafe fn call_apply_native(
-        ctx: &mut crate::emacs_core::eval::Context,
-        apply: Value,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        use crate::emacs_core::jit::cache::NativeCallOutcome;
-        debug_assert!(nargs >= 2);
-        let epoch = {
-            // One canonical pair projection serves this pure admission phase;
-            // it ends before any callee or allocation-capable path is entered.
-            let projection = ctx.dispatch_projection();
-            if projection.debug_on_next_call_armed_fast() {
-                return None;
-            }
-            projection.function_epoch()
-        };
-        if ctx.apply_fast_path_epoch.get() != epoch {
-            if !named_builtin_fast_path_allowed_in(ctx, Self::apply_builtin_id()) {
-                return None;
-            }
-            ctx.apply_fast_path_epoch.set(epoch);
-        }
-        // SAFETY: the caller's `nargs` words.
-        let arg = |i: usize| unsafe {
-            /* SAFETY: bytecode word */
-            Value::from_bits(unsafe { *args_ptr.add(i) } as usize)
-        };
-        let function = arg(0);
-        let bc = function.get_bytecode_data()?;
-        // The spread: the leading arguments, then LIST's elements. Nothing
-        // that can collect runs until the callee's backtrace frame records
-        // this buffer (which then roots its values for the call); the
-        // elements are also reachable from LIST, itself in `apply`'s frame.
-        // A plain array and a count: `SmallVec`'s inline/spilled test on
-        // every push was a sixth of this function.
-        const SPREAD_MAX: usize = 64;
-        if nargs - 2 > SPREAD_MAX {
-            return None;
-        }
-        let mut spread = [std::mem::MaybeUninit::<i64>::uninit(); SPREAD_MAX];
-        let mut count = 0;
-        for i in 1..nargs - 1 {
-            spread[count].write(arg(i).bits() as i64);
-            count += 1;
-        }
-        let mut tail = arg(nargs - 1);
-        while tail.is_cons() {
-            if count == SPREAD_MAX {
-                return None;
-            }
-            spread[count].write(tail.cons_car().bits() as i64);
-            count += 1;
-            tail = tail.cons_cdr();
-        }
-        if !tail.is_nil() {
-            return None;
-        }
-        // The first `count` words are written; the leaf and the callee's
-        // backtrace frame read only those.
-        let spread_ptr = spread.as_ptr().cast::<i64>();
-        let ptr = crate::emacs_core::jit::cache::armed_leaf_for_native_call(bc, count)?;
-        // SAFETY: armed under the current `leaf_slot_epoch` (its contract).
-        let leaf = unsafe { &*ptr };
-        if !leaf.accepts(count) {
-            return None;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        APPLY_NATIVE_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let bt_count = ctx.specpdl.len();
-        // SAFETY: `args_ptr` addresses `nargs` valid words for the whole call.
-        unsafe {
-            ctx.push_backtrace_frame_from_native_args(apply, args_ptr, nargs);
-        }
-        // The spread is this frame's local: the callee's frame records a copy
-        // of it, so a contained panic that unwinds through here cannot leave
-        // a frame reading a freed buffer.
-        // SAFETY: `spread_ptr` addresses `count` initialized tagged words on
-        // this stack frame, live for the whole call.
-        let outcome = unsafe {
-            Self::run_leaf_native_to_native(
-                ctx,
-                function,
-                function,
-                bc,
-                leaf,
-                spread_ptr,
-                count,
-                CalleeFrameArgs::Local,
-            )
-        }
-        .expect("an accepted arity runs");
-        if ctx.pop_native_backtrace_frame(bt_count) {
-            return Some(outcome);
-        }
-        let res = match outcome {
-            NativeCallOutcome::Value(v) => Ok(v),
-            NativeCallOutcome::FlowStashed => {
-                Err(crate::emacs_core::jit::compile::take_pending_flow()
-                    .expect("FlowStashed implies a pending flow"))
-            }
-            NativeCallOutcome::Fallback => unreachable!("Fallback resolved inside the run"),
-        };
-        Some(NativeCallOutcome::from_result(
-            ctx.pop_bytecode_backtrace_frame_with_result(bt_count, res),
-        ))
-    }
-
-    /// Run `leaf` for `callee` with `args_ptr` as the argument words, without
-    /// leaving native code — the shared tail of both native-to-native entries
-    /// ([`call_armed_callee_native`](Self::call_armed_callee_native) for a
-    /// speculated symbol site, [`call_armed_bytecode_value_native`](Self::call_armed_bytecode_value_native)
-    /// for a callee that is already a bytecode VALUE). The two differ only in
-    /// how they find the leaf; everything a call must still do — arity signal
-    /// deferral, backtrace frame, depth guard, the pass-through/marshal split
-    /// and the frame pop — is here, once.
-    ///
-    /// `None` means the call cannot be fast-pathed and the caller must take
-    /// the strict path (which signals `wrong-number-of-arguments` exactly as
-    /// the interpreter would).
-    ///
-    /// `frame_function` is what the callee's backtrace frame records: GNU's
-    /// `Bcall` records the value it called (`record_in_backtrace (call_fun =
-    /// TOP)`, src/bytecode.c:792-796) -- the SYMBOL for a named call, the
-    /// object itself for a call of a value. The object of a named call is
-    /// kept alive by the symbol's function cell, and past a redefinition by
-    /// the frame (`jit::cache::pin_redefined_function`).
-    ///
-    /// # Safety
-    /// `args_ptr` must address `nargs` valid tagged words that stay valid for
-    /// the entire call (the caller's own native call-args slot or local buffer).
-    ///
-    /// `#[inline(always)]` is load-bearing, not a hint. Extracting this body
-    /// out of `call_armed_callee_native` as a plain `fn` cost the speculated
-    /// path a call frame and its cross-inlining — `neovm_jit_call_spec` went
-    /// from 154 Ir/call to 84 + 104 — and `listlen-tc` (100M speculated
-    /// self-recursive calls) regressed 10.8% in instructions, `fibn` 9.0%.
-    /// Plain `#[inline]` was DECLINED at this size: the frame was still there
-    /// in the callgrind profile and the regression was unchanged to three
-    /// digits. Both entries are single-caller shims for their own C-ABI shim,
-    /// so forcing it restores the one-frame shape each had.
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    #[doc(hidden)]
-    pub(crate) unsafe fn run_leaf_native_to_native(
-        ctx: &mut crate::emacs_core::eval::Context,
-        frame_function: Value,
-        callee: Value,
-        bc: &ByteCodeFunction,
-        leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-        args_ptr: *const i64,
-        nargs: usize,
-        frame_args: CalleeFrameArgs,
-    ) -> Option<crate::emacs_core::jit::cache::NativeCallOutcome> {
-        // An exact fixed-arity match is accepted by construction (required
-        // <= arity == nargs), so the common case answers with one compare;
-        // only a short or long call pays the full lambda-list check. Wrong
-        // arg count: defer to the strict path, which signals
-        // wrong-number-of-arguments exactly as the interpreter would.
-        let pure = leaf.is_pure_passthrough(nargs);
-        if !pure && !leaf.accepts(nargs) {
-            return None;
-        }
-        // BACKTRACE PARITY (cc-mode clean-build fix): the interpreter call path
-        // pushes a backtrace frame for the callee (call_function_from_stack_args);
-        // this native-to-native fast path must too, or `backtrace-frame` walks a
-        // stack missing this activation — cc-bytecomp-compiling-or-loading then
-        // fails to detect the compiling file and raises "c-lang-defconst can only
-        // be used in a file". Args are read from the caller's call-args slot:
-        // arity 1 and 2 are stored inline in the entry, 3+ as a pointer into
-        // that slot plus a count (GNU's shape) — no copy either way.
-        let bt_count = ctx.specpdl.len();
-        // SAFETY: args_ptr addresses `nargs` valid tagged words (the caller's
-        // call-args slot), same contract the native run below relies on. This
-        // push also keeps `callee` alive for the whole native run: the frame
-        // traces a called object, and a called symbol's frame pins what its
-        // function cell held once that is redefined.
-        // `frame_args` is a literal at each call site, so this folds to one arm
-        // per instantiation (the hot `CallerSlot` one is unchanged).
-        match frame_args {
-            CalleeFrameArgs::CallerSlot => unsafe {
-                ctx.push_backtrace_frame_from_native_args(frame_function, args_ptr, nargs);
-            },
-            CalleeFrameArgs::Local => {
-                // SAFETY: as above; `Value` is `#[repr(transparent)]` over the
-                // word. The frame copies the words (`Backtrace1`/`Backtrace2`,
-                // or the owned side stack).
-                let args = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, nargs) };
-                ctx.push_backtrace_frame(frame_function, args);
-                #[cfg(test)]
-                APPLY_CALLEE_FRAME_BORROWS.with(|c| {
-                    c.set(Some(matches!(
-                        ctx.specpdl.last(),
-                        Some(crate::emacs_core::eval::SpecBinding::BacktraceNative { .. })
-                    )))
-                });
-            }
-        }
-        // Inline `with_bytecode_call_depth` at the ctx level (GNU's Bcall
-        // depth protocol, floor-raise included) — the Vm wrapper exists only
-        // for its caches, which this path deliberately avoids constructing.
-        ctx.depth += 1;
-        if ctx.depth > ctx.max_depth {
-            if ctx.max_depth < 100 {
-                ctx.max_depth = 100;
-            }
-            // GNU raises a `max-lisp-eval-depth` below 100 before it
-            // re-checks (`src/eval.c:2604-2608`) and writes the DEFVAR_INT
-            // cell, so the raised value stays visible through the binding.
-            ctx.raise_lisp_eval_depth_floor();
-            if ctx.depth > ctx.max_depth {
-                // GNU checks depth before recording the rejected callee's
-                // frame (bytecode.c:779-795). Only the calling frame is live
-                // when the signal hook runs.
-                let flow = ctx
-                    .pop_bytecode_backtrace_frame_with_result(
-                        bt_count,
-                        Err(bytecode_depth_overflow_flow(ctx)),
-                    )
-                    .expect_err("a rejected callee has no cleanup or result");
-                let flow = ctx.finish_lisp_depth_overflow(flow);
-                return Some(
-                    crate::emacs_core::jit::cache::NativeCallOutcome::from_result(Err(flow)),
-                );
-            }
-        }
-        use crate::emacs_core::jit::cache::NativeCallOutcome;
-        /// Normalize the caller's call-args slot into the leaf's ABI and run
-        /// it — the callee has `&optional` slots to nil-pad or a `&rest` tail
-        /// to cons, so it is not a pure pass-through.
-        ///
-        /// `#[inline(never)]`: this is a real path (org takes it 210K times
-        /// per edit iteration), but the PURE path above is the one that must
-        /// stay small. `run_leaf_native_to_native` is `#[inline(always)]` into
-        /// both call shims, so folding this body in with it cost `flet` 2.3%
-        /// and `listlen-tc` 0.3% — benchmarks that never take this branch at
-        /// all.
-        /// # Safety
-        /// `ctx_ptr` must point to the dormant owner-thread `Context`, and
-        /// `args_ptr` must address `nargs` valid tagged words for the whole call.
-        #[inline(never)]
-        unsafe fn marshal_and_run(
-            ctx_ptr: *mut crate::emacs_core::eval::Context,
-            bc: &ByteCodeFunction,
-            callee: Value,
-            leaf: &crate::emacs_core::jit::compile::CompiledLeaf,
-            args_ptr: *const i64,
-            nargs: usize,
-        ) -> crate::emacs_core::jit::cache::NativeCallOutcome {
-            use crate::emacs_core::jit::cache::NativeCallOutcome;
-            /// Leaf ABIs up to this many slots are marshaled on the stack.
-            const STACK_SLOTS: usize = 16;
-            let nonrest = leaf.arity - usize::from(leaf.has_rest);
-            let nil = Value::NIL.bits() as i64;
-            let mut stack_buf = [nil; STACK_SLOTS];
-            let mut heap_buf = Vec::new();
-            let slots: &mut [i64] = if leaf.arity <= STACK_SLOTS {
-                &mut stack_buf[..leaf.arity]
-            } else {
-                heap_buf.resize(leaf.arity, nil);
-                &mut heap_buf
-            };
-            // The given arguments, then nil for each missing `&optional`
-            // (the buffer's fill).
-            let fixed = nargs.min(nonrest);
-            // SAFETY: args_ptr addresses `nargs` valid words, fixed <= nargs,
-            // and `slots` holds at least `nonrest` words.
-            unsafe { std::ptr::copy_nonoverlapping(args_ptr, slots.as_mut_ptr(), fixed) };
-            if leaf.has_rest {
-                // Consed back to front straight from the caller's slot. No
-                // root scope: `alloc_cons` cannot collect, and the callee's
-                // backtrace frame, pushed before this runs, roots the
-                // arguments (the scope and a `LispArgVec` copy of the tail
-                // were most of this function's ~240 instructions).
-                // SAFETY: the seam-provided dormant Context.
-                // SAFETY (owner chain): (c) fails: this WorldView<TaggedHeap> field loan is last used
-                // by alloc_cons in the rest-building loop. Only copied rest bits reach slots
-                // afterward; neither the raw native call nor fallback below reuses this field owner.
-                let heap = unsafe { &mut (*ctx_ptr).tagged_heap };
-                let mut rest = Value::NIL;
-                for i in (nonrest..nargs).rev() {
-                    // SAFETY: args_ptr addresses `nargs` valid words.
-                    let arg = unsafe {
-                        /* SAFETY: bytecode word */
-                        Value::from_bits(unsafe { *args_ptr.add(i) } as usize)
-                    };
-                    rest = heap.alloc_cons(arg, rest);
-                }
-                slots[nonrest] = rest.bits() as i64;
-            }
-            // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned for this call, and `args_ptr` addresses `nargs` rooted tagged words.
-            match unsafe {
-                crate::emacs_core::jit::cache::run_resolved_leaf_native(
-                    ctx_ptr,
-                    bc,
-                    callee,
-                    leaf,
-                    slots.as_ptr(),
-                )
-            } {
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned for this call, and `args_ptr` addresses `nargs` rooted tagged words.
-                NativeCallOutcome::Fallback => unsafe {
-                    Vm::interp_fallback_native(ctx_ptr, bc, callee, args_ptr, nargs)
-                },
-                o => o,
-            }
-        }
-        let outcome = {
-            let ctx_ptr = core::ptr::from_mut(&mut *ctx);
-            if pure {
-                // NATIVE-TO-NATIVE: pass the caller's call-args slot straight
-                // through (no LispArgVec, no rooting, no re-marshal) — and a
-                // register-sized outcome back (no Result<_, Flow> sret moves;
-                // a signalling Flow stays in the pending slot).
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned for this call, and `args_ptr` addresses `nargs` rooted tagged words.
-                match unsafe {
-                    crate::emacs_core::jit::cache::run_resolved_leaf_native(
-                        ctx_ptr, bc, callee, leaf, args_ptr,
-                    )
-                } {
-                    // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned for this call, and `args_ptr` addresses `nargs` rooted tagged words.
-                    NativeCallOutcome::Fallback => unsafe {
-                        Vm::interp_fallback_native(ctx_ptr, bc, callee, args_ptr, nargs)
-                    },
-                    o => o,
-                }
-            } else {
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned for this call, and `args_ptr` addresses `nargs` rooted tagged words.
-                unsafe { marshal_and_run(ctx_ptr, bc, callee, leaf, args_ptr, nargs) }
-            }
-        };
-        ctx.depth -= 1;
-        // A contained panic (its marker still set, see `direct_call_cold`):
-        // this frame's own entry goes if it is still on top; the rest of
-        // the residue and the marker are the caller leaf's healing exit's,
-        // which the general unwinder below would pre-empt by folding the
-        // marker into a signal.
-        if crate::emacs_core::jit::compile::shim_panic_pending() {
-            // Its reads of the caller's slot go too: the slot dies when the
-            // caller leaf exits, before the deferred unwind retires the frame.
-            // SAFETY: `args_ptr` is still live here (this function's contract).
-            unsafe { ctx.pop_or_detach_native_frame(bt_count, args_ptr) };
-            return Some(outcome);
-        }
-        // Pop the callee's backtrace frame (balanced single-entry pop; falls back
-        // to the general unwinder if a nested imbalance occurred). The fast pop
-        // never touches the outcome — the general path's by-value Result
-        // round-trip was a measured per-call tax on the native->native
-        // transition.
-        if ctx.pop_native_backtrace_frame(bt_count) {
-            return Some(outcome);
-        }
-        // Imbalanced (rare): materialize the EvalResult the general unwinder
-        // needs, then re-compact.
-        let res = match outcome {
-            NativeCallOutcome::Value(v) => Ok(v),
-            NativeCallOutcome::FlowStashed => {
-                Err(crate::emacs_core::jit::compile::take_pending_flow()
-                    .expect("FlowStashed implies a pending flow"))
-            }
-            // Both Fallback sources were resolved through interp_fallback above.
-            NativeCallOutcome::Fallback => unreachable!("Fallback resolved before the pop"),
-        };
-        Some(NativeCallOutcome::from_result(
-            ctx.pop_bytecode_backtrace_frame_with_result(bt_count, res),
-        ))
-    }
-
-    /// Defensive interpreter rerun of a native callee whose run asked for
-    /// it (a rerun-from-start deopt): the caller's call-args slot becomes
-    /// the interpreter frame's arguments. Cold, and a plain fn rather than a
-    /// closure -- the closure's environment setup was a measured per-call
-    /// cost on the hot path that never takes this branch.
-    /// # Safety
-    /// `ctx_ptr` must point to the dormant owner-thread `Context`, and
-    /// `args_ptr` must address `nargs` valid tagged words for the whole call.
-    #[cfg(feature = "jit")]
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    pub(crate) unsafe fn interp_fallback_native(
-        ctx_ptr: *mut crate::emacs_core::eval::Context,
-        bc: &ByteCodeFunction,
-        callee: Value,
-        args_ptr: *const i64,
-        nargs: usize,
-    ) -> crate::emacs_core::jit::cache::NativeCallOutcome {
-        let mut args = Vec::with_capacity(nargs);
-        for i in 0..nargs {
-            // SAFETY: args_ptr addresses `nargs` valid words.
-            args.push(unsafe {
-                /* SAFETY: bytecode word */
-                Value::from_bits(unsafe { *args_ptr.add(i) } as usize)
-            });
-        }
-        // SAFETY: the seam-provided dormant Context.
-        // SAFETY (owner chain): (b) fails: ctx_ptr is never used again after this formation. Vm stores
-        // the current typed &mut Context (not a raw pointer), and only that Vm owner is used for
-        // execution; no older ctx_ptr is captured or forwarded across it.
-        let mut vm = Vm::from_context(unsafe { &mut *ctx_ptr });
-        crate::emacs_core::jit::cache::NativeCallOutcome::from_result(
-            vm.execute_with_func_value(bc, args, callee),
-        )
-    }
-
     /// The bytecode arm of [`Self::call_function_from_stack_args`]: run the
     /// resolved bytecode object `callee` on the argument span, under a
     /// backtrace frame recording `frame_function` -- what the call named,
@@ -12946,34 +11671,6 @@ impl<'a> Vm<'a> {
             .pop_bytecode_backtrace_token_fast_or_slow(backtrace, result)
     }
 
-    /// [`Self::call_for_jit_stack`] of a speculated call whose callee is
-    /// already resolved: the spec shim's armed site proves (the function
-    /// epoch) that the symbol `called` names the bytecode object `callee`,
-    /// so `callee` runs with no second resolution of the symbol, under a
-    /// frame recording `called`, as GNU's `Bcall` records `call_fun`
-    /// (src/bytecode.c:792-796). The rest is `call_for_jit_stack`'s
-    /// protocol: the entry debugger on `called`, one depth level.
-    #[cfg(feature = "jit")]
-    #[doc(hidden)]
-    pub fn call_resolved_bytecode_for_jit_stack(
-        &mut self,
-        called: Value,
-        callee: Value,
-        args_start: usize,
-        nargs: usize,
-    ) -> EvalResult {
-        debug_assert!(callee.is_bytecode(), "a resolved spec callee is bytecode");
-        if self.ctx.debug_on_next_call_is_armed() {
-            let args: LispArgVec = self.ctx.bc_buf[args_start..args_start + nargs]
-                .iter()
-                .copied()
-                .collect();
-            return self.with_bytecode_call_depth(|vm| vm.call_function_debugged(called, args));
-        }
-        self.with_bytecode_call_depth(|vm| {
-            vm.call_bytecode_from_stack_args(called, callee, args_start, nargs)
-        })
-    }
 
     #[inline(never)]
     #[doc(hidden)]
@@ -13139,83 +11836,7 @@ impl<'a> Vm<'a> {
         }
     }
 
-    /// JIT generic-call fast path: a SYMBOL callee that resolves to a plain
-    /// builtin dispatches at the Context level — no Vm construction (the
-    /// per-shim `Vm::from_context` zero-fills the call caches, so nothing is
-    /// gained by them here) and no scratch roots (an interned symbol callee
-    /// is obarray-rooted; the arguments are staged on the GC-traced bc_buf).
-    /// Returns `None` for anything else — non-symbol callees, bytecode/
-    /// lambda/alias/advice cells and compiler overrides — the caller then
-    /// takes the full Vm path.
-    /// Mirrors the spec shim's stage-2 ctx-level dispatch precedent.
-    #[doc(hidden)]
-    /// # Safety
-    /// `bc_buf[args_start..args_start + nargs]` is in range. An empty
-    /// span (`nargs == 0`) requires `args_start <= bc_buf.len()` and no
-    /// overflow. The caller staged that span.
-    pub unsafe fn call_builtin_symbol_for_jit(
-        ctx: &mut crate::emacs_core::eval::Context,
-        func_val: Value,
-        args_start: usize,
-        nargs: usize,
-    ) -> Option<EvalResult> {
-        let sym_id = func_val.as_bare_symbol_id()?;
-        if ctx.compiler_function_overrides_active() {
-            return None;
-        }
-        let cell = ctx.obarray.symbol_function_id(sym_id);
-        let callee = match cell {
-            Some(value) => {
-                if !matches!(
-                    value.kind(),
-                    ValueKind::Subr(_) | ValueKind::Veclike(VecLikeType::Subr)
-                ) {
-                    return None;
-                }
-                ResolvedBuiltinCallee::from_subr_value(value)?
-            }
-            None => ResolvedBuiltinCallee::from_static_symbol(sym_id)?,
-        };
-        // SAFETY: `bc_buf[args_start..args_start + nargs]` is the staged span this call passes on.
-        Some(unsafe {
-            Self::call_resolved_builtin_symbol_for_jit(ctx, func_val, args_start, nargs, callee)
-        })
-    }
 
-    /// Run an already-resolved builtin symbol on a staged `bc_buf` argument span
-    /// with GNU's `Bcall` depth guard.
-    ///
-    /// # Safety
-    /// `bc_buf[args_start..args_start + nargs]` is in range (staged by the caller).
-    pub(crate) unsafe fn call_resolved_builtin_symbol_for_jit(
-        ctx: &mut crate::emacs_core::eval::Context,
-        func_val: Value,
-        args_start: usize,
-        nargs: usize,
-        callee: ResolvedBuiltinCallee,
-    ) -> EvalResult {
-        // Inline ctx-level bytecode-call depth protocol (GNU's Bcall depth,
-        // floor-raise included) — the spec shim's stage-2 shape.
-        ctx.depth += 1;
-        if ctx.depth > ctx.max_depth {
-            if ctx.max_depth < 100 {
-                ctx.max_depth = 100;
-            }
-            // GNU raises a `max-lisp-eval-depth` below 100 before it
-            // re-checks (`src/eval.c:2604-2608`) and writes the DEFVAR_INT
-            // cell, so the raised value stays visible through the binding.
-            ctx.raise_lisp_eval_depth_floor();
-            if ctx.depth > ctx.max_depth {
-                let flow = bytecode_depth_overflow_flow(ctx);
-                return Err(ctx.finish_lisp_depth_overflow(flow));
-            }
-        }
-        let result = /* SAFETY: bc_buf[args_start..args_start + nargs] is the staged span this call passes on. */ unsafe {
-            Self::call_resolved_builtin_from_stack_args(ctx, func_val, args_start, nargs, callee)
-        };
-        ctx.depth -= 1;
-        result
-    }
 
     #[inline(never)]
     #[doc(hidden)]
@@ -13317,26 +11938,6 @@ impl<'a> Vm<'a> {
         // recording the observed types costs the fixnum fast path nothing at
         // all, and `FixnumOnly` (the zero slot) already means what the
         // lowering assumes.
-        #[cfg(feature = "jit")]
-        {
-            // Feedback is an input to COMPILATION, so collect it only until a
-            // compile has read it. That is not a micro-optimization: on a body
-            // whose arithmetic is ALL non-fixnum this "slow" arm is the only
-            // arm, so `pidigits` was paying the recording on every arithmetic
-            // operation it performs — 1.4% of the row.
-            let rt = func.jit_runtime();
-            if rt.wants_numeric_feedback() {
-                // The one classification the deopt reoptimizer shares
-                // (`NumericFeedback::of_operands`).
-                let seen = crate::emacs_core::jit::NumericFeedback::of_operands(
-                    &self.ctx.bc_buf[args_start..args_start + nargs],
-                );
-                // `FixnumOnly` is the slot's zero state: nothing to record.
-                if seen != crate::emacs_core::jit::NumericFeedback::FixnumOnly {
-                    rt.record_numeric(pc, func.executable_ops().len(), seen);
-                }
-            }
-        }
         // Value first: rebuilding `Ok(v)` from the value moves one word, where
         // passing the whole result through moved 16 bytes over the callee's
         // narrow tag and value stores.
@@ -13903,7 +12504,6 @@ impl<'a> Vm<'a> {
                 self.bytecode_tier_policy,
                 BytecodeTierPolicy::InterpreterOnly | BytecodeTierPolicy::OpenEraNmjit
             ) && !self.bcall_cache_forced
-                && self.ctx.cached_nmjit_era.is_none()
                 && !self.ctx.legacy_jit_withdrawn()
         }
         #[cfg(not(feature = "jit"))]
@@ -13916,13 +12516,7 @@ impl<'a> Vm<'a> {
     fn is_open_era_nmjit_fast(&self) -> bool {
         #[cfg(feature = "jit")]
         {
-            match self.bytecode_tier_policy {
-                BytecodeTierPolicy::InterpreterOnly => false,
-                BytecodeTierPolicy::OpenEraNmjit => true,
-                BytecodeTierPolicy::Adaptive | BytecodeTierPolicy::AdaptiveRecording => {
-                    !self.uses_interpreter_only_tier()
-                }
-            }
+            false
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -14013,11 +12607,6 @@ impl<'a> Vm<'a> {
                         callee,
                         code: entry.ops,
                     };
-                    #[cfg(feature = "jit")]
-                    let nmjit_ok = !self.is_open_era_nmjit_fast()
-                        || nmjit_ineligible
-                        || self.ctx.cached_nmjit_era.is_none();
-                    #[cfg(not(feature = "jit"))]
                     let nmjit_ok = true;
                     if nmjit_ok {
                         #[cfg(debug_assertions)]
@@ -14134,40 +12723,12 @@ impl<'a> Vm<'a> {
         #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
         let mut cacheable = true;
         let ops: &[Op] = if let Some(lazy) = code.lazy_gnu_code().as_deref() {
-            #[cfg(feature = "jit")]
-            if open_era_nmjit
-                && lazy.nmjit_ssa_memo() != super::chunk::LazyGnuCode::NMJIT_SSA_MEMO_INELIGIBLE
-            {
-                use crate::emacs_core::jit::parallel::NmjitBcallProbe;
-                match self.ctx.probe_nmjit_bcall_tier(code) {
-                    NmjitBcallProbe::Ineligible => {}
-                    NmjitBcallProbe::Warming => {
-                        cacheable = false;
-                    }
-                    NmjitBcallProbe::DispatchNmjit => {
-                        return target;
-                    }
-                }
-            }
             if let Some(decoded) = lazy.decoded_ready() {
                 decoded.ops()
             } else {
                 code.executable_ops()
             }
         } else {
-            #[cfg(feature = "jit")]
-            if open_era_nmjit && !code.is_nmjit_ssa_ineligible_fast() {
-                use crate::emacs_core::jit::parallel::NmjitBcallProbe;
-                match self.ctx.probe_nmjit_bcall_tier(code) {
-                    NmjitBcallProbe::Ineligible => {}
-                    NmjitBcallProbe::Warming => {
-                        cacheable = false;
-                    }
-                    NmjitBcallProbe::DispatchNmjit => {
-                        return target;
-                    }
-                }
-            }
             code.ops()
         };
         // SAFETY of storing `ops` as `ActiveCodeView` (`NonNull<[Op]>`):
@@ -14276,21 +12837,6 @@ impl<'a> Vm<'a> {
             .expect("PreparedByteCode cache hit must have a stack_shape");
         debug_assert_eq!(shape.required(), usize::from(required));
         debug_assert_eq!(shape.nonrest(), usize::from(nonrest));
-        #[cfg(feature = "jit")]
-        if nmjit_ineligible {
-            debug_assert!(
-                code.is_nmjit_ssa_ineligible_fast(),
-                "PreparedByteCodeNmjitIneligible hit without permanent nmjit_ssa_ineligible_fast memo"
-            );
-            if open_era_nmjit {
-                debug_assert_eq!(
-                    self.ctx.probe_nmjit_bcall_tier(code),
-                    crate::emacs_core::jit::parallel::NmjitBcallProbe::Ineligible,
-                    "PreparedByteCodeNmjitIneligible hit disagrees with slow probe_nmjit_bcall_tier"
-                );
-            }
-        }
-        #[cfg(not(feature = "jit"))]
         let _ = (open_era_nmjit, nmjit_ineligible);
     }
 
@@ -14301,7 +12847,7 @@ impl<'a> Vm<'a> {
         {
             self.bytecode_tier_policy == BytecodeTierPolicy::InterpreterOnly
                 || self.bcall_cache_forced
-                || (self.ctx.cached_nmjit_era.is_none() && self.ctx.legacy_jit_withdrawn())
+    
         }
         #[cfg(not(feature = "jit"))]
         {
@@ -14375,25 +12921,6 @@ impl<'a> Vm<'a> {
         }
     }
 
-    #[cfg(feature = "jit")]
-    #[inline(always)]
-    pub(crate) fn resolve_bare_symbol_for_jit(
-        ctx: &mut crate::emacs_core::eval::Context,
-        sym_id: SymId,
-    ) -> JitBareSymbolTarget {
-        match Self::resolve_bare_symbol_call_target(ctx, sym_id) {
-            ResolvedStackCallTarget::ByteCode { callee } => {
-                JitBareSymbolTarget::ByteCode(callee.value())
-            }
-            ResolvedStackCallTarget::Builtin { callee }
-            | ResolvedStackCallTarget::BuiltinLeaf { callee, .. } => {
-                JitBareSymbolTarget::Builtin(callee)
-            }
-            ResolvedStackCallTarget::Generic | ResolvedStackCallTarget::Interpreter { .. } => {
-                JitBareSymbolTarget::Generic
-            }
-        }
-    }
 
     /// MEASURED DEAD END (2026-09-11): splitting this into an
     /// `#[inline(always)]` cache probe plus an out-of-line miss half does
@@ -15425,9 +13952,6 @@ thread_local! {
 #[path = "tests/vm_test.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "tests/builtin_result_return_test.rs"]
-mod builtin_result_return_tests;
 
 #[cfg(test)]
 #[path = "tests/arith_integer_fast_path_test.rs"]
@@ -15453,9 +13977,6 @@ mod world_bases_admission_tests;
 #[path = "tests/world_bases_call_reader_test.rs"]
 mod world_bases_call_reader_tests;
 
-#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
-#[path = "tests/p3sym_function_boundary_test.rs"]
-mod p3sym_function_boundary_tests;
 
 impl ArithGenericKind {
     /// The builtin this kind's slow arm calls: the SAME cached symbol ids the
@@ -15560,9 +14081,6 @@ mod sole_owner_cursor_tests;
 #[path = "tests/aux_stack_drop_test.rs"]
 mod aux_stack_drop_tests;
 
-#[cfg(test)]
-#[path = "tests/arithmetic_shape_boundary_test.rs"]
-mod arithmetic_shape_boundary_tests;
 
 #[cfg(test)]
 #[path = "tests/cons_tagged_displacement_test.rs"]
@@ -15587,13 +14105,7 @@ pub(crate) mod owner_arm_tickets_for_test {
     pub(crate) static BUDGET: AtomicU64 = AtomicU64::new(0);
 }
 
-#[cfg(test)]
-#[path = "tests/fixed_physical_width_test.rs"]
-mod fixed_physical_width_tests;
 
-#[cfg(test)]
-#[path = "tests/prepared_call_cache_test.rs"]
-mod prepared_call_cache_tests;
 
 #[cfg(test)]
 #[path = "tests/flattened_vm_and_manhood_test.rs"]

@@ -503,7 +503,6 @@ pub fn builtin_mapcar_2(eval: &mut super::eval::Context, func: Value, seq: Value
     eval.restore_vm_roots(roots);
     #[cfg(feature = "jit")]
     if result_list.is_ok() {
-        crate::emacs_core::jit::hof_credit::note_mapping(eval, len);
     }
     result_list
 }
@@ -526,8 +525,6 @@ pub fn builtin_mapc_2(eval: &mut super::eval::Context, func: Value, seq: Value) 
     let result = mapcar1_with_callee(eval, len, MapSink::Discard, seq, &callee, checked_epoch);
     eval.restore_vm_roots(roots);
     result.map(|_| ())?;
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::hof_credit::note_mapping(eval, len);
     Ok(seq)
 }
 
@@ -1486,9 +1483,6 @@ pub fn resolve_sort_predicate_for_test(
     }
 }
 
-#[cfg(all(test, feature = "jit"))]
-#[path = "tests/mapcar_activation_test.rs"]
-mod mapcar_activation;
 
 #[cfg(test)]
 #[path = "tests/symbol_callee_test.rs"]

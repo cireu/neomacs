@@ -54,8 +54,6 @@ impl Context {
         // constructor ran. Install it exactly where the semantics hook is
         // installed; skipping this silently loses redefinition pinning and
         // inline eviction in every image-restored process.
-        #[cfg(feature = "jit")]
-        crate::emacs_core::jit::install_function_cell_observer_seam();
         // The text-property storage in the value layer roots its intermediate
         // conses through the evaluator's scratch-root stack; hand it the
         // stack operations here, at the same one-time hooks.
@@ -290,8 +288,6 @@ impl Context {
             command_loop: world.global.command_loop,
             eval_task_rx: None,
             quit_requested,
-            #[cfg(feature = "jit")]
-            cached_nmjit_era: None,
             display_var_fingerprint_memo: Box::new(
                 crate::emacs_core::eval::data::layout_input::DisplayVarFingerprintMemo::new(),
             ),

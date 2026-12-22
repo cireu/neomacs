@@ -6,7 +6,6 @@ use crate::emacs_core::bytecode::value_api::TaggedValueBytecodePolicyExt;
 use crate::emacs_core::eval::{
     push_scratch_gc_root, restore_scratch_gc_roots, save_scratch_gc_roots,
 };
-use crate::emacs_core::jit::RuntimeStateTieringExt;
 use malachite::integer::Integer;
 use neovm_edit::buffer::{CharLen, CharRange, LispCharPos1};
 #[doc(hidden)]
@@ -813,11 +812,6 @@ pub(crate) fn builtin_fset_2(
     }
     eval.note_macro_expansion_mutation();
     let prev_fn = eval.obarray().symbol_function_id(symbol);
-    if let Some(prev_fn) = prev_fn
-        && prev_fn != def
-    {
-        eval.retire_nmjit_for_fn(prev_fn);
-    }
     eval.obarray_mut().set_symbol_function_id_for(
         symbol,
         def,
@@ -974,9 +968,6 @@ pub fn builtin_fmakunbound(eval: &mut super::eval::Context, args: Vec<Value>) ->
     }
     eval.note_macro_expansion_mutation();
     let prev_fn = eval.obarray().symbol_function_id(symbol);
-    if let Some(prev_fn) = prev_fn {
-        eval.retire_nmjit_for_fn(prev_fn);
-    }
     eval.obarray_mut().fmakunbound_id(symbol);
     crate::emacs_core::eval::keymap_lookup::note_keymap_autoload_function_mutation(
         eval.obarray(),
@@ -6557,10 +6548,6 @@ pub fn builtin_make_closure(args: &[Value]) -> EvalResult {
     // native leaf reads them through the executing callee instead of baking
     // the prototype's `V0..Vn` placeholders — and drop any leaf compiled
     // under a narrower prefix.
-    #[cfg(feature = "jit")]
-    if let Some(id) = proto.jit_runtime().note_patched_prefix(closure_vars.len()) {
-        crate::emacs_core::jit::cache::evict_compiled(id);
-    }
 
     // GNU copies the prototype's slots into the instance, so the two share
     // one code string: create the prototype's now if nothing read it yet.
@@ -6650,10 +6637,6 @@ fn make_closure_by_clone(
         ));
     }
     new_bc.overwrite_constant_prefix(closure_vars);
-    #[cfg(feature = "jit")]
-    if let Some(id) = new_bc.jit_runtime().note_patched_prefix(closure_vars.len()) {
-        crate::emacs_core::jit::cache::evict_compiled(id);
-    }
     Ok(share_prototype_code(
         prototype,
         Value::make_bytecode(new_bc),

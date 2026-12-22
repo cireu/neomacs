@@ -330,34 +330,6 @@ pub(super) fn reset_carrier_tls() -> ClearedNativeTables {
         crate::emacs_core::pdump::runtime::reset_carrier_tls()
     );
 
-    // JIT per-thread caches, scratch and counters. The submodules exist only
-    // with the `jit` feature (evaluator-only builds must still compile).
-    #[cfg(feature = "jit")]
-    {
-        reset_step!("jit_aot", crate::emacs_core::jit::aot::reset_carrier_tls());
-        reset_step!("jit_bg", crate::emacs_core::jit::bg::reset_carrier_tls());
-        reset_step!(
-            "jit_cache",
-            crate::emacs_core::jit::cache::reset_carrier_tls()
-        );
-        reset_step!(
-            "jit_compile",
-            crate::emacs_core::jit::compile::reset_carrier_tls()
-        );
-        reset_step!(
-            "jit_inline",
-            crate::emacs_core::jit::inline::reset_carrier_tls()
-        );
-        reset_step!(
-            "jit_stats",
-            crate::emacs_core::jit::stats::reset_carrier_tls()
-        );
-        reset_step!(
-            "jit_tier2",
-            crate::emacs_core::jit::tier2::reset_carrier_tls()
-        );
-    }
-
     // Workspace crates that neovm-core can name directly, then the ones the
     // editor binary registered.
     reset_step!(
@@ -483,7 +455,6 @@ pub(crate) fn snapshot_carrier_tls() -> u64 {
     crate::emacs_core::eval::perf::carrier_tls_fingerprint(&mut h);
     crate::emacs_core::pdump::convert::carrier_tls_fingerprint(&mut h);
     crate::emacs_core::pdump::runtime::carrier_tls_fingerprint(&mut h);
-    crate::emacs_core::jit::carrier_tls_fingerprint(&mut h);
     neovm_value::tls_fingerprint::mix(
         &mut h,
         neomacs_display_protocol::input_latency::carrier_tls_fingerprint(),

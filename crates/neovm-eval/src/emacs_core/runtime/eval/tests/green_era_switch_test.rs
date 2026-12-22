@@ -44,8 +44,6 @@ fn eval(ev: &mut Context, src: &str) -> String {
 
 fn green_world() -> Context {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut ev =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     ev.gc_collect_exact();
@@ -84,8 +82,6 @@ fn run_in_live_green_era<S, M, P>(
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(

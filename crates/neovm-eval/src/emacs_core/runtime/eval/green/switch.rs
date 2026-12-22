@@ -570,8 +570,6 @@ impl MainNativeHandoff<'_> {
 #[derive(Debug)]
 pub(crate) struct WorldSeatParkedRoots {
     parked: super::super::ParkedOwner,
-    #[cfg(feature = "jit")]
-    jit: crate::emacs_core::jit::green_owner::ParkedJit,
     pub(crate) key: ThreadKey,
 }
 
@@ -641,8 +639,6 @@ pub struct GreenSeat {
     /// Reusable empty typed storage while running. Its live lease belongs to
     /// the World's parked map until this owner has completely resumed.
     pub(super) parked_root_batch: Option<neovm_value::tagged::transport::PreparedRootBatch>,
-    #[cfg(feature = "jit")]
-    pub(super) parked_jit_scratch: crate::emacs_core::jit::green_owner::ParkedJitScratch,
     /// Active non-reentrant `MainJob` metadata while main is executing a
     /// `MainJob` body (S3b.3 F7, `#22126` M2).
     pub(super) active_main_job: Option<ActiveMainJob>,
@@ -1169,8 +1165,6 @@ impl Context {
                 condition_wait: super::condition_wait::ConditionWait::Completed,
                 parked_roots_buffer: Vec::new(),
                 parked_root_batch: None,
-                #[cfg(feature = "jit")]
-                parked_jit_scratch: Default::default(),
                 active_main_job: None,
             }));
         let is_non_main = !self.role.is_main() || key != ThreadKey::Main;
@@ -1199,8 +1193,6 @@ impl Context {
                 condition_wait: super::condition_wait::ConditionWait::Completed,
                 parked_roots_buffer: Vec::new(),
                 parked_root_batch: None,
-                #[cfg(feature = "jit")]
-                parked_jit_scratch: Default::default(),
                 active_main_job: None,
             }));
         let is_non_main = !self.role.is_main() || key != ThreadKey::Main;
@@ -1240,14 +1232,6 @@ impl Context {
         // Flow and PoppedBindingScope's popped entry and restoration lexenv.
         // These copies are published before a cleanup runs Lisp, so parking
         // inside that cleanup never exposes native-stack state to a peer.
-        #[cfg(feature = "jit")]
-        {
-            let mut scratch =
-                std::mem::take(&mut self.green_seat().expect("seated above").parked_jit_scratch);
-            self.trace_private_roots_reusing(&mut roots, &mut scratch.called);
-            self.green_seat().expect("seated above").parked_jit_scratch = scratch;
-        }
-        #[cfg(not(feature = "jit"))]
         self.trace_private_roots(&mut roots);
         // Parking needs values only, without the collection helper's group
         // timing, tagged copies, or temporary allocation for every group.
@@ -2373,43 +2357,12 @@ impl Context {
             // `park_owner()`, `collect_parked_roots()`, `stow_owner_state`,
             // `stow_carried_state`, and `publish_parked_roots*`; suspend to
             // `EPOCH_INACTIVE (0)` only AFTER root census and stow complete.
-            #[cfg(feature = "jit")]
-            let parked_jit = {
-                let mut scratch = std::mem::take(
-                    &mut self.green_seat().expect("seated above").parked_jit_scratch,
-                );
-                let prepared = crate::emacs_core::jit::green_owner::ParkedJit::prepare_reusing(
-                    self,
-                    &mut scratch,
-                );
-                self.green_seat().expect("seated above").parked_jit_scratch = scratch;
-                match prepared {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        match dispatch {
-                            ParkDispatch::Initial(req) => {
-                                self.abandon_unpublished_park_request(req)?;
-                            }
-                            ParkDispatch::ReturnMainJob(slice) => {
-                                abort_main_job_repark!(slice);
-                            }
-                        }
-                        return Err(signal("error", vec![Value::string(error.to_string())]));
-                    }
-                }
-            };
             let parked = self.park_owner();
             #[allow(unused_mut)]
             let mut roots = self.collect_parked_roots();
-            #[cfg(feature = "jit")]
-            roots.extend_from_slice(parked_jit.roots());
             macro_rules! cancel_park {
                 ($error:expr) => {{
                     self.return_parked_root_buffer(roots);
-                    #[cfg(feature = "jit")]
-                    parked_jit.return_scratch(
-                        &mut self.green_seat().expect("seated above").parked_jit_scratch,
-                    );
                     self.resume_owner(parked);
                     match dispatch {
                         ParkDispatch::Initial(req) => {
@@ -2703,15 +2656,6 @@ impl Context {
                 self.obarray.refresh_admission();
                 // Invalidate shared leaf slots before dispatch or owner mirror work,
                 // and restore old-source pins while the immutable batch still roots them.
-                #[cfg(feature = "jit")]
-                {
-                    let mut scratch = std::mem::take(
-                        &mut self.green_seat().expect("seated above").parked_jit_scratch,
-                    );
-                    let resumed = parked_jit.resume_reusing(self, &mut scratch);
-                    self.green_seat().expect("seated above").parked_jit_scratch = scratch;
-                    resumed.expect("the original owner resumes in its own heap");
-                }
                 unstow_carried_state(&baton);
                 unstow_owner_state(self, &baton);
                 let changed_owner = self.threads.current_thread_id() != key.id();
@@ -3931,20 +3875,7 @@ impl Context {
     }
 
     fn current_parked_native_jit_state() -> host_service::ParkedNativeJitState {
-        #[cfg(feature = "jit")]
-        {
-            if crate::emacs_core::jit::cache::native_depth() != 0
-                || crate::emacs_core::jit::compile::is_inside_native_extent()
-            {
-                host_service::ParkedNativeJitState::InsideLegacyJit
-            } else {
-                host_service::ParkedNativeJitState::OutsideNative
-            }
-        }
-        #[cfg(not(feature = "jit"))]
-        {
-            host_service::ParkedNativeJitState::OutsideNative
-        }
+        host_service::ParkedNativeJitState::OutsideNative
     }
 
     /// Keep ROOTS traced while KEY is parked inside an open era, preserving any
@@ -4257,27 +4188,12 @@ impl Context {
         // Close any open bump-allocation regions before the World turn ends so
         // stopped collections never trip `ImageError::RegionsOpen`.
         self.tagged_heap.close_alloc_regions();
-        #[cfg(feature = "jit")]
-        let parked_jit = {
-            let mut scratch =
-                std::mem::take(&mut self.green_seat().expect("seated above").parked_jit_scratch);
-            let prepared =
-                crate::emacs_core::jit::green_owner::ParkedJit::prepare_reusing(self, &mut scratch);
-            self.green_seat().expect("seated above").parked_jit_scratch = scratch;
-            prepared.map_err(|_| WorldSeatRootError::JitPrepare)?
-        };
         let parked = self.park_owner();
         #[allow(unused_mut)]
         let mut roots = self.collect_parked_roots();
-        #[cfg(feature = "jit")]
-        roots.extend_from_slice(parked_jit.roots());
         macro_rules! rollback_park {
             ($err:expr) => {{
                 self.return_parked_root_buffer(roots);
-                #[cfg(feature = "jit")]
-                parked_jit.return_scratch(
-                    &mut self.green_seat().expect("seated above").parked_jit_scratch,
-                );
                 self.resume_owner(parked);
                 return Err($err);
             }};
@@ -4342,8 +4258,6 @@ impl Context {
         Ok((
             WorldSeatParkedRoots {
                 parked,
-                #[cfg(feature = "jit")]
-                jit: parked_jit,
                 key,
             },
             seat_retention,
@@ -4357,20 +4271,6 @@ impl Context {
     #[inline(never)]
     pub(crate) fn resume_world_seat_with_roots(&mut self, parked_roots: WorldSeatParkedRoots) {
         self.obarray.refresh_admission();
-        #[cfg(feature = "jit")]
-        {
-            let mut scratch = std::mem::take(
-                &mut self
-                    .green_seat()
-                    .expect("returning owner is seated")
-                    .parked_jit_scratch,
-            );
-            let resumed = parked_roots.jit.resume_reusing(self, &mut scratch);
-            self.green_seat()
-                .expect("returning owner is seated")
-                .parked_jit_scratch = scratch;
-            resumed.expect("the original seated owner resumes in its own heap");
-        }
         self.resume_owner(parked_roots.parked);
         self.with_green_runtime(|runtime| {
             runtime
@@ -4959,8 +4859,6 @@ pub(super) fn run_carrier_job(
     baton.clear_stowed_for_return();
     baton.enter();
     set_job_thread_name(key);
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::green_owner::begin_owner_turn();
     unstow_carried_state(&baton);
     let mut owner = match carrier_reset {
         Some(cleared) => Context::new_green_owner_with_turn_after_carrier_reset(&baton, cleared),

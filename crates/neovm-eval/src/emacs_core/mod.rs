@@ -36,8 +36,6 @@ pub mod fns;
 pub mod gc_stats;
 #[path = "lisp/hook_runtime/mod.rs"]
 pub mod hook_runtime;
-#[path = "runtime/jit/mod.rs"]
-pub mod jit;
 #[cfg(feature = "jit")]
 #[path = "runtime/baseline_jit/mod.rs"]
 pub mod baseline_jit;

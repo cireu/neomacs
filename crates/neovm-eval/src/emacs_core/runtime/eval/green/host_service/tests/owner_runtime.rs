@@ -390,8 +390,6 @@ fn cancellation_at_owner_return_reaches_native_driver_before_it_resumes_next_ste
 
 fn run_owner_history(history: RequestHistory) {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut main =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     match history {
@@ -502,8 +500,6 @@ fn requester_ends_with_owned_step(context: &mut Context) -> EvalResult {
 fn real_requester_exit_drives_native_cleanup_before_join_and_quiescent_root_drain() {
     use super::owner_steps::OwnerStepState;
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut main =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     main.register_subr(crate::emacs_core::subr::world_subr!(SubrSpec::fixed0(
@@ -655,8 +651,6 @@ fn unused_initial_request(context: &mut Context, history: UnusedInitialHistory) 
 }
 
 fn run_unused_initial_history(history: UnusedInitialHistory) {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     let mut main =
         Context::new_with_threading(ThreadingMode::Green, crate::test_utils::unit_runtime());
     match history {

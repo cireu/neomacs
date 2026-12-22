@@ -921,26 +921,6 @@ fn set_builtin_sym_bit(sym_id: SymId, on: bool) {
 /// because per-thread compiler overrides may select Sink on another thread.
 /// The production condition is decided once, before the first write during
 /// Context setup, exactly as the compiler selectors are.
-#[cfg(feature = "jit")]
-fn static_subr_entry_write_sync() -> neovm_value::tagged::value::StaticSubrEntrySync {
-    use neovm_value::tagged::value::StaticSubrEntrySync;
-    #[cfg(test)]
-    {
-        StaticSubrEntrySync::Locked
-    }
-    #[cfg(not(test))]
-    {
-        use crate::emacs_core::jit::compile::{OptMode, jit_opt_mode, jit_opt_passes};
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| jit_opt_mode() == OptMode::Opt && jit_opt_passes().sink) {
-            StaticSubrEntrySync::Locked
-        } else {
-            StaticSubrEntrySync::Direct
-        }
-    }
-}
-
-#[cfg(not(feature = "jit"))]
 fn static_subr_entry_write_sync() -> neovm_value::tagged::value::StaticSubrEntrySync {
     neovm_value::tagged::value::StaticSubrEntrySync::Direct
 }
@@ -4355,8 +4335,6 @@ pub struct Context {
     /// directly on Main's `Context` while a live parallel era is open (`None`
     /// outside an era). Boxed (8 bytes, niche-optimized) and appended after `itu`
     /// so every pinned offset in `context_layout_test` stays put.
-    #[cfg(feature = "jit")]
-    pub(crate) cached_nmjit_era: Option<Box<NmjitMainEraCache>>,
     /// Per-redisplay-pass direct-mapped memo for `buffer_display_var_fingerprint`.
     /// Boxed (8 bytes, `Send + Sync`) and appended last so no pinned offset shifts.
     pub(crate) display_var_fingerprint_memo:
@@ -4465,24 +4443,6 @@ impl QuitSuspensionStack {
     }
 }
 
-/// Open-era `nmjit` handles cached on Main's `Context` so `probe_nmjit_on_main`
-/// avoids per-call `RefCell::borrow` and `Arc::clone` while keeping `Context`
-/// growth to one niche-optimized pointer (+8 B).
-#[cfg(feature = "jit")]
-pub(crate) struct NmjitMainEraCache {
-    pub(crate) registry: std::sync::Arc<crate::emacs_core::jit::parallel::NmjitCodeRegistry>,
-    pub(crate) ring_waiter: Option<std::sync::Arc<parallel_entry::driver_core::RingWaiter>>,
-    pub(crate) turn_stats: std::sync::Arc<parallel_entry::driver_core::TurnStats>,
-    /// Live `NativeFrameAnchor` heads (stored as `usize` addresses behind a
-    /// `Mutex` so `NmjitMainEraCache` stays `Send + Sync` and adds zero auto-trait
-    /// `!Send`/`!Sync` noise to `Context`) pushed during Main's `nmjit` `on_poll`
-    /// safepoints (covering both `maybe_quit_slow` Lisp hooks and `green_yield`
-    /// parks across arbitrary keeper stops). Walked by `Context::trace_roots`
-    /// using the exact same `push_native_roots` scanner parallel owners use (`F1`).
-    pub(crate) active_native_anchors: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
-}
-#[cfg(feature = "jit")]
-static_assertions::assert_impl_all!(NmjitMainEraCache: Send, Sync);
 
 impl Context {
     /// Retire any compiled Slice 3.1 `nmjit` loop entry associated with
@@ -4494,20 +4454,6 @@ impl Context {
     /// parallel-owner serial turn so redefinitions from any thread retire code.
     #[inline]
     pub(crate) fn retire_nmjit_for_fn(&self, prev_fn: Value) {
-        #[cfg(feature = "jit")]
-        {
-            use crate::emacs_core::bytecode::value_api::TaggedValueBytecodeExt as _;
-            if let Some(old_bc) = prev_fn.bytecode_data_if_materialized() {
-                if let Some(cache) = self.cached_nmjit_era.as_deref() {
-                    cache.registry.retire_for_bytecode(old_bc);
-                } else if self.legacy_jit_withdrawn()
-                    && let Some(registry) = self.live_era_nmjit_registry()
-                {
-                    registry.retire_for_bytecode(old_bc);
-                }
-            }
-        }
-        #[cfg(not(feature = "jit"))]
         let _ = prev_fn;
     }
 
@@ -8949,8 +8895,6 @@ pub(crate) use var_fast::var_cache_carrier_reset_probe_for_test;
 mod special_forms;
 
 mod apply;
-#[cfg(feature = "jit")]
-pub(crate) use apply::NmjitOsrMainRun;
 pub(crate) mod assoc_predicate;
 mod sort_predicate;
 
@@ -9034,28 +8978,10 @@ mod gc_thread_per_heap_tests;
 // task3-jitcrash-diag: diagnostic repros for the pre-existing JIT
 // heap-corruption crash (no fix here).
 // JIT call seam slice C1: the interpreter's direct entry into armed leaves.
-#[cfg(test)]
-#[path = "tests/jit_leaf_slot_test.rs"]
-mod jit_leaf_slot_tests;
 
 // Baseline known-fixnum analysis must honour Float feedback (silent-miscompile regression).
-#[cfg(test)]
-#[path = "tests/jit_known_fixnum_float_test.rs"]
-mod jit_known_fixnum_float_tests;
-#[cfg(test)]
-#[path = "tests/jit_mir_known_fixnum_float_test.rs"]
-mod jit_mir_known_fixnum_float_tests;
 // Unboxed float slots on GNU's own nbody `elb-applyforces` bytecode.
 // `setq` of a special variable: the plain-cell fast path and every shape it must refuse.
-#[cfg(test)]
-#[path = "tests/apply1_bytecode_test.rs"]
-mod apply1_bytecode_tests;
-#[cfg(test)]
-#[path = "tests/apply2_bytecode_test.rs"]
-mod apply2_bytecode_tests;
-#[cfg(test)]
-#[path = "tests/varset_plain_fast_path_test.rs"]
-mod varset_plain_fast_path_tests;
 // Every variable shape through bytecode read/setq/let/unbind, both engines.
 #[cfg(test)]
 #[path = "tests/cconv_memo_test.rs"]
@@ -9072,9 +8998,6 @@ mod thread_projection_reader_tests;
 #[cfg(test)]
 #[path = "tests/thread_projection_transparency_test.rs"]
 mod thread_projection_transparency_tests;
-#[cfg(test)]
-#[path = "tests/var_fast_test.rs"]
-mod var_fast_tests;
 #[cfg(test)]
 #[path = "tests/watcher_redispatch_test.rs"]
 mod watcher_redispatch_tests;
@@ -9233,10 +9156,6 @@ pub(in crate::emacs_core::eval) fn reset_carrier_tls() {
     cconv_memo::reset_carrier_tls();
     GLOBAL_SUBR_TABLE.with(|table| table.borrow_mut().clear());
     INLINE_SUBR_TABLE.with(|table| table.borrow_mut().clear());
-    #[cfg(feature = "jit")]
-    let in_native_jit = crate::emacs_core::jit::cache::native_depth() != 0
-        || crate::emacs_core::jit::compile::is_inside_native_extent();
-    #[cfg(not(feature = "jit"))]
     let in_native_jit = false;
     if in_native_jit {
         tracing::error!(

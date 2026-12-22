@@ -28,7 +28,6 @@ pub(crate) const CRANELIFT_CRATES: &[&str] = &[
     "cranelift_jit",
     "cranelift_module",
     "cranelift_native",
-    "cranelift_object",
     "cranelift_srcgen",
 ];
 

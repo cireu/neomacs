@@ -15,8 +15,6 @@ fn eval(ev: &mut Context, src: &str) -> String {
 
 fn green(make_context: fn() -> Context) -> Context {
     crate::test_utils::init_test_tracing();
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::force_jit_off_for_test(true);
     make_context()
 }
 

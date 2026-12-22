@@ -181,7 +181,6 @@ pub use neovm_eval::emacs_core::gc_stats;
 pub use neovm_value::hashtab;
 pub use neovm_value::intern;
 pub(crate) use neovm_edit::emacs_core::position;
-pub use neovm_eval::emacs_core::jit;
 pub use neovm_eval::emacs_core::owned_roots;
 pub use neovm_eval::emacs_core::pdump;
 pub(crate) use neovm_eval::emacs_core::runtime_identity;

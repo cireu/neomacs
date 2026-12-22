@@ -2592,8 +2592,6 @@ impl Context {
             command_loop: world.global.command_loop,
             eval_task_rx: None,
             quit_requested,
-            #[cfg(feature = "jit")]
-            cached_nmjit_era: None,
             display_var_fingerprint_memo: Box::new(
                 crate::emacs_core::eval::data::layout_input::DisplayVarFingerprintMemo::new(),
             ),
@@ -2719,8 +2717,6 @@ impl Context {
         // installs its four observations here, before any compiled leaf can
         // exist. An uninstalled observer is a typed no-op, so function
         // objects written outside a Context stay unaffected.
-        #[cfg(feature = "jit")]
-        crate::emacs_core::jit::install_function_cell_observer_seam();
         // The text-property storage in the value layer roots its intermediate
         // conses through the evaluator's scratch-root stack; hand it the
         // stack operations here, at the same one-time hooks.
@@ -3112,12 +3108,6 @@ impl Drop for Context {
         if !self.owner.is_parallel_lease_active() {
             self.green_teardown();
             self.green_release_seat();
-        }
-        #[cfg(feature = "jit")]
-        if let Some(cache) = self.cached_nmjit_era.take() {
-            self.with_reclaim_suspended_for_os_wait("Context::drop::shutdown_bg_worker", |_| {
-                cache.registry.shutdown_bg_worker();
-            });
         }
         super::data::dynamic_module_registry::retire_dynamic_module_registry(
             &self.dynamic_module_registry,

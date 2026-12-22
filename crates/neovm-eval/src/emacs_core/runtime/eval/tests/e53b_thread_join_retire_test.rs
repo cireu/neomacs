@@ -136,8 +136,6 @@ where
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(
@@ -328,8 +326,6 @@ fn run_in_e53b_two_peer_era<S, M, P1, P2>(
     crate::test_utils::init_test_tracing();
     #[cfg(feature = "jit")]
     {
-        crate::emacs_core::jit::force_jit_off_for_test(true);
-        crate::emacs_core::jit::cache::reset_carrier_tls();
     }
     super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new_with_threading(

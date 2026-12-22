@@ -236,27 +236,6 @@ pub(crate) trait OwnerVmPort {
     /// reserve), so the caller takes the ticket and allocates serially.
     fn alloc_cons(&mut self, car: Value, cdr: Value) -> Option<Value>;
 
-    /// Whether the era runs `nmjit` for this owner (INTERPRETER step (3)).
-    #[cfg(feature = "jit")]
-    fn has_nmjit(&self) -> bool;
-
-    /// Run CALLEE's compiled loop on ARGS between tickets, if the era's
-    /// `nmjit` has one (or compiles one now, outside `RunAccess`). `None`:
-    /// nothing ran with an observable effect (no compiled loop, a deopt, an
-    /// unboxed float return), so the caller interprets the call from its
-    /// first instruction. `Some(Err)`: the native safepoint's publication or
-    /// stop was refused. The driver has published its cursor, so the call's
-    /// designator and ARGS are in CTX's roots; CALLEE (the resolved bytecode
-    /// object) is not, and the runner carries it with ARGS for the whole call
-    /// (`CarriedNmjitRoots`).
-    #[cfg(feature = "jit")]
-    fn try_nmjit(
-        &mut self,
-        ctx: &Context,
-        callee: Value,
-        args: &[Value],
-    ) -> Option<Result<Value, neovm_value::tagged::gc::RendezvousError>>;
-
     /// A `Call` took the ticket path, for this reason.
     fn note_call_escape(&mut self, escape: CallEscape);
 

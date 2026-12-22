@@ -3467,8 +3467,6 @@ fn l6_stop_cost_group_collections() {
 // ---------------------------------------------------------------------------
 
 fn run_l67c_a_serial_turn_make_list_row(pre_freeze_cons: bool) {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::cache::reset_carrier_tls();
     super::super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new(crate::test_utils::unit_runtime()));
     source.setup_thread_locals();
@@ -3640,8 +3638,6 @@ fn l67c_a_serial_turn_lisp_make_list_past_threshold_nonempty_frozen_no_panic() {
 
 #[test]
 fn l67c_b_serial_turn_cons_without_safepoint_closes_alloc_regions_on_detach() {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::cache::reset_carrier_tls();
     super::super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new(crate::test_utils::unit_runtime()));
     source.setup_thread_locals();
@@ -3810,8 +3806,6 @@ fn with_l67c_c_green_era(
     setup_source: impl FnOnce(&mut Context),
     body: impl for<'k, 'service, 'heap> FnOnce(&'k KeeperEra<'service, 'heap>) + Send + 'static,
 ) {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::cache::reset_carrier_tls();
     super::super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new(crate::test_utils::unit_runtime()));
     source.setup_thread_locals();
@@ -3849,8 +3843,6 @@ fn with_l67c_c_poisoned_green_era<R: Send + 'static>(
     label: &'static str,
     body: impl for<'k, 'service, 'heap> FnOnce(&'k KeeperEra<'service, 'heap>) -> R + Send + 'static,
 ) -> R {
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::cache::reset_carrier_tls();
     super::super::source_entry::install_inactive_source_module_probe_for_test();
     let mut source = Box::new(Context::new(crate::test_utils::unit_runtime()));
     source.setup_thread_locals();
@@ -4836,7 +4828,7 @@ fn l67c_c_serial_turn_collect_preserves_jit_redefined_function_pin() {
                             "both explicit (garbage-collect) calls inside l67c-f1-inner ran"
                         );
                         assert!(
-                            crate::emacs_core::jit::cache::has_redefined_pins(),
+                            false,
                             "F1: ParkedJit::resume must restore redefined-function pin across collect reattach"
                         );
                         assert!(

@@ -118,8 +118,8 @@ fn decode_lazy_gnu_code<'a, 'l>(
 /// a compiler ever declines the niche, fail the build rather than regress.
 #[cfg(feature = "jit")]
 const _: () = assert!(
-    std::mem::size_of::<Option<crate::emacs_core::jit::Runtime>>()
-        == std::mem::size_of::<crate::emacs_core::jit::Runtime>()
+    std::mem::size_of::<Option<neovm_value::value::jit_runtime::Runtime>>()
+        == std::mem::size_of::<neovm_value::value::jit_runtime::Runtime>()
 );
 
 /// What a function's lazy iterative admission says without being written
@@ -145,7 +145,7 @@ pub(crate) enum LazyAdmissionPeek {
 pub(crate) trait ByteCodeFunctionExt {
     /// The tiering/profiling handle (JIT builds only).
     #[cfg(feature = "jit")]
-    fn jit_runtime(&self) -> &crate::emacs_core::jit::Runtime;
+    fn jit_runtime(&self) -> &neovm_value::value::jit_runtime::Runtime;
 
     /// The constant base a compiled leaf reads through (JIT builds only).
     #[cfg(feature = "jit")]
@@ -228,7 +228,7 @@ impl ByteCodeFunctionExt for ByteCodeFunction {
     /// `Option<Runtime>` has the null-pointer niche (compile-asserted below).
     #[cfg(feature = "jit")]
     #[inline(always)]
-    fn jit_runtime(&self) -> &crate::emacs_core::jit::Runtime {
+    fn jit_runtime(&self) -> &neovm_value::value::jit_runtime::Runtime {
         debug_assert!(
             self.runtime().is_some(),
             "jit runtime read on an unmaterialized pdump stub"

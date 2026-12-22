@@ -15,7 +15,6 @@ use neovm_value::tagged::gc::heap_transfer::{
 };
 use std::num::NonZeroU64;
 
-use crate::emacs_core::jit::parallel::{NmjitCodeRegistry, NmjitRegistryError};
 use neovm_value::tagged::gc::{
     AllStopped, CollectionError, CollectionReport, HeapIdentity, MutatorKey, MutatorPermit,
     OwnerReservesDrained, ParallelHeapEra, RegistrationError, RendezvousError, StopAttempt,
@@ -92,7 +91,6 @@ pub(crate) struct KeeperEra<'service, 'heap> {
     // unfulfilled. The expectation stays on `stop`, which the empty body
     // does not call.
     era: &'service ParallelHeapEra<'heap, Baton>,
-    nmjit_registry: Arc<NmjitCodeRegistry>,
     grace_stats: Arc<EraGraceStats>,
     /// Per-era production coordinator for owner cons reserve grants and
     /// retired-book reclamation (ALLOCATION A2b).
@@ -119,7 +117,6 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
         Self {
             _token: KeeperThreadToken::mint(),
             era,
-            nmjit_registry: Arc::new(NmjitCodeRegistry::for_era_heap(era.heap_identity())),
             grace_stats: Arc::new(EraGraceStats::default()),
             owner_reserves: Arc::new(OwnerReserveHub::new()),
             last_grace_reclaim_epoch: std::cell::Cell::new(None),
@@ -175,9 +172,6 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
             .service_stopped(self.era, stopped, after_collection);
     }
 
-    pub(crate) fn nmjit_registry(&self) -> &Arc<NmjitCodeRegistry> {
-        &self.nmjit_registry
-    }
 
     pub(crate) fn grace_stats(&self) -> &Arc<EraGraceStats> {
         &self.grace_stats
@@ -186,7 +180,7 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
     /// Whether retired symbol tables or retired `nmjit` leaves await a
     /// stop-bound `EraGraceReceipt` pass (`B18`).
     pub(crate) fn has_pending_grace_work(&self) -> bool {
-        self.era.has_retired_symbol_tables() || self.nmjit_registry.has_retired()
+        self.era.has_retired_symbol_tables()
     }
 
     /// Mint one stop-bound [`neovm_value::tagged::gc::EraGraceReceipt`] on the
@@ -278,31 +272,6 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
             }
         }
 
-        match self.nmjit_registry.reclaim_with_grace(&mut receipt) {
-            Ok(jit) => {
-                if jit.reclaimed > 0 {
-                    self.grace_stats
-                        .nmjit_leaves_reclaimed
-                        .fetch_add(jit.reclaimed as u64, Ordering::Relaxed);
-                }
-            }
-            Err(NmjitRegistryError::Busy) => {
-                self.grace_stats
-                    .busy_deferrals
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(NmjitRegistryError::Poisoned) => {}
-            Err(
-                err @ (NmjitRegistryError::Compile(_)
-                | NmjitRegistryError::Entry(_)
-                | NmjitRegistryError::Rendezvous(_)
-                | NmjitRegistryError::WrongHeap
-                | NmjitRegistryError::RetiredOrMissing
-                | NmjitRegistryError::Exhausted),
-            ) => {
-                tracing::warn!(?err, "B18 nmjit grace reclamation refused");
-            }
-        }
     }
 
     /// The real value-side stop requested on the keeper's own service thread.
@@ -396,7 +365,6 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
         &self,
         stopped: &mut AllStopped<'_>,
     ) -> Result<CollectionReport, CollectionError> {
-        let nmjit_registry = Arc::clone(&self.nmjit_registry);
         // SAFETY: `self.era` is bound to `Baton` and
         // `Baton::collect_parallel_world_roots` is the canonical complete
         // CURRENT World root walk for this stopped era; `trace_reloc_roots`
@@ -405,7 +373,6 @@ impl<'service, 'heap> KeeperEra<'service, 'heap> {
             self.era
                 .collect_requested(stopped, |baton, stopped, roots| {
                     let heads = Baton::collect_parallel_world_roots(baton, stopped, roots)?;
-                    nmjit_registry.trace_reloc_roots(roots)?;
                     Ok(heads)
                 })
         }

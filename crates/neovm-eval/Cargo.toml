@@ -69,7 +69,6 @@ cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
-cranelift-object.workspace = true
 dynasm.workspace = true
 dynasmrt.workspace = true
 crossbeam-channel.workspace = true

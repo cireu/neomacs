@@ -768,6 +768,3 @@ impl Context {
     }
 }
 
-#[cfg(test)]
-#[path = "tests/e7p2_between_commands_test.rs"]
-mod tests;
