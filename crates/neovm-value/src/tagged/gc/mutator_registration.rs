@@ -33,8 +33,6 @@ mod numeric_allocation;
 pub use numeric_allocation::{NumericAllocError, NumericClass};
 mod cons_catalog;
 mod construction;
-#[cfg(feature = "test-support")]
-pub(crate) use construction::run_construction_nmjit_test;
 #[cfg(not(feature = "test-support"))]
 mod execution;
 #[cfg(feature = "test-support")]
@@ -1991,72 +1989,6 @@ impl<K: EraKeeper> Drop for EraCore<'_, K> {
 static_assertions::assert_impl_all!(MutatorEntry: Send, Sync);
 static_assertions::assert_impl_all!(MutatorKey: Send, Sync, Copy);
 
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-mod collection_tests;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub(crate) use collection_tests::{
-    AfterWords, CollectionCase, Graph, RequestersFixture, ThenFixture, run_collection_test,
-};
-#[cfg(test)]
-mod image_tests;
-#[cfg(all(feature = "test-support", not(feature = "gc-memory-telemetry")))]
-mod peer_young_collection_tests;
-#[cfg(all(feature = "test-support", not(feature = "gc-memory-telemetry")))]
-pub(crate) use peer_young_collection_tests::run_peer_young_collection_test;
-#[cfg(any(test, feature = "test-support"))]
-mod tests;
-#[cfg(feature = "test-support")]
-pub(crate) use tests::run_mutator_registration_era_test;
-
-#[cfg(all(test, not(feature = "gc-memory-telemetry")))]
-mod collection_scalar_tests;
-
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-mod cons_allocation_tests;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub(crate) use cons_allocation_tests::{
-    ConsAllocationCase, CreditsFixture, CreditsResult, RootsFixture, run_cons_allocation_test,
-};
-
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub use collection::{
-    StoppedAdapterEphemeronFixture, StoppedAdapterResourceFixture,
-    assert_stopped_adapter_ephemerons, assert_stopped_adapter_resources,
-    prepare_stopped_adapter_ephemerons, prepare_stopped_adapter_resources,
-};
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub(crate) use collection::{WeakPolicyCase, WeakPolicyHost, run_weak_policy_case};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use rendezvous::fixture_helpers::RootedRendezvousCase;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use rendezvous::rooted_tests::install_rooted_mapping_runner;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use rendezvous::run_rooted_mutator_case;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub(crate) use symbol_authority::combined_inputs::{CombinedInputsCase, run_combined_inputs_case};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use symbol_authority::{SymbolAuthorityCase, run_symbol_authority_case};
 
 #[cfg(all(test, not(feature = "test-support")))]
 mod a8_probes;

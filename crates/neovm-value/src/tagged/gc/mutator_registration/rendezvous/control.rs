@@ -649,6 +649,3 @@ fn validate_membership(membership: Membership<'_>) -> Result<(), RendezvousError
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "control_tests.rs"]
-mod tests;

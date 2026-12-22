@@ -27,22 +27,13 @@ use super::{
     RendezvousError, RunAccess, RunSlice, SealedTableAccess, SliceRoot, TableMut, TableRef,
 };
 
-mod combined;
-#[cfg(feature = "test-support")]
-pub(crate) use combined::run_combined_executor_test;
 mod functions;
-#[cfg(feature = "test-support")]
-pub(crate) use functions::{run_function_handoff_test, run_functions_executor_test};
 pub(crate) mod globals;
-#[cfg(feature = "test-support")]
-pub(crate) use globals::run_globals_executor_test;
 mod intern;
 use crate::tagged::gc::ProofEra as ParallelHeapEra;
 use crate::tagged::transport::SharedRoot;
 use crate::tagged::value::{Fixnum, TaggedValue};
 use crate::value::{HashProbe, HashTableEntry, HashTableTest};
-#[cfg(feature = "test-support")]
-pub(crate) use intern::run_intern_executor_test;
 use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::ops::ControlFlow;

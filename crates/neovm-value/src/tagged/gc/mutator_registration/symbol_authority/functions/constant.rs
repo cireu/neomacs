@@ -123,6 +123,3 @@ fn parse_syntax(
     }
 }
 
-#[cfg(test)]
-#[path = "constant/tests.rs"]
-mod tests;

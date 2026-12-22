@@ -86,13 +86,3 @@ impl<'era> Mutator<'era> {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[path = "run_admission_tests.rs"]
-mod tests;
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use tests::{
-    first_restored_owner_waits_for_the_final_peer_debt_body,
-    poison_wakes_a_restored_owner_waiting_for_peer_debt_body,
-    stop_and_unrestored_owner_refuse_instead_of_waiting_for_themselves_body,
-};

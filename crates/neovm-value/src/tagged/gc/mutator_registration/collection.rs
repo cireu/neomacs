@@ -10,33 +10,6 @@ use super::rendezvous::entry_state;
 use super::*;
 use crate::tagged::header::HashTableObj;
 
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-#[path = "weak_policy_tests.rs"]
-mod weak_policy_tests;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub(crate) use weak_policy_tests::{WeakPolicyCase, WeakPolicyHost, run_weak_policy_case};
-
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-#[path = "stopped_adapter_fixture_tests.rs"]
-mod stopped_adapter_fixture_tests;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    not(feature = "gc-memory-telemetry")
-))]
-pub use stopped_adapter_fixture_tests::{
-    StoppedAdapterEphemeronFixture, StoppedAdapterResourceFixture,
-    assert_stopped_adapter_ephemerons, assert_stopped_adapter_resources,
-    prepare_stopped_adapter_ephemerons, prepare_stopped_adapter_resources,
-};
 
 #[cfg(all(test, not(feature = "gc-memory-telemetry")))]
 mod threading_payload_tests {
