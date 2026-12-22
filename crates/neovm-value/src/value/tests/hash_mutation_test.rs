@@ -371,12 +371,12 @@ fn image_hash_pacing_typed_remove_preserves_net_growth_hydration_and_unwind() {
     );
 }
 
-/// 回归测试：当 `AuxiliaryHeap::large_cache` 中存在 4096 桶规模（~0x2a000）的热复用块时，
+/// 回归测试：当分配器缓存中存在 4096 桶规模（~0x2a000）的热复用块时，
 /// 克隆 2048 桶 `LispHashTable`（~0x15000）绝不可触发 `hashbrown::RawTable::clone` 越界读或桶映射破坏。
 #[test]
 fn clone_2048_bucket_table_with_primed_2x_large_cache_does_not_corrupt_or_oob() {
     let _heap = TestHeap::new();
-    // 1. 先构造一张 4096 桶表并释放，把 ~0x2a000 字节块送入 `AuxiliaryHeap::large_cache`
+    // 1. 先构造一张 4096 桶表并释放，把 ~0x2a000 字节块送入底层分配器热缓存
     {
         let mut big = LispHashTable::new_with_options(HashTableTest::Eq, 3000, None, 1.5, 0.8125);
         for i in 0..2500_i64 {

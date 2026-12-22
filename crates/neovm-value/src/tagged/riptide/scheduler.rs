@@ -64,8 +64,6 @@ pub struct SpaceTimeScheduler {
     external_bytes_at_start: usize,
     /// 当前手工记录的外部 Rust 内存总量。
     external_bytes_now: usize,
-    /// 周期开始时 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 的活跃字节基线。
-    aux_bytes_at_start: usize,
     /// 本轮并发标记已触发的 Handshake / Rescan 轮次。
     rescan_rounds: u32,
     /// 黄区下一次允许触发 `AssistMark` 的 `bytes_since_gc` 门槛（Allocation Tax 冷却）。
@@ -92,7 +90,6 @@ impl SpaceTimeScheduler {
             cycle_alloc_budget: 8 * 1024 * 1024,
             external_bytes_at_start: 0,
             external_bytes_now: 0,
-            aux_bytes_at_start: 0,
             rescan_rounds: 0,
             next_assist_bytes: 0,
             last_full_live_bytes: 0,
@@ -134,12 +131,7 @@ impl SpaceTimeScheduler {
             .last_full_live_bytes
             .saturating_mul(2)
             .max(FULL_GC_LIVE_FLOOR_BYTES);
-        let aux_live = neovm_valloc::AuxiliaryHeap::global().live_bytes();
-        if live_bytes
-            .saturating_add(self.external_bytes_now)
-            .saturating_add(aux_live)
-            >= full_trigger
-        {
+        if live_bytes.saturating_add(self.external_bytes_now) >= full_trigger {
             RiptideCycleKind::Full
         } else {
             RiptideCycleKind::Eden
@@ -158,7 +150,6 @@ impl SpaceTimeScheduler {
         // 预算设为 3x gc_threshold（至少 4 MiB），为黄区平滑协助留足缓冲区。
         self.cycle_alloc_budget = gc_threshold.saturating_mul(3).max(4 * 1024 * 1024);
         self.external_bytes_at_start = self.external_bytes_now;
-        self.aux_bytes_at_start = neovm_valloc::AuxiliaryHeap::global().live_bytes();
         self.rescan_rounds = 0;
         self.next_assist_bytes = bytes_since_gc;
         self.cycle_start = Some(Instant::now());
@@ -186,13 +177,8 @@ impl SpaceTimeScheduler {
         let ext_delta = self
             .external_bytes_now
             .saturating_sub(self.external_bytes_at_start);
-        // 自动纳入 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 本周期新增的 String/Vector Payload 压力。
-        let aux_delta = neovm_valloc::AuxiliaryHeap::global()
-            .live_bytes()
-            .saturating_sub(self.aux_bytes_at_start);
-        let total_delta = heap_delta
-            .saturating_add(ext_delta)
-            .saturating_add(aux_delta);
+        // `bytes_since_gc` 已包含 String / Vector / HashTable 底层 Payload 的实时记账增量。
+        let total_delta = heap_delta.saturating_add(ext_delta);
         let u_space = (total_delta as f64) / (self.cycle_alloc_budget.max(1) as f64);
         let u_rescan = (self.rescan_rounds as f64) / (MAX_CONCURRENT_RESCANS as f64);
         u_space.max(u_rescan).clamp(0.0, 1.0)

@@ -34,7 +34,7 @@ fn current_mutator_id() -> NonZeroUsize {
 /// U35 logs belong to a registered mutator, independently of the hot inline
 /// MutatorGcState. All access is protected by this entry's mutex.
 pub(super) struct ConcurrentHashMutatorState {
-    pub(super) retired_hash_buffers: Vec<crate::value::AuxVec<crate::value::HashTableEntry>>,
+    pub(super) retired_hash_buffers: Vec<Vec<crate::value::HashTableEntry>>,
     pub(super) written_hash_owners: Vec<TaggedValue>,
 }
 
@@ -458,8 +458,7 @@ mod tests {
             };
             heap.set_concurrent_hash_snapshot(Some(snapshot.clone()));
             let entry = heap.current_concurrent_hash_mutator();
-            let mut retired =
-                crate::value::AuxVec::new_in(neovm_valloc::AuxiliaryAllocator);
+            let mut retired = Vec::new();
             retired.push(crate::value::HashTableEntry {
                 key: TaggedValue::fixnum(3),
                 value: TaggedValue::fixnum(9),
@@ -544,8 +543,7 @@ mod tests {
             assert!(Arc::ptr_eq(&entry, &state.current_mutator()));
             let mut log = entry.lock().unwrap();
             log.written_hash_owners.push(TaggedValue::fixnum(i as i64));
-            let mut retired =
-                crate::value::AuxVec::new_in(neovm_valloc::AuxiliaryAllocator);
+            let mut retired = Vec::new();
             retired.push(crate::value::HashTableEntry {
                 key: TaggedValue::fixnum(i as i64),
                 value: TaggedValue::fixnum(99),

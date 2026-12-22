@@ -2,13 +2,13 @@
 //!
 //! 将字体资产管理器（`FontAssetManager`）、图片资产管理器（`ImageAssetManager`）、
 //! 渲染端缓存（`ImageCache` / `SceneCpuRenderer`）与 `neovm-valloc` 域 4 `AssetHeap`
-//! 及 `AuxiliaryHeap` 大块缓存统一纳入 `NonCritical` / `Critical` 两级泄压流水线，
+//! 统一纳入 `NonCritical` / `Critical` 两级泄压流水线，
 //! 均不递增 `FontCatalogGeneration`，不会触发整帧重排。
 
 use neomacs_font_materializer::FontAssetManager;
 use neomacs_renderer_cpu::SceneCpuRenderer;
 use neomacs_renderer_wgpu::{ImageAssetManager, ImageCache};
-use neovm_valloc::{AssetHeap, AssetScavengeReport, AuxiliaryHeap};
+use neovm_valloc::{AssetHeap, AssetScavengeReport};
 
 /// 内存压力等级。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,6 @@ pub struct MemoryPressureReport {
     pub font_scavenge: AssetScavengeReport,
     pub image_scavenge: AssetScavengeReport,
     pub final_asset_scavenge: AssetScavengeReport,
-    pub aux_large_cache_scavenged: bool,
 }
 
 /// 进程级资产内存压力协调器。
@@ -41,37 +40,30 @@ pub fn register_system_allocator_collect_hook(hook: fn(bool)) {
 }
 
 impl MemoryPressureCoordinator {
-    /// 触发全局资产层（字体 + 图片编码 + `AssetHeap` + `Critical` 下的 `AuxiliaryHeap`）泄压。
+    /// 触发全局资产层（字体 + 图片编码 + `AssetHeap`）及全局 `mimalloc` 泄压。
     ///
     /// 可安全从任意线程调用（各子管理器内部均线程安全）。
     pub fn release(level: MemoryPressureLevel) -> MemoryPressureReport {
         let heap = AssetHeap::global();
         let asset_live_bytes_before = heap.total_live_bytes();
 
-        let (font_scavenge, image_scavenge, final_asset_scavenge, aux_large_cache_scavenged) =
-            match level {
-                MemoryPressureLevel::NonCritical => {
-                    let font = FontAssetManager::global().release_noncritical();
-                    let image = ImageAssetManager::global().release_noncritical();
-                    let final_report = heap.scavenge_idle();
-                    (font, image, final_report, false)
-                }
-                MemoryPressureLevel::Critical => {
-                    let font = FontAssetManager::global().release_critical();
-                    let image = ImageAssetManager::global().release_critical();
-                    let final_report = heap.scavenge_aggressive();
-                    let aux_scavenged = AuxiliaryHeap::try_global()
-                        .map(|aux| {
-                            aux.scavenge_large_cache(true);
-                            true
-                        })
-                        .unwrap_or(false);
-                    (font, image, final_report, aux_scavenged)
-                }
-            };
+        let (font_scavenge, image_scavenge, final_asset_scavenge) = match level {
+            MemoryPressureLevel::NonCritical => {
+                let font = FontAssetManager::global().release_noncritical();
+                let image = ImageAssetManager::global().release_noncritical();
+                let final_report = heap.scavenge_idle();
+                (font, image, final_report)
+            }
+            MemoryPressureLevel::Critical => {
+                let font = FontAssetManager::global().release_critical();
+                let image = ImageAssetManager::global().release_critical();
+                let final_report = heap.scavenge_aggressive();
+                (font, image, final_report)
+            }
+        };
 
         let asset_live_bytes_after = heap.total_live_bytes();
-        // 联动触发全局系统分配器（如 Windows/macOS 上的 mimalloc）归还闲置提交页。
+        // 联动触发全局系统分配器（mimalloc）归还闲置提交页。
         neovm_valloc::collect_system_allocator(matches!(level, MemoryPressureLevel::Critical));
         tracing::info!(
             target: "memory_pressure",
@@ -80,7 +72,6 @@ impl MemoryPressureCoordinator {
             asset_live_bytes_after,
             decommitted_blocks = final_asset_scavenge.released_large_blocks,
             decommitted_bytes = final_asset_scavenge.released_large_bytes,
-            aux_large_cache_scavenged,
             "executed asset memory pressure release"
         );
 
@@ -90,7 +81,6 @@ impl MemoryPressureCoordinator {
             font_scavenge,
             image_scavenge,
             final_asset_scavenge,
-            aux_large_cache_scavenged,
         }
     }
 

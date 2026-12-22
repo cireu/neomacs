@@ -1667,9 +1667,6 @@ impl TaggedHeap {
             qsbr_min_pinned_epoch: u64::MAX,
         };
         let _ = neovm_valloc::GcBlockHeap::global().scavenge_once(gate, 64);
-        if let Some(aux) = neovm_valloc::AuxiliaryHeap::try_global() {
-            let _ = aux.scavenge_large_cache(false);
-        }
         released
     }
 

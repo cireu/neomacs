@@ -179,11 +179,10 @@ impl AssetClassStats {
     }
 }
 
-/// 全局四域汇总遥测快照。
+/// 全局三域汇总遥测快照（域 1 GC / 域 3 JIT / 域 4 Asset）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VallocTelemetry {
     pub gc_domain: DomainStats,
-    pub aux_domain: DomainStats,
     pub jit_domain: DomainStats,
     pub asset_domain: DomainStats,
     pub asset_classes: AssetClassStats,

@@ -73,27 +73,15 @@ pub(super) struct IndexEntry {
 }
 
 /// The index of a Lisp hash table: stored hash + materialized key -> slot.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct HashIndex {
-    table: hashbrown::HashTable<IndexEntry, neovm_valloc::AuxiliaryAllocator>,
-}
-
-impl Default for HashIndex {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            table: hashbrown::HashTable::new_in(neovm_valloc::AuxiliaryAllocator),
-        }
-    }
+    table: hashbrown::HashTable<IndexEntry>,
 }
 
 impl HashIndex {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
-            table: hashbrown::HashTable::with_capacity_in(
-                capacity,
-                neovm_valloc::AuxiliaryAllocator,
-            ),
+            table: hashbrown::HashTable::with_capacity(capacity),
         }
     }
 

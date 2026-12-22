@@ -947,6 +947,10 @@ const _: () = {
     assert!(std::mem::offset_of!(LispValueVec, ptr) == 0);
     assert!(std::mem::offset_of!(LispValueVec, len) == std::mem::size_of::<usize>());
     assert!(std::mem::offset_of!(LispValueVec, cap) == 2 * std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<AtomicTaggedValue>() == std::mem::size_of::<TaggedValue>());
+    assert!(std::mem::align_of::<AtomicTaggedValue>() == std::mem::align_of::<TaggedValue>());
+    assert!(!std::mem::needs_drop::<TaggedValue>());
+    assert!(!std::mem::needs_drop::<AtomicTaggedValue>());
 };
 
 /// Byte storage that may alias the mapped dump image — the byte twin of
@@ -1085,7 +1089,7 @@ pub use super::slice_view::{LispValueSlice, LispValueSliceIter};
 // 向量元素承载 Lisp 值，仅归所属 mutator 线程使用；并发标记器通过只读快照扫描。
 static_assertions::assert_not_impl_any!(LispValueVec: Send, Sync);
 
-/// 并发向量扫描写时复制期间退休的旧 `LispValueVec` 底层缓冲（托管于 `neovm-valloc` `AuxiliaryHeap`）。
+/// 并发向量扫描写时复制期间退休的旧 `LispValueVec` 底层缓冲（托管于全局系统分配器 `mimalloc`）。
 ///
 /// 尺寸与 `Vec<AtomicTaggedValue>` 严格保持 3 字，保证 `TaggedHeap::retired_vector_buffers` 偏移不变。
 pub(crate) struct RetiredValueVecBacking {
@@ -1113,9 +1117,14 @@ impl Drop for RetiredValueVecBacking {
     #[inline]
     fn drop(&mut self) {
         if self.cap > 0 {
-            if let Some(nn) = std::ptr::NonNull::new(self.ptr.cast::<u8>()) {
-                // SAFETY: `self.ptr` 来自 `AuxiliaryHeap::global()` 且已无活跃并发扫描读者。
-                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
+            // SAFETY: `self.ptr` 来自标准 `Vec<TaggedValue>` 且已无活跃并发扫描读者，
+            // `AtomicTaggedValue` 与 `TaggedValue` 尺寸和对齐完全一致、无 drop glue。
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.ptr.cast::<TaggedValue>(),
+                    self.len,
+                    self.cap,
+                ));
             }
         }
     }
@@ -1125,9 +1134,13 @@ impl Drop for LispValueVec {
     #[inline]
     fn drop(&mut self) {
         if self.cap != Self::MAPPED_CAP_SENTINEL && self.cap > 0 {
-            if let Some(nn) = std::ptr::NonNull::new(self.ptr.cast::<u8>()) {
-                // SAFETY: `Owned` 且 `cap > 0` 的底层缓冲全部由 `AuxiliaryHeap::global()` 分配。
-                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
+            // SAFETY: `Owned` 且 `cap > 0` 的底层缓冲全部由标准 `Vec<TaggedValue>`（全局分配器）分配。
+            unsafe {
+                drop(Vec::from_raw_parts(
+                    self.ptr.cast::<TaggedValue>(),
+                    self.len,
+                    self.cap,
+                ));
             }
         }
     }
@@ -1149,34 +1162,10 @@ impl LispValueVec {
     /// `cap` 字段取此哨兵值表示 pdump 只读映射切片（合法堆容量上限 <= isize::MAX / 8，永不冲突）。
     pub const MAPPED_CAP_SENTINEL: usize = usize::MAX;
 
-    /// 从 `neovm-valloc` 域 2 (`AuxiliaryHeap`) 分配可容纳至少 `min_cap` 个槽位的数组，
-    /// 返回 `(ptr, actual_slot_cap)`。
+    /// 零拷贝接管标准 `Vec<TaggedValue>` 底层堆缓冲（由全局系统分配器 `mimalloc` 托管）。
     #[inline]
-    fn alloc_aux_slots(min_cap: usize) -> (*mut AtomicTaggedValue, usize) {
-        if min_cap == 0 {
-            return (std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr(), 0);
-        }
-        let elem_size = std::mem::size_of::<AtomicTaggedValue>();
-        let elem_align = std::mem::align_of::<AtomicTaggedValue>();
-        let bytes = min_cap
-            .checked_mul(elem_size)
-            .expect("LispValueVec byte capacity overflow");
-        let (ptr, usable_bytes) = neovm_valloc::AuxiliaryHeap::global()
-            .alloc_usable(bytes, elem_align)
-            .unwrap_or_else(|_| {
-                std::alloc::handle_alloc_error(
-                    std::alloc::Layout::from_size_align(bytes, elem_align)
-                        .expect("LispValueVec layout"),
-                )
-            });
-        let cap = usable_bytes / elem_size;
-        debug_assert!(cap >= min_cap && cap != Self::MAPPED_CAP_SENTINEL);
-        (ptr.as_ptr().cast::<AtomicTaggedValue>(), cap)
-    }
-
     pub fn owned(items: Vec<TaggedValue>) -> Self {
-        let len = items.len();
-        if len == 0 {
+        if items.is_empty() {
             return Self {
                 ptr: std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr(),
                 len: 0,
@@ -1184,15 +1173,11 @@ impl LispValueVec {
                 _not_send_sync: std::marker::PhantomData,
             };
         }
-        let (ptr, cap) = Self::alloc_aux_slots(len);
-        // SAFETY: `AtomicTaggedValue` 与 `TaggedValue` 布局完全透明且无 drop glue。
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                items.as_ptr().cast::<AtomicTaggedValue>(),
-                ptr,
-                len,
-            );
-        }
+        let mut items = std::mem::ManuallyDrop::new(items);
+        let ptr = items.as_mut_ptr().cast::<AtomicTaggedValue>();
+        let len = items.len();
+        let cap = items.capacity();
+        debug_assert!(cap > 0 && cap != Self::MAPPED_CAP_SENTINEL);
         Self {
             ptr,
             len,
@@ -1313,26 +1298,25 @@ impl LispValueVec {
             self.len += 1;
             return;
         }
-        // 慢路径：向 `AuxiliaryHeap` 申请 2 倍容量新槽位，拷贝旧元素并归还旧缓冲。
-        let old_ptr = self.ptr;
-        let old_len = self.len;
-        let old_cap = self.cap;
-        let new_min_cap = old_cap.saturating_mul(2).max(4);
-        let (new_ptr, new_cap) = Self::alloc_aux_slots(new_min_cap);
-        unsafe {
-            if old_len > 0 {
-                std::ptr::copy_nonoverlapping(old_ptr, new_ptr, old_len);
-            }
-            new_ptr.add(old_len).write(AtomicTaggedValue::new(value));
-        }
-        self.ptr = new_ptr;
-        self.len = old_len + 1;
-        self.cap = new_cap;
-        if old_cap > 0 {
-            if let Some(nn) = std::ptr::NonNull::new(old_ptr.cast::<u8>()) {
-                unsafe { neovm_valloc::AuxiliaryHeap::global().dealloc(nn) };
-            }
-        }
+        // 慢路径：借用标准 Vec 扩容并回写三元组（直接复用全局分配器 realloc 能力）。
+        let mut vec = if self.cap == 0 {
+            Vec::with_capacity(4)
+        } else {
+            let ptr = self.ptr.cast::<TaggedValue>();
+            let len = self.len;
+            let cap = self.cap;
+            self.ptr = std::ptr::NonNull::<AtomicTaggedValue>::dangling().as_ptr();
+            self.len = 0;
+            self.cap = 0;
+            // SAFETY: `Owned` 且 `cap > 0` 来自标准 `Vec<TaggedValue>`。
+            unsafe { Vec::from_raw_parts(ptr, len, cap) }
+        };
+        vec.push(value);
+        let mut vec = std::mem::ManuallyDrop::new(vec);
+        self.ptr = vec.as_mut_ptr().cast::<AtomicTaggedValue>();
+        self.len = vec.len();
+        self.cap = vec.capacity();
+        debug_assert!(self.cap != Self::MAPPED_CAP_SENTINEL);
     }
 
     #[inline(always)]

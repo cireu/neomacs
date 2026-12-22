@@ -128,7 +128,7 @@ struct PoolInner {
     decommitted: Vec<usize>,
 }
 
-/// 跨 Cons / 11 类 `ObjectArena` / `AuxiliaryHeap` 共享的 64 KiB 物理页池与 Scavenger。
+/// 跨 Cons 与 11 类 `ObjectArena` 共享的 64 KiB 物理页池与 Scavenger。
 pub struct DataPageSharingPool<B: VmBackend = OsVmBackend> {
     backend: B,
     config: PoolConfig,

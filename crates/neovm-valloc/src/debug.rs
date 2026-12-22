@@ -6,8 +6,7 @@
 //! - `dual-barrier`（`DualMappedBarrierEnforcer`）：域 1 启用双视图映射（主 RO 暴露 + 副 RW 写入），
 //!   唯有经受控写屏障路径 `to_rw_ptr()` 才能写，任何裸指针写指令当场硬件崩溃抓现行；
 //! - `quarantine`：`GracePending` 页立刻置 `NoAccess` 并延迟复用，抓并发 Marker / QSBR 提前读；
-//! - `jit-poison`：`CodeRetireQueue` 退休槽位用 `INT3`/`UD2` 涂黑，抓残留函数指针；
-//! - `gwp-asan`：`AuxiliaryHeap` 采样槽前后夹 `NoAccess` 保护页，抓越界写/UAF。
+//! - `jit-poison`：`CodeRetireQueue` 退休槽位用 `INT3`/`UD2` 涂黑，抓残留函数指针。
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -29,14 +28,12 @@ pub struct VallocDebugConfig {
     pub quarantine_no_access: bool,
     /// JIT 退休代码槽涂 `INT3` (`0xCC`) / `UD2` 毒化。
     pub jit_poison: bool,
-    /// `AuxiliaryHeap` GWP-ASan 采样周期（0 表示关闭，例如 4096 表示每 4096 次抽 1 次）。
-    pub gwp_asan_sample_rate: usize,
 }
 
 impl VallocDebugConfig {
     /// 从环境变量 `NEOVM_VALLOC_DEBUG` 解析逗号分隔开关。
     ///
-    /// 支持值：`ro-barrier`, `dual-barrier`, `quarantine`, `jit-poison`, `gwp-asan`, `all`。
+    /// 支持值：`ro-barrier`, `dual-barrier`, `quarantine`, `jit-poison`, `all`。
     pub fn from_env() -> Self {
         let Ok(raw) = std::env::var("NEOVM_VALLOC_DEBUG") else {
             return Self::default();
@@ -53,12 +50,10 @@ impl VallocDebugConfig {
                 "dual-barrier" | "dual" => cfg.dual_mapped_barrier = true,
                 "quarantine" => cfg.quarantine_no_access = true,
                 "jit-poison" => cfg.jit_poison = true,
-                "gwp-asan" => cfg.gwp_asan_sample_rate = 4096,
                 "all" => {
                     cfg.epoch_ro_barrier = true;
                     cfg.quarantine_no_access = true;
                     cfg.jit_poison = true;
-                    cfg.gwp_asan_sample_rate = 4096;
                 }
                 _ => {}
             }
@@ -72,7 +67,6 @@ impl VallocDebugConfig {
             || self.dual_mapped_barrier
             || self.quarantine_no_access
             || self.jit_poison
-            || self.gwp_asan_sample_rate > 0
     }
 }
 

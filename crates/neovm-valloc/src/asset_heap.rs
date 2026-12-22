@@ -1,7 +1,7 @@
 //! 域 4（`AssetHeap`）：面向字体字节、图片编码流、解码像素与 UI/字形位图的独立虚拟内存域。
 //!
 //! ## 设计定位
-//! - 与域 1（`GcBlockHeap`）、域 2（`AuxiliaryHeap`）物理隔离，**绝不触发或污染 Riptide GC 分配压力**。
+//! - 与域 1（`GcBlockHeap`）物理隔离，**绝不触发或污染 Riptide GC 分配压力**。
 //! - 面向大块只读/只写一次资产 Payload：
 //!   - `<= 16 KiB`：走独立 `DataPageSharingPool` 上的 64 KiB `BitfitAssetPage`（64B granule）；
 //!   - `16 KiB < size <= hot_cache_max_object_bytes`（默认 16 MiB）：走按尺寸分档的大块热复用缓存，
@@ -31,7 +31,7 @@ use crate::pool::{DataPageSharingPool, PoolConfig, ScavengeGate};
 use crate::segment::{DEFAULT_PAGE_BYTES, PageOwnerKind, SegmentRegistry};
 use crate::telemetry::{AssetClassStats, AtomicDomainStats, DomainStats};
 
-/// `BitfitAssetPage` 的 granule 大小（64 字节，与 `AuxiliaryHeap` 对齐）。
+/// `BitfitAssetPage` 的 granule 大小（64 字节）。
 const ASSET_BITFIT_GRANULE: usize = 64;
 const ASSET_BITFIT_GRANULES_PER_PAGE: usize = DEFAULT_PAGE_BYTES / ASSET_BITFIT_GRANULE; // 1024
 const ASSET_BITFIT_WORDS: usize = ASSET_BITFIT_GRANULES_PER_PAGE / 64; // 16
@@ -173,7 +173,7 @@ impl AssetScavengeReport {
     }
 }
 
-/// 64 KiB Bitfit 小资产页（64B granule，与 `AuxiliaryHeap` 同款 2-bit/granule 位图编码）。
+/// 64 KiB Bitfit 小资产页（64B granule，2-bit/granule 位图编码）。
 struct BitfitAssetPage {
     base: NonNull<u8>,
     alloc_bitmap: [u64; ASSET_BITFIT_WORDS],
@@ -1274,23 +1274,19 @@ mod tests {
     }
 
     #[test]
-    fn asset_heap_does_not_affect_aux_gc_pressure() {
-        let aux_pool = Arc::new(DataPageSharingPool::new(
-            PoolConfig::default(),
-            Arc::new(SegmentRegistry::new()),
-        ));
-        let aux = crate::AuxiliaryHeap::new(aux_pool, 0);
-        let aux_before = aux.pressure_stats().alloc_since_gc;
+    fn asset_heap_is_isolated_from_gc_block_heap() {
+        let gc = crate::GcBlockHeap::new(PoolConfig::default(), crate::VallocDebugConfig::default());
+        let gc_before = gc.stats().committed_bytes;
 
         let heap = Arc::new(AssetHeap::new(AssetHeapConfig::default()));
         let _blob = heap
             .copy_from_slice(&vec![1u8; 512 * 1024], AssetMemoryClass::FontFileBytes)
             .expect("alloc asset blob");
 
-        let aux_after = aux.pressure_stats().alloc_since_gc;
+        let gc_after = gc.stats().committed_bytes;
         assert_eq!(
-            aux_before, aux_after,
-            "AssetHeap 分配绝不可增加 AuxiliaryHeap 的 GC 分配压力计数"
+            gc_before, gc_after,
+            "AssetHeap 分配绝不可污染 GcBlockHeap 的提交页统计"
         );
         assert_eq!(heap.live_bytes_for(AssetMemoryClass::FontFileBytes), 512 * 1024);
     }

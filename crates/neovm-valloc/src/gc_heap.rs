@@ -78,7 +78,7 @@ impl<B: VmBackend> GcBlockHeap<B> {
         &self.pool
     }
 
-    /// 获取可跨数据域共享的物理页池引用（供域 2 `AuxiliaryHeap` 与域 1 互通复用 64 KiB 页）。
+    /// 获取域 1 底层共享物理页池引用。
     #[inline]
     pub fn shared_pool(&self) -> Arc<DataPageSharingPool<B>> {
         Arc::clone(&self.pool)

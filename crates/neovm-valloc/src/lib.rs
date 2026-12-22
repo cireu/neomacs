@@ -1,19 +1,18 @@
-//! `neovm-valloc`：面向 Riptide GC、Lisp 变长 Payload 与全平台 JIT 的统一底层虚拟内存引擎。
+//! `neovm-valloc`：面向 Riptide GC、全平台 JIT 与前端大资产的统一底层虚拟内存引擎。
 //!
 //! ## 核心模块
 //! - [`os_vm`]：跨平台虚拟内存原语（Windows `VirtualAlloc`/`CreateFileMappingW`、
 //!   \*nix `mmap`/`mprotect`/`madvise`/`memfd_create`、Miri 回退）；
 //! - [`segment`]：64 MiB 对齐段头直达（`SegmentHeader`/`PageMeta`）与异构指针保护红线
 //!   （`SegmentRegistry`），严格限定仅用于慢路径与页管理层；
-//! - [`pool`]：跨数据域共享页池（`DataPageSharingPool`）与并发安全 `EpochScavenger`；
+//! - [`pool`]：64 KiB 物理页池（`DataPageSharingPool`）与并发安全 `EpochScavenger`；
 //! - [`gc_heap`]：域 1（`GcBlockHeap`），承接 `ConsBlock` 与 11 类 `ObjectPage`；
-//! - [`aux_heap`]：域 2（`AuxiliaryHeap`），Segregated + Bitfit + Large + GWP-ASan 采样护栏；
 //! - [`jit_heap`]：域 3（`JitCodeHeap`），物理隔离的全平台可执行代码堆（Bitfit + Large + W^X / 双视图）；
+//! - [`asset_heap`]：域 4（`AssetHeap`），面向字体/图片/位图的独立只读大资产堆与配额管理；
 //! - [`debug`]：硬件级查漏写屏障调试堆（`EpochRoBarrierTrap` + `DualMappedBarrierEnforcer`）及
 //!   `quarantine` / `jit-poison` 护栏。
 
 pub mod asset_heap;
-pub mod aux_heap;
 pub mod debug;
 pub mod gc_heap;
 pub mod jit_heap;
@@ -27,7 +26,6 @@ pub use asset_heap::{
     AssetMemoryClass, AssetScavengeReport, DEFAULT_ASSET_HOT_CACHE_IDLE_DELAY,
     DEFAULT_ASSET_HOT_CACHE_MAX_OBJECT_BYTES, DEFAULT_ASSET_HOT_CACHE_MAX_TOTAL_BYTES,
 };
-pub use aux_heap::{AuxPressureStats, AuxiliaryAllocator, AuxiliaryHeap};
 pub use debug::{
     BarrierViolationKind, BarrierViolationRecord, HardwareBarrierTrapGuard, VallocDebugConfig,
     ViolationPolicy, poison_jit_code_slot,
@@ -79,7 +77,6 @@ pub fn global_telemetry() -> VallocTelemetry {
     };
     VallocTelemetry {
         gc_domain: GcBlockHeap::global().stats(),
-        aux_domain: AuxiliaryHeap::global().pressure_stats().domain,
         jit_domain: JitCodeHeap::global().stats(),
         asset_domain,
         asset_classes,
@@ -378,166 +375,6 @@ mod tests {
                 assert_eq!(decommitted, 1);
             }
         }
-    }
-
-    #[test]
-    fn auxiliary_heap_three_tiers_and_gwp_asan() {
-        let registry = Arc::new(SegmentRegistry::new());
-        let pool = Arc::new(DataPageSharingPool::new(PoolConfig::default(), registry));
-        // 每 4 次分配触发 1 次 GWP-ASan 采样护栏。
-        let aux = AuxiliaryHeap::new(Arc::clone(&pool), 4);
-
-        let small = aux.alloc(48, 8).expect("alloc small");
-        let mid = aux.alloc(6000, 64).expect("alloc mid bitfit");
-        let large = aux.alloc(32 * 1024, 4096).expect("alloc large");
-        let sampled = aux.alloc(128, 16).expect("alloc gwp sampled");
-
-        unsafe {
-            std::ptr::write_bytes(small.as_ptr(), 0x11, 48);
-            std::ptr::write_bytes(mid.as_ptr(), 0x22, 6000);
-            std::ptr::write_bytes(large.as_ptr(), 0x33, 32 * 1024);
-            std::ptr::write_bytes(sampled.as_ptr(), 0x44, 128);
-        }
-        assert!(aux.pressure_stats().live_bytes >= 48 + 6000 + 32 * 1024 + 128);
-
-        unsafe {
-            aux.dealloc(small);
-            aux.dealloc(mid);
-            aux.dealloc(large);
-            aux.dealloc(sampled);
-        }
-        assert_eq!(aux.pressure_stats().live_bytes, 0);
-    }
-
-    #[test]
-    fn bitfit_subpage_decommit_then_gc_reuse_has_no_av() {
-        // 回归测试：Bitfit 中对象释放触发 4 KiB 子页 decommit 后，整页变空归还共享池，
-        // 再被 GC 域按 64 KiB 清零块复用时绝不能遗留 decommitted 空洞触发 Windows AV。
-        let gc = GcBlockHeap::new(PoolConfig::default(), VallocDebugConfig::default());
-        let aux = AuxiliaryHeap::new(gc.shared_pool(), 0);
-
-        let b1 = aux.alloc(4096, 64).expect("alloc bitfit subpage 0");
-        let b2 = aux.alloc(4096, 64).expect("alloc bitfit subpage 1");
-        unsafe {
-            std::ptr::write_bytes(b1.as_ptr(), 0xAA, 4096);
-            std::ptr::write_bytes(b2.as_ptr(), 0xBB, 4096);
-            // 释放 b1 触发子页 0 decommit；随后释放 b2 使整页变空归还共享池。
-            aux.dealloc(b1);
-            aux.dealloc(b2);
-        }
-
-        // GC 域从同一共享池重新拿一块 64 KiB 清零页，并整页读写全部 64 KiB。
-        let cons_block = gc
-            .alloc_64k_block(PageOwnerKind::GcCons, 0, true)
-            .expect("reuse page as zeroed cons block");
-        unsafe {
-            let slice = std::slice::from_raw_parts_mut(cons_block.as_ptr(), DEFAULT_PAGE_BYTES);
-            assert!(slice.iter().all(|&b| b == 0));
-            slice[0] = 0x55;
-            slice[DEFAULT_PAGE_BYTES - 1] = 0x66;
-            gc.retire_64k_block_immediate(cons_block);
-        }
-    }
-
-    #[test]
-    fn auxiliary_allocator_zst_and_container_lifecycle() {
-        use allocator_api2::alloc::{Allocator, Layout};
-
-        assert_eq!(std::mem::size_of::<AuxiliaryAllocator>(), 0);
-
-        // 零字节分配不触碰 AuxiliaryHeap，且满足对齐。
-        let zst_layout = Layout::from_size_align(0, 64).expect("zst layout");
-        let zst_ptr = AuxiliaryAllocator.allocate(zst_layout).expect("zst alloc");
-        assert_eq!(zst_ptr.len(), 0);
-        assert_eq!((zst_ptr.as_ptr() as *mut u8 as usize) % 64, 0);
-        unsafe { AuxiliaryAllocator.deallocate(zst_ptr.cast(), zst_layout) };
-
-        // 覆盖 Segregated(<=2KiB) -> Bitfit(<=16KiB) -> Large(>16KiB) 三层扩容与全额归还。
-        let before = AuxiliaryHeap::global().live_bytes();
-        {
-            let mut v: allocator_api2::vec::Vec<u64, AuxiliaryAllocator> =
-                allocator_api2::vec::Vec::new_in(AuxiliaryAllocator);
-            for i in 0..4096u64 {
-                v.push(i.wrapping_mul(31));
-            }
-            assert!(AuxiliaryHeap::global().live_bytes() >= before + 4096 * 8);
-            assert_eq!(v[4095], 4095u64.wrapping_mul(31));
-        }
-        // 注：单测可能与其他并发用例共享 global()，因此不要求严格回到 before，但至少释放了本次大块。
-        let _ = before;
-    }
-
-    #[test]
-    fn bitfit_dealloc_keeps_page_committed_until_empty_then_reuses_hot() {
-        let gc = GcBlockHeap::new(PoolConfig::default(), VallocDebugConfig::default());
-        let aux = AuxiliaryHeap::new(gc.shared_pool(), 0);
-
-        let b1 = aux.alloc(4096, 64).expect("alloc bitfit 1");
-        let b2 = aux.alloc(4096, 64).expect("alloc bitfit 2");
-        unsafe {
-            std::ptr::write_bytes(b1.as_ptr(), 0x11, 4096);
-            std::ptr::write_bytes(b2.as_ptr(), 0x22, 4096);
-            // 释放 b1 时整页未空：绝不在热路径对 4 KiB 子页同步调用 MEM_DECOMMIT。
-            aux.dealloc(b1);
-        }
-
-        #[cfg(all(windows, not(miri)))]
-        assert_eq!(
-            unsafe { gc.pool().backend().query_residency(b1) },
-            OsPageResidency::Committed,
-            "Bitfit partial free must keep subpage committed to avoid soft page fault storms"
-        );
-
-        // 再次申请 4 KiB 应直接复用同一片已提交虚拟地址区间（零重新 commit）。
-        let b3 = aux.alloc(4096, 64).expect("realloc bitfit");
-        assert_eq!(b3, b1);
-        unsafe {
-            std::ptr::write_bytes(b3.as_ptr(), 0x33, 4096);
-            aux.dealloc(b3);
-            aux.dealloc(b2);
-        }
-        assert_eq!(aux.pressure_stats().live_bytes, 0);
-        // 整页变空后进入共享池热池，统计中不应出现同步 decommit。
-        assert_eq!(aux.pressure_stats().domain.decommitted_bytes, 0);
-    }
-
-    #[test]
-    fn large_aux_alloc_reuses_hot_cache_and_scavenges_on_expiry() {
-        let registry = Arc::new(SegmentRegistry::new());
-        let pool = Arc::new(DataPageSharingPool::new(PoolConfig::default(), registry));
-        let aux = AuxiliaryHeap::new(pool, 0);
-
-        // 32 KiB 属于中大对象（<= 256 KiB）：释放后进入延迟热复用缓存，再次申请应零 syscall 命中原块。
-        let (p1, cap1) = aux.alloc_usable(32 * 1024, 4096).expect("alloc 32k");
-        assert_eq!(cap1, 32 * 1024);
-        unsafe {
-            std::ptr::write_bytes(p1.as_ptr(), 0x5A, cap1);
-            aux.dealloc(p1);
-        }
-        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
-
-        let (p2, cap2) = aux.alloc_usable(32 * 1024, 4096).expect("reuse 32k");
-        assert_eq!(p2, p1, "medium-large allocation should hit delayed hot cache");
-        assert_eq!(cap2, 32 * 1024);
-        assert_eq!(aux.large_cache_bytes(), 0);
-
-        unsafe { aux.dealloc(p2) };
-        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
-
-        // 未到期前 scavenge(force=false) 保留热块。
-        let now = std::time::Instant::now();
-        assert_eq!(aux.scavenge_large_cache_at(now, false), (0, 0));
-        assert_eq!(aux.large_cache_bytes(), 32 * 1024);
-
-        // 超过延迟窗口后归还 OS。
-        let later = now + aux_heap::AUX_LARGE_CACHE_DELAY + Duration::from_millis(10);
-        assert_eq!(aux.scavenge_large_cache_at(later, false), (1, 32 * 1024));
-        assert_eq!(aux.large_cache_bytes(), 0);
-
-        // 超出中大对象上限（512 KiB > 256 KiB）直接归还 OS，不滞留缓存。
-        let huge = aux.alloc(512 * 1024, 4096).expect("alloc 512k");
-        unsafe { aux.dealloc(huge) };
-        assert_eq!(aux.large_cache_bytes(), 0);
     }
 
     #[test]

@@ -5,10 +5,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "NeoVM 统一底层虚拟内存引擎（GC MarkedBlock / Lisp Auxiliary / JIT CodeHeap / 调试堆）"
+description = "NeoVM 统一底层虚拟内存引擎（GC MarkedBlock / JIT CodeHeap / AssetHeap / 调试堆）"
 
 [dependencies]
-allocator-api2.workspace = true
 parking_lot.workspace = true
 
 [target.'cfg(unix)'.dependencies]
