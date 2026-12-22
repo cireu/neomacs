@@ -4040,131 +4040,23 @@ impl Context {
     ) -> EvalResult {
         #[cfg(feature = "jit")]
         {
-            if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled()
+            if crate::emacs_core::mini_jit::enabled()
+                && let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
+                    self, bc_data, &args, func_value,
+                )
             {
-                if crate::emacs_core::mini_jit::enabled()
-                    && let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
-                        self, bc_data, &args, func_value,
-                    )
-                {
-                    return res;
-                }
-                if crate::emacs_core::baseline_jit::enabled()
-                    && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
-                        self, bc_data, &args, func_value,
-                    )
-                {
-                    return res;
-                }
-                let mut vm = super::super::bytecode::Vm::from_context(self);
-                return vm.execute_with_func_value(bc_data, args, func_value);
+                return res;
             }
-            let mut args = args;
-            let mut func_value = func_value;
-            if self.legacy_jit_withdrawn() {
-                let mut bc_data = bc_data;
-                if let Some(dispatch) = self.probe_nmjit_on_main(bc_data) {
-                    if let Some(res) = self.run_nmjit_dispatch_on_main(
-                        dispatch,
-                        bc_data,
-                        &mut args,
-                        &mut func_value,
-                    ) {
-                        return res;
-                    }
-                    bc_data = func_value.get_bytecode_data().unwrap_or(bc_data);
-                }
-                let mut vm = super::super::bytecode::Vm::from_context(self);
-                return vm.execute_with_func_value(bc_data, args, func_value);
-            }
-            use crate::emacs_core::jit::cache;
-            // Direct entry, as in `dispatch_bytecode_call_from_stack`: an armed
-            // slot means this function already tiered up, so the heat
-            // dispatcher's threshold/deferral/cap math, the compiled-cache
-            // probe inside `try_run_compiled` and `call_consts`' second
-            // marshal are all redundant — premarshal once and enter the leaf.
-            //
-            // This entry is every call that does NOT come off the operand
-            // stack: `funcall`/`apply`, and every Rust builtin that calls back
-            // into Lisp (`mapcar`, `mapc`, `sort`, process filters, hooks). It
-            // had no armed path at all, so a closure called a million times
-            // from `mapc` re-ran `dispatch_sized` + the cache probe on every
-            // one of them.
-            let nargs = args.len();
-            if let Some((leaf, nonrest, has_rest)) =
-                cache::armed_leaf_for_stack_call(bc_data, nargs)
+            if crate::emacs_core::baseline_jit::enabled()
+                && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
+                    self, bc_data, &args, func_value,
+                )
             {
-                crate::emacs_core::jit::stats::record_dispatch(true);
-                let ctx_ptr = self as *mut Context;
-                let saved_roots = save_scratch_gc_roots();
-                push_scratch_gc_root(func_value);
-                // `args` is rooted by the caller that built it (the same
-                // contract `call_consts` documents), so the elements stay live
-                // across the call.
-                let native = if !has_rest && nargs == nonrest {
-                    // PURE PASS-THROUGH. `Value` is `#[repr(transparent)]` over
-                    // `usize`, so a `LispArgVec` IS a contiguous array of
-                    // tagged words in exactly the leaf's ABI order — there is
-                    // nothing to marshal. Unlike the operand-stack twin, where
-                    // the premarshal exists because a nested call's shim can
-                    // reallocate `bc_buf` under a pointer into it, this vector
-                    // is a local that nothing appends to for the duration of
-                    // the call.
-                    // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                    unsafe {
-                        cache::run_armed_leaf(
-                            ctx_ptr,
-                            bc_data,
-                            func_value,
-                            leaf,
-                            args.as_ptr().cast::<i64>(),
-                        )
-                    }
-                } else {
-                    // Normalize to the leaf's ABI exactly as `call_consts`
-                    // does: nil-padded for omitted `&optional`, the tail
-                    // consed into the `&rest` slot.
-                    let nil = neovm_value::value::Value::NIL.bits() as i64;
-                    let fixed = nargs.min(nonrest);
-                    let mut bits: smallvec::SmallVec<[i64; 8]> = args[..fixed]
-                        .iter()
-                        .map(|v| v.bits() as i64)
-                        .chain(std::iter::repeat_n(nil, nonrest - fixed))
-                        .collect();
-                    if has_rest {
-                        let rest = if nargs > nonrest {
-                            self.tagged_heap.list_from_slice(&args[nonrest..nargs])
-                        } else {
-                            neovm_value::value::Value::NIL
-                        };
-                        bits.push(rest.bits() as i64);
-                    }
-                    // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                    unsafe {
-                        cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
-                    }
-                };
-                restore_scratch_gc_roots(saved_roots);
-                return match native {
-                    Ok(Some(b)) => Ok(unsafe {
-                        /* SAFETY: real Value word */
-                        neovm_value::value::Value::from_bits(b)
-                    }),
-                    Ok(None) => {
-                        crate::emacs_core::jit::note_seam_interp_fallback();
-                        let mut vm = super::super::bytecode::Vm::from_context(self);
-                        vm.execute_with_func_value(bc_data, args, func_value)
-                    }
-                    Err(flow) => Err(flow),
-                };
+                return res;
             }
-            self.execute_bytecode_call_dispatched(bc_data, args, func_value)
         }
-        #[cfg(not(feature = "jit"))]
-        {
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            vm.execute_with_func_value(bc_data, args, func_value)
-        }
+        let mut vm = super::super::bytecode::Vm::from_context(self);
+        vm.execute_with_func_value(bc_data, args, func_value)
     }
 
     /// The tier dispatch of [`Self::execute_bytecode_call`] for a call that did
@@ -4175,74 +4067,10 @@ impl Context {
     pub fn execute_bytecode_call_dispatched(
         &mut self,
         bc_data: &super::super::bytecode::ByteCodeFunction,
-        mut args: LispArgVec,
-        mut func_value: Value,
+        args: LispArgVec,
+        func_value: Value,
     ) -> EvalResult {
-        if self.legacy_jit_withdrawn() {
-            let mut bc_data = bc_data;
-            if let Some(dispatch) = self.probe_nmjit_on_main(bc_data) {
-                if let Some(res) =
-                    self.run_nmjit_dispatch_on_main(dispatch, bc_data, &mut args, &mut func_value)
-                {
-                    return res;
-                }
-                bc_data = func_value.get_bytecode_data().unwrap_or(bc_data);
-            }
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            return vm.execute_with_func_value(bc_data, args, func_value);
-        }
-        use crate::emacs_core::jit::{Plan, cache};
-        match bc_data
-            .jit_runtime()
-            .dispatch_sized(bc_data.executable_ops().len())
-        {
-            Plan::Interpret => {
-                let mut vm = super::super::bytecode::Vm::from_context(self);
-                vm.execute_with_func_value(bc_data, args, func_value)
-            }
-            Plan::Compiled => {
-                // Run native code when the body is compilable and the
-                // call is valid (arity is checked inside
-                // try_run_compiled). Ok(None) — non-compilable body, a
-                // deopt (sound to rerun: guards never follow a call),
-                // or an arity mismatch — falls back to the Tier-0
-                // interpreter; Err propagates a Flow raised by a
-                // runtime call inside native code.
-                //
-                // Root the executing function for the duration: native
-                // code references its constants by raw bits, and a
-                // runtime call inside (Call/cons) may trigger GC.
-                let saved_roots = save_scratch_gc_roots();
-                push_scratch_gc_root(func_value);
-                let ctx_ptr = self as *mut Context;
-                // SAFETY: `ctx_ptr` is this live `Context`; the call runs in
-                // this thread under the dormant-Context contract.
-                let native = unsafe {
-                    crate::emacs_core::jit::try_run_compiled(ctx_ptr, bc_data, func_value, &args)
-                };
-                // Arm the direct entry once its leaf actually ran, so the
-                // next call of this arity skips the dispatcher and the
-                // cache probe above — the same hand-off
-                // `dispatch_bytecode_call_from_stack` makes.
-                if matches!(native, Ok(Some(_))) {
-                    // SAFETY: `ctx_ptr` is the live `Context` for this bytecode call and `bc_data` is rooted for the duration of arming.
-                    unsafe { cache::arm_leaf_slot(ctx_ptr, bc_data) };
-                }
-                restore_scratch_gc_roots(saved_roots);
-                match native {
-                    Ok(Some(bits)) => Ok(unsafe {
-                        /* SAFETY: real Value word */
-                        neovm_value::value::Value::from_bits(bits)
-                    }),
-                    Ok(None) => {
-                        crate::emacs_core::jit::note_seam_interp_fallback();
-                        let mut vm = super::super::bytecode::Vm::from_context(self);
-                        vm.execute_with_func_value(bc_data, args, func_value)
-                    }
-                    Err(flow) => Err(flow),
-                }
-            }
-        }
+        self.execute_bytecode_call(bc_data, args, func_value)
     }
 
     /// `(funcall FUNCTION ARG0)` from Rust -- every builtin that calls back
@@ -4600,8 +4428,8 @@ impl Context {
     pub fn execute_bytecode_call_1(
         &mut self,
         bc_data: &super::super::bytecode::ByteCodeFunction,
-        mut arg0: Value,
-        mut func_value: Value,
+        arg0: Value,
+        func_value: Value,
     ) -> EvalResult {
         if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
             let one = [arg0];
@@ -4618,92 +4446,11 @@ impl Context {
             {
                 return res;
             }
-            let mut args = LispArgVec::new();
-            args.push(arg0);
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            return vm.execute_with_func_value(bc_data, args, func_value);
-        }
-        if self.legacy_jit_withdrawn() {
-            let mut bc_data = bc_data;
-            if let Some(dispatch) = self.probe_nmjit_on_main(bc_data) {
-                let mut one = [arg0];
-                if let Some(res) =
-                    self.run_nmjit_dispatch_on_main(dispatch, bc_data, &mut one, &mut func_value)
-                {
-                    return res;
-                }
-                arg0 = one[0];
-                bc_data = func_value.get_bytecode_data().unwrap_or(bc_data);
-            }
-            let mut args = LispArgVec::new();
-            args.push(arg0);
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            return vm.execute_with_func_value(bc_data, args, func_value);
-        }
-        use crate::emacs_core::jit::cache;
-        if let Some((leaf, nonrest, has_rest)) = cache::armed_leaf_for_stack_call(bc_data, 1) {
-            crate::emacs_core::jit::stats::record_dispatch(true);
-            let ctx_ptr = self as *mut Context;
-            // No scratch root for the callee or the argument: the caller's
-            // backtrace frame, pushed just before, roots both. The depth is
-            // for the error path (below).
-            let saved_roots = save_scratch_gc_roots();
-            let native = if !has_rest && nonrest == 1 {
-                // `Value` is `#[repr(transparent)]` over a word: the local IS
-                // a one-element argument array in the leaf's ABI.
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                unsafe {
-                    cache::run_armed_leaf(
-                        ctx_ptr,
-                        bc_data,
-                        func_value,
-                        leaf,
-                        std::ptr::from_ref(&arg0).cast::<i64>(),
-                    )
-                }
-            } else {
-                let nil = Value::NIL.bits() as i64;
-                let fixed = nonrest.min(1);
-                let mut bits: smallvec::SmallVec<[i64; 8]> = std::iter::once(arg0.bits() as i64)
-                    .take(fixed)
-                    .chain(std::iter::repeat_n(nil, nonrest - fixed))
-                    .collect();
-                if has_rest {
-                    let rest = if nonrest == 0 {
-                        self.tagged_heap
-                            .list_from_slice(std::slice::from_ref(&arg0))
-                    } else {
-                        Value::NIL
-                    };
-                    bits.push(rest.bits() as i64);
-                }
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                unsafe { cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr()) }
-            };
-            return match native {
-                Ok(Some(b)) => Ok(unsafe {
-                    /* SAFETY: real Value word */
-                    Value::from_bits(b)
-                }),
-                Ok(None) => {
-                    crate::emacs_core::jit::note_seam_interp_fallback();
-                    let mut args = LispArgVec::new();
-                    args.push(arg0);
-                    let mut vm = super::super::bytecode::Vm::from_context(self);
-                    vm.execute_with_func_value(bc_data, args, func_value)
-                }
-                Err(flow) => {
-                    // A shim panic contained in a direct-call leaf that
-                    // published no leaf bases arms no root sweep; its dead
-                    // scratch-root pushes end here, as the scope did.
-                    restore_failed_callback_roots(saved_roots);
-                    Err(flow)
-                }
-            };
         }
         let mut args = LispArgVec::new();
         args.push(arg0);
-        self.execute_bytecode_call_dispatched(bc_data, args, func_value)
+        let mut vm = super::super::bytecode::Vm::from_context(self);
+        vm.execute_with_func_value(bc_data, args, func_value)
     }
 
     /// A direct bytecode callback with two arguments, using `apply_internal`'s
@@ -4813,91 +4560,22 @@ impl Context {
         &mut self,
         bc_data: &super::super::bytecode::ByteCodeFunction,
         args: &[Value; 2],
-        mut function: Value,
+        function: Value,
     ) -> EvalResult {
-        if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
-            if crate::emacs_core::mini_jit::enabled()
-                && let Some(res) =
-                    crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, args, function)
-            {
-                return res;
-            }
-            if crate::emacs_core::baseline_jit::enabled()
-                && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode(
-                    self, bc_data, args, function,
-                )
-            {
-                return res;
-            }
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            return vm.execute_with_func_value(bc_data, LispArgVec::from_slice(args), function);
+        if crate::emacs_core::mini_jit::enabled()
+            && let Some(res) =
+                crate::emacs_core::mini_jit::try_call_bytecode(self, bc_data, args, function)
+        {
+            return res;
         }
-        if self.legacy_jit_withdrawn() {
-            let mut bc_data = bc_data;
-            let mut two = *args;
-            if let Some(dispatch) = self.probe_nmjit_on_main(bc_data) {
-                if let Some(res) =
-                    self.run_nmjit_dispatch_on_main(dispatch, bc_data, &mut two, &mut function)
-                {
-                    return res;
-                }
-                bc_data = function.get_bytecode_data().unwrap_or(bc_data);
-            }
-            let mut vm = super::super::bytecode::Vm::from_context(self);
-            return vm.execute_with_func_value(bc_data, LispArgVec::from_slice(&two), function);
+        if crate::emacs_core::baseline_jit::enabled()
+            && let Some(res) =
+                crate::emacs_core::baseline_jit::try_call_bytecode(self, bc_data, args, function)
+        {
+            return res;
         }
-        use crate::emacs_core::jit::cache;
-        if let Some((leaf, nonrest, has_rest)) = cache::armed_leaf_for_stack_call(bc_data, 2) {
-            crate::emacs_core::jit::stats::record_dispatch(true);
-            let ctx_ptr = self as *mut Context;
-            let saved_roots = save_scratch_gc_roots();
-            let native = if !has_rest && nonrest == 2 {
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                unsafe {
-                    cache::run_armed_leaf(
-                        ctx_ptr,
-                        bc_data,
-                        function,
-                        leaf,
-                        args.as_ptr().cast::<i64>(),
-                    )
-                }
-            } else {
-                let fixed = nonrest.min(2);
-                let nil = Value::NIL.bits() as i64;
-                let mut bits: smallvec::SmallVec<[i64; 8]> = args[..fixed]
-                    .iter()
-                    .map(|value| value.bits() as i64)
-                    .chain(std::iter::repeat_n(nil, nonrest - fixed))
-                    .collect();
-                if has_rest {
-                    let rest = if nonrest < 2 {
-                        self.tagged_heap.list_from_slice(&args[nonrest..])
-                    } else {
-                        Value::NIL
-                    };
-                    bits.push(rest.bits() as i64);
-                }
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                unsafe { cache::run_armed_leaf(ctx_ptr, bc_data, function, leaf, bits.as_ptr()) }
-            };
-            return match native {
-                Ok(Some(bits)) => Ok(unsafe {
-                    /* SAFETY: real Value word */
-                    Value::from_bits(bits)
-                }),
-                Ok(None) => {
-                    crate::emacs_core::jit::note_seam_interp_fallback();
-                    let mut vm = super::super::bytecode::Vm::from_context(self);
-                    vm.execute_with_func_value(bc_data, LispArgVec::from_slice(args), function)
-                }
-                Err(flow) => {
-                    restore_failed_callback_roots(saved_roots);
-                    Err(flow)
-                }
-            };
-        }
-        self.execute_bytecode_call_dispatched(bc_data, LispArgVec::from_slice(args), function)
+        let mut vm = super::super::bytecode::Vm::from_context(self);
+        vm.execute_with_func_value(bc_data, LispArgVec::from_slice(args), function)
     }
 
     /// [`Context::execute_bytecode_call`] for arguments that already live on
@@ -4946,129 +4624,25 @@ impl Context {
     ) -> BytecodeStackCallDispatch {
         #[cfg(feature = "jit")]
         {
-            if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled()
-            {
-                let fval = *func_value;
-                if crate::emacs_core::mini_jit::enabled() {
-                    // 先把实参拷出 bc_buf，防止编译或重入扩容 bc_buf 导致切片失效
-                    let copied: smallvec::SmallVec<[Value; 8]> =
-                        self.bc_buf[args_start..args_start + nargs].into();
-                    if let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
-                        self, bc_data, &copied, fval,
-                    ) {
-                        return BytecodeStackCallDispatch::Complete(res);
-                    }
-                }
-                if crate::emacs_core::baseline_jit::enabled()
-                    && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode_from_stack(
-                        self, bc_data, args_start, nargs, fval,
-                    )
-                {
+            let fval = *func_value;
+            if crate::emacs_core::mini_jit::enabled() {
+                // 先把实参拷出 bc_buf，防止编译或重入扩容 bc_buf 导致切片失效
+                let copied: smallvec::SmallVec<[Value; 8]> =
+                    self.bc_buf[args_start..args_start + nargs].into();
+                if let Some(res) = crate::emacs_core::mini_jit::try_call_bytecode(
+                    self, bc_data, &copied, fval,
+                ) {
                     return BytecodeStackCallDispatch::Complete(res);
                 }
-                return BytecodeStackCallDispatch::Interpret;
             }
-            if self.legacy_jit_withdrawn() {
-                if nargs <= 4
-                    && let Some(dispatch) = self.probe_nmjit_on_main(bc_data)
-                {
-                    let mut staged = [Value::NIL; 4];
-                    staged[..nargs].copy_from_slice(&self.bc_buf[args_start..args_start + nargs]);
-                    let res = self.run_nmjit_dispatch_on_main(
-                        dispatch,
-                        bc_data,
-                        &mut staged[..nargs],
-                        func_value,
-                    );
-                    if let Some(res) = res {
-                        return BytecodeStackCallDispatch::Complete(res);
-                    }
-                    self.bc_buf[args_start..args_start + nargs].copy_from_slice(&staged[..nargs]);
-                    return BytecodeStackCallDispatch::InterpretRelocated;
-                }
-                return BytecodeStackCallDispatch::Interpret;
-            }
-            let func_value = *func_value;
-            use crate::emacs_core::jit::{Plan, cache};
-            let ctx_ptr = self as *mut Context;
-            // Direct entry first (slice C1): an armed slot means this function
-            // already tiered up, so the heat dispatcher's threshold/deferral/cap
-            // math is redundant — the slot check advances the heat itself. The
-            // args go straight from the operand stack into the leaf's
-            // premarshaled ABI: nil-padded for omitted optionals, the tail
-            // consed into the `&rest` list.
-            if let Some((leaf, nonrest, has_rest)) =
-                cache::armed_leaf_for_stack_call(bc_data, nargs)
+            if crate::emacs_core::baseline_jit::enabled()
+                && let Some(res) = crate::emacs_core::baseline_jit::try_call_bytecode_from_stack(
+                    self, bc_data, args_start, nargs, fval,
+                )
             {
-                crate::emacs_core::jit::stats::record_dispatch(true);
-                let saved_roots = save_scratch_gc_roots();
-                push_scratch_gc_root(func_value);
-                let nil = Value::NIL.bits() as i64;
-                let fixed = nargs.min(nonrest);
-                // Fill the leaf ABI slots directly: the common arities need
-                // no growable vector, and the fallback keeps larger formal
-                // lists working.
-                let slot_count = nonrest + usize::from(has_rest);
-                let mut stack_bits = [0i64; 9];
-                let mut heap_bits: smallvec::SmallVec<[i64; 8]>;
-                let bits: &mut [i64] = if slot_count <= stack_bits.len() {
-                    &mut stack_bits[..slot_count]
-                } else {
-                    heap_bits = std::iter::repeat_n(0i64, slot_count).collect();
-                    &mut heap_bits[..]
-                };
-                for (slot, value) in bits[..fixed]
-                    .iter_mut()
-                    .zip(&self.bc_buf[args_start..args_start + fixed])
-                {
-                    *slot = value.bits() as i64;
-                }
-                bits[fixed..nonrest].fill(nil);
-                if has_rest {
-                    // Consed after the fixed slots are read; nothing allocates
-                    // between here and the leaf's prologue, which roots it (the
-                    // operand-stack args stay rooted on bc_buf meanwhile).
-                    let rest = if nargs > nonrest {
-                        self.tagged_heap
-                            .list_from_slice(&self.bc_buf[args_start + nonrest..args_start + nargs])
-                    } else {
-                        Value::NIL
-                    };
-                    bits[nonrest] = rest.bits() as i64;
-                }
-                // SAFETY: `ctx_ptr` is the live `Context`, `leaf` is pinned by the cache/slot, and `bits` holds rooted argument words matching the leaf arity.
-                let native = unsafe {
-                    cache::run_armed_leaf(ctx_ptr, bc_data, func_value, leaf, bits.as_ptr())
-                };
-                restore_scratch_gc_roots(saved_roots);
-                return Self::stack_call_dispatch_from_native(native);
+                return BytecodeStackCallDispatch::Complete(res);
             }
-            match bc_data
-                .jit_runtime()
-                .dispatch_sized(bc_data.executable_ops().len())
-            {
-                Plan::Interpret => BytecodeStackCallDispatch::Interpret,
-                Plan::Compiled => {
-                    // Tier-up entry: compiles / loads AOT / defers / re-tiers,
-                    // and arms the slot once its leaf ran.
-                    let saved_roots = save_scratch_gc_roots();
-                    push_scratch_gc_root(func_value);
-                    let args = LispArgVec::from_slice(&self.bc_buf[args_start..args_start + nargs]);
-                    // SAFETY: `ctx_ptr` is this live `Context`; the call runs
-                    // in this thread under the dormant-Context contract.
-                    let native = unsafe {
-                        crate::emacs_core::jit::try_run_compiled(
-                            ctx_ptr, bc_data, func_value, &args,
-                        )
-                    };
-                    if matches!(native, Ok(Some(_))) {
-                        // SAFETY: `ctx_ptr` is the live `Context` for this bytecode call and `bc_data` is rooted for the duration of arming.
-                        unsafe { cache::arm_leaf_slot(ctx_ptr, bc_data) };
-                    }
-                    restore_scratch_gc_roots(saved_roots);
-                    Self::stack_call_dispatch_from_native(native)
-                }
-            }
+            BytecodeStackCallDispatch::Interpret
         }
         #[cfg(not(feature = "jit"))]
         {

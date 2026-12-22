@@ -5280,98 +5280,6 @@ fn spawn_gui_evaluator_worker(
         .expect("Failed to spawn GUI evaluator worker")
 }
 
-/// R2-C3: prepopulate the AOT preload into the JIT cache so the loadup set serves
-/// NATIVE FROM CALL 1, before the first dispatch (recursive-edit). Runs ONLY for
-/// the production `neomacs` image (`RuntimeMode::FinalRun`) on the eval thread
-/// that owns the thread-local `COMPILED` cache. It self-gates internally on
-/// `NEOVM_AOT` (a no-op unless enabled) and on the preload being present + valid
-/// (a missing/stale preload is a clean skip→JIT), so this call is non-fatal and
-/// pays nothing in the default (AOT-off) configuration. Loud on `NEOVM_AOT=force`
-/// (so the bench/gate can confirm it ran), quiet otherwise.
-#[cfg(feature = "jit")]
-fn maybe_prepopulate_aot(mode: RuntimeMode, evaluator: &Context) {
-    if mode != RuntimeMode::FinalRun {
-        return;
-    }
-    // LAZY prewarm: mark preload members so dispatch serves them from call 1;
-    // each leaf is built by the cache-miss AOT consult on first use. The
-    // eager prepopulate (~16.5ms up front for ~1.2k leaves) remains available
-    // to tests/benchmarks via prepopulate_aot_from_preload.
-    let t0 = std::time::Instant::now();
-    let (candidates, marked) =
-        neovm_core::emacs_core::jit::aot::mark_preload_members_prewarmed(evaluator);
-    if std::env::var_os("NEOVM_AOT_TIMING").is_some() {
-        eprintln!(
-            "AOT_TIMING lazy-prewarm: {:?} (candidates={candidates} marked={marked})",
-            t0.elapsed(),
-        );
-    }
-    if marked > 0 {
-        let force = matches!(std::env::var("NEOVM_AOT").as_deref(), Ok("force"));
-        if force {
-            tracing::info!(
-                "AOT preload: marked {marked} / {candidates} loadup fns prewarmed —                  native from call 1, leaves load lazily"
-            );
-        } else {
-            tracing::debug!("AOT preload: marked {marked} / {candidates} loadup fns prewarmed");
-        }
-    }
-}
-
-/// No-op when the `jit` feature is off (no AOT producer/loader compiled in).
-#[cfg(not(feature = "jit"))]
-fn maybe_prepopulate_aot(_mode: RuntimeMode, _evaluator: &Context) {}
-
-/// R2 increment C — at shutdown (post-`recursive_edit`, the `Context` still alive on
-/// THIS eval thread), persist this session's proven-hot JIT leaves to
-/// `NEOVM_AOT_DIR` so the NEXT session serves them native + speculative from call 1.
-/// Self-gates internally on `NEOVM_AOT_PGO` + `NEOVM_AOT_DIR` (a no-op — and zero
-/// cost — in the default config, so this call is non-fatal and pays nothing off the
-/// PGO path) and on `RuntimeMode::FinalRun` (the production image). MUST run on the
-/// eval thread that owns the thread-local `COMPILED` cache — this is that thread.
-/// `kill-emacs` unwinds `recursive_edit` back to here, so no kill-emacs-hook wiring
-/// is needed. Emit-side only: it WRITES `.so`s; the load path is unchanged.
-#[cfg(feature = "jit")]
-fn maybe_drain_aot_pgo(mode: RuntimeMode, evaluator: &mut Context) {
-    if mode != RuntimeMode::FinalRun {
-        return;
-    }
-    let n = neovm_core::emacs_core::jit::aot::drain_aot_pgo(evaluator);
-    if n > 0 {
-        tracing::info!(
-            "AOT-PGO: persisted {n} hot JIT leaf .so(s) to NEOVM_AOT_DIR for the next session"
-        );
-    }
-}
-
-/// No-op when the `jit` feature is off (no AOT producer compiled in).
-#[cfg(not(feature = "jit"))]
-fn maybe_drain_aot_pgo(_mode: RuntimeMode, _evaluator: &mut Context) {}
-
-/// Snapshot the JIT counters right before the outer command loop, so the
-/// exit report can print what the session did apart from startup. No-op
-/// unless a JIT report knob (`NEOVM_JIT_COMPILE_STATS`,
-/// `NEOVM_JIT_STATS_FILE`, `NEOVM_JIT_PROFILE`) is set.
-#[cfg(feature = "jit")]
-fn mark_jit_command_loop_entry() {
-    neovm_core::emacs_core::jit::stats::mark_command_loop_entry();
-}
-
-#[cfg(not(feature = "jit"))]
-fn mark_jit_command_loop_entry() {}
-
-/// Print the JIT's final report once the command loop has returned. Like
-/// `maybe_drain_aot_pgo`, it runs on the eval thread that owns the JIT's
-/// thread-local caches and before the shutdown-request early return, so
-/// `kill-emacs` and the batch-error exit report too. No-op unless a JIT
-/// report knob is set; never writes stdout.
-#[cfg(feature = "jit")]
-fn maybe_report_jit_stats(evaluator: &Context) {
-    neovm_core::emacs_core::jit::stats::report_at_exit(evaluator);
-}
-
-#[cfg(not(feature = "jit"))]
-fn maybe_report_jit_stats(_evaluator: &Context) {}
 
 /// Own the Lisp context for the graphical connection's lifetime. Daemons keep
 /// their initial terminal state until a client requests a graphical frame.
@@ -5726,13 +5634,8 @@ fn run_gui_evaluator_worker(
         .buffer_manager_view_mut()
         .append_undo_list_boundary_to_current();
 
-    // R2-C3: native-from-call-1 — mark the AOT preload members before first
-    // dispatch, and before `after-pdump-load-hook`: the marks trust the
-    // manifest's per-name hashes, which describe the image as dumped.
-    maybe_prepopulate_aot(mode, &evaluator);
     neovm_core::emacs_core::load::maybe_run_after_pdump_load_hook(&mut evaluator);
     tracing::info!("Entering GNU command loop on GUI evaluator worker...");
-    mark_jit_command_loop_entry();
     let exit_status = neovm_core::emacs_core::keyboard::recursive_edit(&mut evaluator);
     // Stop/join the native settings owner on every normal shutdown, before
     // the evaluator is deliberately retained for process exit. Unwinding and
@@ -5749,17 +5652,6 @@ fn run_gui_evaluator_worker(
         .cmd_tx
         .try_send(RenderCommand::Lifecycle(LifecycleCommand::Shutdown));
     render_waker.wake();
-
-    // The JIT's final report (same thread and placement rules as the
-    // drain below). No-op unless a JIT report knob is set.
-    maybe_report_jit_stats(&evaluator);
-
-    // R2 increment C: persist this session's proven-hot JIT leaves before exit
-    // (Context still alive on this eval thread; runs BEFORE the shutdown-request
-    // early return so it fires on kill-emacs too). No-op unless NEOVM_AOT_PGO set.
-    if startup.daemon.is_none() {
-        maybe_drain_aot_pgo(mode, &mut evaluator);
-    }
 
     if let Some(request) = evaluator.shutdown_request() {
         if startup.daemon.is_some() {
@@ -6584,12 +6476,8 @@ pub unsafe fn run(mode: RuntimeMode) {
     // 9. Enter GNU's outer command loop. This mirrors src/emacs.c, which
     //     enters recursive-edit and lets the outer command loop evaluate the
     //     `top-level` startup form before reading interactive input.
-    // R2-C3: native-from-call-1 — mark the AOT preload members before first
-    // dispatch, and before `after-pdump-load-hook` (see above).
-    maybe_prepopulate_aot(mode, &evaluator);
     neovm_core::emacs_core::load::maybe_run_after_pdump_load_hook(&mut evaluator);
     tracing::info!("Entering GNU command loop (recursive-edit)...");
-    mark_jit_command_loop_entry();
     let exit_status = neovm_core::emacs_core::keyboard::recursive_edit(&mut evaluator);
     if exit_status.is_ok() {
         tracing::info!("Command loop exited normally");
@@ -6620,7 +6508,6 @@ pub unsafe fn run(mode: RuntimeMode) {
 
     // The JIT's final report (same thread and placement rules as the
     // drain below). No-op unless a JIT report knob is set.
-    maybe_report_jit_stats(&evaluator);
 
     // R2 increment C: persist this session's proven-hot JIT leaves before exit
     // (Context still alive on this eval thread; runs BEFORE the shutdown-request
@@ -6628,8 +6515,7 @@ pub unsafe fn run(mode: RuntimeMode) {
     // Optional persistence invokes an unbounded external compiler. Daemon
     // shutdown must reach required TTY/process cleanup without waiting for it.
     if startup.daemon.is_none() {
-        maybe_drain_aot_pgo(mode, &mut evaluator);
-    }
+        }
 
     let mut exit_code = 0;
     if let Some(request) = evaluator.shutdown_request() {
@@ -6942,10 +6828,8 @@ fn run_tty_batch_evaluator_inner(
         .append_undo_list_boundary_to_current();
 
     // 9. Enter GNU's outer command loop (`recursive-edit`).
-    maybe_prepopulate_aot(mode, &evaluator);
     neovm_core::emacs_core::load::maybe_run_after_pdump_load_hook(&mut evaluator);
     tracing::info!("Entering GNU command loop (recursive-edit)...");
-    mark_jit_command_loop_entry();
     let exit_status = neovm_core::emacs_core::keyboard::recursive_edit(&mut evaluator);
     if exit_status.is_ok() {
         tracing::info!("Command loop exited normally");
@@ -6962,8 +6846,6 @@ fn run_tty_batch_evaluator_inner(
         )
     });
     log_clean_process_exit(process_started_at, process_args);
-    maybe_report_jit_stats(&evaluator);
-    maybe_drain_aot_pgo(mode, &mut evaluator);
 
     let mut exit_code = 0;
     if let Some(request) = evaluator.shutdown_request() {
@@ -7075,8 +6957,6 @@ fn init_timeline_profiler() {
         }
     });
     neovm_core::emacs_core::gc_stats::set_gc_cycle_hook(timeline_profiler::record_gc_cycle);
-    #[cfg(feature = "jit")]
-    neovm_core::emacs_core::jit::stats::set_jit_symbol_hook(timeline_profiler::register_jit_code);
 }
 
 fn configure_process_allocator() {

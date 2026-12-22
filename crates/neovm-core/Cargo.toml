@@ -84,22 +84,6 @@ rusqlite = { workspace = true, optional = true }
 quick-xml.workspace = true
 tl.workspace = true
 htmlize.workspace = true
-# Cranelift JIT backend — optional, enabled by the `jit` feature. The workspace
-# owns this API-coupled release train so its crates can only move together.
-cranelift-codegen = { workspace = true, optional = true }
-cranelift-frontend = { workspace = true, optional = true }
-cranelift-jit = { workspace = true, optional = true }
-cranelift-module = { workspace = true, optional = true }
-# AOT object emission (R1c): emit a relocatable `.o` via Cranelift's ObjectModule
-# and parse/inspect the bytes using the same `object` release as Cranelift.
-# Both dependencies are optional, enabled by `jit`.
-cranelift-object = { workspace = true, optional = true }
-# AOT caches inspect symbol tables; they do not decode compressed sections.
-object = { version = "0.39", default-features = false, features = ["read", "std"], optional = true }
-# Host-ISA builder for the AOT ObjectModule (is_pic=true). Already in the lock
-# transitively via cranelift-jit; made a direct dep so `jit/aot.rs` can call
-# `cranelift_native::builder()`.
-cranelift-native = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 whoami = "2.1.2"
@@ -165,13 +149,6 @@ redisplay-test-policy = ["neovm-eval/redisplay-test-policy", "neovm-display/redi
 # baseline JIT ships enabled. Toggle it at runtime with `NEOVM_JIT=0` (no
 # recompile); build the interpreter-only engine with `--no-default-features`.
 jit = [
-    "dep:cranelift-codegen",
-    "dep:cranelift-frontend",
-    "dep:cranelift-jit",
-    "dep:cranelift-module",
-    "dep:cranelift-object",
-    "dep:object",
-    "dep:cranelift-native",
     "neovm-value/jit",
     "neovm-system/jit",
     "neovm-display/jit",

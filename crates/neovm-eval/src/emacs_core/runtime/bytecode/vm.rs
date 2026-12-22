@@ -2993,12 +2993,11 @@ enum BytecodeTierPolicy {
 impl BytecodeTierPolicy {
     #[doc(hidden)]
     pub fn for_process() -> Self {
-        if !crate::emacs_core::jit::jit_runtime_enabled() {
-            Self::InterpreterOnly
-        } else if crate::emacs_core::jit::call_feedback_collection_enabled() {
-            Self::AdaptiveRecording
-        } else {
+        // 仅在启用自研 Baseline JIT / MiniJIT 时开启 VM Bcall 分发，彻底切断旧 Cranelift/nmjit
+        if crate::emacs_core::mini_jit::enabled() || crate::emacs_core::baseline_jit::enabled() {
             Self::Adaptive
+        } else {
+            Self::InterpreterOnly
         }
     }
 
@@ -3006,14 +3005,7 @@ impl BytecodeTierPolicy {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn with_test_feedback_override(self) -> Self {
-        match (
-            self,
-            crate::emacs_core::jit::feedback::feedback_mode_test_override(),
-        ) {
-            (Self::InterpreterOnly, _) | (_, None) => self,
-            (_, Some(mode)) if mode.records() => Self::AdaptiveRecording,
-            (_, Some(_)) => Self::Adaptive,
-        }
+        self
     }
 
     #[inline(always)]
@@ -7091,19 +7083,6 @@ impl<'a> Vm<'a> {
         {
             return BytecodeStackCallDispatch::Interpret;
         }
-        #[cfg(feature = "jit")]
-        if self.ctx.legacy_jit_withdrawn() {
-            if self.ctx.cached_nmjit_era.is_none() {
-                return BytecodeStackCallDispatch::Interpret;
-            }
-            // Open-era `nmjit` dispatch on Bcall (`Slice 3.2b`):
-            // `dispatch_bytecode_call_from_stack` routes strictly to `nmjit`
-            // (never legacy JIT) when `legacy_jit_withdrawn()` is true.
-            return self
-                .ctx
-                .dispatch_bytecode_call_from_stack(func, args_start, nargs, callee);
-        }
-
         self.ctx
             .dispatch_bytecode_call_from_stack(func, args_start, nargs, callee)
     }
@@ -8254,15 +8233,9 @@ impl<'a> Vm<'a> {
                                 && crate::emacs_core::jit::jit_osr_on()
                                 && func.jit_runtime().is_hot()
                             {
-                                let legacy_ok = !self.ctx.legacy_jit_withdrawn()
-                                    && crate::emacs_core::jit::jit_runtime_enabled();
-                                let nmjit_ok = !OWNER
-                                    && !legacy_ok
-                                    && self.ctx.legacy_jit_withdrawn()
-                                    && self.ctx.cached_nmjit_era.is_some()
-                                    && self.bytecode_tier_policy
-                                        != BytecodeTierPolicy::InterpreterOnly
-                                    && super::super::eval::parallel_entry::owner_local::nmjit_enabled();
+                                // 旧 Cranelift OSR 与 nmjit OSR 已在 Phase R1 退役切断
+                                let legacy_ok = false;
+                                let nmjit_ok = false;
                                 if legacy_ok || nmjit_ok {
                                     publish_phase!();
                                     let outcome = if legacy_ok {

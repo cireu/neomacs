@@ -3173,10 +3173,6 @@ pub(crate) fn materialize_and_publish_stub(value: Value) {
     unsafe {
         (*ptr).data = function;
     }
-    // A preload member marked while still a stub takes its prewarm mark now
-    // that it has a Runtime (P4.2 A2).
-    #[cfg(feature = "jit")]
-    crate::emacs_core::jit::aot::note_materialized_stub(value);
 }
 
 /// The command-classification facts of a LAZY stub, from the raw mapped
