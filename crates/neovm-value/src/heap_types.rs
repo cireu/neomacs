@@ -22,7 +22,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 /// The position cache's byte-mutation stamp, installed by the evaluator above
@@ -95,26 +95,32 @@ fn note_string_bytes_changed() {
 /// - **Unibyte:**   `size_byte < 0`. `size` = byte count (each byte is one char).
 ///   GNU distinguishes `-1` normally allocated, `-2` rodata, and `-3`
 ///   immovable bytecode storage.
+/// 极罕见溢出串载荷（`byte_len >= u32::MAX` 或 GNU 外部声明 `char_len >= u32::MAX`）。
+struct OverflowStringStorage {
+    byte_len: usize,
+    char_len: usize,
+    bytes: Box<[u8]>,
+}
+
 /// 24 字节 `LispString` 的 Non-SSO 视图（3 个干净 64 位字，零指针打包）：
-/// - `data` (0..8)：干净 64 位数据指针；
+/// - `data` (0..8)：常规指向独占 `Box<[u8]>` / Borrowed / Rodata 首字节；`META_OVERFLOW_LEN` 置位时指向 `Box<OverflowStringStorage>`；
 /// - `byte_len` (8..12)：常规 `0..=u32::MAX-1`；`META_OVERFLOW_LEN` 置位时恒为 `0`（使 JIT `i < byte_len` 零分支退回慢路径）；
 /// - `char_len` (12..16)：常规 `0..=u32::MAX-1`；`META_OVERFLOW_LEN` 置位时恒为 `u32::MAX`（供 JIT `length` 单比较判溢出）；
-/// - `slice_start` (16..20)：CoW Slab 内切片偏移（`header = data - (16 + slice_start)`）；Borrowed/Rodata/Overflow 恒为 `0`；
+/// - `_reserved` (16..20)：保留 4 字节（恒为 `0`，保持与 pdump `RawStringObj` 偏移对齐）；
 /// - `meta_flags` (20..24)：最高位 bit 31（即第 23 字节 bit 7）恒为 `0`，与 Inline SSO 严格正交：
-///   - bits 0..2：`StorageKind`（`0=Swept`, `1=CowSlab`, `2=Borrowed`, `3=Rodata`）
+///   - bits 0..2：`StorageKind`（`0=Swept`, `1=Owned`, `2=Borrowed`, `3=Rodata`）
 ///   - bit 2 (`0x04`)：`META_MULTIBYTE`
 ///   - bit 3 (`0x08`)：`META_IMMOVABLE`（GNU `size_byte == -3`）
 ///   - bit 4 (`0x10`)：`META_SUPPLIED_COUNT`（GNU 外部声明字符数）
-///   - bit 5 (`0x20`)：`META_OVERFLOW_LEN`（`>= 4 GiB` 或超大声明字符数，真实 64 位长度存 32B Slab 扩展头）
+///   - bit 5 (`0x20`)：`META_OVERFLOW_LEN`（`>= 4 GiB` 或超大声明字符数，真实 64 位长度存 `OverflowStringStorage`）
 ///   - bit 6 (`0x40`)：`META_ALL_ASCII`（已验证纯 ASCII 快路径见证，保证 `!META_SUPPLIED_COUNT`）
 #[repr(C)]
 struct LispStringNonSso {
     data: *const u8,
     byte_len: u32,
     char_len: u32,
-    slice_start: u32,
-    /// 使用 `AtomicU32` 承载 `meta_flags`（与 `ManuallyDrop` 协同实现 `&self` 下零 UB 清除 `META_EXCLUSIVE`）。
-    meta_flags: AtomicU32,
+    _reserved: u32,
+    meta_flags: u32,
 }
 
 /// 24 字节 `LispString` 联合体：由第 23 字节最高位 bit 7 判别 Inline SSO 与 Non-SSO：
@@ -140,7 +146,6 @@ impl LispStringRepr {
         data: *const u8,
         byte_len: u32,
         char_len: u32,
-        slice_start: u32,
         meta_flags: u32,
     ) -> Self {
         Self {
@@ -148,8 +153,8 @@ impl LispStringRepr {
                 data,
                 byte_len,
                 char_len,
-                slice_start,
-                meta_flags: AtomicU32::new(meta_flags),
+                _reserved: 0,
+                meta_flags,
             }),
         }
     }
@@ -163,12 +168,12 @@ const _: () = assert!(std::mem::align_of::<LispStringRepr>() == 8);
 const _: () = assert!(std::mem::offset_of!(LispStringNonSso, data) == 0);
 const _: () = assert!(std::mem::offset_of!(LispStringNonSso, byte_len) == 8);
 const _: () = assert!(std::mem::offset_of!(LispStringNonSso, char_len) == 12);
-const _: () = assert!(std::mem::offset_of!(LispStringNonSso, slice_start) == 16);
+const _: () = assert!(std::mem::offset_of!(LispStringNonSso, _reserved) == 16);
 const _: () = assert!(std::mem::offset_of!(LispStringNonSso, meta_flags) == 20);
 
 #[repr(C)]
 pub struct LispString {
-    /// 24 字节紧凑纯文本存储（支持 23B/22B Inline SSO、CoW Slab、Borrowed/Rodata 与 32B 扩展头溢出串）。
+    /// 24 字节紧凑纯文本存储（支持 23B/22B Inline SSO、独占 `Box<[u8]>`、Borrowed/Rodata 与溢出串）。
     /// 文本属性已剥离至 `TaggedHeap::string_props` ParkingLot 侧表，仅钉死在 GC 堆的
     /// `StringObj` 可挂接属性，彻底消除可移动 `LispString` 的属性地址失联风险。
     repr: LispStringRepr,
@@ -650,30 +655,20 @@ impl DerefMut for OwnedStringDataGuard<'_> {
 
 impl Drop for OwnedStringDataGuard<'_> {
     fn drop(&mut self) {
-        if self.string.is_unique_cow_slab()
-            && !self.string.is_overflow_len()
-            && self.data.len() < u32::MAX as usize
-            && self.data.len() <= self.string.owned_capacity()
-        {
-            // 独占常规 Slab 且尾余量足够时直接原地回写，零二次分配。
-            unsafe {
-                crate::shared_slab::SharedByteSlab::clear_raw_cow_mutated_hints_at(
-                    self.string.non_sso_data(),
-                    self.string.non_sso_slice_start(),
-                    false,
-                );
-            }
+        if self.string.is_owned_heap() && self.data.len() == self.string.sbytes() {
+            // 等长原地回写，避免多余分配。
             if !self.data.is_empty() {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.data.as_ptr(),
-                        self.string.non_sso_data() as *mut u8,
+                        self.string.non_sso_payload_mut_ptr(),
                         self.data.len(),
                     );
                 }
             }
         } else {
-            self.string.replace_owned_bytes(&self.data);
+            let bytes = std::mem::take(&mut self.data);
+            self.string.replace_owned_payload(bytes);
         }
     }
 }
@@ -703,10 +698,6 @@ impl LispString {
     /// Non-SSO `char_len: u32` 偏移（12；`OVERFLOW_LEN` 置位时恒为 `u32::MAX`）。
     #[doc(hidden)]
     pub const JIT_CHAR_LEN_OFFSET: usize = std::mem::offset_of!(LispStringNonSso, char_len);
-    /// Non-SSO `slice_start: u32` 偏移（16；CoW 头位于 `data - (16 + slice_start)`）。
-    #[doc(hidden)]
-    pub const JIT_SLICE_START_OFFSET: usize =
-        std::mem::offset_of!(LispStringNonSso, slice_start);
     /// Non-SSO `meta_flags: u32` 偏移（20；最高位 bit 31 恒为 0）。
     #[doc(hidden)]
     pub const JIT_META_FLAGS_OFFSET: usize = std::mem::offset_of!(LispStringNonSso, meta_flags);
@@ -733,19 +724,18 @@ impl LispString {
     pub const JIT_META_ONE_BYTE_MASK: u32 = Self::META_MULTIBYTE | Self::META_ALL_ASCII;
     #[doc(hidden)]
     pub const JIT_META_ONE_BYTE_REJECT: u32 = Self::META_MULTIBYTE;
-    /// 可原地写独占 CoW Slab 判别（零 `slab_header` 指针追踪）：
-    /// `(meta_flags & JIT_META_WRITABLE_COW_MASK) == JIT_META_WRITABLE_COW_EXPECTED`。
+    /// 可原地写独占 `Box<[u8]>` 判别：
+    /// `(meta_flags & JIT_META_WRITABLE_OWNED_MASK) == JIT_META_WRITABLE_OWNED_EXPECTED`。
     #[doc(hidden)]
-    pub const JIT_META_WRITABLE_COW_MASK: u32 =
-        Self::META_STORAGE_MASK | Self::META_IMMOVABLE | Self::META_EXCLUSIVE;
+    pub const JIT_META_WRITABLE_OWNED_MASK: u32 =
+        Self::META_STORAGE_MASK | Self::META_IMMOVABLE | Self::META_OVERFLOW_LEN;
     #[doc(hidden)]
-    pub const JIT_META_WRITABLE_COW_EXPECTED: u32 = Self::STORAGE_COW_SLAB | Self::META_EXCLUSIVE;
+    pub const JIT_META_WRITABLE_OWNED_EXPECTED: u32 = Self::STORAGE_OWNED;
 }
 
 const _: () = assert!(LispString::JIT_DATA_OFFSET == 0);
 const _: () = assert!(LispString::JIT_BYTE_LEN_OFFSET == 8);
 const _: () = assert!(LispString::JIT_CHAR_LEN_OFFSET == 12);
-const _: () = assert!(LispString::JIT_SLICE_START_OFFSET == 16);
 const _: () = assert!(LispString::JIT_META_FLAGS_OFFSET == 20);
 const _: () = assert!(LispString::JIT_SSO_CHAR_LEN_OFFSET == 22);
 const _: () = assert!(LispString::JIT_SSO_TAG_OFFSET == 23);
@@ -783,7 +773,7 @@ impl LispString {
 
     const META_STORAGE_MASK: u32 = 0b11;
     const STORAGE_SWEPT: u32 = 0;
-    const STORAGE_COW_SLAB: u32 = 1;
+    const STORAGE_OWNED: u32 = 1;
     const STORAGE_BORROWED: u32 = 2;
     const STORAGE_RODATA: u32 = 3;
 
@@ -792,9 +782,6 @@ impl LispString {
     const META_SUPPLIED_COUNT: u32 = 1 << 4;
     const META_OVERFLOW_LEN: u32 = 1 << 5;
     const META_ALL_ASCII: u32 = 1 << 6;
-    /// 独占 CoW Slab 证明位：仅当 `STORAGE_COW_SLAB` 且 `slab.refcount == 1` 时置位；
-    /// 凡 `clone` 或 `to_shared_slab_slice` 共享前必须先原子清除此位，令 JIT `aset` 免追 `slab_header`。
-    const META_EXCLUSIVE: u32 = 1 << 7;
 
     /// The character count bits of the encoded size word (compatible helper for dump/tests).
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -814,21 +801,7 @@ impl LispString {
     #[inline(always)]
     fn non_sso_flags(&self) -> u32 {
         debug_assert!(!self.is_sso());
-        unsafe { self.repr.non_sso.meta_flags.load(Ordering::Relaxed) }
-    }
-
-    #[inline(always)]
-    fn clear_exclusive_flag(&self) {
-        debug_assert!(!self.is_sso());
-        let flags = unsafe { self.repr.non_sso.meta_flags.load(Ordering::Relaxed) };
-        if (flags & Self::META_EXCLUSIVE) != 0 {
-            unsafe {
-                self.repr
-                    .non_sso
-                    .meta_flags
-                    .fetch_and(!Self::META_EXCLUSIVE, Ordering::Relaxed);
-            }
-        }
+        unsafe { self.repr.non_sso.meta_flags }
     }
 
     #[inline(always)]
@@ -843,14 +816,36 @@ impl LispString {
     }
 
     #[inline(always)]
-    fn non_sso_slice_start(&self) -> usize {
+    fn non_sso_byte_len_raw(&self) -> u32 {
         debug_assert!(!self.is_sso());
-        unsafe { self.repr.non_sso.slice_start as usize }
+        unsafe { self.repr.non_sso.byte_len }
     }
 
     #[inline(always)]
     fn is_overflow_len(&self) -> bool {
         !self.is_sso() && (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0
+    }
+
+    #[inline(always)]
+    fn non_sso_payload_ptr(&self) -> *const u8 {
+        debug_assert!(!self.is_sso());
+        let data = self.non_sso_data();
+        if (self.non_sso_flags() & Self::META_OVERFLOW_LEN) == 0 {
+            data
+        } else {
+            unsafe { (*(data as *const OverflowStringStorage)).bytes.as_ptr() }
+        }
+    }
+
+    #[inline(always)]
+    fn non_sso_payload_mut_ptr(&mut self) -> *mut u8 {
+        debug_assert!(self.is_owned_heap());
+        let data = self.non_sso_data();
+        if (self.non_sso_flags() & Self::META_OVERFLOW_LEN) == 0 {
+            data as *mut u8
+        } else {
+            unsafe { (*(data as *mut OverflowStringStorage)).bytes.as_mut_ptr() }
+        }
     }
 
     #[inline(always)]
@@ -905,28 +900,10 @@ impl LispString {
         }
     }
 
-    /// 是否为跨线程 CoW [`SharedByteSlab`](crate::shared_slab::SharedByteSlab) 零拷贝共享大串。
+    /// 是否为独占堆分配（`Box<[u8]>`）动态串。
     #[inline(always)]
-    pub fn is_cow_slab(&self) -> bool {
-        !self.is_sso() && self.non_sso_storage_kind() == Self::STORAGE_COW_SLAB
-    }
-
-    /// 是否为独占（`refcount == 1`）的 `SharedByteSlab` 动态串（可零拷贝原地修改）。
-    #[inline(always)]
-    fn is_unique_cow_slab(&self) -> bool {
-        if !self.is_cow_slab() {
-            return false;
-        }
-        let flags = self.non_sso_flags();
-        if (flags & Self::META_EXCLUSIVE) != 0 {
-            return true;
-        }
-        let data = self.non_sso_data();
-        let slice_start = self.non_sso_slice_start();
-        let extended = (flags & Self::META_OVERFLOW_LEN) != 0;
-        unsafe {
-            crate::shared_slab::SharedByteSlab::is_unique_raw_cow_at(data, slice_start, extended)
-        }
+    pub fn is_owned_heap(&self) -> bool {
+        !self.is_sso() && self.non_sso_storage_kind() == Self::STORAGE_OWNED
     }
 
     /// 是否为只读借用（pdump 映射或静态 rodata）存储。
@@ -940,10 +917,10 @@ impl LispString {
             && !self.non_sso_data().is_null()
     }
 
-    /// 能否在不分配新堆缓冲的情况下原地覆写等长字节（Inline SSO 或独占 `SharedByteSlab`）。
+    /// 能否在不分配新堆缓冲的情况下原地覆写等长字节（Inline SSO 或独占 `Box<[u8]>`）。
     #[inline(always)]
     pub(crate) fn is_writable_in_place(&self) -> bool {
-        self.is_sso() || self.is_unique_cow_slab()
+        self.is_sso() || self.is_owned_heap()
     }
 
     #[inline(always)]
@@ -951,7 +928,7 @@ impl LispString {
         if self.is_sso() {
             unsafe { self.repr.inline.as_ptr() }
         } else {
-            self.non_sso_data()
+            self.non_sso_payload_ptr()
         }
     }
 
@@ -983,106 +960,61 @@ impl LispString {
         }
     }
 
-    /// 从跨线程 [`SharedSlabSlice`](crate::shared_slab::SharedSlabSlice) 零拷贝构造 CoW `LispString`
-    /// （常规短串自动降为 23B/22B 内联 SSO，其余任意中段切片直接零拷贝接管，无需尾 NUL）。
-    pub fn from_cow_slab_slice(
-        slice: crate::shared_slab::SharedSlabSlice,
-        size: usize,
-        size_byte: i64,
-    ) -> Self {
-        let size_byte = Self::normalize_size_byte(size_byte, false);
-        Self::assert_valid_size_byte(size_byte);
-        Self::assert_unibyte_count_has_no_proof(size, size_byte);
-        let len = slice.len();
-        assert_eq!(
-            len,
-            Self::payload_len_for(size, size_byte),
-            "LispString CoW slab length must match GNU size/size_byte fields"
-        );
-        let multibyte = size_byte >= 0;
-        let supplied = (size & !Self::CHARACTER_COUNT_MASK) != 0;
-        let char_len = size & Self::CHARACTER_COUNT_MASK;
-        let immovable = size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE;
-        if Self::can_fit_sso(len, char_len, multibyte, supplied, false, immovable) {
-            return Self::from_inline_sso_parts(slice.as_bytes(), char_len, multibyte);
-        }
-        if len >= u32::MAX as usize || char_len >= u32::MAX as usize {
-            return Self::from_owned_bytes(slice.as_bytes(), size, size_byte);
-        }
-        let all_ascii = multibyte && !supplied && len == char_len;
-        let exclusive = slice.is_unique();
-        let (data, slice_start) = slice.into_raw_data_ptr();
-        let mut meta_flags = Self::build_meta_flags(
-            Self::STORAGE_COW_SLAB,
-            multibyte,
-            immovable,
-            supplied,
-            false,
-            all_ascii,
-        );
-        if exclusive {
-            meta_flags |= Self::META_EXCLUSIVE;
-        }
-        Self {
-            repr: LispStringRepr::from_non_sso(
-                data,
-                len as u32,
-                char_len as u32,
-                slice_start,
-                meta_flags,
-            ),
-        }
-    }
-
-    /// 便捷入口：由 `SharedSlabSlice` 构造多字节 CoW `LispString`。
-    pub fn from_shared_slab_utf8(slice: crate::shared_slab::SharedSlabSlice) -> Self {
-        let size = emacs_char::chars_in_multibyte(slice.as_bytes());
-        let size_byte = slice.len() as i64;
-        Self::from_cow_slab_slice(slice, size, size_byte)
-    }
-
-    /// 便捷入口：由 `SharedSlabSlice` 构造单字节 CoW `LispString`。
-    pub fn from_shared_slab_unibyte(slice: crate::shared_slab::SharedSlabSlice) -> Self {
-        let size = slice.len();
-        Self::from_cow_slab_slice(slice, size, SIZE_BYTE_UNIBYTE_NORMAL)
-    }
-
-    /// 便捷入口：由 `SharedSlabSlice` 与已知 [`TextMeta`](crate::text_meta::TextMeta) 零拷贝零重扫构造 `LispString`。
-    pub fn from_shared_slab_with_meta(
-        slice: crate::shared_slab::SharedSlabSlice,
-        meta: crate::text_meta::TextMeta,
-    ) -> Self {
-        debug_assert_eq!(slice.len(), meta.byte_len);
-        let size_byte = match meta.encoding {
-            crate::text_meta::TextEncoding::Multibyte => meta.byte_len as i64,
-            crate::text_meta::TextEncoding::Unibyte => SIZE_BYTE_UNIBYTE_NORMAL,
-        };
-        Self::from_cow_slab_slice(slice, meta.char_len, size_byte)
-    }
-
     /// 返回当前 `LispString` 的权威编码模式。
     #[inline]
     pub fn encoding(&self) -> crate::text_meta::TextEncoding {
         crate::text_meta::TextEncoding::from_multibyte(self.is_multibyte())
     }
 
-    /// 若本串为常规 16B 头 CoW `SharedByteSlab` 存储，O(1) 递增引用计数导出 `SharedSlabSlice`（零字节拷贝）。
-    pub fn to_shared_slab_slice(&self) -> Option<crate::shared_slab::SharedSlabSlice> {
-        if !self.is_cow_slab() || self.is_overflow_len() {
-            return None;
+    /// 将独占 `Box<[u8]>` 编码为 Non-SSO `LispStringRepr`（长度/字符数 `>= u32::MAX` 自动包装为 `OverflowStringStorage`）。
+    fn alloc_owned_repr(
+        bytes: Box<[u8]>,
+        char_len: usize,
+        multibyte: bool,
+        immovable: bool,
+        supplied: bool,
+    ) -> LispStringRepr {
+        let byte_len = bytes.len();
+        let all_ascii = multibyte && !supplied && byte_len == char_len;
+        if byte_len >= u32::MAX as usize || char_len >= u32::MAX as usize {
+            let boxed = Box::new(OverflowStringStorage {
+                byte_len,
+                char_len,
+                bytes,
+            });
+            let data = Box::into_raw(boxed) as *const u8;
+            let meta_flags = Self::build_meta_flags(
+                Self::STORAGE_OWNED,
+                multibyte,
+                immovable,
+                supplied,
+                true,
+                all_ascii,
+            );
+            LispStringRepr::from_non_sso(data, 0, u32::MAX, meta_flags)
+        } else {
+            let data = Box::into_raw(bytes) as *mut u8 as *const u8;
+            let meta_flags = Self::build_meta_flags(
+                Self::STORAGE_OWNED,
+                multibyte,
+                immovable,
+                supplied,
+                false,
+                all_ascii,
+            );
+            LispStringRepr::from_non_sso(data, byte_len as u32, char_len as u32, meta_flags)
         }
-        // 共享导出前必须先撤销独占证明位，确保后续 JIT `aset` 走慢路径 `detach`。
-        self.clear_exclusive_flag();
-        let data = self.non_sso_data();
-        let slice_start = self.non_sso_slice_start();
-        let len = unsafe { self.repr.non_sso.byte_len as usize };
-        // SAFETY: `is_cow_slab() && !is_overflow_len()` 保证 `(data, slice_start)` 来自存活常规 16B 头 Slab。
-        let (slab, start) = unsafe {
-            crate::shared_slab::SharedByteSlab::clone_from_raw_cow_at(data, slice_start, len)
-        };
-        Some(crate::shared_slab::SharedSlabSlice::from_slab(
-            slab, start, len,
-        ))
+    }
+
+    #[inline]
+    unsafe fn release_owned_raw(data: *const u8, byte_len: u32, overflow: bool) {
+        if overflow {
+            drop(unsafe { Box::from_raw(data as *mut OverflowStringStorage) });
+        } else {
+            let slice_ptr =
+                std::ptr::slice_from_raw_parts_mut(data as *mut u8, byte_len as usize);
+            drop(unsafe { Box::from_raw(slice_ptr) });
+        }
     }
 
     // -- Constructors --------------------------------------------------------
@@ -1124,8 +1056,7 @@ impl LispString {
         }
     }
 
-    /// 从切片直接分配独占 `SharedByteSlab` 构造动态 `LispString`（无中间 `Vec` 拷贝；
-    /// 长度或声明字符数 `>= u32::MAX` 时自动升级为 32B 扩展头 Slab）。
+    /// 从切片分配独占 `Box<[u8]>` 构造动态 `LispString`（长度或声明字符数 `>= u32::MAX` 时自动升级 `OverflowStringStorage`）。
     fn from_owned_bytes(bytes: &[u8], size: usize, size_byte: i64) -> Self {
         let size_byte = Self::normalize_size_byte(size_byte, false);
         Self::assert_valid_size_byte(size_byte);
@@ -1139,48 +1070,30 @@ impl LispString {
         let supplied = (size & !Self::CHARACTER_COUNT_MASK) != 0;
         let char_len = size & Self::CHARACTER_COUNT_MASK;
         let immovable = size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE;
-        let all_ascii = multibyte && !supplied && bytes.len() == char_len;
-        if bytes.len() >= u32::MAX as usize || char_len >= u32::MAX as usize {
-            let data = crate::shared_slab::SharedByteSlab::from_bytes_extended(
-                bytes,
-                bytes.len(),
-                char_len,
-            );
-            let meta_flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                supplied,
-                true,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            return Self {
-                repr: LispStringRepr::from_non_sso(data, 0, u32::MAX, 0, meta_flags),
-            };
-        }
-        let slab = crate::shared_slab::SharedByteSlab::from_bytes(bytes);
-        let (data, _) = slab.into_raw_data_ptr(0);
-        let meta_flags = Self::build_meta_flags(
-            Self::STORAGE_COW_SLAB,
-            multibyte,
-            immovable,
-            supplied,
-            false,
-            all_ascii,
-        ) | Self::META_EXCLUSIVE;
+        let boxed: Box<[u8]> = bytes.into();
         Self {
-            repr: LispStringRepr::from_non_sso(
-                data,
-                bytes.len() as u32,
-                char_len as u32,
-                0,
-                meta_flags,
-            ),
+            repr: Self::alloc_owned_repr(boxed, char_len, multibyte, immovable, supplied),
         }
     }
 
+    /// 零拷贝接管 `Vec<u8>`（经 `into_boxed_slice()` 转为 `Box<[u8]>`）构造动态 `LispString`。
     fn from_owned_payload(payload: Vec<u8>, size: usize, size_byte: i64) -> Self {
-        Self::from_owned_bytes(&payload, size, size_byte)
+        let size_byte = Self::normalize_size_byte(size_byte, false);
+        Self::assert_valid_size_byte(size_byte);
+        Self::assert_unibyte_count_has_no_proof(size, size_byte);
+        assert_eq!(
+            payload.len(),
+            Self::payload_len_for(size, size_byte),
+            "LispString storage length must match GNU size/size_byte fields"
+        );
+        let multibyte = size_byte >= 0;
+        let supplied = (size & !Self::CHARACTER_COUNT_MASK) != 0;
+        let char_len = size & Self::CHARACTER_COUNT_MASK;
+        let immovable = size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE;
+        let boxed: Box<[u8]> = payload.into_boxed_slice();
+        Self {
+            repr: Self::alloc_owned_repr(boxed, char_len, multibyte, immovable, supplied),
+        }
     }
 
     unsafe fn from_borrowed_bytes(
@@ -1222,17 +1135,17 @@ impl LispString {
             all_ascii,
         );
         Self {
-            repr: LispStringRepr::from_non_sso(ptr, len as u32, char_len as u32, 0, meta_flags),
+            repr: LispStringRepr::from_non_sso(ptr, len as u32, char_len as u32, meta_flags),
         }
     }
 
     fn release_owned_storage(&mut self) {
-        if self.is_cow_slab() {
+        if self.is_owned_heap() {
             let data = self.non_sso_data();
-            let slice_start = self.non_sso_slice_start();
-            let extended = (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0;
+            let byte_len = self.non_sso_byte_len_raw();
+            let overflow = self.is_overflow_len();
             unsafe {
-                crate::shared_slab::SharedByteSlab::release_raw_cow_at(data, slice_start, extended);
+                Self::release_owned_raw(data, byte_len, overflow);
             }
             self.repr = LispStringRepr::zeroed();
         } else if self.is_sso() {
@@ -1240,7 +1153,7 @@ impl LispString {
         }
     }
 
-    fn replace_owned_bytes(&mut self, bytes: &[u8]) {
+    fn replace_owned_payload(&mut self, bytes: Vec<u8>) {
         let multibyte = self.is_multibyte();
         let immovable = self.is_immovable();
         let supplied = self.character_count_kind() == StringCharacterCountKind::Supplied;
@@ -1249,147 +1162,59 @@ impl LispString {
         } else {
             bytes.len()
         };
-        let all_ascii = multibyte && !supplied && bytes.len() == char_len;
-        let was_cow = self.is_cow_slab();
-        let (old_data, old_slice_start, old_extended) = if was_cow {
+        let was_owned = self.is_owned_heap();
+        let (old_data, old_byte_len, old_overflow) = if was_owned {
             (
                 self.non_sso_data(),
-                self.non_sso_slice_start(),
-                (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0,
+                self.non_sso_byte_len_raw(),
+                self.is_overflow_len(),
             )
         } else {
             (std::ptr::null(), 0, false)
         };
-        // 先构造新 CoW 句柄，再释放旧引用，保证异常安全。
-        let new_repr = if bytes.len() >= u32::MAX as usize || char_len >= u32::MAX as usize {
-            let data = crate::shared_slab::SharedByteSlab::from_bytes_extended(
-                bytes,
-                bytes.len(),
-                char_len,
-            );
-            let meta_flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                supplied,
-                true,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            LispStringRepr::from_non_sso(data, 0, u32::MAX, 0, meta_flags)
-        } else {
-            let slab = crate::shared_slab::SharedByteSlab::from_bytes(bytes);
-            let (data, _) = slab.into_raw_data_ptr(0);
-            let meta_flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                supplied,
-                false,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            LispStringRepr::from_non_sso(data, bytes.len() as u32, char_len as u32, 0, meta_flags)
-        };
+        // 先构造新 Box<[u8]> 再释放旧载荷，保证异常安全。
+        let new_repr = Self::alloc_owned_repr(
+            bytes.into_boxed_slice(),
+            char_len,
+            multibyte,
+            immovable,
+            supplied,
+        );
         self.repr = new_repr;
-        if was_cow {
+        if was_owned {
             unsafe {
-                crate::shared_slab::SharedByteSlab::release_raw_cow_at(
-                    old_data,
-                    old_slice_start,
-                    old_extended,
-                );
+                Self::release_owned_raw(old_data, old_byte_len, old_overflow);
             }
         }
+    }
+
+    fn replace_owned_bytes(&mut self, bytes: &[u8]) {
+        self.replace_owned_payload(bytes.to_vec());
     }
 
     #[inline(always)]
     fn ensure_owned(&mut self) {
-        if self.is_unique_cow_slab() {
-            let data = self.non_sso_data();
-            let slice_start = self.non_sso_slice_start();
-            let flags = self.non_sso_flags();
-            let extended = (flags & Self::META_OVERFLOW_LEN) != 0;
-            if (flags & Self::META_EXCLUSIVE) == 0 {
-                // 其他共享副本已全部释放恢复独占，重新置位 `META_EXCLUSIVE` 恢复零追踪 JIT 快路径。
-                unsafe {
-                    self.repr
-                        .non_sso
-                        .meta_flags
-                        .fetch_or(Self::META_EXCLUSIVE, Ordering::Relaxed);
-                }
-            }
-            unsafe {
-                crate::shared_slab::SharedByteSlab::clear_raw_cow_mutated_hints_at(
-                    data,
-                    slice_start,
-                    extended,
-                );
-            }
+        if self.is_owned_heap() {
             return;
         }
-        self.detach_to_unique_slab();
+        self.materialize_to_owned_box();
     }
 
     #[cold]
     #[inline(never)]
-    fn detach_to_unique_slab(&mut self) {
-        let bytes = self.as_bytes();
-        let byte_len = bytes.len();
+    fn materialize_to_owned_box(&mut self) {
+        let bytes: Box<[u8]> = self.as_bytes().into();
         let char_len = self.schars();
         let multibyte = self.is_multibyte();
         let immovable = self.is_immovable();
         let supplied = self.character_count_kind() == StringCharacterCountKind::Supplied;
-        let all_ascii = multibyte && !supplied && byte_len == char_len;
-        let was_cow = self.is_cow_slab();
-        let (old_data, old_slice_start, old_extended) = if was_cow {
-            (
-                self.non_sso_data(),
-                self.non_sso_slice_start(),
-                (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0,
-            )
-        } else {
-            (std::ptr::null(), 0, false)
-        };
-        let new_repr = if byte_len >= u32::MAX as usize || char_len >= u32::MAX as usize {
-            let data = crate::shared_slab::SharedByteSlab::from_bytes_extended(
-                bytes, byte_len, char_len,
-            );
-            let meta_flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                supplied,
-                true,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            LispStringRepr::from_non_sso(data, 0, u32::MAX, 0, meta_flags)
-        } else {
-            let slab = crate::shared_slab::SharedByteSlab::from_bytes(bytes);
-            let (data, _) = slab.into_raw_data_ptr(0);
-            let meta_flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                supplied,
-                false,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            LispStringRepr::from_non_sso(data, byte_len as u32, char_len as u32, 0, meta_flags)
-        };
-        self.repr = new_repr;
-        if was_cow {
-            unsafe {
-                crate::shared_slab::SharedByteSlab::release_raw_cow_at(
-                    old_data,
-                    old_slice_start,
-                    old_extended,
-                );
-            }
-        }
+        debug_assert!(!self.is_owned_heap());
+        self.repr = Self::alloc_owned_repr(bytes, char_len, multibyte, immovable, supplied);
     }
 
-    /// Materialize borrowed/shared-CoW/SSO bytes into unique CoW slab storage for a published mutation.
+    /// Materialize borrowed/rodata/SSO bytes into unique owned `Box<[u8]>` storage for a published mutation.
     pub(crate) fn materialize_owned_storage(&mut self) -> usize {
-        if self.is_unique_cow_slab() {
+        if self.is_owned_heap() {
             return 0;
         }
         self.ensure_owned();
@@ -1403,7 +1228,7 @@ impl LispString {
         let data = if len == 0 {
             Vec::new()
         } else {
-            unsafe { std::slice::from_raw_parts(self.non_sso_data(), len) }.to_vec()
+            unsafe { std::slice::from_raw_parts(self.non_sso_payload_ptr(), len) }.to_vec()
         };
         OwnedStringDataGuard {
             string: self,
@@ -1470,7 +1295,7 @@ impl LispString {
     }
 
     /// 由已知字符数的多字节切片直接构造 `LispString`：纯 ASCII `<= 23B` 或非 ASCII `<= 22B`
-    /// 走 24B 内联 SSO（零堆分配），否则直接一次拷入独占 `SharedByteSlab`。
+    /// 走 24B 内联 SSO（零堆分配），否则直接一次拷入独占 `Box<[u8]>`。
     pub fn from_emacs_bytes_slice_with_chars(bytes: &[u8], size: usize) -> Self {
         debug_assert_eq!(
             size,
@@ -1546,7 +1371,7 @@ impl LispString {
     }
 
     /// `from_unibyte` from a borrowed slice: `<= 23B` 走 24B 内联 SSO 零堆分配，
-    /// 否则直接一次拷入独占 `SharedByteSlab`。
+    /// 否则直接一次拷入独占 `Box<[u8]>`。
     #[doc(hidden)]
     pub fn from_unibyte_slice(bytes: &[u8]) -> Self {
         if bytes.len() <= Self::SSO_MAX_BYTES {
@@ -1608,12 +1433,8 @@ impl LispString {
         unsafe {
             let ns = &mut *self.repr.non_sso;
             ns.data = ptr;
-            ns.slice_start = 0;
-            let cur = ns.meta_flags.load(Ordering::Relaxed);
-            ns.meta_flags.store(
-                (cur & !(Self::META_STORAGE_MASK | Self::META_EXCLUSIVE)) | Self::STORAGE_BORROWED,
-                Ordering::Relaxed,
-            );
+            ns._reserved = 0;
+            ns.meta_flags = (ns.meta_flags & !Self::META_STORAGE_MASK) | Self::STORAGE_BORROWED;
         }
         Ok(())
     }
@@ -1639,7 +1460,7 @@ impl LispString {
             self.validate_storage_install(ptr, len)?;
             let ns = &mut *self.repr.non_sso;
             ns.data = ptr;
-            ns.slice_start = 0;
+            ns._reserved = 0;
         }
         Ok(())
     }
@@ -1724,7 +1545,7 @@ impl LispString {
     }
 
     /// Create a multibyte string from valid UTF-8.
-    /// 纯 ASCII `<= 23B` 或非 ASCII `<= 22B` 走 24B 内联 SSO（零堆分配），否则一次拷入独占 `SharedByteSlab`。
+    /// 纯 ASCII `<= 23B` 或非 ASCII `<= 22B` 走 24B 内联 SSO（零堆分配），否则一次拷入独占 `Box<[u8]>`。
     pub fn from_utf8(s: &str) -> Self {
         let bytes = s.as_bytes();
         let size = s.chars().count();
@@ -1747,17 +1568,17 @@ impl LispString {
         } else {
             let (data, byte_len, flags) = unsafe {
                 let ns = &*self.repr.non_sso;
-                (ns.data, ns.byte_len, ns.meta_flags.load(Ordering::Relaxed))
+                (ns.data, ns.byte_len, ns.meta_flags)
             };
-            let len = if (flags & Self::META_OVERFLOW_LEN) == 0 {
-                byte_len as usize
+            if (flags & Self::META_OVERFLOW_LEN) == 0 {
+                let len = byte_len as usize;
+                if len == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(data, len) }
+                }
             } else {
-                unsafe { crate::shared_slab::SharedByteSlab::extended_lens_from_data(data).0 }
-            };
-            if len == 0 {
-                &[]
-            } else {
-                unsafe { std::slice::from_raw_parts(data, len) }
+                unsafe { &(*(data as *const OverflowStringStorage)).bytes }
             }
         }
     }
@@ -1846,12 +1667,12 @@ impl LispString {
         } else {
             let (data, char_len, flags) = unsafe {
                 let ns = &*self.repr.non_sso;
-                (ns.data, ns.char_len, ns.meta_flags.load(Ordering::Relaxed))
+                (ns.data, ns.char_len, ns.meta_flags)
             };
             if (flags & Self::META_OVERFLOW_LEN) == 0 {
                 char_len as usize
             } else {
-                unsafe { crate::shared_slab::SharedByteSlab::extended_lens_from_data(data).1 }
+                unsafe { (*(data as *const OverflowStringStorage)).char_len }
             }
         }
     }
@@ -1865,12 +1686,12 @@ impl LispString {
         } else {
             let (data, byte_len, flags) = unsafe {
                 let ns = &*self.repr.non_sso;
-                (ns.data, ns.byte_len, ns.meta_flags.load(Ordering::Relaxed))
+                (ns.data, ns.byte_len, ns.meta_flags)
             };
             if (flags & Self::META_OVERFLOW_LEN) == 0 {
                 byte_len as usize
             } else {
-                unsafe { crate::shared_slab::SharedByteSlab::extended_lens_from_data(data).0 }
+                unsafe { (*(data as *const OverflowStringStorage)).byte_len }
             }
         }
     }
@@ -1939,16 +1760,13 @@ impl LispString {
         );
         self.ensure_owned();
         unsafe {
-            self.repr
-                .non_sso
-                .meta_flags
-                .fetch_or(Self::META_IMMOVABLE, Ordering::Relaxed);
+            (*self.repr.non_sso).meta_flags |= Self::META_IMMOVABLE;
         }
     }
 
     /// Erase owned bytes before they can be released or reused.
     ///
-    /// Heap Owned 与 Inline SSO 均就地安全擦零；Borrowed 与 CoW 共享块绝不越权改写。
+    /// Heap Owned (`Box<[u8]>`) 与 Inline SSO 均就地安全擦零；Borrowed/Rodata 绝不越权改写。
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn erase_owned_payload(&mut self) {
         let len = self.sbytes();
@@ -1957,8 +1775,8 @@ impl LispString {
         }
         let bytes: &mut [u8] = if self.is_sso() {
             unsafe { &mut self.repr.inline[..len] }
-        } else if self.is_unique_cow_slab() {
-            unsafe { std::slice::from_raw_parts_mut(self.non_sso_data() as *mut u8, len) }
+        } else if self.is_owned_heap() {
+            unsafe { std::slice::from_raw_parts_mut(self.non_sso_payload_mut_ptr(), len) }
         } else {
             return;
         };
@@ -2017,74 +1835,46 @@ impl LispString {
                 unsafe {
                     self.repr.inline[23] = Self::SSO_FLAG_BIT | (len as u8);
                 }
-            } else if self.is_unique_cow_slab()
+            } else if self.is_owned_heap()
                 && (len <= CLEAR_STRING_RETAIN_BYTES || self.is_immovable())
             {
                 self.erase_owned_payload();
                 if self.is_overflow_len() {
                     let data = self.non_sso_data();
                     unsafe {
-                        crate::shared_slab::SharedByteSlab::set_extended_lens_from_data(
-                            data, len, len,
-                        );
+                        let ov = &mut *(data as *mut OverflowStringStorage);
+                        ov.byte_len = len;
+                        ov.char_len = len;
                         let ns = &mut *self.repr.non_sso;
                         ns.byte_len = 0;
                         ns.char_len = u32::MAX;
-                        ns.meta_flags.store(
-                            Self::STORAGE_COW_SLAB | Self::META_OVERFLOW_LEN | Self::META_EXCLUSIVE,
-                            Ordering::Relaxed,
-                        );
+                        ns.meta_flags = Self::STORAGE_OWNED | Self::META_OVERFLOW_LEN;
                     }
                 } else {
                     unsafe {
                         let ns = &mut *self.repr.non_sso;
                         ns.byte_len = len as u32;
                         ns.char_len = len as u32;
-                        ns.meta_flags.store(
-                            Self::STORAGE_COW_SLAB | Self::META_EXCLUSIVE,
-                            Ordering::Relaxed,
-                        );
+                        ns.meta_flags = Self::STORAGE_OWNED;
                     }
                 }
             } else {
                 self.erase_owned_payload();
-                let was_cow = self.is_cow_slab();
-                let (old_data, old_slice_start, old_extended) = if was_cow {
+                let was_owned = self.is_owned_heap();
+                let (old_data, old_byte_len, old_overflow) = if was_owned {
                     (
                         self.non_sso_data(),
-                        self.non_sso_slice_start(),
-                        (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0,
+                        self.non_sso_byte_len_raw(),
+                        self.is_overflow_len(),
                     )
                 } else {
                     (std::ptr::null(), 0, false)
                 };
-                self.repr = if len >= u32::MAX as usize {
-                    let data = crate::shared_slab::SharedByteSlab::from_zeroed_extended(len, len);
-                    LispStringRepr::from_non_sso(
-                        data,
-                        0,
-                        u32::MAX,
-                        0,
-                        Self::STORAGE_COW_SLAB | Self::META_OVERFLOW_LEN | Self::META_EXCLUSIVE,
-                    )
-                } else {
-                    let replacement = crate::shared_slab::SharedByteSlab::from_zeroed(len);
-                    let (data, _) = replacement.into_raw_data_ptr(0);
-                    LispStringRepr::from_non_sso(
-                        data,
-                        len as u32,
-                        len as u32,
-                        0,
-                        Self::STORAGE_COW_SLAB | Self::META_EXCLUSIVE,
-                    )
-                };
-                if was_cow {
+                let replacement = vec![0u8; len].into_boxed_slice();
+                self.repr = Self::alloc_owned_repr(replacement, len, false, false, false);
+                if was_owned {
                     unsafe {
-                        crate::shared_slab::SharedByteSlab::release_raw_cow_at(
-                            old_data,
-                            old_slice_start,
-                            old_extended,
-                        );
+                        Self::release_owned_raw(old_data, old_byte_len, old_overflow);
                     }
                 }
                 allocated = self.owned_capacity();
@@ -2149,23 +1939,12 @@ impl LispString {
         GnuStringCharPos::new(char_pos)
     }
 
-    /// Heap bytes reserved by an uniquely owned CoW slab backing. Shared CoW
-    /// slices (`refcount > 1`), SSO, and mapped/static strings report 0 here so
-    /// shared slabs are never double-billed in GC pacing (physical pressure is
-    /// tracked once by `AuxiliaryHeap::live_bytes`).
+    /// Heap bytes owned by an exclusive `Box<[u8]>` backing. SSO and mapped/static
+    /// strings report 0 here.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn owned_capacity(&self) -> usize {
-        if self.is_unique_cow_slab() {
-            let data = self.non_sso_data();
-            let slice_start = self.non_sso_slice_start();
-            let extended = (self.non_sso_flags() & Self::META_OVERFLOW_LEN) != 0;
-            unsafe {
-                crate::shared_slab::SharedByteSlab::raw_cow_tail_capacity_at(
-                    data,
-                    slice_start,
-                    extended,
-                )
-            }
+        if self.is_owned_heap() {
+            self.sbytes()
         } else {
             0
         }
@@ -2174,12 +1953,12 @@ impl LispString {
     /// Copy the identity of a published owned allocation for GC charging.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn owned_storage_identity(&self) -> Option<(usize, usize)> {
-        self.is_unique_cow_slab()
-            .then(|| (self.non_sso_data() as usize, self.owned_capacity()))
+        self.is_owned_heap()
+            .then(|| (self.non_sso_payload_ptr() as usize, self.owned_capacity()))
     }
 
     pub(crate) fn has_owned_storage(&self) -> bool {
-        self.is_unique_cow_slab()
+        self.is_owned_heap()
     }
 
     #[doc(hidden)]
@@ -2206,7 +1985,7 @@ impl LispString {
         }
         self.ensure_owned();
         // SAFETY: owned storage holds at least `sbytes()` initialized bytes.
-        unsafe { *(self.non_sso_data() as *mut u8).add(byte_pos) = byte };
+        unsafe { *self.non_sso_payload_mut_ptr().add(byte_pos) = byte };
     }
 
     /// Edit an existing byte extent without exposing capacity.
@@ -2222,7 +2001,7 @@ impl LispString {
             return f(bytes);
         }
         self.ensure_owned();
-        let guard = FixedStringBytesGuard {
+        let mut guard = FixedStringBytesGuard {
             string: self,
             byte_len,
         };
@@ -2231,7 +2010,9 @@ impl LispString {
         let bytes = if byte_len == 0 {
             &mut []
         } else {
-            unsafe { std::slice::from_raw_parts_mut(guard.string.non_sso_data() as *mut u8, byte_len) }
+            unsafe {
+                std::slice::from_raw_parts_mut(guard.string.non_sso_payload_mut_ptr(), byte_len)
+            }
         };
         f(bytes)
     }
@@ -2270,26 +2051,11 @@ impl LispString {
                     }
                 } else {
                     // 23B 纯 ASCII 多字节 SSO 被原地改写为 23B 非 ASCII 多字节串：
-                    // 超出 22B 非 ASCII SSO 上限，平滑升格至独占 SharedByteSlab。
+                    // 超出 22B 非 ASCII SSO 上限，平滑升格至独占 Box<[u8]>。
                     let mut copy = [0u8; Self::SSO_MAX_BYTES];
                     copy[..byte_len].copy_from_slice(data);
-                    let slab = crate::shared_slab::SharedByteSlab::from_bytes(&copy[..byte_len]);
-                    let (ptr, _) = slab.into_raw_data_ptr(0);
-                    let flags = Self::build_meta_flags(
-                        Self::STORAGE_COW_SLAB,
-                        true,
-                        false,
-                        false,
-                        false,
-                        false,
-                    ) | Self::META_EXCLUSIVE;
-                    self.repr = LispStringRepr::from_non_sso(
-                        ptr,
-                        byte_len as u32,
-                        char_len as u32,
-                        0,
-                        flags,
-                    );
+                    let boxed: Box<[u8]> = (&copy[..byte_len]).into();
+                    self.repr = Self::alloc_owned_repr(boxed, char_len, true, false, false);
                 }
             } else {
                 unsafe {
@@ -2299,16 +2065,15 @@ impl LispString {
             return;
         }
 
-        debug_assert!(self.is_cow_slab());
+        debug_assert!(self.is_owned_heap());
         let multibyte = self.is_multibyte();
         let immovable = self.is_immovable();
         let was_overflow = self.is_overflow_len();
-        let data_ptr = self.non_sso_data();
-        let slice_start = self.non_sso_slice_start();
+        let payload_ptr = self.non_sso_payload_ptr();
         let data = if byte_len == 0 {
             &[]
         } else {
-            unsafe { std::slice::from_raw_parts(data_ptr, byte_len) }
+            unsafe { std::slice::from_raw_parts(payload_ptr, byte_len) }
         };
         let char_len = if multibyte {
             emacs_char::chars_in_multibyte(data)
@@ -2317,59 +2082,43 @@ impl LispString {
         };
         let all_ascii = multibyte && char_len == byte_len;
         if was_overflow {
+            let ov_ptr = self.non_sso_data() as *mut OverflowStringStorage;
             unsafe {
-                crate::shared_slab::SharedByteSlab::set_extended_lens_from_data(
-                    data_ptr, byte_len, char_len,
-                );
+                let ov = &mut *ov_ptr;
+                debug_assert_eq!(ov.bytes.len(), byte_len);
+                ov.byte_len = byte_len;
+                ov.char_len = char_len;
             }
             let flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
+                Self::STORAGE_OWNED,
                 multibyte,
                 immovable,
                 false,
                 true,
                 all_ascii,
-            ) | Self::META_EXCLUSIVE;
+            );
             unsafe {
                 let ns = &mut *self.repr.non_sso;
                 ns.byte_len = 0;
                 ns.char_len = u32::MAX;
-                ns.meta_flags.store(flags, Ordering::Relaxed);
-            }
-        } else if byte_len >= u32::MAX as usize || char_len >= u32::MAX as usize {
-            let ext_data = crate::shared_slab::SharedByteSlab::from_bytes_extended(
-                data, byte_len, char_len,
-            );
-            let flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
-                multibyte,
-                immovable,
-                false,
-                true,
-                all_ascii,
-            ) | Self::META_EXCLUSIVE;
-            self.repr = LispStringRepr::from_non_sso(ext_data, 0, u32::MAX, 0, flags);
-            unsafe {
-                crate::shared_slab::SharedByteSlab::release_raw_cow_at(
-                    data_ptr,
-                    slice_start,
-                    false,
-                );
+                ns.meta_flags = flags;
             }
         } else {
+            debug_assert_eq!(self.non_sso_byte_len_raw() as usize, byte_len);
+            debug_assert!(byte_len < u32::MAX as usize && char_len < u32::MAX as usize);
             let flags = Self::build_meta_flags(
-                Self::STORAGE_COW_SLAB,
+                Self::STORAGE_OWNED,
                 multibyte,
                 immovable,
                 false,
                 false,
                 all_ascii,
-            ) | Self::META_EXCLUSIVE;
+            );
             unsafe {
                 let ns = &mut *self.repr.non_sso;
                 ns.byte_len = byte_len as u32;
                 ns.char_len = char_len as u32;
-                ns.meta_flags.store(flags, Ordering::Relaxed);
+                ns.meta_flags = flags;
             }
         }
     }
@@ -2417,13 +2166,6 @@ impl LispString {
         } else {
             SIZE_BYTE_UNIBYTE_NORMAL
         };
-        // CoW Slab 中段零拷贝共享（`subslice` 内置 `< 512B && cap >= 4 KiB` 防钉死脱钩）。
-        if self.is_cow_slab() && !self.is_immovable() && !self.is_overflow_len() {
-            if let Some(parent_slice) = self.to_shared_slab_slice() {
-                let sub = parent_slice.subslice(start, slice_len);
-                return Some(Self::from_cow_slab_slice(sub, encoded_count, size_byte));
-            }
-        }
         Some(Self::from_owned_bytes(slice, encoded_count, size_byte))
     }
 
@@ -2545,18 +2287,12 @@ impl LispString {
         if !self.is_borrowed() {
             return None;
         }
-        let (data, byte_len, char_len, slice_start, flags) = unsafe {
+        let (data, byte_len, char_len, flags) = unsafe {
             let ns = &*self.repr.non_sso;
-            (
-                ns.data,
-                ns.byte_len,
-                ns.char_len,
-                ns.slice_start,
-                ns.meta_flags.load(Ordering::Relaxed) & !Self::META_EXCLUSIVE,
-            )
+            (ns.data, ns.byte_len, ns.char_len, ns.meta_flags)
         };
         Some(LispString {
-            repr: LispStringRepr::from_non_sso(data, byte_len, char_len, slice_start, flags),
+            repr: LispStringRepr::from_non_sso(data, byte_len, char_len, flags),
         })
     }
 }
@@ -2568,36 +2304,6 @@ impl Clone for LispString {
                 repr: LispStringRepr {
                     inline: unsafe { self.repr.inline },
                 },
-            }
-        } else if self.is_cow_slab() && !self.is_immovable() {
-            // 共享递增 refcount 前先撤销独占证明位，保证源与副本均不含 `META_EXCLUSIVE`。
-            self.clear_exclusive_flag();
-            let (data, byte_len, char_len, slice_start, shared_flags) = unsafe {
-                let ns = &*self.repr.non_sso;
-                (
-                    ns.data,
-                    ns.byte_len,
-                    ns.char_len,
-                    ns.slice_start,
-                    ns.meta_flags.load(Ordering::Relaxed) & !Self::META_EXCLUSIVE,
-                )
-            };
-            let extended = (shared_flags & Self::META_OVERFLOW_LEN) != 0;
-            unsafe {
-                crate::shared_slab::SharedByteSlab::retain_raw_cow_at(
-                    data,
-                    slice_start as usize,
-                    extended,
-                );
-            }
-            Self {
-                repr: LispStringRepr::from_non_sso(
-                    data,
-                    byte_len,
-                    char_len,
-                    slice_start,
-                    shared_flags,
-                ),
             }
         } else {
             let bytes = self.as_bytes();
@@ -3220,17 +2926,15 @@ impl LispString {
 }
 
 #[cfg(test)]
-mod sso_and_cow_slab_tests {
+mod sso_and_boxed_storage_tests {
     use super::*;
-    use crate::shared_slab::{SharedByteSlab, SharedSlabSlice};
 
     #[test]
-    fn lisp_string_24b_sso_23b_ascii_22b_cjk_and_in_place_mutation() {
+    fn lisp_string_24b_sso_23b_ascii_22b_cjk_and_boxed_storage() {
         assert_eq!(std::mem::size_of::<LispString>(), 24);
         assert_eq!(LispString::JIT_DATA_OFFSET, 0);
         assert_eq!(LispString::JIT_BYTE_LEN_OFFSET, 8);
         assert_eq!(LispString::JIT_CHAR_LEN_OFFSET, 12);
-        assert_eq!(LispString::JIT_SLICE_START_OFFSET, 16);
         assert_eq!(LispString::JIT_META_FLAGS_OFFSET, 20);
         assert_eq!(LispString::JIT_SSO_CHAR_LEN_OFFSET, 22);
         assert_eq!(LispString::JIT_SSO_TAG_OFFSET, 23);
@@ -3255,7 +2959,7 @@ mod sso_and_cow_slab_tests {
         assert!(s23.is_sso());
         assert!(s23.is_multibyte());
         assert!(s23.has_one_byte_characters());
-        assert!(!s23.is_cow_slab());
+        assert!(!s23.is_owned_heap());
         assert!(!s23.is_borrowed());
         assert_eq!(s23.as_bytes(), b"0123456789abcdefghijklm");
 
@@ -3276,12 +2980,13 @@ mod sso_and_cow_slab_tests {
         assert!(!cjk22.has_one_byte_characters());
         assert_eq!(cjk22.as_utf8_str(), Some("测试字符串性能!"));
 
-        // 23B 非 ASCII 多字节（7 个中文字符 21B + 2B ASCII = 23B）自动升级 CoW Slab
+        // 23B 非 ASCII 多字节（7 个中文字符 21B + 2B ASCII = 23B）自动升级独占 Box<[u8]>
         let cjk23 = LispString::from_utf8("测试字符串性能!!");
         assert_eq!(cjk23.sbytes(), 23);
         assert_eq!(cjk23.schars(), 9);
         assert!(!cjk23.is_sso());
-        assert!(cjk23.is_cow_slab());
+        assert!(cjk23.is_owned_heap());
+        assert_eq!(cjk23.owned_capacity(), 23);
         assert!(!cjk23.has_one_byte_characters());
 
         // 23B ASCII SSO 原地单字节改写不升级堆分配
@@ -3290,116 +2995,67 @@ mod sso_and_cow_slab_tests {
         assert!(s23.is_sso());
         assert_eq!(s23.as_bytes(), b"Z123456789abcdefghijklY");
 
-        // 23B ASCII 多字节 SSO 通过 mutate_fixed_bytes 原地改成非 ASCII 时平滑升格 Slab
+        // 23B ASCII 多字节 SSO 通过 mutate_fixed_bytes 原地改成非 ASCII 时平滑升格为 Box<[u8]>
         let mut promote23 = LispString::from_utf8("0123456789abcdefghijklm");
         promote23.mutate_fixed_bytes(|bytes| {
             bytes[0..3].copy_from_slice("中".as_bytes());
         });
         assert!(!promote23.is_sso());
-        assert!(promote23.is_cow_slab());
+        assert!(promote23.is_owned_heap());
         assert_eq!(promote23.sbytes(), 23);
         assert_eq!(promote23.schars(), 21);
         assert!(!promote23.has_one_byte_characters());
         assert_eq!(promote23.as_utf8_str(), Some("中3456789abcdefghijklm"));
 
-        // 超过 23B 扩容时平滑升格为独占 CoW Slab
+        // 超过 23B 扩容时平滑升格为独占 Box<[u8]>
         s23.mutate_bytes(|b| b.extend_from_slice(b"_overflow"));
         assert!(!s23.is_sso());
-        assert!(s23.is_cow_slab());
+        assert!(s23.is_owned_heap());
         assert!(s23.has_owned_storage());
+        assert_eq!(s23.owned_capacity(), 32);
         assert_eq!(s23.as_bytes(), b"Z123456789abcdefghijklY_overflow");
 
-        // 24B 直接走独占 CoW Slab
+        // 24B 直接走独占 Box<[u8]>
         let s24 = LispString::from_utf8("0123456789abcdefghijklmn");
         assert!(!s24.is_sso());
-        assert!(s24.is_cow_slab());
+        assert!(s24.is_owned_heap());
         assert!(s24.has_owned_storage());
+        assert_eq!(s24.owned_capacity(), 24);
 
-        // 大串中段 slice_no_properties 零拷贝共享（且短切片自动防钉死脱钩）
-        let big = LispString::from_utf8(&"abcdef0123456789".repeat(512));
-        assert!(big.is_cow_slab());
-        assert!(big.has_owned_storage());
+        // 大串切片与克隆均为独立独占 Box<[u8]>（零钉死、各自独立可写）
+        let mut big = LispString::from_utf8(&"abcdef0123456789".repeat(512));
+        assert!(big.is_owned_heap());
+        assert_eq!(big.owned_capacity(), 8192);
         let mid = big.slice_no_properties(1024, 3072).unwrap();
-        assert!(mid.is_cow_slab());
+        assert!(mid.is_owned_heap());
         assert_eq!(mid.as_bytes().len(), 2048);
-        assert_eq!(mid.as_bytes().as_ptr(), unsafe { big.as_bytes().as_ptr().add(1024) });
-        assert!(!big.has_owned_storage(), "共享后不再独占");
-        assert!(!mid.has_owned_storage(), "共享子串不重复计费");
-        let tiny = big.slice_no_properties(1024, 1056).unwrap();
-        assert!(tiny.is_cow_slab());
-        assert!(tiny.has_owned_storage(), "32B 子串从 8KiB 大串切出必须脱钩防钉死");
-        drop(mid);
-        assert!(big.has_owned_storage(), "子串释放后原大串恢复独占可原地写");
+        assert_eq!(mid.owned_capacity(), 2048);
+        assert_ne!(mid.as_bytes().as_ptr(), unsafe { big.as_bytes().as_ptr().add(1024) });
+        assert!(big.has_owned_storage());
+        assert!(mid.has_owned_storage());
+        big.set_byte_same_char_count(1024, b'X');
+        assert_eq!(big.as_bytes()[1024], b'X');
+        assert_eq!(mid.as_bytes()[0], b'a');
 
-        // OVERFLOW_LEN 扩展头回环验证（isize::MAX 声明字符数）
+        // OVERFLOW_LEN 溢出载荷回环验证（isize::MAX 声明字符数）
         let mut overflow = LispString::from_emacs_bytes_with_declared_chars(
             b"a".to_vec(),
             GnuDeclaredCharacterCount::try_from(isize::MAX as i128).unwrap(),
         );
         assert!(!overflow.is_sso());
-        assert!(overflow.is_cow_slab());
+        assert!(overflow.is_owned_heap());
         assert!(overflow.is_overflow_len());
         assert_eq!(overflow.sbytes(), 1);
         assert_eq!(overflow.schars(), isize::MAX as usize);
         assert!(!overflow.has_one_byte_characters());
         let ov_clone = overflow.clone();
-        assert!(!overflow.has_owned_storage());
+        assert!(overflow.has_owned_storage());
+        assert!(ov_clone.has_owned_storage());
         assert_eq!(ov_clone.schars(), isize::MAX as usize);
         overflow.set_byte_same_char_count(0, b'z');
-        assert!(overflow.has_owned_storage());
         assert_eq!(overflow.as_bytes(), b"z");
         assert_eq!(ov_clone.as_bytes(), b"a");
         assert_eq!(overflow.schars(), isize::MAX as usize);
-    }
-
-    #[test]
-    fn lisp_string_cow_shared_slab_zero_copy_clone_detach_and_4state_intervals() {
-        let payload = "hello-shared-slab-".repeat(100);
-        let slab = SharedByteSlab::from_bytes(payload.as_bytes());
-        assert_eq!(slab.refcount(), 1);
-        let slice = SharedSlabSlice::from_slab(slab.clone(), 0, payload.len());
-        assert_eq!(slab.refcount(), 2);
-
-        // 中段非尾 NUL 子切片可直接零拷贝挂入 LispString
-        let mid_slice = slice.subslice(64, 600);
-        assert_eq!(slab.refcount(), 3);
-        let mid_str = LispString::from_shared_slab_utf8(mid_slice);
-        assert!(mid_str.is_cow_slab());
-        assert_eq!(mid_str.as_bytes(), &payload.as_bytes()[64..664]);
-        assert_eq!(slab.refcount(), 3);
-        drop(mid_str);
-        assert_eq!(slab.refcount(), 2);
-
-        // 零拷贝挂入 LispString，Clone 仅递增原子引用计数
-        let mut s1 = LispString::from_shared_slab_utf8(slice);
-        assert!(s1.is_cow_slab());
-        assert!(!s1.is_sso());
-        assert!(!s1.has_owned_storage());
-        assert!(!s1.is_borrowed());
-        assert_eq!(slab.refcount(), 2);
-
-        let s2 = s1.clone();
-        assert!(s2.is_cow_slab());
-        assert_eq!(slab.refcount(), 3);
-        assert_eq!(s2.as_bytes(), payload.as_bytes());
-
-        // 反向导出 SharedSlabSlice（供 RopeLeaf::SharedSlice 零拷贝挂回 Buffer）
-        let exported = s1.to_shared_slab_slice().unwrap();
-        assert_eq!(slab.refcount(), 4);
-        assert_eq!(exported.as_bytes(), payload.as_bytes());
-        drop(exported);
-        assert_eq!(slab.refcount(), 3);
-
-        // 写时脱离 CoW：仅 s1 拷贝成新独占 SharedByteSlab 并释放旧 Slab 引用，s2 保持原内容零影响
-        s1.set_byte_same_char_count(0, b'X');
-        assert!(s1.has_owned_storage());
-        assert!(s1.is_cow_slab());
-        assert_eq!(s1.as_bytes()[0], b'X');
-        assert_eq!(s2.as_bytes()[0], b'h');
-        assert_eq!(slab.refcount(), 2);
-
-        drop(s2);
-        assert_eq!(slab.refcount(), 1);
     }
 }
 

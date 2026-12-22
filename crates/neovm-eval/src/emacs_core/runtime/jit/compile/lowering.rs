@@ -1409,20 +1409,19 @@ fn emit_inline_string_aset(
     fb.ins()
         .brif(sso_admitted, store, &[BlockArg::Value(inline_data)], slow, &[]);
 
-    // 分支 B：Non-SSO 独占 SharedByteSlab 原地写（凭 `META_EXCLUSIVE` 免追 `slab_header` 与 `refcount`；
-    // 共享串或刚恢复独占的串退慢路径一次后即 `detach` 或重装 `META_EXCLUSIVE`）
+    // 分支 B：Non-SSO 独占 Box<[u8]> 原地写（`STORAGE_OWNED` 且非 `IMMOVABLE`/`OVERFLOW_LEN`）
     fb.switch_to_block(non_sso_block);
     fb.seal_block(non_sso_block);
     let byte_len = fb
         .ins()
         .uload32(flags, object, (base + LispString::JIT_BYTE_LEN_OFFSET) as i32);
     let non_sso_in_range = fb.ins().icmp(IntCC::UnsignedLessThan, i, byte_len);
-    let cow_bits = band_imm_p(fb, meta, LispString::JIT_META_WRITABLE_COW_MASK as i64);
-    let is_writable_cow = icmp_imm_p(
+    let owned_bits = band_imm_p(fb, meta, LispString::JIT_META_WRITABLE_OWNED_MASK as i64);
+    let is_writable_owned = icmp_imm_p(
         fb,
         IntCC::Equal,
-        cow_bits,
-        LispString::JIT_META_WRITABLE_COW_EXPECTED as i64,
+        owned_bits,
+        LispString::JIT_META_WRITABLE_OWNED_EXPECTED as i64,
     );
     let one_byte_bits = band_imm_p(fb, meta, LispString::JIT_META_ONE_BYTE_MASK as i64);
     let non_sso_one_byte = icmp_imm_p(
@@ -1439,7 +1438,7 @@ fn emit_inline_string_aset(
     let non_sso_code_ok = fb
         .ins()
         .icmp(IntCC::UnsignedLessThanOrEqual, code, non_sso_limit);
-    let ok0 = fb.ins().band(non_sso_in_range, is_writable_cow);
+    let ok0 = fb.ins().band(non_sso_in_range, is_writable_owned);
     let ok1 = fb.ins().band(non_sso_one_byte, non_sso_code_ok);
     let meta_ok = fb.ins().band(ok0, ok1);
     let non_sso_watch = fb.ins().uload8(

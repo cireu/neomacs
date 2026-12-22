@@ -563,24 +563,18 @@ pub fn concat_impl(args: &[Value]) -> EvalResult {
             && count_kind == crate::heap_types::StringCharacterCountKind::Computed
             && total_bytes < u32::MAX as usize
         {
-            // 常规大串直写独占 UniqueSlabBuf，零中间 Vec 二次拷贝
-            let mut buf = crate::shared_slab::UniqueSlabBuf::with_capacity(total_bytes);
+            // 常规大串按精确容量直写 Vec，再经 into_boxed_slice() 零二次拷贝转为 Box<[u8]>
+            let mut buf = Vec::with_capacity(total_bytes);
             for arg in args {
                 if let Some(string) = arg.as_lisp_string() {
                     buf.extend_from_slice(string.as_bytes());
                 }
             }
-            let slice = buf.freeze_to_slice();
-            let size_byte = if dest_multibyte {
-                total_bytes as i64
+            Value::heap_string(if dest_multibyte {
+                crate::heap_types::LispString::from_emacs_bytes_with_chars(buf, result_chars)
             } else {
-                -1
-            };
-            Value::heap_string(crate::heap_types::LispString::from_cow_slab_slice(
-                slice,
-                result_chars,
-                size_byte,
-            ))
+                crate::heap_types::LispString::from_unibyte(buf)
+            })
         } else {
             let mut combined = Vec::with_capacity(if bytes_overflow { 0 } else { total_bytes });
             for arg in args {

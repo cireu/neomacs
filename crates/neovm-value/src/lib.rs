@@ -31,7 +31,6 @@ pub mod quit;
 pub mod random;
 pub mod runtime_root;
 pub mod sequence_copy;
-pub mod shared_slab;
 pub mod string_pos_cache;
 pub mod strings_core;
 pub mod sum_tree;

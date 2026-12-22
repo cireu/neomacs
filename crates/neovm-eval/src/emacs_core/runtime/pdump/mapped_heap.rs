@@ -100,7 +100,7 @@ struct RawStringObj {
     data: usize,
     byte_len: u32,
     char_len: u32,
-    slice_start: u32,
+    _reserved: u32,
     meta_flags: u32,
 }
 
@@ -1712,7 +1712,7 @@ impl MappedHeapBuilder {
             data: data_word,
             byte_len,
             char_len,
-            slice_start: 0,
+            _reserved: 0,
             meta_flags,
         };
         self.write_bytes(offset, bytemuck::bytes_of(&raw));

@@ -5,7 +5,6 @@ fn lisp_string_layout_keeps_24b_compact_non_sso_fields() {
     assert_eq!(LispString::JIT_DATA_OFFSET, 0);
     assert_eq!(LispString::JIT_BYTE_LEN_OFFSET, 8);
     assert_eq!(LispString::JIT_CHAR_LEN_OFFSET, 12);
-    assert_eq!(LispString::JIT_SLICE_START_OFFSET, 16);
     assert_eq!(LispString::JIT_META_FLAGS_OFFSET, 20);
     assert_eq!(LispString::JIT_SSO_CHAR_LEN_OFFSET, 22);
     assert_eq!(LispString::JIT_SSO_TAG_OFFSET, 23);

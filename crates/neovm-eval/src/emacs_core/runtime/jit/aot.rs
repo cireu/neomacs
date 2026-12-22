@@ -163,7 +163,8 @@ pub(crate) const ABI_TAG: u32 = compute_abi_tag();
 // v60: 24B 有头 ConsCell（4B GcHeader + 4B aux，CAR_OFFSET=8, CDR_OFFSET=16）、
 // 统一 16-bit Riptide+Watch 写屏障、LispSymbol 偏移 31 watch_mask（SYMCELL_INLINE_WRITE_MASK=0x0500_FF8F）、
 // 与 VecLikeType 私有高位段（200..=255）。
-const ABI_TAG_VERSION: u32 = 60;
+// v61: LispString 去掉 SharedByteSlab CoW 与 META_EXCLUSIVE，非 SSO 回归独占 Box<[u8]>。
+const ABI_TAG_VERSION: u32 = 61;
 
 /// Format version of the AOT descriptor spec-section + the runtime spec ABI
 /// (`SpecSlot`/`spec_expected` sidecar bases, the loader re-classify+arm protocol).
@@ -348,8 +349,9 @@ const fn compute_abi_tag() -> u32 {
     mix_u64!(neovm_value::heap_types::LispString::JIT_DATA_OFFSET as u64);
     mix_u64!(neovm_value::heap_types::LispString::JIT_BYTE_LEN_OFFSET as u64);
     mix_u64!(neovm_value::heap_types::LispString::JIT_CHAR_LEN_OFFSET as u64);
-    mix_u64!(neovm_value::heap_types::LispString::JIT_SLICE_START_OFFSET as u64);
     mix_u64!(neovm_value::heap_types::LispString::JIT_META_FLAGS_OFFSET as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_META_WRITABLE_OWNED_MASK as u64);
+    mix_u64!(neovm_value::heap_types::LispString::JIT_META_WRITABLE_OWNED_EXPECTED as u64);
     mix_u64!(neovm_value::heap_types::LispString::JIT_SSO_TAG_OFFSET as u64);
     mix_u64!(core::mem::offset_of!(neovm_value::tagged::header::VecLikeHeader, type_tag) as u64);
     mix_u64!(core::mem::size_of::<neovm_value::tagged::header::GcHeader>() as u64);
