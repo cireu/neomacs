@@ -1236,6 +1236,30 @@ impl ObarrayWriteAccess<'_> {
     {
         self.view.replace_symbol_plist_id(symbol, entries);
     }
+    /// 统一三槽安全挂接入口（对齐 `WatchSignal::watch_symbol`，不绕过封闭 World 写边界，未安装堆直接 `panic!`）。
+    #[inline]
+    pub fn watch_symbol(
+        &mut self,
+        id: SymId,
+        slot: neovm_value::tagged::gc::SymbolSlot,
+        signal: &neovm_value::tagged::gc::WatchSignal,
+    ) {
+        let armed = match slot {
+            neovm_value::tagged::gc::SymbolSlot::Function => {
+                self.watch_symbol_fn(id, signal.handle())
+            }
+            neovm_value::tagged::gc::SymbolSlot::Value => {
+                self.watch_symbol_val(id, signal.handle())
+            }
+            neovm_value::tagged::gc::SymbolSlot::Plist => {
+                self.watch_symbol_plist(id, signal.handle())
+            }
+        };
+        assert!(
+            armed,
+            "ObarrayWriteAccess::watch_symbol requires an installed TaggedHeap"
+        );
+    }
 }
 
 /// A non-swappable exclusive capability over the World's obarray view.

@@ -265,9 +265,14 @@ fn compile_entry(
         Err(_) => return Err("codegen_err"),
     };
 
-    // 将本编译单元依赖的全部符号函数槽统一挂入 `WatchParkingLot`（`SYM_WATCH_FN`）。
+    // 将本编译单元依赖的全部符号函数槽经封闭写边界 `ObarrayWriteAccess::watch_symbol` 挂入 `WatchParkingLot`。
+    let mut obarray = ctx.obarray_mut();
     for &sym in &parsed.deps {
-        ctx.obarray.watch_symbol_fn(sym, watch_signal.handle());
+        obarray.watch_symbol(
+            sym,
+            neovm_value::tagged::gc::SymbolSlot::Function,
+            &watch_signal,
+        );
     }
 
     let unit = Rc::new(MiniJitUnit {

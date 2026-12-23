@@ -9,7 +9,7 @@ pub use neovm_value::error::{
 use neovm_value::hashtab::hash_key_to_visible_value;
 use neovm_value::tagged::header::HashTableObj;
 use neovm_value::tagged::value::SymbolMode;
-use neovm_value::value::{HashProbe, HashTableMakeKeyword, ValueKind, VecLikeType};
+use neovm_value::value::{HashTableMakeKeyword, ValueKind, VecLikeType};
 use std::sync::atomic::Ordering;
 
 /// Canonical production/unit descriptor; retain the original Core closure and metadata.
@@ -1336,23 +1336,26 @@ fn builtin_puthash_values_concurrent(
             check_mutable_hash_table(table)?;
             let test = table.as_hash_table().unwrap().test;
             table
-                .with_hash_table_mut_concurrent(|ht| -> Result<(), Flow> {
-                    match ht
-                        .data
-                        .try_probe_for_insert(key_value, test, symbols_with_pos_enabled)?
-                    {
-                        HashProbe::Found(slot) => {
+                .with_hash_table_mut_concurrent_mask(|ht, dirty_mask| -> Result<(), Flow> {
+                    let (hash, existing) = ht.data.try_probe_for_insert_with_hash(
+                        key_value,
+                        test,
+                        symbols_with_pos_enabled,
+                    )?;
+                    match existing {
+                        Some(slot) => {
                             if let Some(stored) = ht.data.slot_value_mut(slot) {
                                 *stored = value;
                             }
                         }
-                        HashProbe::Absent(hash) => {
+                        None => {
                             maybe_resize_hash_table_for_insert(ht, true);
                             let key =
                                 key_value.to_hash_key_for_insert(test, symbols_with_pos_enabled);
                             ht.data.insert_absent(hash, key, key_value, value);
                         }
                     }
+                    *dirty_mask |= neovm_value::tagged::gc::WatchSlotId(hash).bit_mask();
                     Ok(())
                 })
                 .unwrap_or(Ok(()))?;
@@ -1516,10 +1519,15 @@ fn builtin_remhash_values_concurrent(
             check_mutable_hash_table(table)?;
             let test = table.as_hash_table().unwrap().test;
             table
-                .with_hash_table_mut_concurrent(|ht| {
-                    ht.data
-                        .try_remove_by_value(key_value, test, symbols_with_pos_enabled)
-                        .map(|_| ())
+                .with_hash_table_mut_concurrent_mask(|ht, dirty_mask| -> Result<(), Flow> {
+                    if let Some((hash, _)) = ht.data.try_remove_by_value_with_hash(
+                        key_value,
+                        test,
+                        symbols_with_pos_enabled,
+                    )? {
+                        *dirty_mask |= neovm_value::tagged::gc::WatchSlotId(hash).bit_mask();
+                    }
+                    Ok(())
                 })
                 .unwrap_or(Ok(()))?;
             Ok(Value::NIL)
