@@ -394,8 +394,14 @@ struct CachedRowSceneEntry {
     node: Arc<RowSceneNode>,
     /// 不持有 Weak/Arc 引用，彻底避免触发 Layout 侧 `Arc::make_mut` 的 COW 搬移。
     row_ptr: usize,
+    row_appearance_id: u64,
     row_glyph_count: usize,
     row_hash: u64,
+    row_pixel_x_bits: u32,
+    row_pixel_y_bits: u32,
+    row_height_bits: u32,
+    row_ascent_bits: u32,
+    row_line_spacing_bits: u32,
     row_bounds: Rect,
     row_clip: Option<Rect>,
     char_w_bits: u32,
@@ -447,12 +453,15 @@ fn hash_rect(h: &mut FxHasher, r: Rect) {
 }
 
 #[inline]
-fn hash_glyph(h: &mut FxHasher, g: &Glyph) {
+fn hash_glyph(h: &mut FxHasher, row: &GlyphRow, g: &Glyph) {
     g.face_id.hash(h);
     g.bidi_level.hash(h);
     g.wide.hash(h);
     hash_f32(h, g.pixel_width);
     hash_f32(h, g.pixel_height);
+    hash_f32(h, g.pixel_ascent);
+    hash_f32(h, g.vertical_offset_px);
+    g.box_vertical_edges.hash_code().hash(h);
     g.padding.hash(h);
     match &g.glyph_type {
         crate::glyph_matrix::GlyphType::Char { ch } => {
@@ -463,21 +472,52 @@ fn hash_glyph(h: &mut FxHasher, g: &Glyph) {
             1u8.hash(h);
             text.hash(h);
         }
-        crate::glyph_matrix::GlyphType::AutomaticComposite { text, .. } => {
+        crate::glyph_matrix::GlyphType::AutomaticComposite { text, terminal } => {
             2u8.hash(h);
             text.hash(h);
+            terminal.width_cols.hash(h);
+            terminal.cells.len().hash(h);
+            for cell in &terminal.cells {
+                cell.base.hash(h);
+                cell.extenders.hash(h);
+                cell.width_cols.hash(h);
+                cell.source_char_len.hash(h);
+            }
         }
         crate::glyph_matrix::GlyphType::Stretch { width_cols } => {
             3u8.hash(h);
             width_cols.hash(h);
         }
-        crate::glyph_matrix::GlyphType::Image { image_id, .. } => {
+        crate::glyph_matrix::GlyphType::Image {
+            image_id,
+            width_cols,
+            source_rect,
+            margins,
+            opaque_background,
+            presentation,
+        } => {
+            // 必须覆盖 `source_rect`（切片 UV）及边距/底色/展示态：
+            // `insert-sliced-image`（如 Telega 大图与贴纸）的多行等高切片共享同一 `image_id`，
+            // 漏哈希会导致滚动复用同一 `row_slot` 时错画旧切片。
             4u8.hash(h);
             image_id.hash(h);
+            width_cols.hash(h);
+            hash_f32(h, source_rect.x());
+            hash_f32(h, source_rect.y());
+            hash_f32(h, source_rect.width());
+            hash_f32(h, source_rect.height());
+            row.image_margins(*margins)
+                .copied()
+                .unwrap_or_default()
+                .packed()
+                .hash(h);
+            opaque_background.packed().hash(h);
+            presentation.packed().hash(h);
         }
-        crate::glyph_matrix::GlyphType::Glyphless { ch, .. } => {
+        crate::glyph_matrix::GlyphType::Glyphless { ch, presentation } => {
             5u8.hash(h);
             ch.hash(h);
+            (*presentation as u8).hash(h);
         }
         crate::glyph_matrix::GlyphType::Video {
             video_id,
@@ -492,11 +532,15 @@ fn hash_glyph(h: &mut FxHasher, g: &Glyph) {
         crate::glyph_matrix::GlyphType::Xwidget {
             xwidget_id,
             webview_id,
-            ..
+            width_cols,
+            content,
         } => {
             7u8.hash(h);
             xwidget_id.hash(h);
             webview_id.hash(h);
+            width_cols.hash(h);
+            hash_f32(h, content.width_px());
+            hash_f32(h, content.height_px());
         }
         crate::glyph_matrix::GlyphType::Surface {
             surface_id,
@@ -521,10 +565,13 @@ pub fn compute_glyph_row_hash(
     let mut h = FxHasher::default();
     row.enabled.hash(&mut h);
     row.role.hash(&mut h);
+    row.mode_line.hash(&mut h);
+    row.reversed_p.hash(&mut h);
     row.start_col.hash(&mut h);
     hash_f32(&mut h, row.pixel_x);
     hash_f32(&mut h, row.pixel_y);
     hash_f32(&mut h, row.height_px);
+    hash_f32(&mut h, row.line_spacing_px);
     hash_f32(&mut h, row.ascent_px);
     hash_rect(&mut h, row_bounds);
     if let Some(c) = clip {
@@ -541,7 +588,7 @@ pub fn compute_glyph_row_hash(
     for area in &row.glyphs {
         area.len().hash(&mut h);
         for g in area {
-            hash_glyph(&mut h, g);
+            hash_glyph(&mut h, row, g);
         }
     }
     h.finish()
@@ -973,8 +1020,14 @@ impl FrameDisplayState {
                     CachedRowSceneEntry {
                         node: Arc::clone(&prev.node),
                         row_ptr: 0,
+                        row_appearance_id: 0,
                         row_glyph_count: 0,
                         row_hash: 0,
+                        row_pixel_x_bits: 0,
+                        row_pixel_y_bits: 0,
+                        row_height_bits: 0,
+                        row_ascent_bits: 0,
+                        row_line_spacing_bits: 0,
                         row_bounds: bounds,
                         row_clip: Some(bounds),
                         char_w_bits: self.char_width.to_bits(),
@@ -1019,8 +1072,14 @@ impl FrameDisplayState {
                 CachedRowSceneEntry {
                     node: Arc::clone(&node),
                     row_ptr: 0,
+                    row_appearance_id: 0,
                     row_glyph_count: 0,
                     row_hash: 0,
+                    row_pixel_x_bits: 0,
+                    row_pixel_y_bits: 0,
+                    row_height_bits: 0,
+                    row_ascent_bits: 0,
+                    row_line_spacing_bits: 0,
                     row_bounds: bounds,
                     row_clip: Some(bounds),
                     char_w_bits: self.char_width.to_bits(),
@@ -1064,18 +1123,31 @@ impl FrameDisplayState {
                 build_stats.total_rows += 1;
 
                 // O(1) 快速复用路径：Layout 标记该行未改（RowDamage::Reused）且底层 GlyphRow 指针、
-                // 字形数、布局哈希与几何完全一致时，跳过逐字符哈希与物化，直接复用旧 RowSceneNode。
+                // 外观身份、字形数、布局哈希、行级几何（pixel_x/y/height/ascent/line_spacing）
+                // 与窗口裁剪几何完全一致时，跳过逐字符哈希与物化，直接复用旧 RowSceneNode。
                 let cur_ptr = matrix_row.as_ptr() as usize;
+                let cur_appearance_id = glyph_row.appearance_id();
                 let cur_glyph_count = glyph_row.total_glyphs();
                 let cur_row_hash = glyph_row.hash;
+                let cur_pixel_x_bits = glyph_row.pixel_x.to_bits();
+                let cur_pixel_y_bits = glyph_row.pixel_y.to_bits();
+                let cur_height_bits = glyph_row.height_px.to_bits();
+                let cur_ascent_bits = glyph_row.ascent_px.to_bits();
+                let cur_line_spacing_bits = glyph_row.line_spacing_px.to_bits();
                 let prev_entry = reuse.entries.get(&row_id);
                 let fast_ptr_hit = prev_entry.is_some_and(|prev| {
                     matches!(
                         entry.matrix.row_damage(row_idx),
                         crate::glyph_matrix::RowDamage::Reused
                     ) && prev.row_ptr == cur_ptr
+                        && prev.row_appearance_id == cur_appearance_id
                         && prev.row_glyph_count == cur_glyph_count
                         && prev.row_hash == cur_row_hash
+                        && prev.row_pixel_x_bits == cur_pixel_x_bits
+                        && prev.row_pixel_y_bits == cur_pixel_y_bits
+                        && prev.row_height_bits == cur_height_bits
+                        && prev.row_ascent_bits == cur_ascent_bits
+                        && prev.row_line_spacing_bits == cur_line_spacing_bits
                         && prev.row_bounds == row_bounds
                         && prev.row_clip == row_clip
                         && prev.char_w_bits == char_w_bits
@@ -1170,8 +1242,14 @@ impl FrameDisplayState {
                     CachedRowSceneEntry {
                         node: Arc::clone(&node),
                         row_ptr: cur_ptr,
+                        row_appearance_id: cur_appearance_id,
                         row_glyph_count: cur_glyph_count,
                         row_hash: cur_row_hash,
+                        row_pixel_x_bits: cur_pixel_x_bits,
+                        row_pixel_y_bits: cur_pixel_y_bits,
+                        row_height_bits: cur_height_bits,
+                        row_ascent_bits: cur_ascent_bits,
+                        row_line_spacing_bits: cur_line_spacing_bits,
                         row_bounds,
                         row_clip,
                         char_w_bits,
@@ -1576,5 +1654,126 @@ mod tests {
         );
         assert_eq!(total_rebuilt, iters as u32);
         assert_eq!(total_reused, (iters * (rows - 1)) as u32);
+    }
+
+    #[test]
+    fn scene_ir_sliced_image_scroll_does_not_collide_on_same_image_id() {
+        use crate::face::Face;
+        use crate::glyph_matrix::RowDamage;
+        use crate::image::{ImageGlyphPresentation, ImageOpaqueBackground, ImageSourceRect};
+
+        let make_slice_state = |slices: &[ImageSourceRect]| {
+            let mut state = FrameDisplayState::new(80, 10, 8.0, 20.0);
+            state.faces.insert(FaceId::new(0), Face::new(FaceId::new(0)));
+            let mut matrix = GlyphMatrix::new(slices.len(), 80);
+            for (r, &source_rect) in slices.iter().enumerate() {
+                let row = MatrixRow::make_mut(&mut matrix.rows[r]);
+                row.enabled = true;
+                row.role = GlyphRowRole::Text;
+                row.pixel_y = r as f32 * 20.0;
+                row.height_px = 20.0;
+                row.ascent_px = 16.0;
+                let margins = row.intern_image_margins(Default::default()).unwrap();
+                let mut g = Glyph::stretch(20, FaceId::new(0)).with_pixel_geometry(160.0, 20.0, 16.0);
+                g.glyph_type = GlyphType::Image {
+                    image_id: 77,
+                    width_cols: 20,
+                    source_rect,
+                    margins,
+                    opaque_background: ImageOpaqueBackground::new(None),
+                    presentation: ImageGlyphPresentation::Texture,
+                };
+                row.glyphs[1].push(g);
+                matrix.set_row_damage(r, RowDamage::New);
+            }
+            let bounds = Rect::new(0.0, 0.0, 640.0, slices.len() as f32 * 20.0);
+            state.window_matrices.push(WindowMatrixEntry {
+                window_id: DisplayWindowId::new(1),
+                matrix,
+                pixel_bounds: bounds,
+                text_pixel_bounds: bounds,
+                text_clip_bounds: Some(bounds),
+                selected: true,
+            });
+            state
+        };
+
+        let s0 = ImageSourceRect::new(0.0, 0.0, 1.0, 0.25).unwrap();
+        let s1 = ImageSourceRect::new(0.0, 0.25, 1.0, 0.25).unwrap();
+        let s2 = ImageSourceRect::new(0.0, 0.50, 1.0, 0.25).unwrap();
+        let s3 = ImageSourceRect::new(0.0, 0.75, 1.0, 0.25).unwrap();
+
+        let mut reuse = RowSceneReuseCache::new();
+        let state1 = make_slice_state(&[s0, s1, s2, s3]);
+        let scene1 = state1.to_scene(&mut reuse);
+        assert_eq!(scene1.windows[0].body_rows[0].primitives.images[0].source_rect, s0);
+        assert_eq!(scene1.windows[0].body_rows[1].primitives.images[0].source_rect, s1);
+        assert_eq!(scene1.windows[0].body_rows[2].primitives.images[0].source_rect, s2);
+        assert_eq!(scene1.windows[0].body_rows[3].primitives.images[0].source_rect, s3);
+
+        // 模拟向上滚动 1 行：相同 image_id、相同尺寸与相同 row_slot 换上了不同 source_rect
+        let state2 = make_slice_state(&[s1, s2, s3, s0]);
+        let scene2 = state2.to_scene(&mut reuse);
+        assert_eq!(
+            scene2.build_stats.rebuilt_rows, 4,
+            "不同 source_rect 的图片切片行不得命中上一帧同槽位缓存"
+        );
+        assert_eq!(scene2.build_stats.reused_rows, 0);
+        assert_eq!(scene2.windows[0].body_rows[0].primitives.images[0].source_rect, s1);
+        assert_eq!(scene2.windows[0].body_rows[1].primitives.images[0].source_rect, s2);
+        assert_eq!(scene2.windows[0].body_rows[2].primitives.images[0].source_rect, s3);
+        assert_eq!(scene2.windows[0].body_rows[3].primitives.images[0].source_rect, s0);
+        assert_ne!(
+            scene1.windows[0].body_rows[0].content_hash,
+            scene2.windows[0].body_rows[0].content_hash
+        );
+    }
+
+    #[test]
+    fn scene_ir_pointer_fast_path_rebuilds_when_row_pixel_y_shifts() {
+        use crate::face::Face;
+        use crate::glyph_matrix::RowDamage;
+
+        let mut state = FrameDisplayState::new(80, 10, 8.0, 16.0);
+        state.faces.insert(FaceId::new(0), Face::new(FaceId::new(0)));
+        let mut matrix = GlyphMatrix::new(2, 80);
+        for r in 0..2 {
+            let row = MatrixRow::make_mut(&mut matrix.rows[r]);
+            row.enabled = true;
+            row.role = GlyphRowRole::Text;
+            row.pixel_y = r as f32 * 16.0;
+            row.height_px = 16.0;
+            row.ascent_px = 12.0;
+            let mut g = Glyph::char('A', FaceId::new(0), r);
+            g.pixel_width = 8.0;
+            row.glyphs[1].push(g);
+            matrix.set_row_damage(r, RowDamage::Reused);
+        }
+        let bounds = Rect::new(0.0, 0.0, 640.0, 160.0);
+        state.window_matrices.push(WindowMatrixEntry {
+            window_id: DisplayWindowId::new(1),
+            matrix,
+            pixel_bounds: bounds,
+            text_pixel_bounds: bounds,
+            text_clip_bounds: Some(bounds),
+            selected: true,
+        });
+
+        let mut reuse = RowSceneReuseCache::new();
+        let scene1 = state.to_scene(&mut reuse);
+        assert_eq!(scene1.windows[0].body_rows[1].bounds.y, 16.0);
+
+        // 原地修改第 1 行的 pixel_y（模拟 vscroll 或上方图片高度变更）但保持 RowDamage::Reused 与同指针
+        let ptr_before = state.window_matrices[0].matrix.rows[1].as_ptr();
+        MatrixRow::make_mut(&mut state.window_matrices[0].matrix.rows[1]).pixel_y = 28.0;
+        assert_eq!(ptr_before, state.window_matrices[0].matrix.rows[1].as_ptr());
+
+        let scene2 = state.to_scene(&mut reuse);
+        assert_eq!(
+            scene2.windows[0].body_rows[1].bounds.y, 28.0,
+            "行 pixel_y 位移后指针快路径必须失效并更新行几何"
+        );
+        assert_eq!(scene2.build_stats.rebuilt_rows, 1);
+        assert_eq!(scene2.build_stats.reused_rows, 1);
     }
 }
