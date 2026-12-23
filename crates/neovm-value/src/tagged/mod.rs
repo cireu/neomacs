@@ -23,15 +23,15 @@ pub mod transport;
 pub mod value;
 pub use value::SymbolMode;
 
-/// 统一 Watch 安全对外模块（聚合 Layer 1 粗域 `DomainMask` + Layer 2 精确 `WatchSignal` / 64-bit 槽位 Bloom + `WatchGuard`）。
+/// 统一 Watch 安全对外模块（聚合 Layer 1 粗域 `DomainMask` + Layer 2 精确 `WatchSignal` / 64-bit 槽位 Bloom + `WatchGuard` / `WatchScope`）。
 pub mod watch {
     pub use super::cons_cell::sink::ConsSlot;
     pub use super::gc::{
         CharTableSlot, DisplayEpochSnapshot, DisplayWatchSnapshot, DomainMask, DomainWatchEpochs,
         HeapWatchTarget, StringSlot, SymbolSlot, WATCH_SHARDS, WatchGuard, WatchHandle, WatchKey,
-        WatchParkingLot, WatchResult, WatchSignal, WatchSlotId, range_mask_u64, watch_domain,
-        watch_domain_graph, watch_heap_graph, watch_heap_object, watch_heap_object_domain,
-        watch_heap_object_mask,
+        WatchParkingLot, WatchResult, WatchScope, WatchSignal, WatchSlotId, range_mask_u64,
+        watch_domain, watch_domain_graph, watch_heap_graph, watch_heap_object,
+        watch_heap_object_domain, watch_heap_object_mask,
     };
 }
 

@@ -180,8 +180,23 @@ fn sub_char_table_set(table: Value, c: i64, value: Value, is_uniprop: bool) {
     };
     sub_char_table_set(child, c, value, is_uniprop);
 }
+#[inline]
+fn fire_char_table_root_mask_watch(table: Value, dirty_mask: u64) {
+    if dirty_mask == 0 {
+        return;
+    }
+    if let Some(obj) = table.as_char_table_obj() {
+        crate::tagged::gc::fire_heap_mask_watch_if_needed(
+            obj as *const crate::tagged::header::CharTableObj as usize,
+            &obj.header.gc,
+            dirty_mask,
+        );
+    }
+}
 #[doc(hidden)]
 pub fn char_table_set_char_direct(table: Value, c: i64, value: Value, mode: SymbolMode) {
+    use crate::tagged::gc::CharTableSlot;
+
     bump_char_table_write_tick();
     crate::tagged::mutate::LispCollectionRevision::changed(table);
     let Some(obj) = table.as_char_table_obj() else {
@@ -189,6 +204,10 @@ pub fn char_table_set_char_direct(table: Value, c: i64, value: Value, mode: Symb
     };
     if (0..CT_ASCII_CACHE_LEN as i64).contains(&c) && is_sub_char_table(obj.ascii.get()) {
         sub_char_table_set_slot(obj.ascii.get(), c as usize, value);
+        // 写后在根 CharTableObj 上发射专用深层子表写位 `SUBTABLE_WRITE_MASK`（bit 55）：
+        // - 精准唤醒整表监听者（`u64::MAX`）；
+        // - ASCII 路径与同表其它 ASCII 字符监听者由 `obj.ascii` 上的精确槽位控制，0 误唤醒。
+        fire_char_table_root_mask_watch(table, CharTableSlot::SUBTABLE_WRITE_MASK);
         return;
     }
 
@@ -205,6 +224,10 @@ pub fn char_table_set_char_direct(table: Value, c: i64, value: Value, mode: Symb
     if (0..CT_ASCII_CACHE_LEN as i64).contains(&c) {
         set_char_table_ascii(table, char_table_ascii(table, mode));
     }
+    // 写后对根 CharTableObj 发射专用深层子表写位（bit 55）：
+    // 与 `Content(0..64)` / `Default` / `Parent` / `Ascii` / `Extra` 均 0% 碰撞，
+    // 保证单字符路径与 ASCII 路径监听 0 误唤醒，同时整表监听者（`u64::MAX`）O(1) 捕获所有深层修改。
+    fire_char_table_root_mask_watch(table, CharTableSlot::SUBTABLE_WRITE_MASK);
 }
 fn sub_char_table_set_range(table: Value, from: i64, to: i64, value: Value, is_uniprop: bool) {
     // Scalars only: every read of `contents` below re-derives its shared
@@ -272,6 +295,8 @@ pub fn char_table_set_range_direct(
     value: Value,
     mode: SymbolMode,
 ) {
+    use crate::tagged::gc::CharTableSlot;
+
     if from == to {
         char_table_set_char_direct(table, from, value, mode);
         return;
@@ -306,6 +331,7 @@ pub fn char_table_set_range_direct(
     if from < CT_ASCII_CACHE_LEN as i64 {
         set_char_table_ascii(table, char_table_ascii(table, mode));
     }
+    fire_char_table_root_mask_watch(table, CharTableSlot::SUBTABLE_WRITE_MASK);
 }
 fn uniprop_table_uncompress(table: Value, idx: usize) -> Option<Value> {
     let obj = table.as_sub_char_table_obj()?;
@@ -444,13 +470,97 @@ pub fn watch_char_table_ascii_path(
         "WatchSignal::watch_char_table_ascii requires a char-table"
     );
     let mut visited: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
-    watch_char_table_ascii_path_inner(sig, table, mode, &mut visited);
+    watch_char_table_ascii_path_inner(sig, table, mode, false, &mut visited);
+}
+
+/// 沿 `parent` 链为 `CharTable`（典型如 `syntax-table`）订阅纯 ASCII 路径，
+/// 并同步监听 `0..128` 槽位中存放的可变 `Cons` 描述符（覆盖 `(setcar (aref st ?a) n)` 原地修改）。
+#[doc(hidden)]
+pub fn watch_char_table_ascii_with_cons_path(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    mode: SymbolMode,
+) {
+    assert!(
+        table.is_char_table(),
+        "WatchSignal::watch_char_table_ascii_with_cons requires a char-table"
+    );
+    let mut visited: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    watch_char_table_ascii_path_inner(sig, table, mode, true, &mut visited);
+}
+
+/// 沿 `parent` 链为 `CharTable` 订阅整张表（含所有非 ASCII 平面）：
+/// - 对 `parent` 链上每张根表挂 `Object(cur)`（配合 `char_table_set_*` 的根表平面唤醒，O(1) 覆盖全部深层子表修改，无需遍历上万叶子）；
+/// - 同步对 `cur.ascii` 挂 `Object`（覆盖 `#1=#^^[...]` 跨表别名直写 ASCII 子表）；
+/// - 若为 `case-table`，同步递归订阅 `Extra(0..3)`（upcase/canon/eqv）。
+#[doc(hidden)]
+pub fn watch_char_table_whole_path(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    mode: SymbolMode,
+) {
+    assert!(
+        table.is_char_table(),
+        "WatchSignal::watch_char_table_whole requires a char-table"
+    );
+    let mut visited: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    watch_char_table_whole_path_inner(sig, table, mode, &mut visited);
+}
+
+fn watch_char_table_whole_path_inner(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    mode: SymbolMode,
+    visited: &mut smallvec::SmallVec<[usize; 8]>,
+) {
+    use crate::tagged::gc::HeapWatchTarget;
+
+    let mut cur = table;
+    while cur.is_char_table() {
+        let bits = cur.bits();
+        if visited.contains(&bits) {
+            break;
+        }
+        visited.push(bits);
+
+        // 先 arm 整表再读取载荷，严格满足 R2 -> R3 防 Lost Wakeup。
+        sig.watch_or_object(HeapWatchTarget::Object(cur));
+        let Some(obj) = cur.as_char_table_obj() else {
+            break;
+        };
+        let ascii = obj.ascii.get();
+        if ascii.is_heap_object() {
+            sig.watch_or_object(HeapWatchTarget::Object(ascii));
+        }
+        let defalt = obj.defalt.get();
+        if defalt.is_heap_object() {
+            sig.watch_or_object(HeapWatchTarget::Object(defalt));
+        }
+        if obj.purpose.get().as_symbol_id(mode) == Some(case_table_sym_id()) {
+            let extra_len = obj.extras.len().min(3);
+            let mut extra_tables: smallvec::SmallVec<[Value; 3]> = smallvec::SmallVec::new();
+            for idx in 0..extra_len {
+                if let Some(ex) = obj.extras.get(idx).copied() {
+                    if ex.is_char_table() {
+                        extra_tables.push(ex);
+                    } else if ex.is_heap_object() {
+                        sig.watch_or_object(HeapWatchTarget::Object(ex));
+                    }
+                }
+            }
+            for ex_tbl in extra_tables {
+                watch_char_table_whole_path_inner(sig, ex_tbl, mode, visited);
+            }
+        }
+        cur = obj.parent.get();
+    }
 }
 
 fn watch_char_table_ascii_path_inner(
     sig: &crate::tagged::gc::WatchSignal,
     table: Value,
     mode: SymbolMode,
+    watch_ascii_cons: bool,
     visited: &mut smallvec::SmallVec<[usize; 8]>,
 ) {
     use crate::tagged::gc::{CharTableSlot, HeapWatchTarget};
@@ -483,6 +593,20 @@ fn watch_char_table_ascii_path_inner(
         let ascii = obj.ascii.get();
         if ascii.is_heap_object() {
             sig.watch_or_object(HeapWatchTarget::Object(ascii));
+            if watch_ascii_cons
+                && let Some(sub) = ascii.as_sub_char_table_obj()
+            {
+                let mut seen_cons: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+                for &entry in sub.contents.iter().take(CT_ASCII_CACHE_LEN) {
+                    if entry.is_cons() {
+                        let ebits = entry.bits();
+                        if !seen_cons.contains(&ebits) {
+                            seen_cons.push(ebits);
+                            sig.watch_or_object(HeapWatchTarget::Object(entry));
+                        }
+                    }
+                }
+            }
         }
         let defalt = obj.defalt.get();
         if defalt.is_heap_object() {
@@ -508,7 +632,7 @@ fn watch_char_table_ascii_path_inner(
                 }
             }
             for ex_tbl in extra_tables {
-                watch_char_table_ascii_path_inner(sig, ex_tbl, mode, visited);
+                watch_char_table_ascii_path_inner(sig, ex_tbl, mode, watch_ascii_cons, visited);
             }
         }
 

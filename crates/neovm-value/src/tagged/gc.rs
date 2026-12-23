@@ -67,8 +67,8 @@ pub(crate) mod watch_lot;
 pub use watch_lot::{
     CharTableSlot, DisplayEpochSnapshot, DisplayWatchSnapshot, DomainMask, DomainWatchEpochs,
     HeapWatchTarget, StringSlot, SymbolSlot, WATCH_SHARDS, WatchGuard, WatchHandle, WatchKey,
-    WatchParkingLot, WatchResult, WatchSignal, WatchSlotId, range_mask_u64, watch_domain,
-    watch_domain_graph, watch_heap_graph, watch_heap_object_domain,
+    WatchParkingLot, WatchResult, WatchScope, WatchSignal, WatchSlotId, range_mask_u64,
+    watch_domain, watch_domain_graph, watch_heap_graph, watch_heap_object_domain,
 };
 pub use super::heap_ref::{HeapMut, HeapRef};
 #[doc(hidden)]

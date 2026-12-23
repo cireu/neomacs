@@ -115,9 +115,11 @@ pub const fn range_mask_u64(lo: u64, hi: u64) -> u64 {
 }
 
 /// `CharTableObj` 无碰撞槽位枚举：
-/// - 全部 17 个 Unicode 平面（`Contents(0..17)`）及 `Contents(17..56)` 独占 bits `0..56`；
-/// - 高位内部平面 `Contents(56..64)` 折叠至 bits `48..56`；
-/// - `Default`/`Parent`/`Purpose`/`Ascii`/`Extra(0..2)` 独占 bits `56..63`，与 Unicode 平面 0% 碰撞。
+/// - 全部 17 个 Unicode 平面（`Contents(0..17)`）及 `Contents(17..55)` 独占 bits `0..55`；
+/// - 高位内部平面 `Contents(55..64)` 折叠至 bits `46..55`；
+/// - bit `55` 专用于深层 `SubCharTable` 原地写入冒泡到根表（[`Self::SUBTABLE_WRITE_MASK`]），
+///   仅唤醒整表监听者（`u64::MAX`），与 `Content` / `Default` / `Parent` / `Ascii` / `Extra` 0% 碰撞；
+/// - `Default`/`Parent`/`Purpose`/`Ascii`/`Extra(0..=3)` 独占 bits `56..=63`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CharTableSlot {
     Default,
@@ -129,8 +131,10 @@ pub enum CharTableSlot {
 }
 
 impl CharTableSlot {
-    /// `CharTableObj::contents[0..64]` 全覆盖掩码（bits `0..56`，绝不误杀表头与 `extras` 槽）。
-    pub const ALL_CONTENTS_MASK: u64 = range_mask_u64(0, 55);
+    /// `CharTableObj::contents[0..64]` 全覆盖掩码（bits `0..55`，绝不误杀表头、`extras` 与 `SUBTABLE_WRITE_MASK`）。
+    pub const ALL_CONTENTS_MASK: u64 = range_mask_u64(0, 54);
+    /// 深层 `SubCharTable` 原地写冒泡位（bit 55）：仅命中整表监听（`u64::MAX`），不误伤单字符/ASCII 路径监听。
+    pub const SUBTABLE_WRITE_MASK: u64 = 1u64 << 55;
     /// `CharTableObj::extras[..]` 全覆盖掩码（bits `60..64`，绝不误杀 `contents` 与表头槽）。
     pub const ALL_EXTRAS_MASK: u64 = range_mask_u64(60, 63);
 
@@ -143,10 +147,10 @@ impl CharTableSlot {
             Self::Ascii => 59,
             Self::Content(idx) => {
                 assert!(idx < 64, "CharTableSlot::Content index out of range (0..64)");
-                if idx < 56 {
+                if idx < 55 {
                     idx as u32
                 } else {
-                    48 + ((idx & 7) as u32)
+                    46 + ((idx - 55) as u32)
                 }
             }
             Self::Extra(idx) => match idx {
@@ -171,13 +175,13 @@ impl CharTableSlot {
         }
         let end = if hi >= 64 { 63 } else { hi };
         let mut mask = 0u64;
-        if lo < 56 {
-            let low_end = if end < 56 { end } else { 55 };
+        if lo < 55 {
+            let low_end = if end < 55 { end } else { 54 };
             mask |= range_mask_u64(lo as u64, low_end as u64);
         }
-        if end >= 56 {
-            let high_start = if lo >= 56 { lo } else { 56 };
-            mask |= range_mask_u64(48 + (high_start - 56) as u64, 48 + (end - 56) as u64);
+        if end >= 55 {
+            let high_start = if lo >= 55 { lo } else { 55 };
+            mask |= range_mask_u64(46 + (high_start - 55) as u64, 46 + (end - 55) as u64);
         }
         mask
     }
@@ -621,6 +625,19 @@ impl WatchSignal {
         crate::chartab::watch_char_table_ascii_path(self, table, mode);
     }
 
+    /// 组合助手：沿 `parent` 链为 `CharTable`（典型如 `syntax-table`）订阅纯 ASCII 路径，
+    /// 并同步监听 `0..128` 槽位内各 `Cons` 条目（捕获 `(setcar (aref st ?a) n)` 原地修改）。
+    #[inline]
+    pub fn watch_char_table_ascii_with_cons(&self, table: TaggedValue, mode: SymbolMode) {
+        crate::chartab::watch_char_table_ascii_with_cons_path(self, table, mode);
+    }
+
+    /// 组合助手：沿 `parent` 链为 `CharTable` 订阅整表变更（O(1) 根表挂接，覆盖全部深层子表写入；非 char-table 直接 `panic!`）。
+    #[inline]
+    pub fn watch_char_table_whole(&self, table: TaggedValue, mode: SymbolMode) {
+        crate::chartab::watch_char_table_whole_path(self, table, mode);
+    }
+
     /// 组合助手：沿 `parent` 链为 `CharTable` 订阅单字符 `ch` 完整查找路径（非 char-table 直接 `panic!`）。
     #[inline]
     pub fn watch_char_table_char(&self, table: TaggedValue, ch: i64, mode: SymbolMode) {
@@ -983,33 +1000,48 @@ impl WatchParkingLot {
         woken
     }
 
-    /// 原语 3：GC STW Sweep 阶段免锁摘除单个死对象条目（防地址复用 ABA 与残留泄漏）。
+    /// 原语 3：GC STW Sweep 阶段免锁摘除单个死对象条目，并唤醒残留的存活弱监听者。
+    ///
+    /// 死亡即唤醒保证了所有非 GC 根的 raw-bits 弱键缓存（如 `SYNTAX_FLAT_ASCII_*` /
+    /// `FOLD_LITERAL_PLAN_CACHE`）在对象死亡且槽位即将复用时自动失效，彻底杜绝地址复用 ABA。
     #[inline]
     pub fn forget_unlocked(&mut self, key: WatchKey) -> bool {
-        let removed = self.buckets[Self::bucket_index(key)]
+        let Some(slot) = self.buckets[Self::bucket_index(key)]
             .lock
             .get_mut()
             .remove(&key)
-            .is_some();
-        if removed && key.is_heap_object() {
+        else {
+            return false;
+        };
+        if key.is_heap_object() {
             let cur = self.heap_entry_count.get_mut();
             *cur = cur.saturating_sub(1);
         }
-        removed
+        for w in slot.watchers {
+            let _ = w.handle.wake();
+        }
+        true
     }
 
-    /// 线程安全摘除（供无 `&mut TaggedHeap` 的冷路径清理使用，如死 Symbol 释放）。
+    /// 线程安全摘除（供无 `&mut TaggedHeap` 的冷路径清理使用，如死 Symbol 释放）；
+    /// 放锁后唤醒残留的存活弱监听者防地址/SymId 复用 ABA。
     #[inline]
     pub fn forget(&self, key: WatchKey) -> bool {
-        let removed = self.buckets[Self::bucket_index(key)]
-            .lock
-            .write()
-            .remove(&key)
-            .is_some();
-        if removed && key.is_heap_object() {
-            self.heap_entry_count.fetch_sub(1, Ordering::Relaxed);
+        let removed = {
+            let mut map = self.buckets[Self::bucket_index(key)].lock.write();
+            let slot = map.remove(&key);
+            if slot.is_some() && key.is_heap_object() {
+                self.heap_entry_count.fetch_sub(1, Ordering::Relaxed);
+            }
+            slot
+        };
+        let Some(slot) = removed else {
+            return false;
+        };
+        for w in slot.watchers {
+            let _ = w.handle.wake();
         }
-        removed
+        true
     }
 
     /// 清理已被回收的未驻留 Symbol 在三槽上残留的全部监听条目。
@@ -1184,6 +1216,102 @@ impl WatchGuard {
     #[inline(always)]
     pub fn is_cancelled(&self) -> bool {
         !self.is_valid()
+    }
+}
+
+/// 词法结构化并发 `WatchScope`：
+///
+/// 将主线程依赖订阅（Layer 1 粗域 `DomainMask` + Layer 2 精确 [`WatchSignal`]）与后台并发子任务
+/// （如 `std::thread::scope` / `MvComputePool` 协作取消）绑定到同一个词法作用域：
+/// - 在作用域内通过 [`Self::signal`] 挂载任意堆/符号/表依赖，通过 [`Self::child_guard`] 派发给后台 worker；
+/// - 任何被监听数据突变、粗域推进、主动 [`Self::cancel`]，或作用域提前退出/展开（`Drop`），
+///   都会令全部派发出的 `WatchGuard` 立刻变为 `is_cancelled() == true`，杜绝孤儿计算。
+#[derive(Debug)]
+pub struct WatchScope {
+    root_guard: WatchGuard,
+    signal: WatchSignal,
+    cancel_on_drop: bool,
+}
+
+impl WatchScope {
+    /// 创建纯精确信号作用域（无需已安装堆即可使用，适合通用结构化取消）。
+    #[inline]
+    pub fn new() -> Self {
+        let signal = WatchSignal::new();
+        let root_guard = WatchGuard::from_signal(signal.clone());
+        Self {
+            root_guard,
+            signal,
+            cancel_on_drop: true,
+        }
+    }
+
+    /// 创建粗细混合作用域：同时绑定粗域 `domains` 快照与精确 [`WatchSignal`]（未安装堆时返回 `None`）。
+    #[inline]
+    pub fn with_domains(domains: DomainMask) -> Option<Self> {
+        let signal = WatchSignal::new();
+        let root_guard = WatchGuard::combined(domains, signal.clone())?;
+        Some(Self {
+            root_guard,
+            signal,
+            cancel_on_drop: true,
+        })
+    }
+
+    /// 获取本作用域共享的精确 [`WatchSignal`]，供在派发任务前（`R2 -> R3`）挂载全部依赖。
+    #[inline]
+    pub fn signal(&self) -> &WatchSignal {
+        &self.signal
+    }
+
+    /// 派发一枚 `Send + Sync` 的子任务取消令牌（与本作用域同生共死）。
+    #[inline]
+    pub fn child_guard(&self) -> WatchGuard {
+        self.root_guard.clone()
+    }
+
+    /// 检查本作用域是否仍然有效（未被依赖写脏、未被取消、粗域未推进）。
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.root_guard.is_valid()
+    }
+
+    /// 检查本作用域是否已被取消。
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.root_guard.is_cancelled()
+    }
+
+    /// 显式取消本作用域及所有已派发子令牌。
+    #[inline]
+    pub fn cancel(&self) {
+        self.signal.bump();
+    }
+
+    /// 若作用域在收尾时依然有效，则提交并交出持久化的 [`WatchGuard`]（供写入缓存），
+    /// 同时解除 `Drop` 自动取消；若期间已失效则返回 `None` 并在 `Drop` 时通知残余子任务取消。
+    #[inline]
+    pub fn commit(mut self) -> Option<WatchGuard> {
+        if self.root_guard.is_valid() {
+            self.cancel_on_drop = false;
+            Some(self.root_guard.clone())
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for WatchScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WatchScope {
+    fn drop(&mut self) {
+        if self.cancel_on_drop {
+            self.signal.bump();
+        }
     }
 }
 
@@ -1493,7 +1621,7 @@ mod tests {
         assert!(!sig_val.is_dirty());
         assert_eq!(mask.load(Ordering::Relaxed), crate::symbol::SYM_WATCH_VAL);
 
-        // STW Sweep 免锁清理死堆对象，同步维护 heap_entry_count
+        // STW Sweep 免锁清理死堆对象：同步维护 heap_entry_count，并唤醒存活弱监听者防 ABA
         let hdr = GcHeader::new(HeapObjectKind::String);
         let dead_addr = 0x4000_0020usize;
         let sig_dead = WatchSignal::new();
@@ -1501,7 +1629,10 @@ mod tests {
         assert!(lot.has_heap_entries());
         assert!(lot.forget_unlocked(WatchKey::heap_object(dead_addr)));
         assert!(!lot.has_heap_entries());
-        assert!(!sig_dead.is_dirty());
+        assert!(
+            sig_dead.is_dirty(),
+            "forget_unlocked must wake surviving weak watchers to prevent raw-bits ABA"
+        );
         assert!(!lot.forget_unlocked(WatchKey::heap_object(dead_addr)));
     }
 
@@ -2282,7 +2413,10 @@ mod tests {
             !heap.watch_lot().has_heap_entries(),
             "STW sweep must evict dead slot-watched vector without ABA leak"
         );
-        assert!(!sig_dead.is_dirty());
+        assert!(
+            sig_dead.is_dirty(),
+            "STW sweep must wake surviving unrooted watcher on dead object to block address-reuse ABA"
+        );
 
         // 2. 触发粘性禁用后回收并重新分配：新对象槽复用时冷头标志必须清零，不继承旧禁用态
         let inhibited_addr = {
@@ -2333,5 +2467,115 @@ mod tests {
             "expected vector arena to reuse reclaimed slot within 64 allocations"
         );
         drop(keep_alive);
+    }
+
+    #[test]
+    fn char_table_root_plane_watch_whole_vs_ascii_and_syntax_cons_mutation() {
+        use crate::chartab::char_table_set_char_direct;
+        use crate::tagged::gc::{TestHeap, set_tagged_heap};
+        use crate::tagged::mutate::set_cons_car;
+        use crate::value::Value;
+
+        let mut heap = TestHeap::new();
+        set_tagged_heap(&mut heap);
+
+        let st = Value::make_char_table(Value::symbol("syntax-table"), Value::NIL, 0);
+        // 先写入一条 ASCII 语法 cons 与一条非 ASCII 条目，触发子表实体化
+        let entry_a = Value::cons(Value::fixnum(2), Value::NIL);
+        char_table_set_char_direct(st, b'a' as i64, entry_a, SymbolMode::Bare);
+        char_table_set_char_direct(st, 0x03B1, Value::cons(Value::fixnum(2), Value::NIL), SymbolMode::Bare);
+
+        let sig_ascii = WatchSignal::new();
+        let sig_ascii_cons = WatchSignal::new();
+        let sig_whole = WatchSignal::new();
+        sig_ascii.watch_char_table_ascii(st, SymbolMode::Bare);
+        sig_ascii_cons.watch_char_table_ascii_with_cons(st, SymbolMode::Bare);
+        sig_whole.watch_char_table_whole(st, SymbolMode::Bare);
+
+        // 1. 写入已存在的深层非 ASCII 子表（0x03B1）：
+        //    - 整表监听者必须经根表平面位立即唤醒；
+        //    - ASCII 监听者（含带 cons 变体）必须 0 误唤醒！
+        char_table_set_char_direct(st, 0x03B1, Value::cons(Value::fixnum(1), Value::NIL), SymbolMode::Bare);
+        assert!(
+            sig_whole.is_dirty(),
+            "deep non-ASCII write must wake watch_char_table_whole via root plane mask"
+        );
+        assert!(
+            !sig_ascii.is_dirty(),
+            "deep non-ASCII write must NOT falsely wake watch_char_table_ascii"
+        );
+        assert!(
+            !sig_ascii_cons.is_dirty(),
+            "deep non-ASCII write must NOT falsely wake watch_char_table_ascii_with_cons"
+        );
+
+        // 2. 原地 `(setcar (aref st ?a) 1)` 修改 ASCII 槽内 cons 条目：
+        //    `watch_char_table_ascii_with_cons` 必须立即唤醒！
+        assert!(set_cons_car(entry_a, Value::fixnum(1)));
+        assert!(
+            sig_ascii_cons.is_dirty(),
+            "in-place setcar on ASCII entry cons must wake watch_char_table_ascii_with_cons"
+        );
+        assert!(
+            !sig_ascii.is_dirty(),
+            "plain watch_char_table_ascii only watches table structure/ascii subtable"
+        );
+    }
+
+    #[test]
+    fn watch_scope_structured_concurrency_cancellation_and_commit() {
+        use crate::tagged::gc::{TestHeap, set_tagged_heap};
+        use crate::tagged::mutate::set_vector_slot;
+        use crate::value::Value;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let mut heap = TestHeap::new();
+        set_tagged_heap(&mut heap);
+
+        // 1. 作用域提前退出（未 commit）时 RAII Drop 自动取消所有派发给后台线程的 WatchGuard
+        let child_saw_cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let scope = WatchScope::new();
+            let guard = scope.child_guard();
+            assert!(scope.is_valid());
+            assert!(!guard.is_cancelled());
+            let flag = &child_saw_cancel;
+            s.spawn(move || {
+                while !guard.is_cancelled() {
+                    std::hint::spin_loop();
+                }
+                flag.store(true, AtomicOrdering::Release);
+            });
+            // 未调用 commit，离开作用域触发 Drop -> cancel
+            drop(scope);
+        });
+        assert!(child_saw_cancel.load(AtomicOrdering::Acquire));
+
+        // 2. 依赖槽位在作用域内被写脏 -> commit() 返回 None 且 is_cancelled() == true
+        let vec = Value::vector(vec![Value::fixnum(10), Value::fixnum(20)]);
+        let scope_dirty = WatchScope::with_domains(DomainMask::FACE).expect("installed heap");
+        scope_dirty.signal().watch_or_object(HeapWatchTarget::Index {
+            object: vec,
+            index: 1,
+        });
+        assert!(set_vector_slot(vec, 0, Value::fixnum(99)));
+        assert!(
+            scope_dirty.is_valid(),
+            "unrelated slot write must not cancel WatchScope"
+        );
+        assert!(set_vector_slot(vec, 1, Value::fixnum(88)));
+        assert!(scope_dirty.is_cancelled());
+        assert!(scope_dirty.commit().is_none());
+
+        // 3. 作用域全程干净 -> commit() 交出持久化 WatchGuard 且不再随 Drop 误取消
+        let scope_ok = WatchScope::with_domains(DomainMask::FACE).expect("installed heap");
+        scope_ok.signal().watch_or_object(HeapWatchTarget::Index {
+            object: vec,
+            index: 1,
+        });
+        let committed = scope_ok.commit().expect("clean scope must commit");
+        assert!(committed.is_valid());
+        assert!(set_vector_slot(vec, 1, Value::fixnum(77)));
+        assert!(committed.is_cancelled());
     }
 }

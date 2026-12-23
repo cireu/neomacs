@@ -1294,6 +1294,21 @@ pub(crate) fn with_hash_table_mut_concurrent<R>(
     value: TaggedValue,
     f: impl FnOnce(&mut LispHashTable) -> R,
 ) -> Option<R> {
+    with_hash_table_mut_concurrent_mask(value, |table, dirty_mask| {
+        *dirty_mask = u64::MAX;
+        f(table)
+    })
+}
+
+/// 并发 GC 激活时的细粒度掩码版 HashTable 写入入口：
+/// - 异常展开默认 fail-closed（`u64::MAX` 全表唤醒）；
+/// - 正常返回时仅按闭包累计的 `dirty_mask`（如单键 `WatchSlotId(hash).bit_mask()` 或空删 `0`）精确唤醒。
+#[cold]
+#[inline(never)]
+pub(crate) fn with_hash_table_mut_concurrent_mask<R>(
+    value: TaggedValue,
+    f: impl FnOnce(&mut LispHashTable, &mut u64) -> R,
+) -> Option<R> {
     if !value.is_veclike() {
         return None;
     }
@@ -1311,7 +1326,8 @@ pub(crate) fn with_hash_table_mut_concurrent<R>(
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut HashTableObj;
     note_heap_write_gc_only(value, HeapWriteKind::HashTableData);
-    let _watch = PostWatchMaskGuard::whole(raw);
+    // 异常展开默认 fail-closed 整表唤醒；正常返回后覆写为精确 `dirty_mask`。
+    let mut watch = PostWatchMaskGuard::whole(raw);
     if let Some(guard) = mutation.as_mut() {
         super::gc::prepare_concurrent_hash_write(value, guard);
     }
@@ -1336,8 +1352,10 @@ pub(crate) fn with_hash_table_mut_concurrent<R>(
     // equal one compiled against this object.
     let epoch = unsafe { (*ptr).table.data.switch_epoch.wrapping_add(1) };
     unsafe { (*ptr).table.data.switch_epoch = epoch };
-    let result = f(unsafe { &mut (*ptr).table });
+    let mut dirty_mask = 0u64;
+    let result = f(unsafe { &mut (*ptr).table }, &mut dirty_mask);
     unsafe { (*ptr).table.data.switch_epoch = epoch };
+    watch.dirty_mask = dirty_mask;
     Some(result)
 }
 

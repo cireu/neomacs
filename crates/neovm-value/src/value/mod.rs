@@ -1452,9 +1452,10 @@ impl HashTableStorage {
         )
     }
 
-    /// `puthash` 变体：同时返回 `(key_hash, Option<slot>)`，供 `HashTableWrite` 写后精确按 `key_hash` 唤醒 Watch。
+    /// `puthash` 变体：同时返回 `(key_hash, Option<slot>)`，供 `HashTableWrite` 及并发路径写后精确按 `key_hash` 唤醒 Watch。
     #[inline(always)]
-    pub(crate) fn try_probe_for_insert_with_hash(
+    #[doc(hidden)]
+    pub fn try_probe_for_insert_with_hash(
         &self,
         value: Value,
         test: HashTableTest,
@@ -1597,6 +1598,23 @@ impl HashTableStorage {
             return Ok(None);
         };
         Ok(self.remove_found(hash, slot))
+    }
+
+    /// `remhash` 变体：仅在命中并移除键时返回 `Some((key_hash, removed_value))`，
+    /// 供并发 `remhash` 路径写后精确按 `key_hash` 唤醒 Watch（空删不唤醒）。
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn try_remove_by_value_with_hash(
+        &mut self,
+        value: Value,
+        test: HashTableTest,
+        symbols_with_pos_enabled: bool,
+    ) -> Result<Option<(u64, Value)>, Flow> {
+        let Some((hash, slot)) = self.try_entry_by_value(value, test, symbols_with_pos_enabled)?
+        else {
+            return Ok(None);
+        };
+        Ok(self.remove_found(hash, slot).map(|removed| (hash, removed)))
     }
 
     pub fn get_mut(&mut self, key: &HashKey) -> Option<&mut Value> {
@@ -4971,6 +4989,16 @@ impl Value {
         f: impl FnOnce(&mut LispHashTable) -> R,
     ) -> Option<R> {
         mutate::with_hash_table_mut_concurrent(self, f)
+    }
+
+    /// 并发 GC 激活时的细粒度掩码版 HashTable 写入入口（供 `puthash`/`remhash` 并发路径投递单键掩码）。
+    #[inline]
+    #[doc(hidden)]
+    pub fn with_hash_table_mut_concurrent_mask<R>(
+        self,
+        f: impl FnOnce(&mut LispHashTable, &mut u64) -> R,
+    ) -> Option<R> {
+        mutate::with_hash_table_mut_concurrent_mask(self, f)
     }
 
     /// Replace the entire contents of a hash table value.
