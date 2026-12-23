@@ -12,7 +12,7 @@
 //! - 采用父子资产（`FontBlob` → `FontFaceRecord`）弱引用表 + 有界热 LRU 策略，
 //!   在目录代际变更或内存压力回调时主动回收闲置热引用并触发 `AssetHeap` 回收。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,10 @@ use std::sync::{Arc, OnceLock, Weak};
 use neomacs_display_protocol::font::{FontFileAsset, FontMemoryAsset, FontOutlineAsset, FontVariationCoord};
 use neovm_valloc::{AssetAllocError, AssetBytes, AssetHeap, AssetMemoryClass, AssetScavengeReport};
 use parking_lot::{Mutex, RwLock};
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::UnitWeighter;
+use rustc_hash::FxBuildHasher;
+use weak_table::WeakValueHashMap;
 
 use crate::fontdb::{
     FontContainer, FontDbSourceError, FontFileCache, LegacyBitmapFormat, StreamedSfntSource,
@@ -32,6 +36,29 @@ use crate::raster_sources::{SfntFaceRasterSources, classify_sfnt_face};
 const MAX_HOT_BLOBS: usize = 64;
 const MAX_HOT_FACES: usize = 128;
 const MAX_NEGATIVE_ENTRIES: usize = 256;
+
+type HotAssetCache<T> =
+    UnsyncCache<usize, Arc<T>, UnitWeighter, FxBuildHasher, DefaultLifecycle<usize, Arc<T>>>;
+type WeakFaceIndex<K> = WeakValueHashMap<K, Weak<FontFaceRecord>, FxBuildHasher>;
+
+fn new_hot_asset_cache<T>(capacity: usize) -> HotAssetCache<T> {
+    UnsyncCache::with(
+        capacity as u64,
+        UnitWeighter,
+        FxBuildHasher::default(),
+        DefaultLifecycle::default(),
+    )
+}
+
+fn shrink_hot_cache_half<T>(cache: &mut HotAssetCache<T>, max_capacity: usize) {
+    let target = cache.len() / 2;
+    if target == 0 {
+        cache.clear();
+    } else {
+        cache.set_capacity(target as u64);
+        cache.set_capacity(max_capacity as u64);
+    }
+}
 
 /// OpenType 脚本中的单个 langsys：`tag == None` 表示默认 langsys。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,7 +440,7 @@ pub struct FontBlob {
     is_webfont: bool,
     is_collection: bool,
     face_count: u32,
-    faces: RwLock<HashMap<u32, Weak<FontFaceRecord>>>,
+    faces: RwLock<WeakFaceIndex<u32>>,
     postscript_index: OnceLock<HashMap<String, u32>>,
 }
 
@@ -782,9 +809,9 @@ pub struct FontAssetManagerStats {
 pub struct FontAssetManager {
     heap: Arc<AssetHeap>,
     blobs_by_path: RwLock<HashMap<PathBuf, BlobCacheEntry>>,
-    memory_faces: RwLock<HashMap<MemoryFaceKey, Weak<FontFaceRecord>>>,
-    hot_blobs: Mutex<VecDeque<Arc<FontBlob>>>,
-    hot_faces: Mutex<VecDeque<Arc<FontFaceRecord>>>,
+    memory_faces: RwLock<WeakFaceIndex<MemoryFaceKey>>,
+    hot_blobs: Mutex<HotAssetCache<FontBlob>>,
+    hot_faces: Mutex<HotAssetCache<FontFaceRecord>>,
     disk_reads: AtomicU64,
     blob_cache_hits: AtomicU64,
     face_cache_hits: AtomicU64,
@@ -861,9 +888,9 @@ impl FontAssetManager {
         Self {
             heap,
             blobs_by_path: RwLock::new(HashMap::new()),
-            memory_faces: RwLock::new(HashMap::new()),
-            hot_blobs: Mutex::new(VecDeque::with_capacity(MAX_HOT_BLOBS)),
-            hot_faces: Mutex::new(VecDeque::with_capacity(MAX_HOT_FACES)),
+            memory_faces: RwLock::new(WeakValueHashMap::with_hasher(FxBuildHasher::default())),
+            hot_blobs: Mutex::new(new_hot_asset_cache(MAX_HOT_BLOBS)),
+            hot_faces: Mutex::new(new_hot_asset_cache(MAX_HOT_FACES)),
             disk_reads: AtomicU64::new(0),
             blob_cache_hits: AtomicU64::new(0),
             face_cache_hits: AtomicU64::new(0),
@@ -917,15 +944,13 @@ impl FontAssetManager {
             }
         };
         let faces = blob.faces.read();
-        if let Some(record) = faces.get(&face_index).and_then(Weak::upgrade) {
+        if let Some(record) = faces.get(&face_index) {
             return Some(record);
         }
         // WebFont 集合成员在 fontdb 中以 sfnt_face_index == 0 出现；若该 blob 当前仅缓存了一个 face，直接匹配。
         if blob.is_webfont && face_index == 0 {
-            for weak in faces.values() {
-                if let Some(record) = weak.upgrade()
-                    && record.sfnt_face_index == 0
-                {
+            for record in faces.values() {
+                if record.sfnt_face_index == 0 {
                     return Some(record);
                 }
             }
@@ -1020,7 +1045,7 @@ impl FontAssetManager {
             is_webfont,
             is_collection,
             face_count,
-            faces: RwLock::new(HashMap::new()),
+            faces: RwLock::new(WeakValueHashMap::with_hasher(FxBuildHasher::default())),
             postscript_index: OnceLock::new(),
         });
 
@@ -1054,7 +1079,7 @@ impl FontAssetManager {
         if let Some(id) = &identity_before
             && let Some(blob) = self.lookup_valid_blob(path, id)
         {
-            if let Some(existing) = blob.faces.read().get(&face_index).and_then(Weak::upgrade) {
+            if let Some(existing) = blob.faces.read().get(&face_index) {
                 self.face_cache_hits.fetch_add(1, Ordering::Relaxed);
                 self.touch_hot_face(&existing);
                 return Ok(existing);
@@ -1124,7 +1149,7 @@ impl FontAssetManager {
             is_webfont,
             is_collection,
             face_count,
-            faces: RwLock::new(HashMap::new()),
+            faces: RwLock::new(WeakValueHashMap::with_hasher(FxBuildHasher::default())),
             postscript_index: OnceLock::new(),
         });
 
@@ -1170,7 +1195,7 @@ impl FontAssetManager {
         asset: &FontMemoryAsset,
     ) -> Result<Arc<FontFaceRecord>, FontDbSourceError> {
         let key = MemoryFaceKey::from_asset(asset);
-        if let Some(existing) = self.memory_faces.read().get(&key).and_then(Weak::upgrade) {
+        if let Some(existing) = self.memory_faces.read().get(&key) {
             self.face_cache_hits.fetch_add(1, Ordering::Relaxed);
             self.touch_hot_face(&existing);
             return Ok(existing);
@@ -1209,10 +1234,7 @@ impl FontAssetManager {
 
         {
             let mut guard = self.memory_faces.write();
-            if guard.len() >= MAX_NEGATIVE_ENTRIES {
-                guard.retain(|_, weak| weak.strong_count() > 0);
-            }
-            guard.insert(key, Arc::downgrade(&record));
+            guard.insert(key, Arc::clone(&record));
         }
         self.touch_hot_face(&record);
         Ok(record)
@@ -1309,36 +1331,26 @@ impl FontAssetManager {
         self.hot_blobs.lock().clear();
         self.blobs_by_path.write().clear();
         self.memory_faces.write().clear();
+        crate::font_match::clear_family_weight_cache();
         self.heap.scavenge_aggressive()
     }
 
     /// 非临界内存压力回调（对标 WebKitGTK `releaseMemory(Critical::No)`）：
-    /// 裁剪一半热 LRU、清理失效弱引用，并对 `AssetHeap` 执行空闲回收。
+    /// 裁剪一半热缓存、清理失效弱引用，并对 `AssetHeap` 执行空闲回收。
     pub fn release_noncritical(&self) -> AssetScavengeReport {
-        {
-            let mut faces = self.hot_faces.lock();
-            let target = faces.len() / 2;
-            while faces.len() > target {
-                faces.pop_front();
-            }
-        }
-        {
-            let mut blobs = self.hot_blobs.lock();
-            let target = blobs.len() / 2;
-            while blobs.len() > target {
-                blobs.pop_front();
-            }
-        }
+        shrink_hot_cache_half(&mut self.hot_faces.lock(), MAX_HOT_FACES);
+        shrink_hot_cache_half(&mut self.hot_blobs.lock(), MAX_HOT_BLOBS);
         self.prune_dead_weak_entries();
         self.heap.scavenge_idle()
     }
 
     /// 临界内存压力回调（对标 WebKitGTK `releaseMemory(Critical::Yes)`）：
-    /// 清空全部热 LRU、清理失效弱引用，并对 `AssetHeap` 执行激进回收归还物理页给 OS。
+    /// 清空全部热缓存、清理失效弱引用，并对 `AssetHeap` 执行激进回收归还物理页给 OS。
     pub fn release_critical(&self) -> AssetScavengeReport {
         self.hot_faces.lock().clear();
         self.hot_blobs.lock().clear();
         self.prune_dead_weak_entries();
+        crate::font_match::clear_family_weight_cache();
         self.heap.scavenge_aggressive()
     }
 
@@ -1347,9 +1359,7 @@ impl FontAssetManager {
             BlobCacheEntry::Loaded { weak, .. } => weak.strong_count() > 0,
             BlobCacheEntry::Invalid { .. } => false,
         });
-        self.memory_faces
-            .write()
-            .retain(|_, weak| weak.strong_count() > 0);
+        self.memory_faces.write().remove_expired();
     }
 
     fn lookup_valid_blob(&self, path: &Path, identity: &FontFileIdentity) -> Option<Arc<FontBlob>> {
@@ -1394,7 +1404,7 @@ impl FontAssetManager {
         path_str: &str,
         face_index: u32,
     ) -> Result<Arc<FontFaceRecord>, FontDbSourceError> {
-        if let Some(existing) = blob.faces.read().get(&face_index).and_then(Weak::upgrade) {
+        if let Some(existing) = blob.faces.read().get(&face_index) {
             self.face_cache_hits.fetch_add(1, Ordering::Relaxed);
             self.touch_hot_face(&existing);
             return Ok(existing);
@@ -1470,11 +1480,11 @@ impl FontAssetManager {
 
         {
             let mut faces = blob.faces.write();
-            if let Some(existing) = faces.get(&face_index).and_then(Weak::upgrade) {
+            if let Some(existing) = faces.get(&face_index) {
                 self.touch_hot_face(&existing);
                 return Ok(existing);
             }
-            faces.insert(face_index, Arc::downgrade(&record));
+            faces.insert(face_index, Arc::clone(&record));
         }
         self.touch_hot_face(&record);
         Ok(record)
@@ -1545,31 +1555,20 @@ impl FontAssetManager {
     }
 
     fn touch_hot_blob(&self, blob: &Arc<FontBlob>) {
+        // 只要条目仍在热缓存内，其强引用保证底层堆地址唯一且不发生 ABA 复用。
+        let ptr_key = Arc::as_ptr(blob) as usize;
         let mut hot = self.hot_blobs.lock();
-        if let Some(pos) = hot.iter().position(|item| Arc::ptr_eq(item, blob)) {
-            if pos + 1 == hot.len() {
-                return;
-            }
-            hot.remove(pos);
+        if hot.get(&ptr_key).is_none() {
+            hot.insert(ptr_key, Arc::clone(blob));
         }
-        while hot.len() >= MAX_HOT_BLOBS {
-            hot.pop_front();
-        }
-        hot.push_back(Arc::clone(blob));
     }
 
     fn touch_hot_face(&self, record: &Arc<FontFaceRecord>) {
+        let ptr_key = Arc::as_ptr(record) as usize;
         let mut hot = self.hot_faces.lock();
-        if let Some(pos) = hot.iter().position(|item| Arc::ptr_eq(item, record)) {
-            if pos + 1 == hot.len() {
-                return;
-            }
-            hot.remove(pos);
+        if hot.get(&ptr_key).is_none() {
+            hot.insert(ptr_key, Arc::clone(record));
         }
-        while hot.len() >= MAX_HOT_FACES {
-            hot.pop_front();
-        }
-        hot.push_back(Arc::clone(record));
     }
 }
 

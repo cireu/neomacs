@@ -2,8 +2,10 @@
 
 use cosmic_text::FontSystem;
 use fontdb::{Database, Style as DbStyle};
-use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use quick_cache::sync::{Cache as SyncCache, DefaultLifecycle};
+use quick_cache::UnitWeighter;
+use rustc_hash::FxBuildHasher;
+use std::sync::LazyLock;
 use ttf_parser::{Face as TtfFace, Tag};
 
 #[derive(Clone, Debug, Default)]
@@ -27,9 +29,32 @@ struct CacheKey {
     style: StyleKey,
 }
 
-// 缓存各字体族/样式的可用字重信息，避免逐字形重复解析 SFNT 表元数据。
-static FAMILY_WEIGHT_CACHE: LazyLock<RwLock<HashMap<CacheKey, FamilyWeightInfo>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+const FAMILY_WEIGHT_CACHE_CAP: u64 = 512;
+
+// 有界分段并发缓存各字体族/样式的可用字重信息，避免逐字形重复解析 SFNT 表元数据，
+// 并防止长会话无限增长或字体目录变更后长期滞留。
+static FAMILY_WEIGHT_CACHE: LazyLock<
+    SyncCache<
+        CacheKey,
+        FamilyWeightInfo,
+        UnitWeighter,
+        FxBuildHasher,
+        DefaultLifecycle<CacheKey, FamilyWeightInfo>,
+    >,
+> = LazyLock::new(|| {
+    SyncCache::with(
+        FAMILY_WEIGHT_CACHE_CAP as usize,
+        FAMILY_WEIGHT_CACHE_CAP,
+        UnitWeighter,
+        FxBuildHasher::default(),
+        DefaultLifecycle::default(),
+    )
+});
+
+/// 清空进程级字体族字重元数据缓存（供字体目录刷新或临界内存泄压调用）。
+pub fn clear_family_weight_cache() {
+    FAMILY_WEIGHT_CACHE.clear();
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CosmicFamilySelection<'a> {
@@ -66,10 +91,8 @@ pub fn resolve_weight_in_family(
         style,
     };
 
-    if let Ok(cache) = FAMILY_WEIGHT_CACHE.read()
-        && let Some(info) = cache.get(&key)
-    {
-        return resolve_requested_weight(info, requested_weight);
+    if let Some(info) = FAMILY_WEIGHT_CACHE.get(&key) {
+        return resolve_requested_weight(&info, requested_weight);
     }
 
     let info = family_weight_info_for_style(
@@ -82,9 +105,7 @@ pub fn resolve_weight_in_family(
     );
     let resolved = resolve_requested_weight(&info, requested_weight);
 
-    if let Ok(mut cache) = FAMILY_WEIGHT_CACHE.write() {
-        cache.insert(key, info);
-    }
+    FAMILY_WEIGHT_CACHE.insert(key, info);
 
     resolved
 }

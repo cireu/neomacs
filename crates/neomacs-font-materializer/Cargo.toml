@@ -19,11 +19,14 @@ fontdb.workspace = true
 neomacs-display-protocol.workspace = true
 neovm-valloc.workspace = true
 parking_lot.workspace = true
+quick_cache.workspace = true
 resvg.workspace = true
+rustc-hash.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
 ttf-parser.workspace = true
+weak-table.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sys-locale.workspace = true

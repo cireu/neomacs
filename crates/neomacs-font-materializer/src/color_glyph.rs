@@ -21,9 +21,15 @@ use crate::asset_manager::{FontAssetManager, FontFaceRecord};
 use crate::fontdb::FontDbSourceError;
 use crate::raster_sources::{ColorGlyphSource, SfntFaceRasterSources};
 use neomacs_display_protocol::font::FontOutlineAsset;
-use std::collections::HashMap;
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::UnitWeighter;
+use rustc_hash::FxBuildHasher;
 use std::path::Path;
 use std::sync::Arc;
+
+/// 彩色字形光栅器保留的最大活跃 face 上限，防止长期强引用大型彩色字体（如 Emoji TTF）
+/// 阻碍 `FontAssetManager::release_critical()` 回收底层 `AssetHeap` 字节。
+const COLOR_GLYPH_FACE_CACHE_CAP: usize = 64;
 
 /// A rasterized color glyph, positioned relative to the pen origin.
 ///
@@ -174,12 +180,39 @@ impl ColorFaceBytes {
 /// Rasterizes color glyphs for exact source faces.
 ///
 /// One instance is owned by whichever component rasterizes glyphs; it holds
-/// per-face bytes so a glyph never re-reads a font file.
-#[derive(Debug, Default)]
+/// bounded per-face bytes so a glyph never re-reads a font file while capping
+/// strong `FontFaceRecord` retention.
 pub struct ColorGlyphRasterizer {
     /// Retain no-source answers and failures separately. Neither requires a
     /// repeated file read, and an opening error can never become no-source.
-    faces: HashMap<ColorFaceKey, Result<Option<ColorFaceBytes>, ColorGlyphError>>,
+    faces: UnsyncCache<
+        ColorFaceKey,
+        Result<Option<ColorFaceBytes>, ColorGlyphError>,
+        UnitWeighter,
+        FxBuildHasher,
+        DefaultLifecycle<ColorFaceKey, Result<Option<ColorFaceBytes>, ColorGlyphError>>,
+    >,
+}
+
+impl std::fmt::Debug for ColorGlyphRasterizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColorGlyphRasterizer")
+            .field("cached_faces", &self.faces.len())
+            .finish()
+    }
+}
+
+impl Default for ColorGlyphRasterizer {
+    fn default() -> Self {
+        Self {
+            faces: UnsyncCache::with(
+                COLOR_GLYPH_FACE_CACHE_CAP as u64,
+                UnitWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
+        }
+    }
 }
 
 impl ColorGlyphRasterizer {
@@ -193,6 +226,17 @@ impl ColorGlyphRasterizer {
     /// path may now resolve to different bytes.
     pub fn clear(&mut self) {
         self.faces.clear();
+    }
+
+    /// 非临界内存压力回调：将强持有的彩色字体 face 缓存裁半，释放冷 Emoji/彩色字体引用。
+    pub fn release_noncritical(&mut self) {
+        let target = self.faces.len() / 2;
+        if target == 0 {
+            self.faces.clear();
+        } else {
+            self.faces.set_capacity(target as u64);
+            self.faces.set_capacity(COLOR_GLYPH_FACE_CACHE_CAP as u64);
+        }
     }
 
     /// Whether `asset` carries a color source this rasterizer can paint.
@@ -214,10 +258,14 @@ impl ColorGlyphRasterizer {
         asset: &FontOutlineAsset,
     ) -> Result<Option<&ColorFaceBytes>, ColorGlyphError> {
         let key = ColorFaceKey::from_asset(asset);
+        if !self.faces.contains_key(&key) {
+            let opened = Self::open_color_face(asset);
+            self.faces.insert(key.clone(), opened);
+        }
         match self
             .faces
-            .entry(key)
-            .or_insert_with(|| Self::open_color_face(asset))
+            .get(&key)
+            .expect("inserted face entry is resident in bounded cache")
         {
             Ok(face) => Ok(face.as_ref()),
             Err(error) => Err(error.clone()),
