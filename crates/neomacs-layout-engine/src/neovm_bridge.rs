@@ -5005,22 +5005,32 @@ fn stipple_from_name_or_file(name: &str) -> Option<neomacs_display_protocol::Sti
     if let Some(pattern) = StipplePattern::builtin(name) {
         return Some(pattern);
     }
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Option<StipplePattern>>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(std::sync::Mutex::default);
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(name)
-    {
-        return hit.clone();
+    const STIPPLE_FILE_CACHE_CAP: u64 = 256;
+    static CACHE: std::sync::LazyLock<
+        quick_cache::sync::Cache<
+            String,
+            Option<StipplePattern>,
+            quick_cache::UnitWeighter,
+            rustc_hash::FxBuildHasher,
+            quick_cache::sync::DefaultLifecycle<String, Option<StipplePattern>>,
+        >,
+    > = std::sync::LazyLock::new(|| {
+        quick_cache::sync::Cache::with(
+            STIPPLE_FILE_CACHE_CAP as usize,
+            STIPPLE_FILE_CACHE_CAP,
+            quick_cache::UnitWeighter,
+            rustc_hash::FxBuildHasher::default(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        )
+    });
+    if let Some(hit) = CACHE.get(name) {
+        return hit;
     }
     let pattern = stipple_file_search_paths(name)
         .into_iter()
         .find_map(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| StipplePattern::from_xbm_source(&text));
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(name.to_string(), pattern.clone());
-    }
+    CACHE.insert(name.to_string(), pattern.clone());
     pattern
 }
 

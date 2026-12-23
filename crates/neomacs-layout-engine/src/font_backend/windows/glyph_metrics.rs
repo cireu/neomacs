@@ -17,7 +17,9 @@
 use super::font_matches;
 use dwrote::{DWRITE_FONT_SIMULATIONS_NONE, FontCollection, FontFace, FontFile};
 use neomacs_display_protocol::font::{FontBackendKind, FontVariationCoord, ResolvedFontIdentity};
-use std::collections::VecDeque;
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::{OptionsBuilder, UnitWeighter};
+use rustc_hash::FxBuildHasher;
 use std::ptr;
 use std::slice;
 use winapi::Interface;
@@ -51,7 +53,7 @@ pub(crate) fn exact_directwrite_face_opens() -> usize {
     EXACT_DIRECTWRITE_FACE_OPENS.get()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirectWriteFaceCacheKey {
     file_path: Option<String>,
     file_face_index: u32,
@@ -73,18 +75,45 @@ impl DirectWriteFaceCacheKey {
 }
 
 struct CachedDirectWriteFace {
-    key: DirectWriteFaceCacheKey,
     face: FontFace,
     design_units_per_em: f32,
 }
 
+type DirectWriteFaceMap = UnsyncCache<
+    DirectWriteFaceCacheKey,
+    CachedDirectWriteFace,
+    UnitWeighter,
+    FxBuildHasher,
+    DefaultLifecycle<DirectWriteFaceCacheKey, CachedDirectWriteFace>,
+>;
+
 /// Exact DirectWrite `IDWriteFontFace` cache owned by one `FontMetricsService`.
 ///
 /// Retains native DirectWrite COM faces across glyph-metric batches until cache
-/// invalidation or LRU eviction; no COM handle leaves `font_backend::windows`.
-#[derive(Default)]
+/// invalidation or S3-FIFO eviction; no COM handle leaves `font_backend::windows`.
 pub(crate) struct DirectWriteFaceCache {
-    faces: VecDeque<CachedDirectWriteFace>,
+    faces: DirectWriteFaceMap,
+}
+
+impl Default for DirectWriteFaceCache {
+    fn default() -> Self {
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(DIRECTWRITE_FACE_CACHE_CAP)
+            .weight_capacity(DIRECTWRITE_FACE_CACHE_CAP as u64)
+            // 32 槽位句柄缓存采用 CLOCK/Second-Chance 淘汰：新打开句柄不会被立刻驱逐，
+            // 顺序满载时淘汰最旧未再命中的句柄，重复命中的高频句柄获得二次机会保护。
+            .hot_allocation(1.0)
+            .build()
+            .expect("valid DirectWrite face cache options");
+        Self {
+            faces: UnsyncCache::with_options(
+                options,
+                UnitWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
+        }
+    }
 }
 
 impl DirectWriteFaceCache {
@@ -128,25 +157,24 @@ impl DirectWriteFaceCache {
         identity: &ResolvedFontIdentity,
     ) -> Result<&CachedDirectWriteFace, String> {
         let key = DirectWriteFaceCacheKey::from_identity(identity);
-        if let Some(index) = self.faces.iter().position(|face| face.key == key) {
-            let face = self.faces.remove(index).expect("matched face is present");
-            self.faces.push_front(face);
-        } else {
+        if !self.faces.contains_key(&key) {
             let face = open_exact_directwrite_face(identity)?;
             let du_per_em = face.metrics().metrics0().designUnitsPerEm;
             if du_per_em == 0 {
                 return Err("DirectWrite font reported zero designUnitsPerEm".to_owned());
             }
-            if self.faces.len() == DIRECTWRITE_FACE_CACHE_CAP {
-                self.faces.pop_back();
-            }
-            self.faces.push_front(CachedDirectWriteFace {
-                key,
-                face,
-                design_units_per_em: f32::from(du_per_em),
-            });
+            self.faces.insert(
+                key.clone(),
+                CachedDirectWriteFace {
+                    face,
+                    design_units_per_em: f32::from(du_per_em),
+                },
+            );
         }
-        Ok(&self.faces[0])
+        Ok(self
+            .faces
+            .get(&key)
+            .expect("inserted DirectWrite face is resident in bounded cache"))
     }
 }
 

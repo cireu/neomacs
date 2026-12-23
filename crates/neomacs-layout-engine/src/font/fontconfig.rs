@@ -148,6 +148,7 @@ pub(crate) fn invalidate_catalog_caches(
     {
         caches.candidate_epoch = next;
     }
+    FOUNDRY_FILE_CACHE.clear();
 }
 
 impl FontMatch {
@@ -1078,25 +1079,39 @@ fn map_fontconfig_width_raw(width: i32) -> FontWidth {
     }
 }
 
+const FOUNDRY_FILE_CACHE_CAP: u64 = 512;
+
+/// 字体文件 `FC_FOUNDRY` 有界缓存，随字体目录刷新（`invalidate_catalog_caches`）联动清理。
+static FOUNDRY_FILE_CACHE: std::sync::LazyLock<
+    quick_cache::sync::Cache<
+        String,
+        Option<String>,
+        quick_cache::UnitWeighter,
+        rustc_hash::FxBuildHasher,
+        quick_cache::sync::DefaultLifecycle<String, Option<String>>,
+    >,
+> = std::sync::LazyLock::new(|| {
+    quick_cache::sync::Cache::with(
+        FOUNDRY_FILE_CACHE_CAP as usize,
+        FOUNDRY_FILE_CACHE_CAP,
+        quick_cache::UnitWeighter,
+        rustc_hash::FxBuildHasher::default(),
+        quick_cache::sync::DefaultLifecycle::default(),
+    )
+});
+
 /// FC_FOUNDRY for a concrete font file (e.g. "GOOG" for Noto), as GNU
 /// carries on font entities/objects. Queried once per file and cached.
 pub fn foundry_for_file(file: &str) -> Option<String> {
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<String, Option<String>>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(cache) = cache.lock()
-        && let Some(cached) = cache.get(file)
-    {
-        return cached.clone();
+    if let Some(cached) = FOUNDRY_FILE_CACHE.get(file) {
+        return cached;
     }
     let found = foundry_for_file_uncached(
         #[cfg(all(test, unix))]
         test_config::ConfigBorrow::System,
         file,
     );
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(file.to_string(), found.clone());
-    }
+    FOUNDRY_FILE_CACHE.insert(file.to_string(), found.clone());
     found
 }
 

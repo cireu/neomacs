@@ -1,5 +1,7 @@
 use neomacs_display_protocol::font::{FontMemoryAsset, ResolvedFontIdentity};
-use std::collections::HashMap;
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::UnitWeighter;
+use rustc_hash::FxBuildHasher;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -9,31 +11,13 @@ struct NativeAssetKey {
     face_index: u32,
 }
 
-#[derive(Debug)]
-struct CachedNativeBytes {
-    bytes: Weak<Vec<u8>>,
-    last_used: u64,
-}
-
-#[derive(Debug, Default)]
-struct NativeFontAssetCacheState {
-    entries: HashMap<NativeAssetKey, CachedNativeBytes>,
-    clock: u64,
-}
-
-impl NativeFontAssetCacheState {
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        if self.clock == 0 {
-            // A wrapped clock cannot preserve LRU ordering. This happens only
-            // after 2^64 accesses; clearing bounded weak metadata is cheaper
-            // and safer than allowing an old entry to look newest forever.
-            self.entries.clear();
-            self.clock = 1;
-        }
-        self.clock
-    }
-}
+type NativeWeakCache = UnsyncCache<
+    NativeAssetKey,
+    Weak<Vec<u8>>,
+    UnitWeighter,
+    FxBuildHasher,
+    DefaultLifecycle<NativeAssetKey, Weak<Vec<u8>>>,
+>;
 
 /// Bounded weak interner for immutable bytes copied from a native font API.
 ///
@@ -41,10 +25,16 @@ impl NativeFontAssetCacheState {
 /// font bytes alive by themselves: layout, frame snapshots, and rendering own
 /// the strong references. The bound limits stale key metadata even when many
 /// process-local fonts appear and disappear.
-#[derive(Debug)]
 pub(super) struct NativeFontAssetCache {
-    capacity: NonZeroUsize,
-    state: Mutex<NativeFontAssetCacheState>,
+    entries: Mutex<NativeWeakCache>,
+}
+
+impl std::fmt::Debug for NativeFontAssetCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeFontAssetCache")
+            .field("len", &self.lock_entries().len())
+            .finish()
+    }
 }
 
 impl Default for NativeFontAssetCache {
@@ -56,8 +46,12 @@ impl Default for NativeFontAssetCache {
 impl NativeFontAssetCache {
     pub(super) fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            capacity,
-            state: Mutex::new(NativeFontAssetCacheState::default()),
+            entries: Mutex::new(UnsyncCache::with(
+                capacity.get() as u64,
+                UnitWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            )),
         }
     }
 
@@ -84,62 +78,37 @@ impl NativeFontAssetCache {
 
         let bytes = Arc::new(materialize()?);
         let asset = FontMemoryAsset::new(stable_key, Arc::clone(&bytes), face_index)?;
-        let mut state = self.lock_state();
-        let now = state.tick();
+        let mut entries = self.lock_entries();
 
         // Another resolver call may have materialized this face while the
         // platform copy ran outside the mutex. Prefer that already-published
         // allocation so callers converge on one Arc without serializing slow
         // CoreText/DirectWrite calls behind the cache lock.
-        if let Some(existing) = state.entries.get_mut(&key)
-            && let Some(existing_bytes) = existing.bytes.upgrade()
-        {
-            existing.last_used = now;
+        if let Some(existing_bytes) = entries.get(&key).and_then(Weak::upgrade) {
             return FontMemoryAsset::new(stable_key, existing_bytes, face_index);
         }
 
-        state.entries.insert(
-            key,
-            CachedNativeBytes {
-                bytes: Arc::downgrade(&bytes),
-                last_used: now,
-            },
-        );
-        while state.entries.len() > self.capacity.get() {
-            let Some(oldest) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            state.entries.remove(&oldest);
-        }
+        entries.insert(key, Arc::downgrade(&bytes));
         Some(asset)
     }
 
     pub(super) fn clear(&self) {
-        let mut state = self.lock_state();
-        state.entries.clear();
-        state.clock = 0;
+        self.lock_entries().clear();
     }
 
     fn cached_bytes(&self, key: &NativeAssetKey) -> Option<Arc<Vec<u8>>> {
-        let mut state = self.lock_state();
-        let now = state.tick();
-        let entry = state.entries.get_mut(key)?;
-        let bytes = entry.bytes.upgrade();
-        if bytes.is_some() {
-            entry.last_used = now;
+        let mut entries = self.lock_entries();
+        let weak = entries.get(key)?;
+        if let Some(bytes) = weak.upgrade() {
+            Some(bytes)
         } else {
-            state.entries.remove(key);
+            entries.remove(key);
+            None
         }
-        bytes
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, NativeFontAssetCacheState> {
-        self.state
+    fn lock_entries(&self) -> MutexGuard<'_, NativeWeakCache> {
+        self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

@@ -33,6 +33,7 @@ static_assertions.workspace = true
 enum-map.workspace = true
 memchr.workspace = true
 rustc-hash.workspace = true
+quick_cache.workspace = true
 neomacs-display-protocol = { workspace = true }
 neomacs-font-materializer.workspace = true
 neovm-core.workspace = true

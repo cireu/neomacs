@@ -35,7 +35,9 @@ use neovm_core::emacs_core::fontset::{
 };
 use neovm_core::emacs_core::intern::intern;
 use neovm_core::face::{FontSlant, FontWeight, FontWidth};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::UnitWeighter;
+use rustc_hash::{FxBuildHasher, FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Mutex;
 
 /// Platform-neutral request for GNU entity enumeration or driver matching.
@@ -218,6 +220,13 @@ pub(crate) const ENTITY_CACHE_CAP: usize = 512;
 /// Keyed by `(FontEntityQuery, pixel_size)` so distinct frame sizes/DPIs never
 /// alias. 512 covers ~50 families x ~10 pixel sizes with O(1) LRU eviction.
 pub(crate) const OPENED_ENTITY_CACHE_CAP: usize = 512;
+const CAPABILITY_CACHE_CAP: usize = 512;
+#[cfg(target_os = "linux")]
+const RENDER_OPTIONS_CACHE_CAP: usize = 512;
+const PRIMARY_CACHE_CAP: usize = 1024;
+const CHAR_CACHE_CAP: usize = 16_384;
+const EXACT_CACHE_CAP: usize = 512;
+const OPENED_FALLBACKS_CAP: usize = 1024;
 
 struct LruSlot<K, V> {
     key: K,
@@ -226,10 +235,9 @@ struct LruSlot<K, V> {
     next: Option<usize>,
 }
 
-/// Fixed-capacity O(1) LRU cache with single-entry oldest eviction.
+/// 固定容量的精确 O(1) LRU 缓存（供需严格淘汰序的实体/度量缓存使用）。
 ///
-/// Avoids clear-all thrashing when a working set hovers near the capacity
-/// bound while keeping worst-case memory strictly capped.
+/// 避免容量边缘全量清空引发的抖动，同时以槽位数组双向链表消除堆节点碎片。
 struct BoundedLruCache<K, V> {
     capacity: usize,
     index: HashMap<K, usize>,
@@ -283,7 +291,7 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruCache<K, V> {
             self.link_front(slot_idx);
             return;
         }
-        // Evict the single least-recently-used slot (`tail`) and reuse it in place.
+        // 淘汰最久未访问槽位（`tail`）并原地复用。
         let evict_idx = self.tail.expect("non-empty LRU has a tail");
         self.unlink(evict_idx);
         let old_key = std::mem::replace(&mut self.slots[evict_idx].key, key.clone());
@@ -326,6 +334,70 @@ impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruCache<K, V> {
     }
 }
 
+/// 基于 `quick_cache`（S3-FIFO）的有界缓存薄封装，用于治理热路径字体查询/回退缓存，
+/// 兼顾严格容量上限、O(1) 读写与抗顺序扫描污染。
+struct BoundedS3FifoCache<K, V> {
+    inner: UnsyncCache<K, V, UnitWeighter, FxBuildHasher, DefaultLifecycle<K, V>>,
+}
+
+impl<K: Eq + std::hash::Hash, V> BoundedS3FifoCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: UnsyncCache::with(
+                capacity as u64,
+                UnitWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.inner.get(key)
+    }
+
+    fn get_mut(
+        &mut self,
+        key: &K,
+    ) -> Option<
+        quick_cache::unsync::RefMut<
+            '_,
+            K,
+            V,
+            UnitWeighter,
+            FxBuildHasher,
+            DefaultLifecycle<K, V>,
+        >,
+    > {
+        self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        self.inner.insert(key, value);
+    }
+
+    fn retain<F>(&mut self, f: F)
+    where
+        F: Fn(&K, &V) -> bool,
+    {
+        self.inner.retain(f);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.inner.iter()
+    }
+}
+
 /// Distinguishes native matched-entity metric opens (which prefer backend
 /// `design_metrics`) from standalone file probes in `opened_identity_cache`
 /// so the two formulas can never collide on the same `(file, 0, size, weight)`.
@@ -343,7 +415,7 @@ pub struct FontResolver {
     #[cfg(target_os = "linux")]
     desktop_render_options: Option<neomacs_display_protocol::DesktopFontRenderOptions>,
     capability_cache: Mutex<
-        HashMap<
+        BoundedS3FifoCache<
             neomacs_display_protocol::font::FontFileAsset,
             Result<
                 neomacs_font_materializer::FontCapability,
@@ -357,14 +429,14 @@ pub struct FontResolver {
     otf_capability_cache: Mutex<crate::font::probe::OtfCapabilityCache>,
     #[cfg(target_os = "linux")]
     render_options_cache: Mutex<
-        HashMap<
+        BoundedS3FifoCache<
             (String, u32, u32, Option<u32>),
             neomacs_font_materializer::fontconfig::PolicyLookup,
         >,
     >,
-    primary_cache: Mutex<HashMap<PrimaryCacheKey, Option<PlatformFontMatch>>>,
-    char_cache: Mutex<HashMap<CharCacheKey, CachedCharResolution>>,
-    exact_cache: Mutex<HashMap<ResolvedFontIdentity, Option<PlatformFontMatch>>>,
+    primary_cache: Mutex<BoundedS3FifoCache<PrimaryCacheKey, Option<PlatformFontMatch>>>,
+    char_cache: Mutex<BoundedS3FifoCache<CharCacheKey, CachedCharResolution>>,
+    exact_cache: Mutex<BoundedS3FifoCache<ResolvedFontIdentity, Option<PlatformFontMatch>>>,
     /// Bounded LRU of resolved font entities per `FontEntityQuery` (covering
     /// `font-info`, `find-font`, and `open_entity`). Cleared alongside all
     /// other service caches on catalog-generation, render-options, and
@@ -398,7 +470,7 @@ pub struct FontResolver {
     /// `font_find_for_lface` (`src/fontset.c`). The key is the face plus the
     /// font spec, not the character, so a later character covered by an
     /// opened fallback does not get a new equal-score pick.
-    opened_fallbacks: Mutex<HashMap<OpenedFallbackKey, Vec<PlatformFontMatch>>>,
+    opened_fallbacks: Mutex<BoundedS3FifoCache<OpenedFallbackKey, Vec<PlatformFontMatch>>>,
 }
 
 /// Normalize an optional face `:fontset` name so empty strings and default
@@ -420,17 +492,17 @@ impl FontResolver {
             materializer: neomacs_font_materializer::FontMaterializer::new().ok(),
             #[cfg(target_os = "linux")]
             desktop_render_options: None,
-            capability_cache: Mutex::new(HashMap::default()),
+            capability_cache: Mutex::new(BoundedS3FifoCache::new(CAPABILITY_CACHE_CAP)),
             otf_capability_cache: Mutex::new(crate::font::probe::OtfCapabilityCache::default()),
             #[cfg(target_os = "linux")]
-            render_options_cache: Mutex::new(HashMap::default()),
-            primary_cache: Mutex::new(HashMap::default()),
-            char_cache: Mutex::new(HashMap::default()),
-            exact_cache: Mutex::new(HashMap::default()),
+            render_options_cache: Mutex::new(BoundedS3FifoCache::new(RENDER_OPTIONS_CACHE_CAP)),
+            primary_cache: Mutex::new(BoundedS3FifoCache::new(PRIMARY_CACHE_CAP)),
+            char_cache: Mutex::new(BoundedS3FifoCache::new(CHAR_CACHE_CAP)),
+            exact_cache: Mutex::new(BoundedS3FifoCache::new(EXACT_CACHE_CAP)),
             entity_cache: Mutex::new(BoundedLruCache::new(ENTITY_CACHE_CAP)),
             opened_entity_cache: Mutex::new(BoundedLruCache::new(OPENED_ENTITY_CACHE_CAP)),
             opened_identity_cache: Mutex::new(BoundedLruCache::new(OPENED_ENTITY_CACHE_CAP)),
-            opened_fallbacks: Mutex::new(HashMap::default()),
+            opened_fallbacks: Mutex::new(BoundedS3FifoCache::new(OPENED_FALLBACKS_CAP)),
         }
     }
 
@@ -1709,14 +1781,17 @@ impl FontResolver {
         let Ok(mut opened) = self.opened_fallbacks.lock() else {
             return;
         };
-        let fonts = opened.entry(key).or_default();
-        if fonts
-            .iter()
-            .any(|existing| existing.identity == matched.identity)
-        {
+        if let Some(mut fonts) = opened.get_mut(&key) {
+            if fonts
+                .iter()
+                .any(|existing| existing.identity == matched.identity)
+            {
+                return;
+            }
+            fonts.push(matched);
             return;
         }
-        fonts.push(matched);
+        opened.insert(key, vec![matched]);
     }
 
     pub(super) fn with_native_metrics(&self, mut matched: PlatformFontMatch) -> PlatformFontMatch {
@@ -1966,7 +2041,7 @@ impl FontResolver {
         let chars = self
             .char_cache
             .lock()
-            .map(|cache| cache.keys().filter(|key| at(&key.fontset)).count())
+            .map(|cache| cache.iter().filter(|(key, _)| at(&key.fontset)).count())
             .unwrap_or(0);
         chars
     }
@@ -2411,7 +2486,7 @@ impl FontResolver {
     /// must not hold `FALLBACK_ORDERS` here.
     fn cached_character(&self, key: &CharCacheKey) -> Option<CharacterResolution> {
         let mut cache = self.char_cache.lock().ok()?;
-        let cached = cache.get_mut(key)?;
+        let mut cached = cache.get_mut(key)?;
         if let Some(stamp) = cached.fallback.as_mut()
             && !crate::font::fallback_order::stamp_still_front(stamp)
         {

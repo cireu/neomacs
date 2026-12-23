@@ -21,7 +21,9 @@ use objc2_core_text::{
     CTFontTableOptions, CTFontUIFontType, kCTFontNameAttribute, kCTFontURLAttribute,
     kCTFontVariationAxisIdentifierKey, kCTFontWeightTrait, kCTFontWidthTrait,
 };
-use std::collections::VecDeque;
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::{OptionsBuilder, UnitWeighter};
+use rustc_hash::FxBuildHasher;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 
@@ -608,7 +610,7 @@ pub(crate) fn exact_coretext_face_opens() -> usize {
     EXACT_CORETEXT_FACE_OPENS.get()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CoreTextFaceCacheKey {
     file_path: Option<String>,
     file_face_index: u32,
@@ -627,14 +629,6 @@ impl CoreTextFaceCacheKey {
             font_size_bits: font_size.to_bits(),
         }
     }
-
-    fn matches_request(&self, identity: &ResolvedFontIdentity, font_size: f32) -> bool {
-        self.font_size_bits == font_size.to_bits()
-            && self.file_face_index == identity.file_face_index()
-            && self.file_path == identity.file_path
-            && self.postscript_name == identity.postscript_name
-            && self.variation_coords.as_slice() == identity.variation_coords.as_slice()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,18 +638,45 @@ enum CoreTextSpacing {
 }
 
 struct SizedCoreTextFace {
-    key: CoreTextFaceCacheKey,
     font: CFRetained<CTFont>,
     spacing: CoreTextSpacing,
 }
 
+type CoreTextFaceMap = UnsyncCache<
+    CoreTextFaceCacheKey,
+    SizedCoreTextFace,
+    UnitWeighter,
+    FxBuildHasher,
+    DefaultLifecycle<CoreTextFaceCacheKey, SizedCoreTextFace>,
+>;
+
 /// Exact sized CoreText faces owned by one layout `FontMetricsService`.
 ///
 /// Retains `CTFont` objects across glyph-metric batches until cache
-/// invalidation or LRU eviction; no Apple handle leaves this module.
-#[derive(Default)]
+/// invalidation or S3-FIFO eviction; no Apple handle leaves this module.
 pub(crate) struct CoreTextFaceCache {
-    faces: VecDeque<SizedCoreTextFace>,
+    faces: CoreTextFaceMap,
+}
+
+impl Default for CoreTextFaceCache {
+    fn default() -> Self {
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(CORETEXT_FACE_CACHE_CAP)
+            .weight_capacity(CORETEXT_FACE_CACHE_CAP as u64)
+            // 32 槽位句柄缓存采用 CLOCK/Second-Chance 淘汰：新打开句柄不会被立刻驱逐，
+            // 顺序满载时淘汰最旧未再命中的句柄，重复命中的高频句柄获得二次机会保护。
+            .hot_allocation(1.0)
+            .build()
+            .expect("valid CoreText face cache options");
+        Self {
+            faces: UnsyncCache::with_options(
+                options,
+                UnitWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
+        }
+    }
 }
 
 impl CoreTextFaceCache {
@@ -724,35 +745,16 @@ impl CoreTextFaceCache {
         identity: &ResolvedFontIdentity,
         font_size: f32,
     ) -> Result<&SizedCoreTextFace, String> {
-        if self
-            .faces
-            .front()
-            .is_some_and(|face| face.key.matches_request(identity, font_size))
-        {
-            return Ok(&self.faces[0]);
-        }
-        if let Some(offset) = self
-            .faces
-            .iter()
-            .skip(1)
-            .position(|face| face.key.matches_request(identity, font_size))
-        {
-            let face = self
-                .faces
-                .remove(offset + 1)
-                .expect("matched face is present");
-            self.faces.push_front(face);
-        } else {
-            let key = CoreTextFaceCacheKey::from_request(identity, font_size);
+        let key = CoreTextFaceCacheKey::from_request(identity, font_size);
+        if !self.faces.contains_key(&key) {
             let font = open_exact_coretext_font(identity, font_size)?;
             let spacing = coretext_font_spacing(&font, font_size);
-            if self.faces.len() == CORETEXT_FACE_CACHE_CAP {
-                self.faces.pop_back();
-            }
-            self.faces
-                .push_front(SizedCoreTextFace { key, font, spacing });
+            self.faces.insert(key.clone(), SizedCoreTextFace { font, spacing });
         }
-        Ok(&self.faces[0])
+        Ok(self
+            .faces
+            .get(&key)
+            .expect("inserted CoreText face is resident in bounded cache"))
     }
 }
 
