@@ -79,9 +79,9 @@ impl ApplicationHandler for RenderApp {
     }
 
     fn memory_warning(&mut self, _event_loop: &dyn ActiveEventLoop) {
-        // 系统低内存告警：执行 Tier 2 临界资产泄压，归还非活跃字体/图片/动画帧与 valloc 物理页。
+        // 系统低内存告警：先释放渲染器本地动画序列缓存，再由协调器单次执行 Tier 2 临界资产泄压。
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.release_image_cache_critical();
+            renderer.release_image_cache_local_critical();
         }
         let _ = crate::memory_pressure::MemoryPressureCoordinator::release(
             crate::memory_pressure::MemoryPressureLevel::Critical,

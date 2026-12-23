@@ -318,6 +318,16 @@ impl WgpuRenderer {
         self.caches.image.clear(through);
     }
 
+    /// 仅释放渲染器本地动画序列缓存（搭配 `MemoryPressureCoordinator::release` 使用，避免对全局 `ImageAssetManager` 双重泄压）。
+    pub fn release_image_cache_local_noncritical(&mut self) {
+        self.caches.image.release_local_noncritical();
+    }
+
+    /// 仅清空渲染器本地动画序列缓存（搭配 `MemoryPressureCoordinator::release` 使用，避免对全局 `ImageAssetManager` 双重泄压）。
+    pub fn release_image_cache_local_critical(&mut self) {
+        self.caches.image.release_local_critical();
+    }
+
     /// 非临界内存压力回调：清理闲置动画流与冷编码缓存，不驱逐当前在屏 GPU 纹理。
     pub fn release_image_cache_noncritical(&mut self) {
         self.caches.image.release_noncritical();

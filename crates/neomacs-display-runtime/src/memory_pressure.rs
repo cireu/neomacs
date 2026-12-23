@@ -84,26 +84,26 @@ impl MemoryPressureCoordinator {
         }
     }
 
-    /// 渲染线程专用入口：先联动释放 `ImageCache` 内的动画流/序列帧，再执行全局泄压。
+    /// 渲染线程专用入口：先释放 `ImageCache` 本地动画流/序列帧，再执行全局泄压（避免重复泄压 `ImageAssetManager`）。
     pub fn release_with_image_cache(
         level: MemoryPressureLevel,
         image_cache: &mut ImageCache,
     ) -> MemoryPressureReport {
         match level {
-            MemoryPressureLevel::NonCritical => image_cache.release_noncritical(),
-            MemoryPressureLevel::Critical => image_cache.release_critical(),
+            MemoryPressureLevel::NonCritical => image_cache.release_local_noncritical(),
+            MemoryPressureLevel::Critical => image_cache.release_local_critical(),
         }
         Self::release(level)
     }
 
-    /// CPU 离屏渲染后端专用入口：先释放 `SceneCpuRenderer` 图像表，再执行全局泄压。
+    /// CPU 离屏渲染后端专用入口：联动释放 `SceneCpuRenderer` 全部缓存（图像/字形/行/画布），再执行全局泄压。
     pub fn release_with_cpu_renderer(
         level: MemoryPressureLevel,
         renderer: &mut SceneCpuRenderer,
     ) -> MemoryPressureReport {
         match level {
-            MemoryPressureLevel::NonCritical => renderer.images.release_noncritical(),
-            MemoryPressureLevel::Critical => renderer.images.release_critical(),
+            MemoryPressureLevel::NonCritical => renderer.release_noncritical(),
+            MemoryPressureLevel::Critical => renderer.release_critical(),
         }
         Self::release(level)
     }

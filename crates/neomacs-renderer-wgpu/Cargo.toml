@@ -47,6 +47,8 @@ neomacs-display-protocol.workspace = true
 neomacs-font-materializer.workspace = true
 neovm-valloc.workspace = true
 parking_lot.workspace = true
+quick_cache.workspace = true
+weak-table.workspace = true
 neomacs-video = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

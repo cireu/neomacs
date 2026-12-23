@@ -376,9 +376,9 @@ impl RenderApp {
                     }
                 }
                 if occluded {
-                    // 窗口最小化或被完全遮挡时执行 Tier 1 非临界泄压（不改目录代际、不触发重排）。
+                    // 窗口最小化或被完全遮挡时先释放渲染器本地闲置动画流，再由协调器单次执行 Tier 1 非临界泄压。
                     if let Some(renderer) = self.renderer.as_mut() {
-                        renderer.release_image_cache_noncritical();
+                        renderer.release_image_cache_local_noncritical();
                     }
                     let _ = crate::memory_pressure::MemoryPressureCoordinator::release(
                         crate::memory_pressure::MemoryPressureLevel::NonCritical,

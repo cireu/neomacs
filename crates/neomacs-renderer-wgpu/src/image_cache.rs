@@ -3201,15 +3201,25 @@ impl ImageCache {
         let _ = ImageAssetManager::global().release_critical();
     }
 
+    /// 仅清理渲染器本地动画序列流缓存（供 `MemoryPressureCoordinator` 统一编排调用，避免重复泄压 `ImageAssetManager`）。
+    pub fn release_local_noncritical(&mut self) {
+        self.decoder.client.sequence_cache.release_noncritical();
+    }
+
+    /// 仅清空渲染器本地动画序列缓存（供 `MemoryPressureCoordinator` 统一编排调用，避免重复泄压 `ImageAssetManager`）。
+    pub fn release_local_critical(&mut self) {
+        self.decoder.client.sequence_cache.release_critical();
+    }
+
     /// 非临界内存压力回调（Tier 1）：清扫闲置动画流并收缩编码热缓存。
     pub fn release_noncritical(&mut self) {
-        self.decoder.client.sequence_cache.release_noncritical();
+        self.release_local_noncritical();
         let _ = ImageAssetManager::global().release_noncritical();
     }
 
     /// 临界内存压力回调（Tier 2）：清空未在途的动画序列缓存与编码热缓存并激进归还物理页。
     pub fn release_critical(&mut self) {
-        self.decoder.client.sequence_cache.release_critical();
+        self.release_local_critical();
         let _ = ImageAssetManager::global().release_critical();
     }
 }

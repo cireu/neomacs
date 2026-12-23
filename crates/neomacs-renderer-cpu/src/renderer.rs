@@ -26,7 +26,9 @@ use neomacs_display_protocol::scene_graph::{
 use neomacs_display_protocol::scene_ir::SceneTextGlyph;
 use neomacs_display_protocol::types::{AnimatedCursor, Color, ImageId, Rect};
 use neovm_valloc::{AssetBytes, AssetHeap, AssetMemoryClass};
-use rustc_hash::FxHashMap;
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::{OptionsBuilder, Weighter};
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::path::Path;
 use std::sync::Arc;
 use tiny_skia::{
@@ -73,7 +75,6 @@ struct CpuStoredImage {
     width: u32,
     height: u32,
     premultiplied_rgba: CpuImagePixels,
-    last_used_stamp: u64,
 }
 
 impl CpuStoredImage {
@@ -86,14 +87,30 @@ impl CpuStoredImage {
     }
 }
 
+#[derive(Clone, Default)]
+struct CpuImageWeighter;
+
+impl Weighter<ImageId, CpuStoredImage> for CpuImageWeighter {
+    #[inline]
+    fn weight(&self, _key: &ImageId, val: &CpuStoredImage) -> u64 {
+        val.memory_bytes() as u64
+    }
+}
+
+type CpuImageCache = UnsyncCache<
+    ImageId,
+    CpuStoredImage,
+    CpuImageWeighter,
+    FxBuildHasher,
+    DefaultLifecycle<ImageId, CpuStoredImage>,
+>;
+
 /// CPU 端内存图像表（已解码的预乘 sRGB 像素直接托管于 `neovm-valloc` 域 4 `AssetHeap::ImageDecoded`，
-/// 绘制时以零拷贝 `tiny_skia::PixmapRef` 采样，并具备有界 LRU 预算与两级泄压能力）。
+/// 绘制时以零拷贝 `tiny_skia::PixmapRef` 采样，由 `quick_cache` S3-FIFO 按字节预算治理）。
 pub struct CpuImageStore {
     heap: Arc<AssetHeap>,
-    images: FxHashMap<ImageId, CpuStoredImage>,
-    total_bytes: usize,
+    images: CpuImageCache,
     max_bytes: usize,
-    access_clock: u64,
 }
 
 impl Default for CpuImageStore {
@@ -112,19 +129,31 @@ impl CpuImageStore {
 
     #[must_use]
     pub fn with_heap_and_budget(heap: Arc<AssetHeap>, max_bytes: usize) -> Self {
+        let estimated_items = (max_bytes / (64 * 1024)).clamp(16, 4096);
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(estimated_items)
+            .weight_capacity(max_bytes as u64)
+            // 允许单张体积达到 100% 预算且采用 CLOCK/Second-Chance 淘汰，
+            // 避免接近预算的大图被 overweight 拒收或冷启动顺序插入时误驱逐最新图像。
+            .hot_allocation(1.0)
+            .build()
+            .expect("valid CPU image cache options");
         Self {
             heap,
-            images: FxHashMap::default(),
-            total_bytes: 0,
+            images: UnsyncCache::with_options(
+                options,
+                CpuImageWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
             max_bytes,
-            access_clock: 0,
         }
     }
 
     #[inline]
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.total_bytes
+        self.images.weight() as usize
     }
 
     #[inline]
@@ -139,11 +168,6 @@ impl CpuImageStore {
         self.images.is_empty()
     }
 
-    fn next_stamp(&mut self) -> u64 {
-        self.access_clock = self.access_clock.wrapping_add(1);
-        self.access_clock
-    }
-
     fn insert_premultiplied(&mut self, id: ImageId, width: u32, height: u32, pixels: CpuImagePixels) -> bool {
         let expected = match (width as usize)
             .checked_mul(height as usize)
@@ -152,21 +176,22 @@ impl CpuImageStore {
             Some(n) if n > 0 && pixels.len() == n => n,
             _ => return false,
         };
-        if let Some(old) = self.images.remove(&id) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
+        if self.max_bytes == 0 || expected > self.max_bytes {
+            return false;
         }
-        let stamp = self.next_stamp();
-        self.total_bytes = self.total_bytes.saturating_add(expected);
+        let prev_weight = self.images.weight();
         self.images.insert(
             id,
             CpuStoredImage {
                 width,
                 height,
                 premultiplied_rgba: pixels,
-                last_used_stamp: stamp,
             },
         );
-        self.evict_to_budget(self.max_bytes, Some(id));
+        // 若插入触发了旧图像淘汰，顺带触发 AssetHeap 空闲回收。
+        if prev_weight.saturating_add(expected as u64) > self.max_bytes as u64 {
+            let _ = self.heap.scavenge_idle();
+        }
         true
     }
 
@@ -213,54 +238,33 @@ impl CpuImageStore {
     }
 
     pub fn remove(&mut self, id: ImageId) {
-        if let Some(old) = self.images.remove(&id) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
-        }
+        self.images.remove(&id);
     }
 
     pub fn clear(&mut self) {
         self.images.clear();
-        self.total_bytes = 0;
         let _ = self.heap.scavenge_idle();
     }
 
-    /// 非临界内存压力释放：按 LRU 收缩至预算一半并空闲回收 `AssetHeap`。
+    /// 非临界内存压力释放：按 S3-FIFO 收缩至预算一半并空闲回收 `AssetHeap`。
     pub fn release_noncritical(&mut self) {
         let half = self.max_bytes / 2;
-        self.evict_to_budget(half, None);
+        if half == 0 {
+            self.images.clear();
+        } else {
+            self.images.set_capacity(half as u64);
+            self.images.set_capacity(self.max_bytes as u64);
+        }
         let _ = self.heap.scavenge_idle();
     }
 
     /// 临界内存压力释放：清空全部 CPU 解码图像并激进归还物理页。
     pub fn release_critical(&mut self) {
         self.images.clear();
-        self.total_bytes = 0;
         let _ = self.heap.scavenge_aggressive();
     }
 
-    fn evict_to_budget(&mut self, target_bytes: usize, protect: Option<ImageId>) {
-        let mut evicted = false;
-        while self.total_bytes > target_bytes {
-            let victim = self
-                .images
-                .iter()
-                .filter(|&(&id, _)| Some(id) != protect)
-                .min_by_key(|(_, entry)| entry.last_used_stamp)
-                .map(|(&id, _)| id);
-            let Some(victim_id) = victim else {
-                break;
-            };
-            if let Some(old) = self.images.remove(&victim_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.memory_bytes());
-                evicted = true;
-            }
-        }
-        if evicted {
-            let _ = self.heap.scavenge_idle();
-        }
-    }
-
-    /// 零拷贝获取只读 `PixmapRef`，直接采样域 4 `AssetHeap` 像素。
+    /// 零拷贝获取只读 `PixmapRef`，直接采样域 4 `AssetHeap` 像素，并在 `&self` 上自动刷新 S3-FIFO 访问热度。
     pub fn get(&self, id: ImageId) -> Option<PixmapRef<'_>> {
         self.images.get(&id).and_then(CpuStoredImage::pixmap_ref)
     }
@@ -478,6 +482,25 @@ impl SceneCpuRenderer {
         self.logical_width = lw;
         self.logical_height = lh;
         self.scale_factor = sf;
+    }
+
+    /// 非临界内存压力释放（Tier 1）：收缩 CPU 解码图像表、清扫冷字形与陈旧行/画布位图。
+    pub fn release_noncritical(&mut self) {
+        self.images.release_noncritical();
+        self.glyph_cache.release_noncritical(self.frame_seq);
+        let frame_seq = self.frame_seq;
+        self.row_cache
+            .retain(|_, v| frame_seq.saturating_sub(v.last_used_frame) <= 30);
+        self.canvas_cache
+            .retain(|_, v| frame_seq.saturating_sub(v.last_used_frame) <= 30);
+    }
+
+    /// 临界内存压力释放（Tier 2）：清空全部 CPU 图像、字形、行与画布像素缓存。
+    pub fn release_critical(&mut self) {
+        self.images.release_critical();
+        self.glyph_cache.release_critical();
+        self.row_cache.clear();
+        self.canvas_cache.clear();
     }
 
     #[inline]
@@ -1693,6 +1716,19 @@ mod tests {
         store.release_critical();
         assert_eq!(store.len(), 0);
         assert_eq!(store.total_bytes(), 0);
+        assert_eq!(heap.live_bytes_for(AssetMemoryClass::ImageDecoded), 0);
+
+        // 验证 `&self` 的 `get()` 确实刷新热度（修复旧实现退化为纯 FIFO 的缺陷）：
+        // 填满 1..=4 后访问 1，再插入 5 时必须保住热点图 1 而淘汰未访问的图 2。
+        for id in 1..=4u32 {
+            assert!(store.insert_rgba8(ImageId::new(id), 64, 64, &rgba));
+        }
+        assert!(store.get(ImageId::new(1)).is_some());
+        assert!(store.insert_rgba8(ImageId::new(5), 64, 64, &rgba));
+        assert!(store.get(ImageId::new(1)).is_some(), "hot image 1 must survive");
+        assert!(store.get(ImageId::new(2)).is_none(), "cold image 2 must be evicted");
+        assert!(store.get(ImageId::new(5)).is_some(), "newly inserted image 5 must reside");
+        store.release_critical();
         assert_eq!(heap.live_bytes_for(AssetMemoryClass::ImageDecoded), 0);
     }
 }

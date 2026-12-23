@@ -10,7 +10,6 @@
 //!   释放后回到 `AssetHeap` 热池零 syscall 复用，并在淘汰、`(clear-image-cache)` 或
 //!   两级内存压力回调时真实 `decommit` 归还物理页给操作系统。
 
-use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Deref;
@@ -25,6 +24,10 @@ use neovm_valloc::{
     AssetAllocError, AssetBytes, AssetBytesMut, AssetHeap, AssetMemoryClass, AssetScavengeReport,
 };
 use parking_lot::{Mutex, RwLock};
+use quick_cache::unsync::{Cache as UnsyncCache, DefaultLifecycle};
+use quick_cache::{OptionsBuilder, Weighter};
+use rustc_hash::FxBuildHasher;
+use weak_table::WeakValueHashMap;
 
 /// 默认编码字节热 LRU 总上限（32 MiB）。
 const DEFAULT_HOT_ENCODED_BUDGET_BYTES: usize = 32 * 1024 * 1024;
@@ -431,69 +434,84 @@ struct EncodedImageBlob {
     bytes: Arc<AssetBytes>,
 }
 
+#[derive(Clone, Default)]
+struct EncodedBlobWeighter;
+
+impl Weighter<PathBuf, Arc<EncodedImageBlob>> for EncodedBlobWeighter {
+    #[inline]
+    fn weight(&self, _key: &PathBuf, val: &Arc<EncodedImageBlob>) -> u64 {
+        val.bytes.len() as u64
+    }
+}
+
+type HotEncodedCache = UnsyncCache<
+    PathBuf,
+    Arc<EncodedImageBlob>,
+    EncodedBlobWeighter,
+    FxBuildHasher,
+    DefaultLifecycle<PathBuf, Arc<EncodedImageBlob>>,
+>;
+
 struct HotEncodedLru {
-    entries: VecDeque<Arc<EncodedImageBlob>>,
-    total_bytes: usize,
+    entries: HotEncodedCache,
     budget_bytes: usize,
 }
 
 impl HotEncodedLru {
     fn new(budget_bytes: usize) -> Self {
+        let estimated_items = (budget_bytes / (64 * 1024)).clamp(16, 4096);
+        let options = OptionsBuilder::new()
+            .estimated_items_capacity(estimated_items)
+            .weight_capacity(budget_bytes as u64)
+            // 允许单文件体积达到 100% 预算并采用 CLOCK/Second-Chance 淘汰，
+            // 避免接近预算的大文件被 quick_cache 当作 overweight 静默拒收。
+            .hot_allocation(1.0)
+            .build()
+            .expect("valid hot encoded image cache options");
         Self {
-            entries: VecDeque::new(),
-            total_bytes: 0,
+            entries: UnsyncCache::with_options(
+                options,
+                EncodedBlobWeighter,
+                FxBuildHasher::default(),
+                DefaultLifecycle::default(),
+            ),
             budget_bytes,
         }
     }
 
+    fn total_bytes(&self) -> usize {
+        self.entries.weight() as usize
+    }
+
     fn touch(&mut self, blob: &Arc<EncodedImageBlob>) {
         let len = blob.bytes.len();
-        if len > self.budget_bytes {
+        if len == 0 || len > self.budget_bytes {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|item| Arc::ptr_eq(item, blob)) {
-            if pos + 1 == self.entries.len() {
-                return;
-            }
-            if let Some(removed) = self.entries.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-            }
+        if let Some(existing) = self.entries.get(&blob.path)
+            && Arc::ptr_eq(existing, blob)
+        {
+            return;
         }
-        while self.total_bytes.saturating_add(len) > self.budget_bytes {
-            let Some(evicted) = self.entries.pop_front() else {
-                break;
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
-        }
-        self.total_bytes = self.total_bytes.saturating_add(len);
-        self.entries.push_back(Arc::clone(blob));
+        self.entries.insert(blob.path.clone(), Arc::clone(blob));
     }
 
     fn remove_path(&mut self, path: &Path) {
-        let mut kept = VecDeque::with_capacity(self.entries.len());
-        let mut total = 0usize;
-        while let Some(entry) = self.entries.pop_front() {
-            if entry.path != path {
-                total = total.saturating_add(entry.bytes.len());
-                kept.push_back(entry);
-            }
-        }
-        self.entries = kept;
-        self.total_bytes = total;
+        self.entries.remove(path);
     }
 
     fn shrink_to_bytes(&mut self, target_bytes: usize) {
-        while self.total_bytes > target_bytes {
-            let Some(evicted) = self.entries.pop_front() else {
-                break;
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        if target_bytes == 0 {
+            self.entries.clear();
+            return;
         }
+        let target = target_bytes.min(self.budget_bytes);
+        self.entries.set_capacity(target as u64);
+        self.entries.set_capacity(self.budget_bytes as u64);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.total_bytes = 0;
     }
 }
 
@@ -519,7 +537,7 @@ pub struct ImageAssetManagerStats {
 /// 进程级图片资产管理器，由 `neovm-valloc` 域 4 `AssetHeap` 托管编码流与解码像素。
 pub struct ImageAssetManager {
     heap: Arc<AssetHeap>,
-    blobs_by_path: RwLock<HashMap<PathBuf, Weak<EncodedImageBlob>>>,
+    blobs_by_path: RwLock<WeakValueHashMap<PathBuf, Weak<EncodedImageBlob>, FxBuildHasher>>,
     hot_encoded: Mutex<HotEncodedLru>,
     max_single_cached_bytes: usize,
     disk_reads: AtomicU64,
@@ -562,7 +580,7 @@ impl ImageAssetManager {
     ) -> Self {
         Self {
             heap,
-            blobs_by_path: RwLock::new(HashMap::new()),
+            blobs_by_path: RwLock::new(WeakValueHashMap::with_hasher(FxBuildHasher::default())),
             hot_encoded: Mutex::new(HotEncodedLru::new(hot_encoded_budget_bytes)),
             max_single_cached_bytes,
             disk_reads: AtomicU64::new(0),
@@ -580,15 +598,10 @@ impl ImageAssetManager {
     /// 读取当前可观测统计。
     #[must_use]
     pub fn stats(&self) -> ImageAssetManagerStats {
-        let active_encoded_blobs = self
-            .blobs_by_path
-            .read()
-            .values()
-            .filter(|weak| weak.strong_count() > 0)
-            .count();
+        let active_encoded_blobs = self.blobs_by_path.read().values().count();
         let (hot_encoded_blobs, hot_encoded_bytes) = {
             let hot = self.hot_encoded.lock();
-            (hot.entries.len(), hot.total_bytes)
+            (hot.entries.len(), hot.total_bytes())
         };
         ImageAssetManagerStats {
             disk_reads: self.disk_reads.load(Ordering::Relaxed),
@@ -654,7 +667,7 @@ impl ImageAssetManager {
             });
             self.blobs_by_path
                 .write()
-                .insert(path.to_path_buf(), Arc::downgrade(&blob));
+                .insert(path.to_path_buf(), Arc::clone(&blob));
             self.hot_encoded.lock().touch(&blob);
         }
 
@@ -673,16 +686,14 @@ impl ImageAssetManager {
         ImagePixelBuffer::from_slice_in(&self.heap, rgba)
     }
 
-    /// 非临界内存压力回调（Tier 1）：编码热 LRU 减半、清理死弱引用、空闲回收 `AssetHeap`。
+    /// 非临界内存压力回调（Tier 1）：编码热缓存减半、清理死弱引用、空闲回收 `AssetHeap`。
     pub fn release_noncritical(&self) -> AssetScavengeReport {
         {
             let mut hot = self.hot_encoded.lock();
-            let target = hot.total_bytes / 2;
+            let target = hot.total_bytes() / 2;
             hot.shrink_to_bytes(target);
         }
-        self.blobs_by_path
-            .write()
-            .retain(|_, weak| weak.strong_count() > 0);
+        self.blobs_by_path.write().remove_expired();
         self.heap.scavenge_idle()
     }
 
@@ -701,10 +712,10 @@ impl ImageAssetManager {
     ) -> Option<Arc<EncodedImageBlob>> {
         let stale = {
             let guard = self.blobs_by_path.read();
-            let weak = guard.get(path)?;
-            match weak.upgrade() {
+            match guard.get(path) {
                 Some(blob) if &blob.file_identity == identity => return Some(blob),
-                _ => true,
+                Some(_) => true,
+                None => false,
             }
         };
         if stale {
