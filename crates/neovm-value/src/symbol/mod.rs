@@ -3266,6 +3266,70 @@ impl Obarray {
         )
     }
 
+    /// 供 `WatchSignal::watch_existing_symbol` 使用：槽位已存在但未安装堆时直接 `panic!`。
+    #[inline]
+    pub(crate) fn watch_existing_symbol_fn_checked(
+        &self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let Some(sym) = self.slot(id) else {
+            return false;
+        };
+        assert!(
+            crate::tagged::gc::watch_symbol(
+                crate::tagged::gc::WatchKey::symbol_fn(id),
+                sym.watch_mask(),
+                SYM_WATCH_FN,
+                handle,
+            ),
+            "WatchSignal::watch_existing_symbol requires an installed TaggedHeap"
+        );
+        true
+    }
+
+    #[inline]
+    pub(crate) fn watch_existing_symbol_val_checked(
+        &self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let Some(sym) = self.slot(id) else {
+            return false;
+        };
+        assert!(
+            crate::tagged::gc::watch_symbol(
+                crate::tagged::gc::WatchKey::symbol_val(id),
+                sym.watch_mask(),
+                SYM_WATCH_VAL,
+                handle,
+            ),
+            "WatchSignal::watch_existing_symbol requires an installed TaggedHeap"
+        );
+        true
+    }
+
+    #[inline]
+    pub(crate) fn watch_existing_symbol_plist_checked(
+        &self,
+        id: SymId,
+        handle: crate::tagged::gc::WatchHandle,
+    ) -> bool {
+        let Some(sym) = self.slot(id) else {
+            return false;
+        };
+        assert!(
+            crate::tagged::gc::watch_symbol(
+                crate::tagged::gc::WatchKey::symbol_plist(id),
+                sym.watch_mask(),
+                SYM_WATCH_PLIST,
+                handle,
+            ),
+            "WatchSignal::watch_existing_symbol requires an installed TaggedHeap"
+        );
+        true
+    }
+
     /// 监听符号 `id` 的值槽（`SYM_WATCH_VAL`）：下次变量赋值/动态绑定/解绑/makunbound 时唤醒 `handle`。
     /// 注意：点亮 `SYM_WATCH_VAL` 会通过 `SYMCELL_INLINE_WRITE_MASK` 自动让 JIT/VM 快路径 `setq` 退回慢路径。
     #[inline]

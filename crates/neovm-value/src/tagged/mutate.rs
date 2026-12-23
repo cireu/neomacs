@@ -15,7 +15,7 @@ use super::collection_reads::StoreState;
 #[cfg(any(test, feature = "test-support"))]
 use super::gc::SerialStringStorageCharge;
 use super::gc::{
-    HeapWriteKind, note_heap_slot_write_in_store, note_heap_write, note_heap_write_gc_only,
+    HeapWriteKind, note_heap_slot_write_in_store, note_heap_write_gc_only,
     note_string_backing_allocation_in_store, with_store_state,
 };
 use super::header::{
@@ -257,28 +257,38 @@ pub(crate) unsafe fn checked_veclike_type_under_guard(raw: usize) -> VecLikeType
     unsafe { (*(raw as *const VecLikeHeader)).type_tag }
 }
 
-/// Post-mutation drop guard for `CategoryWatched` bool-vectors and
-/// sub-char-tables. Firing unified `GcHeader` watch bits on drop ensures
-/// invalidation is published AFTER the mutation completes (even on unwind).
-pub(super) struct CategoryWatchedBumpGuard {
+/// 通用写后 Watch 掩码 Drop 守卫：确保所有批量/闭包突变在写入完成后（含异常展开）才触发
+/// 粗域与 64-bit 槽位掩码唤醒，严格满足并发零 Lost Wakeup 的 `W1(store) -> W3(wake)` 顺序。
+pub(super) struct PostWatchMaskGuard {
     addr: usize,
+    dirty_mask: u64,
 }
 
-impl CategoryWatchedBumpGuard {
+impl PostWatchMaskGuard {
     #[inline(always)]
-    pub(super) fn for_object(addr: usize) -> Self {
-        Self { addr }
+    pub(super) fn whole(addr: usize) -> Self {
+        Self {
+            addr,
+            dirty_mask: u64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn with_mask(addr: usize, dirty_mask: u64) -> Self {
+        Self { addr, dirty_mask }
     }
 }
 
-impl Drop for CategoryWatchedBumpGuard {
+impl Drop for PostWatchMaskGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.addr != 0 {
-            // SAFETY: `self.addr` 由调用方 `HeapMutClosureGuard` 保证在写闭包退出前始终指向存活 `GcHeader`。
-            super::gc::fire_heap_watch_if_needed(self.addr, unsafe {
-                &*(self.addr as *const super::header::GcHeader)
-            });
+        if self.addr != 0 && self.dirty_mask != 0 {
+            // SAFETY: `self.addr` 由外层 `HeapMutClosureGuard` 保证在写闭包退出前始终指向存活 `GcHeader`。
+            super::gc::fire_heap_mask_watch_if_needed(
+                self.addr,
+                unsafe { &*(self.addr as *const super::header::GcHeader) },
+                self.dirty_mask,
+            );
         }
     }
 }
@@ -314,7 +324,7 @@ pub(crate) fn with_bool_vector_mut<R>(
     // immutable `nbits` via raw-pointer field projections (never constructing
     // `&mut BoolVectorObj` over `header`), then project `&mut (*ptr).storage`
     // exclusively so concurrent `header.gc.mark_claim_at` cannot alias `&mut`.
-    let _bump = CategoryWatchedBumpGuard::for_object(raw);
+    let _bump = PostWatchMaskGuard::whole(raw);
     let nbits = unsafe { (*ptr).nbits };
     let storage = unsafe { &mut (*ptr).storage };
     let mut payload = super::header::BoolVectorMut::new(nbits, storage);
@@ -448,7 +458,8 @@ pub fn with_vector_data_mut<R>(
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut VectorObj;
     // SATB reachability barrier (pre-image children) — must fire before the mutation.
-    note_heap_write(value, HeapWriteKind::VectorBulk);
+    note_heap_write_gc_only(value, HeapWriteKind::VectorBulk);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // Stage 2 Tier B CONCURRENT VECTOR SCAN clone-on-write: during a concurrent mark
     // the GC thread holds a start-of-cycle snapshot pointer into this vector's OWNED
     // backing. Before mutating, clone+retire that backing (once per owner per cycle)
@@ -486,6 +497,7 @@ pub unsafe fn with_vector_slots_mut<R>(
     let (slots, len) = with_vector_data_mut(value, |data| (data.as_mut_ptr(), data.len()))?;
     let raw = (value.bits() & !TAG_MASK) as usize;
     let _guard = HeapMutClosureGuard::enter_object(raw);
+    let _watch = PostWatchMaskGuard::whole(raw);
     Some(f(slots, len))
 }
 
@@ -502,7 +514,8 @@ pub fn replace_vector_data(value: TaggedValue, items: Vec<TaggedValue>) -> bool 
     }
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut VectorObj;
-    note_heap_write(value, HeapWriteKind::VectorBulk);
+    note_heap_write_gc_only(value, HeapWriteKind::VectorBulk);
+    let _watch = PostWatchMaskGuard::whole(raw);
     if super::gc::concurrent_mark_active() {
         // SAFETY: exclusive vector bulk replacement; clones and retires any
         // concurrent marker snapshot before replacing the backing.
@@ -583,7 +596,8 @@ pub fn with_record_data_mut<R>(
     }
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut RecordObj;
-    note_heap_write(value, HeapWriteKind::RecordBulk);
+    note_heap_write_gc_only(value, HeapWriteKind::RecordBulk);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `RecordObj`, and `_guard` excludes
     // re-entry or collection while `&mut [TaggedValue]` is live in place.
     Some(unsafe { f((*ptr).data.ensure_owned().as_mut_slice()) })
@@ -602,7 +616,8 @@ pub fn replace_record_data(value: TaggedValue, items: Vec<TaggedValue>) -> bool 
     }
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut RecordObj;
-    note_heap_write(value, HeapWriteKind::RecordBulk);
+    note_heap_write_gc_only(value, HeapWriteKind::RecordBulk);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `RecordObj`, and `_guard` excludes
     // re-entry or collection while replacing the owned backing.
     unsafe { (*ptr).data.replace_owned(items) };
@@ -677,7 +692,8 @@ pub(crate) fn with_closure_slots_mut<R>(
         VecLikeType::Lambda => {
             LispCollectionRevision::changed(value);
             let ptr = value.as_veclike_ptr().unwrap() as *mut LambdaObj;
-            note_heap_write(value, HeapWriteKind::ClosureBulk);
+            note_heap_write_gc_only(value, HeapWriteKind::ClosureBulk);
+            let _watch = PostWatchMaskGuard::whole(raw);
             // SAFETY: `ptr` was validated as a live `LambdaObj`, and `_guard`
             // excludes re-entry or collection while `&mut [TaggedValue]` is live.
             unsafe {
@@ -689,7 +705,8 @@ pub(crate) fn with_closure_slots_mut<R>(
         VecLikeType::Macro => {
             LispCollectionRevision::changed(value);
             let ptr = value.as_veclike_ptr().unwrap() as *mut MacroObj;
-            note_heap_write(value, HeapWriteKind::ClosureBulk);
+            note_heap_write_gc_only(value, HeapWriteKind::ClosureBulk);
+            let _watch = PostWatchMaskGuard::whole(raw);
             // SAFETY: `ptr` was validated as a live `MacroObj`, and `_guard`
             // excludes re-entry or collection while `&mut [TaggedValue]` is live.
             unsafe {
@@ -714,7 +731,8 @@ pub fn replace_closure_slots(value: TaggedValue, slots: Vec<TaggedValue>) -> boo
         VecLikeType::Lambda => {
             LispCollectionRevision::changed(value);
             let ptr = value.as_veclike_ptr().unwrap() as *mut LambdaObj;
-            note_heap_write(value, HeapWriteKind::ClosureBulk);
+            note_heap_write_gc_only(value, HeapWriteKind::ClosureBulk);
+            let _watch = PostWatchMaskGuard::whole(raw);
             // SAFETY: `ptr` was validated as a live `LambdaObj`, and `_guard`
             // excludes re-entry or collection while replacing owned slots.
             unsafe {
@@ -727,7 +745,8 @@ pub fn replace_closure_slots(value: TaggedValue, slots: Vec<TaggedValue>) -> boo
         VecLikeType::Macro => {
             LispCollectionRevision::changed(value);
             let ptr = value.as_veclike_ptr().unwrap() as *mut MacroObj;
-            note_heap_write(value, HeapWriteKind::ClosureBulk);
+            note_heap_write_gc_only(value, HeapWriteKind::ClosureBulk);
+            let _watch = PostWatchMaskGuard::whole(raw);
             // SAFETY: `ptr` was validated as a live `MacroObj`, and `_guard`
             // excludes re-entry or collection while replacing owned slots.
             unsafe {
@@ -768,8 +787,13 @@ pub(crate) fn with_string_text_props_mut_with_had<R>(
     table.arm_journal_mark();
     let result = f(table);
     if table.journal_mark_changed() {
-        // 属性表发生内容变更或整表替换：触发完整 GC 写后屏障 + Watch 唤醒。
-        note_heap_write(value, HeapWriteKind::StringTextProps);
+        // 属性表发生内容变更或整表替换：触发 GC 写后屏障 + `StringSlot::TextProps` 精确掩码唤醒。
+        note_heap_write_gc_only(value, HeapWriteKind::StringTextProps);
+        super::gc::fire_heap_mask_watch_if_needed(
+            ptr as usize,
+            unsafe { &(*ptr).header },
+            super::gc::StringSlot::TextProps.bit_mask(),
+        );
     } else {
         // 无实际可观察属性变更（如 no-op put 或删除不存在属性）：仅执行 GC 写后屏障，不误唤醒 Watch。
         note_heap_write_gc_only(value, HeapWriteKind::StringTextProps);
@@ -791,7 +815,12 @@ pub(crate) fn set_string_text_props_table(value: TaggedValue, table: TextPropert
         (*side_table).set_table(ptr as usize, table);
         (*ptr).header.set_has_props(true);
     }
-    note_heap_write(value, HeapWriteKind::StringTextProps);
+    note_heap_write_gc_only(value, HeapWriteKind::StringTextProps);
+    super::gc::fire_heap_mask_watch_if_needed(
+        ptr as usize,
+        unsafe { &(*ptr).header },
+        super::gc::StringSlot::TextProps.bit_mask(),
+    );
     true
 }
 
@@ -812,7 +841,8 @@ pub fn with_lisp_string_mut<R>(
     let _guard = HeapMutClosureGuard::enter_object(raw);
     LispCollectionRevision::changed(value);
     let ptr = value.as_string_ptr()? as *mut StringObj;
-    note_heap_write(value, HeapWriteKind::StringData);
+    note_heap_write_gc_only(value, HeapWriteKind::StringData);
+    let _watch = PostWatchMaskGuard::with_mask(raw, super::gc::StringSlot::Bytes.bit_mask());
     // 任意字节写路径先失效 `cached_hash`，确保异常展开也不留脏哈希。
     unsafe { (*ptr).invalidate_cached_hash() };
     // SAFETY: this published string and its serial owner outlive the payload
@@ -836,7 +866,8 @@ pub fn with_string_bytes_mut<R>(value: TaggedValue, f: impl FnOnce(&mut [u8]) ->
     let _guard = HeapMutClosureGuard::enter_object(raw);
     LispCollectionRevision::changed(value);
     let ptr = value.as_string_ptr()? as *mut StringObj;
-    note_heap_write(value, HeapWriteKind::StringData);
+    note_heap_write_gc_only(value, HeapWriteKind::StringData);
+    let _watch = PostWatchMaskGuard::with_mask(raw, super::gc::StringSlot::Bytes.bit_mask());
     unsafe { (*ptr).invalidate_cached_hash() };
     // SAFETY: the published string is exclusively borrowed until the closure
     // ends. No callback, collector safepoint, or escaping payload loan is allowed.
@@ -864,7 +895,8 @@ pub fn clear_string_contents(value: TaggedValue) -> bool {
     let Some(ptr) = value.as_string_ptr() else {
         return false;
     };
-    note_heap_write(value, HeapWriteKind::StringData);
+    note_heap_write_gc_only(value, HeapWriteKind::StringData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     unsafe { (*ptr).invalidate_cached_hash() };
     // 先清除可能挂在侧表上的文本属性（纯 Riptide Steele 删除引用无需 SATB 记旧值）。
     if unsafe { (*ptr).header.has_props() } {
@@ -901,7 +933,8 @@ pub fn pin_string_immovable(value: TaggedValue) -> bool {
     let Some(ptr) = value.as_string_ptr() else {
         return false;
     };
-    note_heap_write(value, HeapWriteKind::StringData);
+    note_heap_write_gc_only(value, HeapWriteKind::StringData);
+    let _watch = PostWatchMaskGuard::with_mask(raw, super::gc::StringSlot::Bytes.bit_mask());
     // SAFETY: serial bytecode construction keeps the string live and uniquely
     // mutated, with no callback, collection, or escaping payload loan.
     let string = unsafe { &mut (*ptr.cast_mut()).data };
@@ -950,7 +983,12 @@ pub fn clear_string_intervals(value: TaggedValue) -> bool {
     if let Some(side_table) = crate::tagged::gc::current_string_props() {
         unsafe { (*side_table).remove(ptr as usize) };
     }
-    note_heap_write(value, HeapWriteKind::StringTextProps);
+    note_heap_write_gc_only(value, HeapWriteKind::StringTextProps);
+    super::gc::fire_heap_mask_watch_if_needed(
+        ptr as usize,
+        unsafe { &(*ptr).header },
+        super::gc::StringSlot::TextProps.bit_mask(),
+    );
     true
 }
 
@@ -1027,8 +1065,12 @@ pub(crate) fn set_string_byte_same_char_count_in_store(
         string.set_byte_same_char_count(byte_pos, byte);
         note_string_backing_allocation_in_store(store, string.owned_capacity());
     }
-    // 统一 Watch 唤醒：未监听串仅 1 次 Relaxed 字节加载跳过慢路径，已监听串即时推进粗域/唤醒 ParkingLot。
-    super::gc::fire_heap_watch_if_needed(ptr as usize, unsafe { &(*ptr).header });
+    // 统一 Watch 唤醒（仅触发 `StringSlot::Bytes`，绝不误杀纯文本属性监听者）。
+    super::gc::fire_heap_mask_watch_if_needed(
+        ptr as usize,
+        unsafe { &(*ptr).header },
+        super::gc::StringSlot::Bytes.bit_mask(),
+    );
     unsafe { (*ptr).invalidate_cached_hash() };
     true
 }
@@ -1094,6 +1136,7 @@ unsafe fn with_hash_table_mut_inactive_impl<const METERED: bool, R>(
         return None;
     }
     let ptr = record_hash_table_mut_inactive(value);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: validation established this initialized table; the serialized
     // barrier enumerates pending entries directly and does not hydrate them.
     if unsafe { (*ptr).table.needs_hydration() } {
@@ -1143,12 +1186,13 @@ pub(crate) unsafe fn with_hash_table_write_inactive_impl<R>(
 }
 
 /// Keep revision, observation, and write-barrier ordering shared by both serial entries.
+/// Watch 唤醒由外层 `PostWatchMaskGuard`（通用全表突变）或 `HashTableWrite::drop`（按 `key_hash` 精确唤醒）在写后触发。
 #[inline(always)]
 fn record_hash_table_mut_inactive(value: TaggedValue) -> *mut HashTableObj {
     debug_assert!(!super::gc::concurrent_hash_mutation_active());
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut HashTableObj;
-    note_heap_write(value, HeapWriteKind::HashTableData);
+    note_heap_write_gc_only(value, HeapWriteKind::HashTableData);
     ptr
 }
 
@@ -1266,7 +1310,8 @@ pub(crate) fn with_hash_table_mut_concurrent<R>(
     // The shared entry mutex must precede even journal/SATB preimage reads.
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut HashTableObj;
-    note_heap_write(value, HeapWriteKind::HashTableData);
+    note_heap_write_gc_only(value, HeapWriteKind::HashTableData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     if let Some(guard) = mutation.as_mut() {
         super::gc::prepare_concurrent_hash_write(value, guard);
     }
@@ -1324,8 +1369,9 @@ pub fn install_bytecode_slot_object(
     if !objects.get(slot).is_nil() {
         return false;
     }
-    note_heap_write(value, HeapWriteKind::ByteCodeData);
+    note_heap_write_gc_only(value, HeapWriteKind::ByteCodeData);
     objects.set(slot, object);
+    super::gc::fire_heap_watch_if_needed(ptr as usize, unsafe { &(*ptr).header.gc });
     true
 }
 
@@ -1352,8 +1398,9 @@ pub fn install_bytecode_slots_vector(value: TaggedValue, slots: TaggedValue) -> 
     if !objects.slots_vector().is_nil() {
         return false;
     }
-    note_heap_write(value, HeapWriteKind::ByteCodeData);
+    note_heap_write_gc_only(value, HeapWriteKind::ByteCodeData);
     objects.set_slots_vector(slots);
+    super::gc::fire_heap_watch_if_needed(ptr as usize, unsafe { &(*ptr).header.gc });
     true
 }
 
@@ -1389,7 +1436,8 @@ pub fn with_bytecode_data_mut_for_test<R>(
         return None;
     }
     let ptr = raw as *mut ByteCodeObj;
-    note_heap_write(value, HeapWriteKind::ByteCodeData);
+    note_heap_write_gc_only(value, HeapWriteKind::ByteCodeData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `ByteCodeObj` and `_guard` excludes re-entry.
     Some(f(unsafe { &mut (*ptr).data }))
 }
@@ -1408,7 +1456,8 @@ pub fn with_marker_data_mut<R>(
         return None;
     }
     let ptr = raw as *mut MarkerObj;
-    note_heap_write(value, HeapWriteKind::LispMarker);
+    note_heap_write_gc_only(value, HeapWriteKind::LispMarker);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `MarkerObj` and `_guard` excludes re-entry.
     // 通过 `MarkerObj::data_mut()` 强制先同步 `MarkerTable` 挂起惰性偏移。
     Some(f(unsafe { (*ptr).data_mut() }))
@@ -1430,7 +1479,8 @@ pub fn with_overlay_data_mut<R>(
     }
     LispCollectionRevision::changed(value);
     let ptr = value.as_veclike_ptr().unwrap() as *mut OverlayObj;
-    note_heap_write(value, HeapWriteKind::OverlayData);
+    note_heap_write_gc_only(value, HeapWriteKind::OverlayData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `OverlayObj` and `_guard` excludes re-entry.
     Some(f(unsafe { &mut (*ptr).data }))
 }
@@ -1446,7 +1496,8 @@ pub fn with_xwidget_mut<R>(value: TaggedValue, f: impl FnOnce(&mut XwidgetObj) -
         return None;
     }
     let ptr = raw as *mut XwidgetObj;
-    note_heap_write(value, HeapWriteKind::XwidgetData);
+    note_heap_write_gc_only(value, HeapWriteKind::XwidgetData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `XwidgetObj` and `_guard` excludes re-entry.
     Some(f(unsafe { &mut *ptr }))
 }
@@ -1465,7 +1516,8 @@ pub fn with_xwidget_view_mut<R>(
         return None;
     }
     let ptr = raw as *mut XwidgetViewObj;
-    note_heap_write(value, HeapWriteKind::XwidgetViewData);
+    note_heap_write_gc_only(value, HeapWriteKind::XwidgetViewData);
+    let _watch = PostWatchMaskGuard::whole(raw);
     // SAFETY: `ptr` was validated as a live `XwidgetViewObj` and `_guard` excludes re-entry.
     Some(f(unsafe { &mut *ptr }))
 }

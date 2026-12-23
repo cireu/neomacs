@@ -1452,6 +1452,67 @@ impl HashTableStorage {
         )
     }
 
+    /// `puthash` 变体：同时返回 `(key_hash, Option<slot>)`，供 `HashTableWrite` 写后精确按 `key_hash` 唤醒 Watch。
+    #[inline(always)]
+    pub(crate) fn try_probe_for_insert_with_hash(
+        &self,
+        value: Value,
+        test: HashTableTest,
+        symbols_with_pos_enabled: bool,
+    ) -> Result<(u64, Option<usize>), Flow> {
+        match test {
+            HashTableTest::Equal => {
+                let hash = equal_value_hash(value);
+                Ok(
+                    match self.equal_entry_by_value(value, hash, symbols_with_pos_enabled)? {
+                        Some((_, slot)) => (hash, Some(slot)),
+                        None => (hash, None),
+                    },
+                )
+            }
+            HashTableTest::Eq | HashTableTest::Eql => {
+                Ok(match probe_hasher(value, test, symbols_with_pos_enabled) {
+                    Some(hasher) => {
+                        let hash = hasher.finish();
+                        match self
+                            .index
+                            .find(hash, |entry| value_matches(value, test, &entry.key))
+                        {
+                            Some(entry) => (hash, Some(entry.slot)),
+                            None => (hash, None),
+                        }
+                    }
+                    None => {
+                        let key = value.to_hash_key_swp(&test, symbols_with_pos_enabled);
+                        let hash = fx_hash_key(&key);
+                        match self.index.find_key(&key) {
+                            Some(entry) => (hash, Some(entry.slot)),
+                            None => (hash, None),
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    /// 计算与 `put`/`remove` 严格一致的 64-bit 键哈希，供 `HeapWatchTarget::HashKey` 精准订阅（含否定命中）。
+    #[inline]
+    pub fn watch_key_hash(
+        value: Value,
+        test: HashTableTest,
+        symbols_with_pos_enabled: bool,
+    ) -> u64 {
+        match test {
+            HashTableTest::Equal => equal_value_hash(value),
+            HashTableTest::Eq | HashTableTest::Eql => {
+                match probe_hasher(value, test, symbols_with_pos_enabled) {
+                    Some(hasher) => hasher.finish(),
+                    None => fx_hash_key(&value.to_hash_key_swp(&test, symbols_with_pos_enabled)),
+                }
+            }
+        }
+    }
+
     /// `puthash`'s probe: where `value`'s entry is, or the hash a new entry
     /// for it is filed under ([`Self::insert_absent`]).
     #[inline(always)]
@@ -2901,6 +2962,12 @@ impl ByteCodeKeyPart {
 impl LispHashTable {
     pub fn new(test: HashTableTest) -> Self {
         Self::new_with_options(test, 0, None, 1.5, 0.8125)
+    }
+
+    /// 计算与本表 `put`/`remove` 严格一致的 64-bit 键哈希，供 `HeapWatchTarget::HashKey` 精准订阅（含否定命中）。
+    #[inline]
+    pub fn watch_key_hash(&self, key: Value, symbols_with_pos_enabled: bool) -> u64 {
+        HashTableStorage::watch_key_hash(key, self.test, symbols_with_pos_enabled)
     }
 
     /// GNU logical growth for one new key. `size` is the visible allocation

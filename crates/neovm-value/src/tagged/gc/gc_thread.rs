@@ -2763,10 +2763,15 @@ pub fn bump_current_display_domains(mask: u8) {
     }
 }
 
-/// 写屏障慢路径：若堆对象 `hdr.watch_mask` 携带粗域位或 `WATCH_HAS_LOT`，依次执行 One-Shot 消耗。
+/// 写屏障慢路径（64-bit 槽位掩码版）：
+/// 若堆对象 `hdr.watch_mask` 携带粗域位或 `WATCH_HAS_LOT`，依次执行 One-Shot 粗域消耗与保守单 Wake。
 #[cold]
 #[inline(never)]
-pub(crate) fn fire_heap_watch_slow(addr: usize, hdr: &crate::tagged::header::GcHeader) {
+pub(crate) fn fire_heap_mask_watch_slow(
+    addr: usize,
+    hdr: &crate::tagged::header::GcHeader,
+    dirty_mask: u64,
+) {
     let bits = hdr.watch_bits_relaxed();
     if (bits & crate::tagged::header::WATCH_DOMAIN_MASK) != 0
         && let Some(epochs) = current_watch_epochs()
@@ -2778,33 +2783,51 @@ pub(crate) fn fire_heap_watch_slow(addr: usize, hdr: &crate::tagged::header::GcH
         && let Some(lot) = current_watch_lot()
     {
         // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
-        unsafe { (*lot).wake_heap_object(addr, hdr) };
+        unsafe { (*lot).wake_heap_mask(addr, hdr, dirty_mask) };
     }
 }
 
-/// 热路径封装：仅当 `watch_mask` 含有新 Watch 位（粗域或 ParkingLot）时进入慢路径。
+/// 热路径封装（64-bit 槽位掩码版）：仅当 `watch_mask` 含有粗域或 `WATCH_HAS_LOT` 时进入慢路径。
 #[inline(always)]
-pub(crate) fn fire_heap_watch_if_needed(addr: usize, hdr: &crate::tagged::header::GcHeader) {
+pub(crate) fn fire_heap_mask_watch_if_needed(
+    addr: usize,
+    hdr: &crate::tagged::header::GcHeader,
+    dirty_mask: u64,
+) {
     const ACTIVE_WATCH_BITS: u8 =
         crate::tagged::header::WATCH_DOMAIN_MASK | crate::tagged::header::WATCH_HAS_LOT;
     if (hdr.watch_bits_relaxed() & ACTIVE_WATCH_BITS) != 0 {
-        fire_heap_watch_slow(addr, hdr);
+        fire_heap_mask_watch_slow(addr, hdr, dirty_mask);
     }
 }
 
-/// 原语 1（堆对象版）：将 `handle` 挂入当前堆的 `WatchParkingLot` 并点亮 `WATCH_HAS_LOT`。
+/// 热路径封装（整对象/未知批量写版，`dirty_mask = u64::MAX`）。
+#[inline(always)]
+pub(crate) fn fire_heap_watch_if_needed(addr: usize, hdr: &crate::tagged::header::GcHeader) {
+    fire_heap_mask_watch_if_needed(addr, hdr, u64::MAX);
+}
+
+/// 原语 1（堆对象 64-bit 槽位掩码版）：将 `handle` 按 `slot_mask` 挂入当前堆的 `WatchParkingLot`。
+#[inline]
+pub fn watch_heap_object_mask(
+    addr: usize,
+    hdr: &crate::tagged::header::GcHeader,
+    slot_mask: u64,
+    handle: super::watch_lot::WatchHandle,
+) -> Option<super::watch_lot::WatchResult> {
+    let lot = current_watch_lot()?;
+    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
+    Some(unsafe { (*lot).watch_heap_mask(addr, hdr, slot_mask, handle) })
+}
+
+/// 原语 1（堆对象整对象版）：将 `handle` 挂入当前堆的 `WatchParkingLot` 并点亮 `WATCH_HAS_LOT`。
 #[inline]
 pub fn watch_heap_object(
     addr: usize,
     hdr: &crate::tagged::header::GcHeader,
     handle: super::watch_lot::WatchHandle,
 ) -> bool {
-    let Some(lot) = current_watch_lot() else {
-        return false;
-    };
-    // SAFETY: `lot` 指向当前活跃堆的稳定 `WatchParkingLot`。
-    unsafe { (*lot).watch_heap_object(addr, hdr, handle) };
-    true
+    watch_heap_object_mask(addr, hdr, u64::MAX, handle).is_some()
 }
 
 /// 原语 1（Symbol 槽版）：将 `handle` 挂入当前堆的 `WatchParkingLot` 并点亮 Symbol 对应门控位。
@@ -2938,9 +2961,14 @@ pub(crate) fn note_heap_slot_write_in_store(
     let addr = owner.bits() & !crate::tagged::value::TAG_MASK;
     let hit_real_window = owner.is_cons() && store.windows.window.get().covers(addr);
     if owner.is_heap_object() {
-        // 统一 Watch 检查：对任意写入值（含 fixnum/nil/t）生效，未监听时仅 1 次 Relaxed 字节加载跳过。
+        // 统一 Watch 检查：按 64-bit 槽位掩码保守单 Wake，对任意写入值（含 fixnum/nil/t）生效，
+        // 未监听时仅 1 次 Relaxed 字节加载跳过。
         // SAFETY: 所有存活堆对象（含 24B 有头 Cons）起始地址均为 4B `GcHeader`。
-        fire_heap_watch_if_needed(addr, unsafe { &*(addr as *const GcHeader) });
+        fire_heap_mask_watch_if_needed(
+            addr,
+            unsafe { &*(addr as *const GcHeader) },
+            super::watch_lot::WatchSlotId(slot as u64).bit_mask(),
+        );
         // 纯 Riptide 软件写屏障热路径：跳过 fixnum/nil/t，仅当需要 GC 追踪子值时查 state 并降灰入队。
         if crate::tagged::riptide::needs_barrier_child(value) {
             let ptr = store.heap.get();

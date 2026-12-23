@@ -5,9 +5,13 @@
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use super::{LispCollectionRevision, note_heap_write};
-use crate::tagged::gc::HeapWriteKind;
-use crate::tagged::header::{AtomicTaggedValue, CharTableObj, LispValueVec, SubCharTableObj};
+use super::{LispCollectionRevision, note_heap_write_gc_only};
+use crate::tagged::gc::{
+    CharTableSlot, HeapWriteKind, WatchSlotId, fire_heap_mask_watch_if_needed, range_mask_u64,
+};
+use crate::tagged::header::{
+    AtomicTaggedValue, CharTableObj, GcHeader, LispValueVec, SubCharTableObj,
+};
 use crate::tagged::value::TaggedValue;
 
 /// The sole slot-store seam. Its constructor is private to the barriered
@@ -28,24 +32,46 @@ impl SlotWrite {
     }
 
     #[inline(always)]
-    fn backing_slot(&self, backing: &mut LispValueVec, index: usize, value: TaggedValue) {
+    fn backing_slot(&self, backing: &mut LispValueVec, index: usize, value: TaggedValue) -> bool {
         // Fixed-shape writes retain captured owned cells; only immutable
         // mapped storage is copied. Never create an exclusive bulk view here.
         if index < backing.len() {
             backing.store_atomic(index, value);
+            true
+        } else {
+            false
         }
     }
 }
 
 /// Barriered, thread-confined writes to a char-table's fixed shape. No method
 /// exposes a mutable object, mutable slot, or growable extra-slot vector.
+///
+/// 在写闭包期间累计 64-bit `dirty_mask`，并于 `Drop`（写后）统一执行 1 次精确掩码 Watch 唤醒，
+/// 既保证并发零 Lost Wakeup，又把多次槽写折叠为单次桶锁操作。
 #[derive(Debug)]
 pub struct CharTableWrite<'a> {
     object: NonNull<CharTableObj>,
+    owner_addr: usize,
+    dirty_mask: u64,
     slots: SlotWrite,
     _loan: PhantomData<&'a mut CharTableObj>,
 }
 static_assertions::assert_not_impl_any!(CharTableWrite<'static>: Send, Sync, Clone, Copy);
+
+impl Drop for CharTableWrite<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.dirty_mask != 0 {
+            // SAFETY: `self.owner_addr` 由外层 `HeapMutClosureGuard` 保证存活且偏移 0 为 `GcHeader`。
+            fire_heap_mask_watch_if_needed(
+                self.owner_addr,
+                unsafe { &*(self.owner_addr as *const GcHeader) },
+                self.dirty_mask,
+            );
+        }
+    }
+}
 
 impl CharTableWrite<'_> {
     #[inline(always)]
@@ -57,6 +83,7 @@ impl CharTableWrite<'_> {
                 value,
             )
         };
+        self.dirty_mask |= CharTableSlot::Default.bit_mask();
     }
 
     #[inline(always)]
@@ -68,6 +95,7 @@ impl CharTableWrite<'_> {
                 value,
             )
         };
+        self.dirty_mask |= CharTableSlot::Parent.bit_mask();
     }
 
     #[inline(always)]
@@ -79,6 +107,7 @@ impl CharTableWrite<'_> {
                 value,
             )
         };
+        self.dirty_mask |= CharTableSlot::Purpose.bit_mask();
     }
 
     #[inline(always)]
@@ -88,6 +117,7 @@ impl CharTableWrite<'_> {
             self.slots
                 .publish(std::ptr::addr_of_mut!((*self.object.as_ptr()).ascii), value)
         };
+        self.dirty_mask |= CharTableSlot::Ascii.bit_mask();
     }
 
     #[inline(always)]
@@ -103,14 +133,23 @@ impl CharTableWrite<'_> {
                     value,
                 )
             };
+            self.dirty_mask |= CharTableSlot::Content(index as u8).bit_mask();
         }
     }
 
     #[inline]
     pub fn fill_contents(&mut self, value: TaggedValue) {
         for index in 0..crate::tagged::header::CHAR_TABLE_TOP_SLOTS {
-            self.set_contents(index, value);
+            unsafe {
+                self.slots.publish(
+                    std::ptr::addr_of_mut!((*self.object.as_ptr()).contents)
+                        .cast::<AtomicTaggedValue>()
+                        .add(index),
+                    value,
+                )
+            };
         }
+        self.dirty_mask |= CharTableSlot::ALL_CONTENTS_MASK;
     }
 
     #[inline(always)]
@@ -118,7 +157,10 @@ impl CharTableWrite<'_> {
         // SAFETY: only the mutator accesses backing metadata; the marker
         // reads its start snapshot. The capability forbids backing growth.
         let backing = unsafe { &mut (*self.object.as_ptr()).extras };
-        self.slots.backing_slot(backing, index, value);
+        if self.slots.backing_slot(backing, index, value) {
+            self.dirty_mask |=
+                CharTableSlot::Extra(index.min(u16::MAX as usize) as u16).bit_mask();
+        }
     }
 
     pub fn copy_contents(
@@ -126,8 +168,16 @@ impl CharTableWrite<'_> {
         values: &[TaggedValue; crate::tagged::header::CHAR_TABLE_TOP_SLOTS],
     ) {
         for (index, &value) in values.iter().enumerate() {
-            self.set_contents(index, value);
+            unsafe {
+                self.slots.publish(
+                    std::ptr::addr_of_mut!((*self.object.as_ptr()).contents)
+                        .cast::<AtomicTaggedValue>()
+                        .add(index),
+                    value,
+                )
+            };
         }
+        self.dirty_mask |= CharTableSlot::ALL_CONTENTS_MASK;
     }
 
     pub fn copy_extras(&mut self, values: &[TaggedValue]) {
@@ -139,13 +189,31 @@ impl CharTableWrite<'_> {
 
 /// Barriered writes to an interior node. Depth, minimum character and slot
 /// count are construction-time metadata, inaccessible to this capability.
+///
+/// 在写闭包期间累计 64-bit `dirty_mask`，并于 `Drop`（写后）统一执行 1 次精确掩码 Watch 唤醒。
 #[derive(Debug)]
 pub struct SubCharTableWrite<'a> {
     object: NonNull<SubCharTableObj>,
+    owner_addr: usize,
+    dirty_mask: u64,
     slots: SlotWrite,
     _loan: PhantomData<&'a mut SubCharTableObj>,
 }
 static_assertions::assert_not_impl_any!(SubCharTableWrite<'static>: Send, Sync, Clone, Copy);
+
+impl Drop for SubCharTableWrite<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.dirty_mask != 0 {
+            // SAFETY: `self.owner_addr` 由外层 `HeapMutClosureGuard` 保证存活且偏移 0 为 `GcHeader`。
+            fire_heap_mask_watch_if_needed(
+                self.owner_addr,
+                unsafe { &*(self.owner_addr as *const GcHeader) },
+                self.dirty_mask,
+            );
+        }
+    }
+}
 
 impl SubCharTableWrite<'_> {
     #[inline(always)]
@@ -153,7 +221,24 @@ impl SubCharTableWrite<'_> {
         // SAFETY: backing metadata is mutator-only, and this capability
         // permits only in-place stores (or the immutable pdump COW copy).
         let backing = unsafe { &mut (*self.object.as_ptr()).contents };
-        self.slots.backing_slot(backing, index, value);
+        if self.slots.backing_slot(backing, index, value) {
+            self.dirty_mask |= WatchSlotId(index as u64).bit_mask();
+        }
+    }
+
+    /// 连续闭区间 `[start..=end_inclusive]` 批量写：一次能力合并为 1 条 `range_mask_u64` 掩码唤醒。
+    #[inline]
+    pub fn fill_range(&mut self, start: usize, end_inclusive: usize, value: TaggedValue) {
+        let backing = unsafe { &mut (*self.object.as_ptr()).contents };
+        let len = backing.len();
+        if start >= len || start > end_inclusive {
+            return;
+        }
+        let end = end_inclusive.min(len - 1);
+        for index in start..=end {
+            backing.store_atomic(index, value);
+        }
+        self.dirty_mask |= range_mask_u64(start as u64, end as u64);
     }
 
     pub fn copy_contents(&mut self, values: &[TaggedValue]) {
@@ -181,12 +266,17 @@ pub(crate) fn with_char_table_write<R>(
     }
     LispCollectionRevision::changed(value);
     let object = NonNull::new(value.as_veclike_ptr()?.cast_mut().cast::<CharTableObj>())?;
-    note_heap_write(value, HeapWriteKind::CharTableData);
-    Some(f(&mut CharTableWrite {
+    note_heap_write_gc_only(value, HeapWriteKind::CharTableData);
+    let mut writer = CharTableWrite {
         object,
+        owner_addr: raw,
+        dirty_mask: 0,
         slots: SlotWrite,
         _loan: PhantomData,
-    }))
+    };
+    let result = f(&mut writer);
+    drop(writer);
+    Some(result)
 }
 
 #[inline]
@@ -207,10 +297,15 @@ pub(crate) fn with_sub_char_table_write<R>(
     }
     LispCollectionRevision::changed(value);
     let object = NonNull::new(value.as_veclike_ptr()?.cast_mut().cast::<SubCharTableObj>())?;
-    note_heap_write(value, HeapWriteKind::SubCharTableData);
-    Some(f(&mut SubCharTableWrite {
+    note_heap_write_gc_only(value, HeapWriteKind::SubCharTableData);
+    let mut writer = SubCharTableWrite {
         object,
+        owner_addr: raw,
+        dirty_mask: 0,
         slots: SlotWrite,
         _loan: PhantomData,
-    }))
+    };
+    let result = f(&mut writer);
+    drop(writer);
+    Some(result)
 }

@@ -17,10 +17,26 @@ use std::rc::Rc;
 #[doc(hidden)]
 pub struct HashTableWrite<'a> {
     table: &'a mut LispHashTable,
+    owner_addr: usize,
+    dirty_mask: u64,
     _thread: PhantomData<Rc<()>>,
 }
 
 static_assertions::assert_not_impl_any!(HashTableWrite<'static>: Send, Sync, Clone, Copy);
+
+impl Drop for HashTableWrite<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.owner_addr != 0 && self.dirty_mask != 0 {
+            // SAFETY: `self.owner_addr` 由外层 `HeapMutClosureGuard` 保证存活且偏移 0 为 `GcHeader`。
+            crate::tagged::gc::fire_heap_mask_watch_if_needed(
+                self.owner_addr,
+                unsafe { &*(self.owner_addr as *const crate::tagged::header::GcHeader) },
+                self.dirty_mask,
+            );
+        }
+    }
+}
 
 impl Value {
     /// Edit through operations that report positive net backing growth.
@@ -38,6 +54,7 @@ impl Value {
         self,
         f: impl FnOnce(&mut HashTableWrite<'_>) -> R,
     ) -> Option<R> {
+        let owner_addr = (self.bits() & !crate::tagged::value::TAG_MASK) as usize;
         // SAFETY: the caller supplies the inactive-owner and no-callback/no-GC
         // contract. `mutate::with_hash_table_write_inactive_impl` acquires
         // `HeapMutClosureGuard::enter_object` strictly before reading
@@ -49,16 +66,21 @@ impl Value {
                 // opaque closure ABI spills its environment and result even
                 // when the inner mutation body has already been inlined.
                 #[inline(always)]
-                |table| f(&mut HashTableWrite::new(table)),
+                |table| {
+                    let mut writer = HashTableWrite::new(table, owner_addr);
+                    f(&mut writer)
+                },
             )
         }
     }
 }
 
 impl<'a> HashTableWrite<'a> {
-    pub(super) fn new(table: &'a mut LispHashTable) -> Self {
+    pub(super) fn new(table: &'a mut LispHashTable, owner_addr: usize) -> Self {
         Self {
             table,
+            owner_addr,
+            dirty_mask: 0,
             _thread: PhantomData,
         }
     }
@@ -74,17 +96,17 @@ impl<'a> HashTableWrite<'a> {
         symbols_with_pos_enabled: bool,
     ) -> Result<(), Flow> {
         let test = self.table.test;
-        match self
-            .table
-            .data
-            .try_probe_for_insert(key, test, symbols_with_pos_enabled)?
-        {
-            HashProbe::Found(slot) => {
+        let (hash, existing) =
+            self.table
+                .data
+                .try_probe_for_insert_with_hash(key, test, symbols_with_pos_enabled)?;
+        match existing {
+            Some(slot) => {
                 if let Some(stored) = self.table.data.slot_value_mut(slot) {
                     *stored = value;
                 }
             }
-            HashProbe::Absent(hash) => {
+            None => {
                 self.table.maybe_resize_for_insert(true);
                 let hash_key = key.to_hash_key_for_insert(test, symbols_with_pos_enabled);
                 self.table.data.insert_absent_with_growth(
@@ -96,6 +118,7 @@ impl<'a> HashTableWrite<'a> {
                 );
             }
         }
+        self.dirty_mask |= crate::tagged::gc::WatchSlotId(hash).bit_mask();
         Ok(())
     }
 
@@ -105,12 +128,15 @@ impl<'a> HashTableWrite<'a> {
     #[inline(always)]
     pub fn remove(&mut self, key: Value, symbols_with_pos_enabled: bool) -> Result<(), Flow> {
         let test = self.table.test;
-        self.table.data.remove_by_value_with_growth(
+        if let Some(hash) = self.table.data.remove_by_value_with_growth(
             key,
             test,
             symbols_with_pos_enabled,
             charge_growth,
-        )
+        )? {
+            self.dirty_mask |= crate::tagged::gc::WatchSlotId(hash).bit_mask();
+        }
+        Ok(())
     }
 }
 
@@ -157,7 +183,7 @@ impl HashTableStorage {
         test: HashTableTest,
         symbols_with_pos_enabled: bool,
         mut report: impl FnMut(usize),
-    ) -> Result<(), Flow> {
+    ) -> Result<Option<u64>, Flow> {
         // Identity lookup cannot signal. Keep it in this removal extent;
         // only the structural comparison needs the fallible lookup result.
         let found = match test {
@@ -169,7 +195,7 @@ impl HashTableStorage {
             }
         };
         let Some((hash, slot)) = found else {
-            return Ok(());
+            return Ok(None);
         };
         let index_before = self.index.capacity();
         let free_before = self.free_slots.capacity();
@@ -177,7 +203,7 @@ impl HashTableStorage {
         if self.free_slots.capacity() > free_before {
             self.charge_removal_growth(index_before, free_before, &mut report);
         }
-        Ok(())
+        Ok(Some(hash))
     }
 
     /// Removal cannot change slot capacity. Reconstruct the original whole

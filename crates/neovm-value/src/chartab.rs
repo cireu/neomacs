@@ -224,7 +224,26 @@ fn sub_char_table_set_range(table: Value, from: i64, to: i64, value: Value, is_u
             break;
         }
         if from <= c && c + chars_in_block - 1 <= to {
-            sub_char_table_set_slot(table, i, value);
+            // 将连续整块全覆盖的相邻槽合并为 1 次 `fill_range`，使 WatchParkingLot 仅拿 1 次桶锁并按区间位图唤醒。
+            let run_start = i;
+            let mut run_end = i;
+            let mut next_i = i + 1;
+            let mut next_c = c + chars_in_block;
+            while next_i < GNU_CHARTAB_SIZE[depth]
+                && next_c <= to
+                && from <= next_c
+                && next_c + chars_in_block - 1 <= to
+            {
+                run_end = next_i;
+                next_i += 1;
+                next_c += chars_in_block;
+            }
+            let _ = table.with_sub_char_table_mut(|obj| {
+                obj.fill_range(run_start, run_end, value);
+            });
+            i = next_i;
+            c = next_c;
+            continue;
         } else {
             let current = table
                 .as_sub_char_table_obj()
@@ -403,6 +422,197 @@ pub fn set_char_table_extra_slot(table: &Value, idx: usize, value: Value) {
 fn char_code_property_table_sym_id() -> SymId {
     static ID: std::sync::OnceLock<SymId> = std::sync::OnceLock::new();
     *ID.get_or_init(|| intern("char-code-property-table"))
+}
+fn case_table_sym_id() -> SymId {
+    static ID: std::sync::OnceLock<SymId> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| intern("case-table"))
+}
+
+/// 沿 `parent` 链为 `CharTable` 订阅纯 ASCII 路径（自动保真降级）：
+/// - 对 `parent` 链上每张表订阅 `Default` / `Parent` / `Ascii` 三个逻辑槽（自动折叠为 1 条 16B `SlotWatcher`）；
+/// - 若 `ascii` 槽指向 `SubCharTable` 或可变堆标量，则挂整对象监听（覆盖 `#1=#^^[...]` 跨表别名写穿透）；
+/// - 若为 `case-table`，同步订阅 `Extra(0..3)`（upcase/canon/eqv）并对其中 `CharTable` 子表递归订阅 ASCII 路径；
+/// - 写任何非 ASCII 平面（bits `0..55`）零误唤醒。
+#[doc(hidden)]
+pub fn watch_char_table_ascii_path(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    mode: SymbolMode,
+) {
+    assert!(
+        table.is_char_table(),
+        "WatchSignal::watch_char_table_ascii requires a char-table"
+    );
+    let mut visited: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    watch_char_table_ascii_path_inner(sig, table, mode, &mut visited);
+}
+
+fn watch_char_table_ascii_path_inner(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    mode: SymbolMode,
+    visited: &mut smallvec::SmallVec<[usize; 8]>,
+) {
+    use crate::tagged::gc::{CharTableSlot, HeapWatchTarget};
+
+    let mut cur = table;
+    while cur.is_char_table() {
+        let bits = cur.bits();
+        if visited.contains(&bits) {
+            break;
+        }
+        visited.push(bits);
+
+        // 先 arm 三个表头槽位，再读取载荷，严格遵守 `R2 -> R3` 防 Lost Wakeup。
+        sig.watch_or_object(HeapWatchTarget::CharTable {
+            table: cur,
+            slot: CharTableSlot::Default,
+        });
+        sig.watch_or_object(HeapWatchTarget::CharTable {
+            table: cur,
+            slot: CharTableSlot::Parent,
+        });
+        sig.watch_or_object(HeapWatchTarget::CharTable {
+            table: cur,
+            slot: CharTableSlot::Ascii,
+        });
+
+        let Some(obj) = cur.as_char_table_obj() else {
+            break;
+        };
+        let ascii = obj.ascii.get();
+        if ascii.is_heap_object() {
+            sig.watch_or_object(HeapWatchTarget::Object(ascii));
+        }
+        let defalt = obj.defalt.get();
+        if defalt.is_heap_object() {
+            sig.watch_or_object(HeapWatchTarget::Object(defalt));
+        }
+
+        // `case-table` 额外监听 extra 槽 0/1/2（upcase/canon/eqv）及其子表 ASCII 路径，
+        // 避免 Issue #1298 类原地修改 canon/eqv 子表导致的缓存陈旧。
+        if obj.purpose.get().as_symbol_id(mode) == Some(case_table_sym_id()) {
+            let extra_len = obj.extras.len().min(3);
+            let mut extra_tables: smallvec::SmallVec<[Value; 3]> = smallvec::SmallVec::new();
+            for idx in 0..extra_len {
+                sig.watch_or_object(HeapWatchTarget::CharTable {
+                    table: cur,
+                    slot: CharTableSlot::Extra(idx as u16),
+                });
+                if let Some(ex) = obj.extras.get(idx).copied() {
+                    if ex.is_char_table() {
+                        extra_tables.push(ex);
+                    } else if ex.is_heap_object() {
+                        sig.watch_or_object(HeapWatchTarget::Object(ex));
+                    }
+                }
+            }
+            for ex_tbl in extra_tables {
+                watch_char_table_ascii_path_inner(sig, ex_tbl, mode, visited);
+            }
+        }
+
+        cur = obj.parent.get();
+    }
+}
+
+/// 沿 `parent` 链为 `CharTable` 订阅单个字符 `ch` 的完整查找路径：
+/// 遵循 GNU `char_table_ref` 精确短路规则（本表槽非 `nil` 终止；否则 `defalt` 非 `nil` 终止；否则继续沿 `parent` 订阅）。
+#[doc(hidden)]
+pub fn watch_char_table_char_path(
+    sig: &crate::tagged::gc::WatchSignal,
+    table: Value,
+    ch: i64,
+    _mode: SymbolMode,
+) {
+    use crate::tagged::gc::{CharTableSlot, HeapWatchTarget};
+    assert!(
+        table.is_char_table(),
+        "WatchSignal::watch_char_table_char requires a char-table"
+    );
+    assert!(
+        (0..=MAX_CHAR).contains(&ch),
+        "WatchSignal::watch_char_table_char character out of range: {ch}"
+    );
+
+    let mut visited: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+    let mut cur = table;
+    while cur.is_char_table() {
+        let bits = cur.bits();
+        if visited.contains(&bits) {
+            break;
+        }
+        visited.push(bits);
+
+        sig.watch_or_object(HeapWatchTarget::CharTable {
+            table: cur,
+            slot: CharTableSlot::Default,
+        });
+        sig.watch_or_object(HeapWatchTarget::CharTable {
+            table: cur,
+            slot: CharTableSlot::Parent,
+        });
+
+        let Some(obj) = cur.as_char_table_obj() else {
+            break;
+        };
+
+        let val = if (0..CT_ASCII_CACHE_LEN as i64).contains(&ch) {
+            sig.watch_or_object(HeapWatchTarget::CharTable {
+                table: cur,
+                slot: CharTableSlot::Ascii,
+            });
+            let ascii = obj.ascii.get();
+            if is_sub_char_table(ascii) {
+                sig.watch_or_object(HeapWatchTarget::Index {
+                    object: ascii,
+                    index: ch as usize,
+                });
+                sub_char_table_contents(&ascii)
+                    .and_then(|c| c.get(ch as usize).copied())
+                    .unwrap_or(Value::NIL)
+            } else {
+                ascii
+            }
+        } else {
+            let idx0 = chartab_idx(ch, 0, 0);
+            sig.watch_or_object(HeapWatchTarget::CharTable {
+                table: cur,
+                slot: CharTableSlot::Content(idx0 as u8),
+            });
+            let mut node = obj.contents[idx0].get();
+            while is_sub_char_table(node) {
+                let Some(sub) = node.as_sub_char_table_obj() else {
+                    break;
+                };
+                let idx = chartab_idx(ch, sub.depth as usize, sub.min_char as i64);
+                sig.watch_or_object(HeapWatchTarget::Index {
+                    object: node,
+                    index: idx,
+                });
+                // 若遇到 `uniprop` 压缩块，此处不主动解压：挂在 `(node, idx)` 上已覆盖未来首次解压或改写。
+                node = sub.contents.get(idx).copied().unwrap_or(Value::NIL);
+            }
+            node
+        };
+
+        if !val.is_nil() {
+            if val.is_heap_object() {
+                sig.watch_or_object(HeapWatchTarget::Object(val));
+            }
+            break;
+        }
+
+        let defalt = obj.defalt.get();
+        if !defalt.is_nil() {
+            if defalt.is_heap_object() {
+                sig.watch_or_object(HeapWatchTarget::Object(defalt));
+            }
+            break;
+        }
+
+        cur = obj.parent.get();
+    }
 }
 /// The retired in-band tags (P3.2 L0.8) as the JIT's inline `aref` used to
 /// compare them: the `--char-table--` and `--bool-vector--` symbols' bits,
