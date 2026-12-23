@@ -746,6 +746,7 @@ pub(crate) fn clear_regex_caches() {
     LISP_REGEX_PATTERN_CACHE.with(|cache| cache.borrow_mut().clear());
     LITERAL_TRT_CACHE.with(|cache| *cache.borrow_mut() = None);
     FOLD_LITERAL_PLAN_CACHE.with(|cache| cache.borrow_mut().clear());
+    regex_emacs::clear_char_table_ascii_fold_memo();
 }
 
 #[doc(hidden)]
@@ -2675,6 +2676,12 @@ fn compile_lisp_pattern_with_posix_translation(
                         && entry.pattern.as_slice() == bytes
                 };
                 let index = cache.iter().position(|entry| matches(entry))?;
+                // 校验编译期绑定的 `case-canon-table` 是否已被原地修改（1 次 relaxed load），
+                // 彻底修复 #1298 缓存冻结并淘汰陈旧 fastmap/prefilter/bytecode。
+                if !cache[index].compiled.translation_is_fresh() {
+                    cache.remove(index);
+                    return None;
+                }
                 if index != 0 {
                     cache[..=index].rotate_right(1);
                 }
@@ -2890,9 +2897,33 @@ struct PreparedFoldPlan {
 const FOLD_LITERAL_PLAN_CACHE_CAP: usize = 4;
 const FOLD_LITERAL_PLAN_CACHE_MAX_BYTES: usize = 64;
 
+#[derive(Clone)]
+enum FoldPlanValidity {
+    /// `CaseTranslation::standard()`（无 Lisp 表，永不失效）。
+    Static,
+    /// 单张 `CharTable` 的 `WatchSignal` 凭据（写其它表 0 误杀，GC 回收自动唤醒防 ABA）。
+    Watched {
+        sig: neovm_value::tagged::gc::WatchSignal,
+        epoch: u64,
+    },
+    /// 无堆兜底（全局 `char_table_write_tick`）。
+    Tick(u64),
+}
+
+impl FoldPlanValidity {
+    #[inline]
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Static => true,
+            Self::Watched { sig, epoch } => sig.epoch() == *epoch,
+            Self::Tick(tick) => crate::emacs_core::chartable::char_table_write_tick() == *tick,
+        }
+    }
+}
+
 struct FoldLiteralPlanCacheEntry {
     table_bits: usize,
-    write_tick: u64,
+    validity: FoldPlanValidity,
     symbol_mode: SymbolMode,
     multibyte: bool,
     literal: smallvec::SmallVec<[u8; 64]>,
@@ -2974,7 +3005,8 @@ impl PreparedFoldPlan {
         }
     }
 
-    /// 优先复用线程局部 4-slot 缓存中的预编译折叠计划，消除高频命中循环的重复建表开销。
+    /// 优先复用线程局部 4-slot 缓存中的预编译折叠计划，由单表 `WatchSignal` 驱动精准失效，
+    /// 消除全局 `CHAR_TABLE_WRITE_TICK` 误杀并同步根治 #1298 原地修改 `case-canon-table` 漏失效。
     fn cached_or_build(
         literal: &[u8],
         multibyte: bool,
@@ -2985,7 +3017,6 @@ impl PreparedFoldPlan {
             return Rc::new(Self::build(literal, multibyte, trt, total_span));
         }
         let table_bits = trt.table_identity_bits();
-        let write_tick = crate::emacs_core::chartable::char_table_write_tick();
         let symbol_mode = trt.symbol_mode();
         let need_walk = total_span >= regex_emacs::CHAR_TABLE_WALK_MIN_SPAN;
 
@@ -2993,43 +3024,55 @@ impl PreparedFoldPlan {
             let mut cache = cache.borrow_mut();
             if let Some(pos) = cache.iter().position(|e| {
                 e.table_bits == table_bits
-                    && e.write_tick == write_tick
                     && e.symbol_mode == symbol_mode
                     && e.multibyte == multibyte
                     && e.literal.as_slice() == literal
             }) {
-                if !need_walk || cache[pos].plan.walked_preimage {
+                if cache[pos].validity.is_valid() {
+                    if !need_walk || cache[pos].plan.walked_preimage {
+                        if pos > 0 {
+                            let entry = cache.remove(pos);
+                            cache.insert(0, entry);
+                        }
+                        return cache[0].plan.clone();
+                    }
+                    let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
+                    cache[pos].plan = plan.clone();
                     if pos > 0 {
                         let entry = cache.remove(pos);
                         cache.insert(0, entry);
                     }
-                    return cache[0].plan.clone();
+                    return plan;
                 }
-                let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
-                cache[pos].plan = plan.clone();
-                if pos > 0 {
-                    let entry = cache.remove(pos);
-                    cache.insert(0, entry);
-                }
-                return plan;
+                cache.remove(pos);
             }
+            // R2 -> R3：先捕获已重装的单表监听凭据，再构建计划。
+            let validity = if table_bits == 0 {
+                FoldPlanValidity::Static
+            } else if let Some((sig, epoch)) = trt.whole_watch_snapshot() {
+                FoldPlanValidity::Watched { sig, epoch }
+            } else {
+                FoldPlanValidity::Tick(crate::emacs_core::chartable::char_table_write_tick())
+            };
             let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
-            if cache.len() >= FOLD_LITERAL_PLAN_CACHE_CAP {
-                cache.pop();
+            if validity.is_valid() {
+                if cache.len() >= FOLD_LITERAL_PLAN_CACHE_CAP {
+                    cache.pop();
+                }
+                let mut key_bytes = smallvec::SmallVec::<[u8; 64]>::new();
+                key_bytes.extend_from_slice(literal);
+                cache.insert(
+                    0,
+                    FoldLiteralPlanCacheEntry {
+                        table_bits,
+                        validity,
+                        symbol_mode,
+                        multibyte,
+                        literal: key_bytes,
+                        plan: plan.clone(),
+                    },
+                );
             }
-            let mut key_bytes = smallvec::SmallVec::<[u8; 64]>::new();
-            key_bytes.extend_from_slice(literal);
-            cache.insert(
-                0,
-                FoldLiteralPlanCacheEntry {
-                    table_bits,
-                    write_tick,
-                    symbol_mode,
-                    multibyte,
-                    literal: key_bytes,
-                    plan: plan.clone(),
-                },
-            );
             plan
         })
     }

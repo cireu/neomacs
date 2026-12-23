@@ -2708,6 +2708,7 @@ pub struct Buffer {
     pub(crate) automatic_composition_cache: std::cell::RefCell<
         Option<(
             AutomaticCompositionKey,
+            AutomaticCompositionWatch,
             std::rc::Rc<Vec<super::composition::AutomaticCompositionSpan>>,
         )>,
     >,
@@ -2715,6 +2716,7 @@ pub struct Buffer {
     pub(crate) automatic_composition_visible_cache: std::cell::RefCell<
         Option<(
             AutomaticCompositionVisibleKey,
+            AutomaticCompositionWatch,
             std::rc::Rc<Vec<super::composition::AutomaticCompositionSpan>>,
         )>,
     >,
@@ -2870,6 +2872,7 @@ pub struct Buffer {
     pub(crate) automatic_composition_cache: std::cell::RefCell<
         Option<(
             AutomaticCompositionKey,
+            AutomaticCompositionWatch,
             std::rc::Rc<Vec<super::composition::AutomaticCompositionSpan>>,
         )>,
     >,
@@ -2877,6 +2880,7 @@ pub struct Buffer {
     pub(crate) automatic_composition_visible_cache: std::cell::RefCell<
         Option<(
             AutomaticCompositionVisibleKey,
+            AutomaticCompositionWatch,
             std::rc::Rc<Vec<super::composition::AutomaticCompositionSpan>>,
         )>,
     >,
@@ -2918,6 +2922,55 @@ const NO_OVERLAY_CONTENT_DIGEST: u64 = 0x4e6f_4469_6765_7374;
 /// all four belong in the key. Keying on the text ticks alone would go stale
 /// on `set-syntax-table`, which is exactly the class of silent staleness that
 /// makes a cache worse than no cache.
+/// 自动排版组合缓存的 char-table 依赖凭据：
+/// 当 `syntax_table` / `category_table` 均已落槽且堆已安装时，使用粗细混合
+/// `WatchGuard::combined(DomainMask::CATEGORY, sig)` 精确监听涉及的 3 张表（及其 bool-vector 叶子），
+/// 彻底摆脱全局 `CHAR_TABLE_WRITE_TICK` 误杀；槽位为 `nil` 或无堆单测回退全局 tick。
+#[derive(Clone, Debug)]
+pub(crate) enum AutomaticCompositionWatch {
+    Guard(neovm_value::tagged::gc::WatchGuard),
+    Tick(u64),
+}
+
+impl AutomaticCompositionWatch {
+    fn arm(
+        composition_function_table: Value,
+        syntax_table: Value,
+        category_table: Value,
+        symbol_mode: neovm_value::tagged::SymbolMode,
+    ) -> Self {
+        use neovm_value::tagged::gc::{
+            DomainMask, WatchGuard, WatchSignal, tagged_heap_is_installed, watch_domain_graph,
+        };
+        let tables_watchable = tagged_heap_is_installed()
+            && (composition_function_table.is_nil() || composition_function_table.is_char_table())
+            && syntax_table.is_char_table()
+            && category_table.is_char_table();
+        if tables_watchable {
+            let sig = WatchSignal::new();
+            if let Some(guard) = WatchGuard::combined(DomainMask::CATEGORY, sig.clone()) {
+                if composition_function_table.is_char_table() {
+                    sig.watch_char_table_whole(composition_function_table, symbol_mode);
+                }
+                sig.watch_char_table_whole(syntax_table, symbol_mode);
+                sig.watch_char_table_whole(category_table, symbol_mode);
+                // 兜底 `category_table` 内 `bool-vector` 叶子原地写（Layer 1 零侧表 `DomainMask::CATEGORY`）。
+                let _ = watch_domain_graph(category_table, DomainMask::CATEGORY);
+                return Self::Guard(guard);
+            }
+        }
+        Self::Tick(neovm_value::value::char_table_write_tick())
+    }
+
+    #[inline]
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Guard(guard) => guard.is_valid(),
+            Self::Tick(tick) => neovm_value::value::char_table_write_tick() == *tick,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AutomaticCompositionKey {
     chars_tick: i64,
@@ -2925,18 +2978,16 @@ pub(crate) struct AutomaticCompositionKey {
     table: usize,
     syntax_table: usize,
     category_table: usize,
-    char_table_tick: u64,
     begv: usize,
     zv: usize,
 }
 
 /// Everything the visible-range composition scan reads: the text and its
-/// properties (ticks), the rule table (identity, plus the global char-table
-/// write tick for edits of it or of the syntax and category tables), the
-/// buffer's syntax and category tables, the accessible narrowing bounds
-/// (`BEGV`/`ZV`, which bound anchored patterns like `\'`, `` \` ``, `\>`,
-/// `\b`, `$` as in GNU `autocmp_chars` `src/composite.c:947`), and the
-/// scanned range.
+/// properties (ticks), the rule table / syntax table / category table
+/// identities (whose mutations are tracked by [`AutomaticCompositionWatch`]),
+/// the accessible narrowing bounds (`BEGV`/`ZV`, which bound anchored patterns
+/// like `\'`, `` \` ``, `\>`, `\b`, `$` as in GNU `autocmp_chars`
+/// `src/composite.c:947`), and the scanned range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AutomaticCompositionVisibleKey {
     chars_tick: i64,
@@ -2944,7 +2995,6 @@ pub(crate) struct AutomaticCompositionVisibleKey {
     table: usize,
     syntax_table: usize,
     category_table: usize,
-    char_table_tick: u64,
     begv: usize,
     zv: usize,
     start: usize,
@@ -2959,7 +3009,6 @@ impl AutomaticCompositionVisibleKey {
             && self.table == other.table
             && self.syntax_table == other.syntax_table
             && self.category_table == other.category_table
-            && self.char_table_tick == other.char_table_tick
             && self.begv == other.begv
             && self.zv == other.zv
     }
@@ -5710,22 +5759,33 @@ impl Buffer {
         composition_function_table: Value,
         symbol_mode: neovm_value::tagged::SymbolMode,
     ) -> std::rc::Rc<Vec<super::composition::AutomaticCompositionSpan>> {
+        let syntax_table = self.slots[BUFFER_SLOT_SYNTAX_TABLE.index()];
+        let category_table = self.slots[BUFFER_SLOT_CATEGORY_TABLE.index()];
         let key = AutomaticCompositionKey {
             chars_tick: self.chars_modified_tick(),
             props_tick: self.props_modified_tick(),
             table: composition_function_table.bits(),
-            syntax_table: self.slots[BUFFER_SLOT_SYNTAX_TABLE.index()].bits(),
-            category_table: self.slots[BUFFER_SLOT_CATEGORY_TABLE.index()].bits(),
-            char_table_tick: neovm_value::value::char_table_write_tick(),
+            syntax_table: syntax_table.bits(),
+            category_table: category_table.bits(),
             begv: self.point_min_char_pos().get(),
             zv: self.point_max_char_pos().get(),
         };
-        if let Some((cached_key, spans)) = self.automatic_composition_cache.borrow().as_ref()
+        if let Some((cached_key, watch, spans)) = self.automatic_composition_cache.borrow().as_ref()
             && *cached_key == key
+            && watch.is_valid()
             && symbol_mode == neovm_value::tagged::SymbolMode::Bare
         {
             return std::rc::Rc::clone(spans);
         }
+        // R2 -> R3：扫描前先装好粗细混合 WatchGuard，扫描期间若被修改则不入缓存。
+        let watch = (symbol_mode == neovm_value::tagged::SymbolMode::Bare).then(|| {
+            AutomaticCompositionWatch::arm(
+                composition_function_table,
+                syntax_table,
+                category_table,
+                symbol_mode,
+            )
+        });
         let text = self.buffer_string();
         tracing::debug!(
             text_chars = text.chars().count(),
@@ -5746,9 +5806,11 @@ impl Buffer {
             self.point_min_char_pos().get(),
             symbol_mode,
         ));
-        if symbol_mode == neovm_value::tagged::SymbolMode::Bare {
+        if let Some(watch) = watch
+            && watch.is_valid()
+        {
             *self.automatic_composition_cache.borrow_mut() =
-                Some((key, std::rc::Rc::clone(&spans)));
+                Some((key, watch, std::rc::Rc::clone(&spans)));
         }
         spans
     }
@@ -5811,15 +5873,16 @@ impl Buffer {
             self.char_pos_to_emacs_byte_pos_clamped(CharPos0::new(start)),
             self.char_pos_to_emacs_byte_pos_clamped(CharPos0::new(end)),
         );
+        let syntax_table = self.slots[BUFFER_SLOT_SYNTAX_TABLE.index()];
+        let category_table = self.slots[BUFFER_SLOT_CATEGORY_TABLE.index()];
         let fast = super::composition::fast_path::enabled();
         let key = (fast && symbol_mode == neovm_value::tagged::SymbolMode::Bare).then(|| {
             AutomaticCompositionVisibleKey {
                 chars_tick: self.chars_modified_tick(),
                 props_tick: self.props_modified_tick(),
                 table: composition_function_table.bits(),
-                syntax_table: self.slots[BUFFER_SLOT_SYNTAX_TABLE.index()].bits(),
-                category_table: self.slots[BUFFER_SLOT_CATEGORY_TABLE.index()].bits(),
-                char_table_tick: neovm_value::value::char_table_write_tick(),
+                syntax_table: syntax_table.bits(),
+                category_table: category_table.bits(),
                 begv: accessible_start,
                 zv: accessible_end,
                 start,
@@ -5827,9 +5890,10 @@ impl Buffer {
             }
         });
         if let Some(key) = key {
-            if let Some((cached_key, spans)) =
+            if let Some((cached_key, cached_watch, spans)) =
                 self.automatic_composition_visible_cache.borrow().as_ref()
                 && cached_key.same_invalidation_inputs(&key)
+                && cached_watch.is_valid()
                 && cached_key.start <= start
                 && end <= cached_key.end
             {
@@ -5851,23 +5915,42 @@ impl Buffer {
             }
             // Pure ASCII with no ASCII rule composes nothing: skip the copy
             // and the per-character walk (see the predicate's doc).
-            if self.text.emacs_byte_range_is_ascii(byte_range)
-                && super::composition::seams()
+            if self.text.emacs_byte_range_is_ascii(byte_range) {
+                let watch = AutomaticCompositionWatch::arm(
+                    composition_function_table,
+                    syntax_table,
+                    category_table,
+                    symbol_mode,
+                );
+                if super::composition::seams()
                     .ascii_no_rules(composition_function_table, symbol_mode)
-            {
-                let spans = std::rc::Rc::new(Vec::new());
-                let mut cache = self.automatic_composition_visible_cache.borrow_mut();
-                let keep_wider = cache.as_ref().is_some_and(|(existing, _)| {
-                    existing.same_invalidation_inputs(&key)
-                        && existing.start <= start
-                        && end <= existing.end
-                });
-                if !keep_wider {
-                    *cache = Some((key, std::rc::Rc::clone(&spans)));
+                {
+                    let spans = std::rc::Rc::new(Vec::new());
+                    if watch.is_valid() {
+                        let mut cache = self.automatic_composition_visible_cache.borrow_mut();
+                        let keep_wider =
+                            cache.as_ref().is_some_and(|(existing, existing_watch, _)| {
+                                existing.same_invalidation_inputs(&key)
+                                    && existing_watch.is_valid()
+                                    && existing.start <= start
+                                    && end <= existing.end
+                            });
+                        if !keep_wider {
+                            *cache = Some((key, watch, std::rc::Rc::clone(&spans)));
+                        }
+                    }
+                    return spans;
                 }
-                return spans;
             }
         }
+        let watch = key.map(|_| {
+            AutomaticCompositionWatch::arm(
+                composition_function_table,
+                syntax_table,
+                category_table,
+                symbol_mode,
+            )
+        });
         let text = self.buffer_substring_range(byte_range);
         super::composition::BYTES_SCANNED
             .fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
@@ -5878,19 +5961,23 @@ impl Buffer {
             start,
             symbol_mode,
         ));
-        if let Some(key) = key {
+        if let Some(key) = key
+            && let Some(watch) = watch
+            && watch.is_valid()
+        {
             let mut cache = self.automatic_composition_visible_cache.borrow_mut();
             // Intentionally keep a valid wider viewport entry rather than
             // replacing it with a narrow straddling slice: a rare straddling
             // narrow query will rescan, while the common full-viewport
             // redisplay keeps hitting the wider cache with 0 bytes scanned.
-            let keep_wider = cache.as_ref().is_some_and(|(existing, _)| {
+            let keep_wider = cache.as_ref().is_some_and(|(existing, existing_watch, _)| {
                 existing.same_invalidation_inputs(&key)
+                    && existing_watch.is_valid()
                     && existing.start <= start
                     && end <= existing.end
             });
             if !keep_wider {
-                *cache = Some((key, std::rc::Rc::clone(&spans)));
+                *cache = Some((key, watch, std::rc::Rc::clone(&spans)));
             }
         }
         spans

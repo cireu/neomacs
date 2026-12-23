@@ -587,3 +587,50 @@ fn regex_matcher_polls_quit_at_bounded_interval() {
         ctrl.aborted()
     );
 }
+
+#[test]
+fn case_translation_watch_signal_isolates_unrelated_tables_and_heals_inplace_edits() {
+    use neovm_value::chartab::char_table_set_char_direct;
+    use neovm_value::tagged::SymbolMode;
+    use neovm_value::value::Value;
+
+    crate::test_utils::init_test_tracing();
+    // 构造独立的 case-canon-table 与无关 char-table
+    let canon = Value::make_char_table(Value::symbol("case-table"), Value::NIL, 3);
+    char_table_set_char_direct(canon, b'A' as i64, Value::fixnum(b'a' as i64), SymbolMode::Bare);
+    char_table_set_char_direct(canon, b'z' as i64, Value::fixnum(b'z' as i64), SymbolMode::Bare);
+    char_table_set_char_direct(canon, 0x03B2, Value::fixnum(0x03B2), SymbolMode::Bare);
+
+    let unrelated = Value::make_char_table(Value::symbol("syntax-table"), Value::NIL, 0);
+
+    let trt = CaseTranslation::from_char_table(canon);
+    assert_eq!(trt.translate(b'A' as u32), b'a' as u32);
+    assert_eq!(trt.translate(b'z' as u32), b'z' as u32);
+    assert_eq!(trt.translate(0x03B2), 0x03B2);
+    assert!(trt.is_fresh_since_construction());
+    let gen0 = trt.watch_generation();
+
+    // 1. 写入无关 char-table：零误杀，watch_generation 不变且仍 fresh
+    char_table_set_char_direct(unrelated, b'a' as i64, Value::fixnum(1), SymbolMode::Bare);
+    assert_eq!(
+        trt.watch_generation(),
+        gen0,
+        "writing to unrelated char-table must not move CaseTranslation watch_generation"
+    );
+    assert!(trt.is_fresh_since_construction());
+
+    // 2. 原地修改非 ASCII（0x03B2 -> 0x03B1）：
+    //    - watch_generation 递增且 is_fresh_since_construction() 立即转 false；
+    //    - 宽字符映射自愈生效，同时 ASCII 槽 byte[0..128] 未被误冲（继续直接命中）。
+    char_table_set_char_direct(canon, 0x03B2, Value::fixnum(0x03B1), SymbolMode::Bare);
+    assert_ne!(trt.watch_generation(), gen0);
+    assert!(!trt.is_fresh_since_construction());
+    assert_eq!(trt.translate(0x03B2), 0x03B1);
+    assert_eq!(trt.translate(b'z' as u32), b'z' as u32);
+
+    // 3. 原地修改 ASCII（?z -> ?a，#1298 核心路径）：byte[0..128] 立刻自愈返回 ?a
+    let gen1 = trt.watch_generation();
+    char_table_set_char_direct(canon, b'z' as i64, Value::fixnum(b'a' as i64), SymbolMode::Bare);
+    assert_ne!(trt.watch_generation(), gen1);
+    assert_eq!(trt.translate(b'z' as u32), b'a' as u32);
+}

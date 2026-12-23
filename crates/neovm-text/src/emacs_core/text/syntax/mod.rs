@@ -3188,41 +3188,56 @@ pub(crate) fn syntax_entry_at_char(table: &Value, c: char) -> Option<SyntaxEntry
 /// `with-syntax-table` CPP table, refilling all 128 entries on every switch.
 const SYNTAX_FLAT_ASCII_SLOTS: usize = 4;
 
+/// 单个扁平 ASCII 语法槽的有效性凭据（单表 `WatchSignal` + 无堆时回退全局 tick）：
+/// - 有堆时挂接 `watch_char_table_ascii_with_cons`：
+///   修改其它表或修改本表非 ASCII 字符零误杀；修改 ASCII 槽、`parent`/`defalt`/`ascii`
+///   甚至 `(setcar (aref st ?a) n)` 均立刻失效；对象被 STW GC 回收时 `forget_unlocked` 自动唤醒防 ABA。
+#[derive(Clone)]
+enum SyntaxAsciiValidity {
+    Empty,
+    Watched {
+        sig: neovm_value::tagged::gc::WatchSignal,
+        epoch: u64,
+    },
+    Tick(u64),
+}
+
+impl SyntaxAsciiValidity {
+    #[inline]
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Watched { sig, epoch } => sig.epoch() == *epoch,
+            Self::Tick(tick) => crate::emacs_core::chartable::char_table_write_tick() == *tick,
+        }
+    }
+}
+
 /// A tiny per-thread LRU of decoded flat ASCII classifiers.
 ///
 /// Every slot is keyed on the backing char-table's value bits (identity) and
-/// the global char-table write tick, the same key the single-slot caches used:
-/// any char-table write or allocation bumps the tick, so a table whose address
-/// was reused can never be served from a stale slot. `order` lists the occupied
-/// slots most-recently-used first; hits and inserts only move those indices, so
-/// an eviction never copies a decoded array.
+/// validated by its own [`SyntaxAsciiValidity`] (`WatchSignal` watching the
+/// ASCII path + ASCII cons entries, with STW GC death wakeup blocking address
+/// reuse ABA). `order` lists the occupied slots most-recently-used first; hits
+/// and inserts only move those indices, so an eviction never copies a decoded
+/// array.
 struct FlatAsciiCache<E: Copy> {
-    tick: u64,
     len: usize,
     order: [usize; SYNTAX_FLAT_ASCII_SLOTS],
     bits: [usize; SYNTAX_FLAT_ASCII_SLOTS],
+    validity: [SyntaxAsciiValidity; SYNTAX_FLAT_ASCII_SLOTS],
     entries: [[E; 128]; SYNTAX_FLAT_ASCII_SLOTS],
 }
 
 impl<E: Copy> FlatAsciiCache<E> {
     const fn new(empty: E) -> Self {
         Self {
-            tick: 0,
             len: 0,
             order: [0; SYNTAX_FLAT_ASCII_SLOTS],
             bits: [0; SYNTAX_FLAT_ASCII_SLOTS],
+            validity: [const { SyntaxAsciiValidity::Empty }; SYNTAX_FLAT_ASCII_SLOTS],
             entries: [[empty; 128]; SYNTAX_FLAT_ASCII_SLOTS],
         }
-    }
-
-    /// Drop every entry when the global write tick moved: the tick is part of
-    /// the key, so entries minted under an older tick can never be valid again.
-    #[inline]
-    fn invalidate_stale(&mut self, tick: u64) {
-        if self.len != 0 && self.tick != tick {
-            self.len = 0;
-        }
-        self.tick = tick;
     }
 
     /// Move position `pos` of the LRU order to the front.
@@ -3236,24 +3251,36 @@ impl<E: Copy> FlatAsciiCache<E> {
         self.order[0] = slot;
     }
 
-    /// Return the slot holding `bits` for `tick`, promoting it to the front.
+    /// Return the slot holding `bits` if its per-table validity credential is
+    /// still fresh, promoting it to the front.
     #[inline]
-    fn lookup(&mut self, bits: usize, tick: u64) -> Option<usize> {
-        self.invalidate_stale(tick);
+    fn lookup(&mut self, bits: usize) -> Option<usize> {
         for pos in 0..self.len {
-            if self.bits[self.order[pos]] == bits {
-                self.promote(pos);
-                return Some(self.order[0]);
+            let slot = self.order[pos];
+            if self.bits[slot] == bits {
+                if self.validity[slot].is_valid() {
+                    self.promote(pos);
+                    return Some(self.order[0]);
+                }
+                return None;
             }
         }
         None
     }
 
-    /// Store `entries` for `bits` at `tick`, evicting the least recently used
-    /// slot when full, and return the slot.
+    /// Store `entries` for `bits` with `validity`, overwriting an existing slot
+    /// for `bits` in place or evicting the least recently used slot when full.
     #[inline]
-    fn insert(&mut self, bits: usize, tick: u64, entries: [E; 128]) -> usize {
-        self.invalidate_stale(tick);
+    fn insert(&mut self, bits: usize, validity: SyntaxAsciiValidity, entries: [E; 128]) -> usize {
+        for pos in 0..self.len {
+            let slot = self.order[pos];
+            if self.bits[slot] == bits {
+                self.validity[slot] = validity;
+                self.entries[slot] = entries;
+                self.promote(pos);
+                return slot;
+            }
+        }
         let (slot, pos) = if self.len < SYNTAX_FLAT_ASCII_SLOTS {
             let slot = self.len;
             self.len += 1;
@@ -3266,6 +3293,7 @@ impl<E: Copy> FlatAsciiCache<E> {
             )
         };
         self.bits[slot] = bits;
+        self.validity[slot] = validity;
         self.entries[slot] = entries;
         self.promote(pos);
         slot
@@ -3323,70 +3351,75 @@ impl ParseSyntaxEntry {
 
 const _: () = assert!(std::mem::size_of::<ParseSyntaxEntry>() == 2);
 
-/// The 128 decoded ASCII entries of `table`, produced by one pass over the
-/// effective char-table's ASCII slots (GNU `CHAR_TABLE_REF_ASCII`,
-/// lisp.h:2133-2146) instead of one generic `ct_lookup` per character.
-///
-/// The raw values are exactly what `ct_lookup` resolves for each ASCII code,
-/// so every decoded entry is unchanged.  Falls back to the per-character
-/// path when the backing value is not a char-table.
-fn flat_ascii_syntax_entries(table: &SyntaxTable) -> [SyntaxEntry; 128] {
+/// 解析 `table` 对应的有效语法 char-table，并按 `R2 -> R3` 先挂接 ASCII 路径（含 cons）监听再读取 128 项。
+fn flat_ascii_syntax_entries_watched(table: &SyntaxTable) -> (SyntaxAsciiValidity, [SyntaxEntry; 128]) {
     let effective = if table.chartable.is_nil() {
         ensure_standard_syntax_table_object().unwrap_or(Value::NIL)
     } else {
         table.chartable
     };
+    let validity = if effective.is_char_table()
+        && neovm_value::tagged::gc::tagged_heap_is_installed()
+    {
+        let sig = neovm_value::tagged::gc::WatchSignal::new();
+        let epoch = sig.epoch();
+        sig.watch_char_table_ascii_with_cons(effective, neovm_value::tagged::SymbolMode::Bare);
+        SyntaxAsciiValidity::Watched { sig, epoch }
+    } else {
+        SyntaxAsciiValidity::Tick(crate::emacs_core::chartable::char_table_write_tick())
+    };
     let mut raw = [Value::NIL; 128];
-    if effective.is_nil() || !super::chartable::ct_ascii_raw_values(&effective, &mut raw) {
-        return std::array::from_fn(|cp| syntax_entry_from_table(table, cp as u8 as char));
-    }
-    std::array::from_fn(|cp| {
-        record_syntax_table_decode();
-        syntax_entry_from_chartable_entry(&raw[cp])
-            .unwrap_or_else(|| SyntaxEntry::simple(table.char_syntax(cp as u8 as char)))
-    })
+    let entries = if effective.is_nil() || !super::chartable::ct_ascii_raw_values(&effective, &mut raw)
+    {
+        std::array::from_fn(|cp| syntax_entry_from_table(table, cp as u8 as char))
+    } else {
+        std::array::from_fn(|cp| {
+            record_syntax_table_decode();
+            syntax_entry_from_chartable_entry(&raw[cp])
+                .unwrap_or_else(|| SyntaxEntry::simple(table.char_syntax(cp as u8 as char)))
+        })
+    };
+    (validity, entries)
 }
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 fn flat_ascii_entries_for_table(table: &SyntaxTable) -> [ParseSyntaxEntry; 128] {
     let bits = table.chartable.bits();
-    let tick = crate::emacs_core::chartable::char_table_write_tick();
     let cached = SYNTAX_FLAT_ASCII_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let cache =
             slot.get_or_insert_with(|| Box::new(FlatAsciiCache::new(ParseSyntaxEntry::WHITESPACE)));
-        let hit = cache.lookup(bits, tick);
+        let hit = cache.lookup(bits);
         hit.map(|hit| cache.entries[hit])
     });
     if let Some(entries) = cached {
         return entries;
     }
-    let decoded = flat_ascii_syntax_entries(table);
+    let (validity, decoded) = flat_ascii_syntax_entries_watched(table);
     let entries = std::array::from_fn(|cp| ParseSyntaxEntry {
         class: decoded[cp].class,
         flags: decoded[cp].flags,
     });
-    // The fill may have materialized the standard table (a char-table
-    // allocation, hence a tick bump); key the entry on the tick it is valid at.
-    let tick = crate::emacs_core::chartable::char_table_write_tick();
-    SYNTAX_FLAT_ASCII_CACHE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let cache =
-            slot.get_or_insert_with(|| Box::new(FlatAsciiCache::new(ParseSyntaxEntry::WHITESPACE)));
-        let hit = cache.insert(bits, tick, entries);
-        cache.entries[hit]
-    })
+    if validity.is_valid() {
+        SYNTAX_FLAT_ASCII_CACHE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let cache = slot
+                .get_or_insert_with(|| Box::new(FlatAsciiCache::new(ParseSyntaxEntry::WHITESPACE)));
+            let hit = cache.insert(bits, validity, entries);
+            cache.entries[hit]
+        })
+    } else {
+        entries
+    }
 }
 
 thread_local! {
     /// Persistent flat ASCII classifier for the regex/`char-syntax` path,
     /// storing the FULL [`SyntaxEntry`] (the parser's `SYNTAX_FLAT_ASCII_*`
-    /// keeps only class+flags and cannot serve `matching_char`). Keyed the same
-    /// way — `(chartable bits, char_table_write_tick)` — so any char-table
-    /// write invalidates it. This is what stops `re-search-forward`'s per-call
-    /// `SyntaxPropByteRun` from re-decoding every ASCII char through
-    /// `ct_lookup` on each of the thousands of calls font-lock makes.
-    /// Boxed for the same fixed-size TLS reason as `SYNTAX_FLAT_ASCII_CACHE`.
+    /// keeps only class+flags and cannot serve `matching_char`). Each slot is
+    /// protected by a per-table `WatchSignal` over its ASCII path (including
+    /// ASCII entry cons cells), avoiding false invalidations from unrelated
+    /// char-table writes or non-ASCII syntax edits.
     static SYNTAX_FLAT_ASCII_ENTRY_CACHE:
         std::cell::RefCell<Option<Box<FlatAsciiCache<SyntaxEntry>>>> =
         const { std::cell::RefCell::new(None) };
@@ -3401,18 +3434,16 @@ const SYNTAX_ENTRY_WHITESPACE: SyntaxEntry = SyntaxEntry {
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 /// The syntax entry for ASCII `cp` under `table`, served from a thread-local
 /// flat classifier that survives across match calls (the per-`SyntaxPropByteRun`
-/// memo does not). On a cache miss the whole 0..128 range is filled once via
-/// `syntax_entry_from_table`; subsequent lookups — this call and every later
-/// one until a char-table write bumps the tick — are a single array index.
+/// memo does not). On a cache miss the whole 0..128 range is filled once;
+/// subsequent lookups check only this slot's per-table `WatchSignal` epoch.
 fn flat_ascii_syntax_entry(table: &SyntaxTable, cp: u8) -> SyntaxEntry {
     debug_assert!(cp < 128);
     let bits = table.chartable.bits();
-    let tick = crate::emacs_core::chartable::char_table_write_tick();
     let cached = SYNTAX_FLAT_ASCII_ENTRY_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let cache =
             slot.get_or_insert_with(|| Box::new(FlatAsciiCache::new(SYNTAX_ENTRY_WHITESPACE)));
-        let hit = cache.lookup(bits, tick);
+        let hit = cache.lookup(bits);
         hit.map(|hit| cache.entries[hit][cp as usize])
     });
     match cached {
@@ -3425,17 +3456,19 @@ fn flat_ascii_syntax_entry(table: &SyntaxTable, cp: u8) -> SyntaxEntry {
 #[cold]
 #[inline(never)]
 fn refill_flat_ascii_syntax_entry_cache(table: &SyntaxTable, bits: usize, cp: u8) -> SyntaxEntry {
-    let entries = flat_ascii_syntax_entries(table);
-    // The fill may have materialized the standard table (a char-table
-    // allocation, hence a tick bump); key the entry on the tick it is valid at.
-    let tick = crate::emacs_core::chartable::char_table_write_tick();
-    SYNTAX_FLAT_ASCII_ENTRY_CACHE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let cache =
-            slot.get_or_insert_with(|| Box::new(FlatAsciiCache::new(SYNTAX_ENTRY_WHITESPACE)));
-        let hit = cache.insert(bits, tick, entries);
-        cache.entries[hit][cp as usize]
-    })
+    let (validity, entries) = flat_ascii_syntax_entries_watched(table);
+    let result = entries[cp as usize];
+    if validity.is_valid() {
+        SYNTAX_FLAT_ASCII_ENTRY_CACHE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let cache =
+                slot.get_or_insert_with(|| Box::new(FlatAsciiCache::new(SYNTAX_ENTRY_WHITESPACE)));
+            let hit = cache.insert(bits, validity, entries);
+            cache.entries[hit][cp as usize]
+        })
+    } else {
+        result
+    }
 }
 
 // Keep cold standard-table initialization from outlining this scalar lookup

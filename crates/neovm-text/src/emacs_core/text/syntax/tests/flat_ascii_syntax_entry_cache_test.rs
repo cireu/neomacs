@@ -104,15 +104,16 @@ fn parser_flat_ascii_keeps_alternating_tables_resident() {
 }
 
 #[test]
-fn a_char_table_write_invalidates_every_resident_table() {
+fn unrelated_char_table_and_non_ascii_writes_do_not_invalidate_resident_table() {
     crate::test_utils::init_test_tracing();
-    let table_a = SyntaxTable::new_standard().copy_syntax_table();
+    let mut table_a = SyntaxTable::new_standard().copy_syntax_table();
     let mut table_b = table_a.copy_syntax_table();
     let _ = flat_ascii_syntax_entry(&table_a, b'a');
     let _ = flat_ascii_syntax_entry(&table_b, b'a');
     reset_syntax_table_decodes_for_test();
-    // Writing to B bumps the global char-table write tick: A's resident
-    // entries are keyed on the old tick and must be re-decoded, not served.
+
+    // 1. 修改无关语法表 B：A 的单表 ASCII WatchSignal 必须保持干净（0 次重解码），
+    //    仅 B 本身重解码 128 项。
     table_b.modify_syntax_entry('b', SyntaxEntry::simple(SyntaxClass::Punctuation));
     assert_eq!(
         flat_ascii_syntax_entry(&table_a, b'a').class,
@@ -120,8 +121,46 @@ fn a_char_table_write_invalidates_every_resident_table() {
     );
     assert_eq!(
         syntax_table_decodes_for_test(),
+        0,
+        "writing to unrelated syntax table B must not invalidate resident table A"
+    );
+    assert_eq!(
+        flat_ascii_syntax_entry(&table_b, b'b').class,
+        SyntaxClass::Punctuation
+    );
+    assert_eq!(
+        syntax_table_decodes_for_test(),
         128,
-        "a write must force a full refill of the other resident table"
+        "writing to table B must invalidate and refill table B"
+    );
+
+    // 2. 修改 A 本身的非 ASCII 字符：A 的纯 ASCII 扁平缓存仍保持 0 次重解码。
+    reset_syntax_table_decodes_for_test();
+    table_a.modify_syntax_entry('\u{03B1}', SyntaxEntry::simple(SyntaxClass::Punctuation));
+    assert_eq!(
+        flat_ascii_syntax_entry(&table_a, b'a').class,
+        SyntaxClass::Word
+    );
+    assert_eq!(
+        syntax_table_decodes_for_test(),
+        0,
+        "non-ASCII write on table A must not falsely invalidate its ASCII flat cache"
+    );
+
+    // 3. 直接原地 `(setcar (aref table_a ?a) 1)` 修改 ASCII 槽 cons：必须立刻失效并读到新类别！
+    let raw_a = crate::emacs_core::chartable::ct_lookup(&table_a.chartable, b'a' as i64)
+        .expect("lookup ?a");
+    assert!(raw_a.is_cons(), "syntax entry for ?a must be a cons cell");
+    raw_a.set_car(Value::fixnum(1)); // Punctuation = 1
+    assert_eq!(
+        flat_ascii_syntax_entry(&table_a, b'a').class,
+        SyntaxClass::Punctuation,
+        "in-place setcar on ASCII syntax cons must invalidate flat ASCII cache"
+    );
+    assert_eq!(
+        flat_ascii_entries_for_table(&table_a)[b'a' as usize].class,
+        SyntaxClass::Punctuation,
+        "in-place setcar on ASCII syntax cons must invalidate parser flat ASCII cache"
     );
 }
 

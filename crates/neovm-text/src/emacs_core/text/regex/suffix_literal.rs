@@ -137,10 +137,11 @@ impl SuffixLiteral {
         if start > stop || stop > text.len() {
             return SuffixSearch::Unavailable;
         }
-        let tick = crate::emacs_core::chartable::char_table_write_tick();
+        table.sync_if_dirty();
+        let watch_gen = table.watch_generation();
         let sources = match self.memo.get() {
-            Some(memo) if memo.tick == tick => memo.sources,
-            _ => self.refresh_sources(table, tick),
+            Some(memo) if memo.tick == watch_gen => memo.sources,
+            _ => self.refresh_sources(table, watch_gen),
         };
         let Some(sources) = sources else {
             return SuffixSearch::Unavailable;
@@ -264,15 +265,20 @@ impl SuffixLiteral {
 
     #[cold]
     #[inline(never)]
-    fn prove_sources(&self, table: &CaseTranslation, tick: u64) -> Option<SparseAsciiFastmap> {
+    fn prove_sources(&self, table: &CaseTranslation, _gen: u64) -> Option<SparseAsciiFastmap> {
+        table.sync_if_dirty();
         if let Some(char_table) = table.table {
             // Read an existing whole-table proof, but do not publish a new
             // one into the ordinary scan's cache. Doing so could make its
             // next short search eagerly fill every ASCII byte memo slot.
-            // The shared whole-table proof is keyed by identity and writes,
-            // not symbol policy; only the bare translator can consume it.
+            // The shared whole-table proof is keyed by identity and per-table
+            // WatchSignal, not symbol policy; only the bare translator can consume it.
             let cached = if table.symbol_mode() == neovm_value::tagged::SymbolMode::Bare {
-                char_table_folds_into_ascii(&char_table, tick, CharTableWalk::OnlyIfWalked)
+                char_table_folds_into_ascii(
+                    &char_table,
+                    table.symbol_mode(),
+                    CharTableWalk::OnlyIfWalked,
+                )
             } else {
                 None
             };
@@ -348,6 +354,11 @@ fn next_non_ascii<H: super::Haystack + ?Sized>(text: &H, from: usize, stop: usiz
 /// Read the translation Exactn would use, preserving an unfilled byte slot.
 #[inline]
 fn peek_byte(table: &CaseTranslation, byte: u8) -> u32 {
+    if byte < 128 {
+        table.sync_ascii_if_dirty();
+    } else {
+        table.sync_whole_if_dirty();
+    }
     let cached = table.byte[byte as usize].get();
     if cached != CASE_TRANSLATION_UNFILLED {
         return cached;

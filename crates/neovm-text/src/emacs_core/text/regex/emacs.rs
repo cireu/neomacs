@@ -610,6 +610,15 @@ impl CompiledPattern {
             .as_ref()
     }
 
+    /// 判断编译期绑定的 `CaseTranslation` 底层 `case-canon-table` 是否自编译以来未被原地修改。
+    /// `LISP_REGEX_PATTERN_CACHE` 命中时以单次 relaxed load 校验，根治 #1298 缓存冻结且免受无关表写入误杀。
+    #[inline]
+    pub(crate) fn translation_is_fresh(&self) -> bool {
+        self.translate
+            .as_ref()
+            .is_none_or(CaseTranslation::is_fresh_since_construction)
+    }
+
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     /// The case-folded candidate scan for the text representation this
     /// pattern searches, built by the first search long enough to use it (the
@@ -765,6 +774,19 @@ impl LiteralPrefilter {
     }
 }
 
+/// 单张 `case-canon-table` 的双粒度 `WatchSignal` 自愈状态（替代进程级 `CHAR_TABLE_WRITE_TICK` 并修复 #1298）：
+/// - `ascii_sig` 仅盯 ASCII 路径（`Default | Parent | Ascii` + `ct.ascii` + `case-table` `extras`）；
+/// - `whole_sig` 盯整表（含所有非 ASCII 平面与 `parent` / `extras` 链）。
+#[derive(Clone, Debug)]
+struct CaseTableWatch {
+    ascii_sig: neovm_value::tagged::gc::WatchSignal,
+    initial_ascii_epoch: u64,
+    ascii_epoch: std::cell::Cell<u64>,
+    whole_sig: neovm_value::tagged::gc::WatchSignal,
+    initial_whole_epoch: u64,
+    whole_epoch: std::cell::Cell<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CaseTranslation {
     /// Translations for codes 0..256, filled ON DEMAND when backed by a
@@ -777,8 +799,13 @@ pub struct CaseTranslation {
     /// the first such code (see [`WideTranslationMemo`]).
     wide: std::cell::OnceCell<Box<WideTranslationMemo>>,
     /// [`CaseTranslation::ascii_preimage`] of a char-table, and the
-    /// char-table write tick it was computed at.
+    /// per-table watch generation (or fallback write tick) it was computed at.
     ascii_preimage_memo: std::cell::Cell<Option<(u64, AsciiPreimage)>>,
+    /// 单表 `WatchSignal` 监听状态（有堆且 `table` 为 `CharTable` 时启用，彻底隔离无关表写入）。
+    watch: Option<CaseTableWatch>,
+    /// 无堆单测兜底：构造时的全局 `char_table_write_tick` 快照及上次自愈 tick。
+    initial_fallback_tick: u64,
+    fallback_tick: std::cell::Cell<u64>,
 }
 
 /// Direct-mapped memo of a char-table translation for codes from 256 up.
@@ -786,11 +813,10 @@ pub struct CaseTranslation {
 /// A case-folded search over Cyrillic, Greek or CJK text translates every
 /// character it examines; each miss is a `translate_char` char-table walk.
 /// A compiled pattern keeps its `CaseTranslation`, so the memo also carries
-/// across searches.  The table can be edited in place meanwhile, which the
-/// char-table write tick records: a changed tick empties the memo.
+/// across searches. The enclosing [`CaseTranslation`] flushes these slots via
+/// per-table `WatchSignal` (or fallback write tick when unwatched).
 #[derive(Clone, Debug)]
 struct WideTranslationMemo {
-    tick: std::cell::Cell<u64>,
     /// `(code << 32) | translation`, or [`WIDE_TRANSLATION_EMPTY`].
     slots: [std::cell::Cell<u64>; WIDE_TRANSLATION_SLOTS],
 }
@@ -802,20 +828,19 @@ const WIDE_TRANSLATION_EMPTY: u64 = u64::MAX;
 impl WideTranslationMemo {
     fn new() -> Self {
         Self {
-            tick: std::cell::Cell::new(crate::emacs_core::chartable::char_table_write_tick()),
             slots: std::array::from_fn(|_| std::cell::Cell::new(WIDE_TRANSLATION_EMPTY)),
+        }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        for slot in &self.slots {
+            slot.set(WIDE_TRANSLATION_EMPTY);
         }
     }
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn translate(&self, table: &neovm_value::value::Value, c: u32, mode: SymbolMode) -> u32 {
-        let tick = crate::emacs_core::chartable::char_table_write_tick();
-        if self.tick.get() != tick {
-            for slot in &self.slots {
-                slot.set(WIDE_TRANSLATION_EMPTY);
-            }
-            self.tick.set(tick);
-        }
         let slot = &self.slots[c as usize % WIDE_TRANSLATION_SLOTS];
         let packed = slot.get();
         if packed != WIDE_TRANSLATION_EMPTY && (packed >> 32) as u32 == c {
@@ -938,10 +963,11 @@ impl CaseTranslation {
         match self.table {
             None => AsciiPreimage::AsciiOnly,
             Some(table) => {
-                let tick = crate::emacs_core::chartable::char_table_write_tick();
+                self.sync_if_dirty();
+                let watch_gen = self.watch_generation();
                 match self.ascii_preimage_memo.get() {
-                    Some((at, preimage)) if at == tick => preimage,
-                    _ => self.recheck_ascii_preimage(table, tick, walk),
+                    Some((at, preimage)) if at == watch_gen => preimage,
+                    _ => self.recheck_ascii_preimage(table, watch_gen, walk),
                 }
             }
         }
@@ -952,17 +978,16 @@ impl CaseTranslation {
     fn recheck_ascii_preimage(
         &self,
         table: neovm_value::value::Value,
-        tick: u64,
+        watch_gen: u64,
         walk: CharTableWalk,
     ) -> AsciiPreimage {
-        let Some(folds_into_ascii) = char_table_folds_into_ascii(&table, tick, walk) else {
+        let Some(folds_into_ascii) = char_table_folds_into_ascii(&table, self.symbol_mode, walk)
+        else {
             // Not worth a walk: answer for this search only.
             return AsciiPreimage::Unknown;
         };
         let ascii_escapes = (0..0x80u32).any(|c| self.translate(c) >= 0x80);
-        // A frozen slot is what the matcher reads for these codes; an unfilled
-        // one will be filled from the table as it is now, which the walk
-        // below covers.
+        // 已经过 `sync_if_dirty()`，若仍有已填充的非 ASCII 字节槽，均为当前表的有效映射。
         let frozen_latin1_into_ascii = self.byte[0x80..].iter().any(|slot| {
             let translated = slot.get();
             translated != CASE_TRANSLATION_UNFILLED && translated < 0x80
@@ -975,10 +1000,10 @@ impl CaseTranslation {
         tracing::debug!(
             target: "neovm::regex",
             ?preimage,
-            tick,
+            watch_gen,
             "case-canon char-table ASCII preimage"
         );
-        self.ascii_preimage_memo.set(Some((tick, preimage)));
+        self.ascii_preimage_memo.set(Some((watch_gen, preimage)));
         preimage
     }
 }
@@ -988,7 +1013,7 @@ impl CaseTranslation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CharTableWalk {
     Allowed,
-    /// Only reuse a walk already made at the current write tick.
+    /// Only reuse a walk already made while the table stays unmodified.
     OnlyIfWalked,
 }
 
@@ -996,43 +1021,80 @@ enum CharTableWalk {
 /// its [`AsciiPreimage`].  The walk visits every slot of the table (the
 /// standard canon table covers all of Unicode's case pairs), which the
 /// per-character scan of this many bytes, at about 18 instructions a byte,
-/// repays; it recurs only after a char-table write.
+/// repays; it recurs only after a write to this table.
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 #[cfg(any(test, feature = "test-support"))]
 pub const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 
+#[derive(Clone)]
+enum CharTableFoldValidity {
+    Watched {
+        sig: neovm_value::tagged::gc::WatchSignal,
+        epoch: u64,
+    },
+    Tick(u64),
+}
+
+impl CharTableFoldValidity {
+    #[inline]
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Watched { sig, epoch } => sig.epoch() == *epoch,
+            Self::Tick(tick) => crate::emacs_core::chartable::char_table_write_tick() == *tick,
+        }
+    }
+}
+
+struct CharTableAsciiFoldMemo {
+    bits: usize,
+    validity: CharTableFoldValidity,
+    folds: bool,
+}
+
 thread_local! {
-    /// The last char-table walked by [`char_table_folds_into_ascii`]:
-    /// `(table bits, char-table write tick, folds)`.
-    static CHAR_TABLE_ASCII_FOLD: std::cell::Cell<Option<(usize, u64, bool)>> =
-        const { std::cell::Cell::new(None) };
+    /// 最近一次 `char_table_folds_into_ascii` 扫描结果：
+    /// 由单表 `WatchSignal`（含 STW 回收死亡唤醒防 ABA）保护，写其它表零误杀。
+    static CHAR_TABLE_ASCII_FOLD: std::cell::RefCell<Option<CharTableAsciiFoldMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn clear_char_table_ascii_fold_memo() {
+    CHAR_TABLE_ASCII_FOLD.with(|memo| *memo.borrow_mut() = None);
 }
 
 /// Whether `table` translates some character from 0x80 up into ASCII
 /// (`translate_char`: an entry that is a character code below 0x80).
-/// Memoized by (table identity, write tick) across every translation of the
-/// table, since the walk visits every slot of the table: a write to any
-/// char-table moves the tick, and so does creating one, which could reuse a
-/// collected table's address.  `None`: not walked at this tick, and `walk`
-/// does not allow it.
+/// Memoized per table via `WatchSignal` (falling back to global write tick only
+/// when no heap is installed); `None` when not walked yet and `walk` disallows it.
 #[cold]
 #[inline(never)]
 fn char_table_folds_into_ascii(
     table: &neovm_value::value::Value,
-    tick: u64,
+    mode: SymbolMode,
     walk: CharTableWalk,
 ) -> Option<bool> {
     let bits = table.bits();
-    if let Some((memo_bits, memo_tick, folds)) = CHAR_TABLE_ASCII_FOLD.with(|memo| memo.get())
-        && memo_bits == bits
-        && memo_tick == tick
-    {
+    let cached = CHAR_TABLE_ASCII_FOLD.with(|memo| {
+        let memo = memo.borrow();
+        let entry = memo.as_ref()?;
+        (entry.bits == bits && entry.validity.is_valid()).then_some(entry.folds)
+    });
+    if let Some(folds) = cached {
         return Some(folds);
     }
     if walk == CharTableWalk::OnlyIfWalked {
         return None;
     }
+    // R2 -> R3：先装监听再全表扫描，确保扫描期间若被并发修改则下轮失效。
+    let validity = if table.is_char_table() && neovm_value::tagged::gc::tagged_heap_is_installed() {
+        let sig = neovm_value::tagged::gc::WatchSignal::new();
+        let epoch = sig.epoch();
+        sig.watch_char_table_whole(*table, mode);
+        CharTableFoldValidity::Watched { sig, epoch }
+    } else {
+        CharTableFoldValidity::Tick(crate::emacs_core::chartable::char_table_write_tick())
+    };
     let folds =
         crate::emacs_core::chartable::char_table_may_hold_value_from(table, 0x80, &mut |value| {
             matches!(
@@ -1040,7 +1102,15 @@ fn char_table_folds_into_ascii(
                 neovm_value::value::ValueKind::Fixnum(code) if (0..0x80).contains(&code)
             )
         });
-    CHAR_TABLE_ASCII_FOLD.with(|memo| memo.set(Some((bits, tick, folds))));
+    if validity.is_valid() {
+        CHAR_TABLE_ASCII_FOLD.with(|memo| {
+            *memo.borrow_mut() = Some(CharTableAsciiFoldMemo {
+                bits,
+                validity,
+                folds,
+            });
+        });
+    }
     Some(folds)
 }
 
@@ -1068,25 +1138,18 @@ impl CaseTranslation {
             symbol_mode: SymbolMode::Bare,
             wide: std::cell::OnceCell::new(),
             ascii_preimage_memo: std::cell::Cell::new(None),
+            watch: None,
+            initial_fallback_tick: 0,
+            fallback_tick: std::cell::Cell::new(0),
         }
     }
 
     /// A translation backed by a buffer's case-canon char-table.
     ///
-    /// Slots are filled ON DEMAND. Eagerly translating all 256 codes here cost
-    /// 256 `ct_lookup` calls per construction, and `buffer_search_translation`
-    /// builds one of these on EVERY case-folded `looking_at` /
-    /// `re-search-forward` -- which font-lock issues thousands of times, each
-    /// typically examining a handful of characters. A profile put
-    /// `ct_lookup` at 4.29% of a font-lock scroll with this its largest
-    /// single consumer.
-    ///
-    /// Filling on demand is strictly less work at every match length (k
-    /// distinct codes examined costs k lookups, never 256) and is exactly as
-    /// sound as the eager fill: the memo lives and dies with this instance, so
-    /// it cannot outlive the table the way an identity-keyed cache could.
-    /// `standard()` above already applied the same lesson to the constant
-    /// table; this path was simply missed.
+    /// Slots are filled ON DEMAND and protected by per-table `WatchSignal`
+    /// (`ascii_sig` for `0..128`, `whole_sig` for `128..256` + wide + preimage):
+    /// in-place edits immediately flush and re-arm the affected slice (fixing
+    /// #1298), while writes to unrelated char-tables cause zero invalidation.
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn from_char_table(table: neovm_value::value::Value) -> Self {
@@ -1095,19 +1158,180 @@ impl CaseTranslation {
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn from_char_table_with_symbols(table: Value, mode: SymbolMode) -> Self {
+        let (watch, fallback_tick) = if table.is_char_table()
+            && neovm_value::tagged::gc::tagged_heap_is_installed()
+        {
+            let ascii_sig = neovm_value::tagged::gc::WatchSignal::new();
+            let whole_sig = neovm_value::tagged::gc::WatchSignal::new();
+            let initial_ascii_epoch = ascii_sig.epoch();
+            let initial_whole_epoch = whole_sig.epoch();
+            // R2 -> R3：在后续首次读取任何表槽前先挂好 ASCII 与整表双监听。
+            ascii_sig.watch_char_table_ascii(table, mode);
+            whole_sig.watch_char_table_whole(table, mode);
+            (
+                Some(CaseTableWatch {
+                    ascii_sig,
+                    initial_ascii_epoch,
+                    ascii_epoch: std::cell::Cell::new(initial_ascii_epoch),
+                    whole_sig,
+                    initial_whole_epoch,
+                    whole_epoch: std::cell::Cell::new(initial_whole_epoch),
+                }),
+                0,
+            )
+        } else {
+            (None, crate::emacs_core::chartable::char_table_write_tick())
+        };
         Self {
             byte: std::array::from_fn(|_| std::cell::Cell::new(CASE_TRANSLATION_UNFILLED)),
             table: Some(table),
             symbol_mode: mode,
             wide: std::cell::OnceCell::new(),
             ascii_preimage_memo: std::cell::Cell::new(None),
+            watch,
+            initial_fallback_tick: fallback_tick,
+            fallback_tick: std::cell::Cell::new(fallback_tick),
         }
+    }
+
+    /// 本实例自构造以来，底层 `CharTable`（及其 `parent`/`eqv`）是否未发生过任何写入。
+    /// 供 `LISP_REGEX_PATTERN_CACHE` 在 O(1) 内判定编译期烘焙的字节码与 `fastmap` 是否依然有效。
+    #[inline]
+    pub(crate) fn is_fresh_since_construction(&self) -> bool {
+        if self.table.is_none() {
+            return true;
+        }
+        if let Some(w) = &self.watch {
+            w.whole_sig.epoch() == w.initial_whole_epoch
+                && w.ascii_sig.epoch() == w.initial_ascii_epoch
+        } else {
+            crate::emacs_core::chartable::char_table_write_tick() == self.initial_fallback_tick
+        }
+    }
+
+    /// 返回单表监视世代号（受 `WatchSignal` 驱动，仅本表修改时递增；无堆时退化为全局 tick）。
+    #[inline]
+    pub(crate) fn watch_generation(&self) -> u64 {
+        if self.table.is_none() {
+            return 0;
+        }
+        if let Some(w) = &self.watch {
+            w.whole_sig.epoch()
+        } else {
+            crate::emacs_core::chartable::char_table_write_tick()
+        }
+    }
+
+    /// 获取已重装的整表 `WatchSignal` 快照，供 `FOLD_LITERAL_PLAN_CACHE` 零全局 tick 复用。
+    #[inline]
+    pub(crate) fn whole_watch_snapshot(
+        &self,
+    ) -> Option<(neovm_value::tagged::gc::WatchSignal, u64)> {
+        self.sync_if_dirty();
+        let w = self.watch.as_ref()?;
+        Some((w.whole_sig.clone(), w.whole_epoch.get()))
+    }
+
+    /// 同步 ASCII（`0..128`）缓存切片：仅在 `ascii_sig` 脏时（~0.3ns relaxed load）清空并重装监听。
+    #[inline]
+    pub(super) fn sync_ascii_if_dirty(&self) {
+        if self.table.is_none() {
+            return;
+        }
+        if let Some(w) = &self.watch {
+            if w.ascii_sig.epoch() != w.ascii_epoch.get() {
+                self.refresh_ascii_watch_cold(w);
+            }
+        } else if crate::emacs_core::chartable::char_table_write_tick() != self.fallback_tick.get()
+        {
+            self.refresh_fallback_tick_cold();
+        }
+    }
+
+    /// 同步非 ASCII（`128..256`、`WideTranslationMemo`、`ascii_preimage_memo`）缓存切片。
+    #[inline]
+    pub(super) fn sync_whole_if_dirty(&self) {
+        if self.table.is_none() {
+            return;
+        }
+        if let Some(w) = &self.watch {
+            if w.whole_sig.epoch() != w.whole_epoch.get() {
+                self.refresh_whole_watch_cold(w);
+            }
+        } else if crate::emacs_core::chartable::char_table_write_tick() != self.fallback_tick.get()
+        {
+            self.refresh_fallback_tick_cold();
+        }
+    }
+
+    /// 同步全部缓存切片（ASCII + 非 ASCII）。
+    #[inline]
+    pub(crate) fn sync_if_dirty(&self) {
+        self.sync_ascii_if_dirty();
+        self.sync_whole_if_dirty();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_ascii_watch_cold(&self, w: &CaseTableWatch) {
+        let Some(table) = self.table else {
+            return;
+        };
+        // R2 -> R3：先读取新 epoch 并重装监听，再清空 `byte[0..128]`，杜绝重装窗口丢通知。
+        let next_epoch = w.ascii_sig.epoch();
+        if table.is_char_table() && neovm_value::tagged::gc::tagged_heap_is_installed() {
+            w.ascii_sig.watch_char_table_ascii(table, self.symbol_mode);
+        }
+        for slot in &self.byte[..128] {
+            slot.set(CASE_TRANSLATION_UNFILLED);
+        }
+        self.ascii_preimage_memo.set(None);
+        w.ascii_epoch.set(next_epoch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_whole_watch_cold(&self, w: &CaseTableWatch) {
+        let Some(table) = self.table else {
+            return;
+        };
+        let next_epoch = w.whole_sig.epoch();
+        if table.is_char_table() && neovm_value::tagged::gc::tagged_heap_is_installed() {
+            w.whole_sig.watch_char_table_whole(table, self.symbol_mode);
+        }
+        for slot in &self.byte[128..] {
+            slot.set(CASE_TRANSLATION_UNFILLED);
+        }
+        if let Some(wide) = self.wide.get() {
+            wide.clear();
+        }
+        self.ascii_preimage_memo.set(None);
+        w.whole_epoch.set(next_epoch);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_fallback_tick_cold(&self) {
+        let tick = crate::emacs_core::chartable::char_table_write_tick();
+        for slot in &self.byte {
+            slot.set(CASE_TRANSLATION_UNFILLED);
+        }
+        if let Some(wide) = self.wide.get() {
+            wide.clear();
+        }
+        self.ascii_preimage_memo.set(None);
+        self.fallback_tick.set(tick);
     }
 
     /// Translation for a code below 256, computing and memoizing it on a miss.
     #[inline]
     fn byte_slot(&self, c: usize) -> Option<u32> {
         let slot = self.byte.get(c)?;
+        if c < 128 {
+            self.sync_ascii_if_dirty();
+        } else {
+            self.sync_whole_if_dirty();
+        }
         let cached = slot.get();
         if cached != CASE_TRANSLATION_UNFILLED {
             return Some(cached);
@@ -1138,6 +1362,7 @@ impl CaseTranslation {
     #[inline(never)]
     fn translate_wide(&self, c: u32) -> u32 {
         if let Some(table) = self.table {
+            self.sync_whole_if_dirty();
             return self
                 .wide
                 .get_or_init(|| Box::new(WideTranslationMemo::new()))
@@ -13076,7 +13301,7 @@ mod suffix_literal_tests;
 /// is deliberately not reset.
 #[doc(hidden)]
 pub fn reset_carrier_tls() {
-    CHAR_TABLE_ASCII_FOLD.with(|slot| slot.set(None));
+    CHAR_TABLE_ASCII_FOLD.with(|slot| *slot.borrow_mut() = None);
     MATCH_SCRATCH.with(|slot| *slot.borrow_mut() = Some(Box::default()));
     MATCHER_OVERFLOW.with(|slot| slot.set(false));
     PIKE_FALLBACK.with(|slot| slot.set(false));
@@ -13088,7 +13313,7 @@ pub fn reset_carrier_tls() {
 /// without reallocating the reusable regex scratch buffers.
 #[doc(hidden)]
 pub fn reset_ascii_fold_cache() {
-    CHAR_TABLE_ASCII_FOLD.with(|slot| slot.set(None));
+    CHAR_TABLE_ASCII_FOLD.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Debug-only carrier TLS fingerprint for this module's classified records.
@@ -13098,7 +13323,7 @@ pub fn carrier_tls_fingerprint(h: &mut u64) {
     dfa::carrier_tls_fingerprint(h);
     neovm_value::tls_fingerprint::mix(
         h,
-        CHAR_TABLE_ASCII_FOLD.with(|slot| slot.get().is_some() as u64),
+        CHAR_TABLE_ASCII_FOLD.with(|slot| slot.borrow().is_some() as u64),
     );
     neovm_value::tls_fingerprint::mix(h, MATCHER_OVERFLOW.with(|slot| slot.get() as u64));
     neovm_value::tls_fingerprint::mix(h, MATCH_SCRATCH.with(|slot| slot.borrow().is_some() as u64));
