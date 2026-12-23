@@ -897,6 +897,7 @@ impl LispString {
             byte_len <= Self::SSO_MAX_BYTES
         } else {
             byte_len <= Self::SSO_MULTIBYTE_NON_ASCII_MAX_BYTES
+                && char_len <= Self::SSO_MULTIBYTE_NON_ASCII_MAX_BYTES
         }
     }
 
@@ -1056,7 +1057,8 @@ impl LispString {
         }
     }
 
-    /// 从切片分配独占 `Box<[u8]>` 构造动态 `LispString`（长度或声明字符数 `>= u32::MAX` 时自动升级 `OverflowStringStorage`）。
+    /// 从切片构造动态 `LispString`：可内联短串（ASCII/unibyte `<= 23B` 或非 ASCII `<= 22B`）
+    /// 直接走 24B SSO（零堆分配），否则分配独占 `Box<[u8]>`（长度或声明字符数 `>= u32::MAX` 时自动升级 `OverflowStringStorage`）。
     fn from_owned_bytes(bytes: &[u8], size: usize, size_byte: i64) -> Self {
         let size_byte = Self::normalize_size_byte(size_byte, false);
         Self::assert_valid_size_byte(size_byte);
@@ -1070,13 +1072,17 @@ impl LispString {
         let supplied = (size & !Self::CHARACTER_COUNT_MASK) != 0;
         let char_len = size & Self::CHARACTER_COUNT_MASK;
         let immovable = size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE;
+        if Self::can_fit_sso(bytes.len(), char_len, multibyte, supplied, false, immovable) {
+            return Self::from_inline_sso_parts(bytes, char_len, multibyte);
+        }
         let boxed: Box<[u8]> = bytes.into();
         Self {
             repr: Self::alloc_owned_repr(boxed, char_len, multibyte, immovable, supplied),
         }
     }
 
-    /// 零拷贝接管 `Vec<u8>`（经 `into_boxed_slice()` 转为 `Box<[u8]>`）构造动态 `LispString`。
+    /// 接管 `Vec<u8>` 构造动态 `LispString`：可内联短串（ASCII/unibyte `<= 23B` 或非 ASCII `<= 22B`）
+    /// 走 24B 内联 SSO（避免常驻堆小块与 GC Drop 开销），否则经 `into_boxed_slice()` 零二次拷贝转为独占 `Box<[u8]>`。
     fn from_owned_payload(payload: Vec<u8>, size: usize, size_byte: i64) -> Self {
         let size_byte = Self::normalize_size_byte(size_byte, false);
         Self::assert_valid_size_byte(size_byte);
@@ -1090,6 +1096,9 @@ impl LispString {
         let supplied = (size & !Self::CHARACTER_COUNT_MASK) != 0;
         let char_len = size & Self::CHARACTER_COUNT_MASK;
         let immovable = size_byte == SIZE_BYTE_UNIBYTE_IMMOVABLE;
+        if Self::can_fit_sso(payload.len(), char_len, multibyte, supplied, false, immovable) {
+            return Self::from_inline_sso_parts(&payload, char_len, multibyte);
+        }
         let boxed: Box<[u8]> = payload.into_boxed_slice();
         Self {
             repr: Self::alloc_owned_repr(boxed, char_len, multibyte, immovable, supplied),
@@ -2988,6 +2997,40 @@ mod sso_and_boxed_storage_tests {
         assert!(cjk23.is_owned_heap());
         assert_eq!(cjk23.owned_capacity(), 23);
         assert!(!cjk23.has_one_byte_characters());
+
+        // Vec 构造路径（from_emacs_bytes / from_emacs_bytes_with_chars / from_unibyte /
+        // from_auto_emacs_bytes / from_dump）短串均必须命中内联 SSO，不泄漏常驻堆小块
+        let vec_ascii = LispString::from_emacs_bytes(b"0123456789abcdefghijklm".to_vec());
+        assert!(vec_ascii.is_sso());
+        assert!(vec_ascii.is_multibyte());
+        assert_eq!(vec_ascii.owned_capacity(), 0);
+
+        let vec_cjk = LispString::from_emacs_bytes("测试字符串性能!".as_bytes().to_vec());
+        assert!(vec_cjk.is_sso());
+        assert!(vec_cjk.is_multibyte());
+        assert_eq!(vec_cjk.sbytes(), 22);
+        assert_eq!(vec_cjk.schars(), 8);
+
+        let vec_uni = LispString::from_unibyte(b"*scratch*".to_vec());
+        assert!(vec_uni.is_sso());
+        assert!(!vec_uni.is_multibyte());
+        assert_eq!(vec_uni.owned_capacity(), 0);
+        assert_eq!(vec_uni.as_bytes(), b"*scratch*");
+
+        let vec_auto = LispString::from_auto_emacs_bytes("中文词条".as_bytes().to_vec());
+        assert!(vec_auto.is_sso());
+        assert!(vec_auto.is_multibyte());
+        assert_eq!(vec_auto.schars(), 4);
+
+        let vec_dump = LispString::from_dump(b"cl-seq".to_vec(), 6, -1);
+        assert!(vec_dump.is_sso());
+        assert!(!vec_dump.is_multibyte());
+
+        // immovable 标记不可走 SSO（必须保留堆身份）
+        let immov_short = LispString::from_dump(b"abc".to_vec(), 3, SIZE_BYTE_UNIBYTE_IMMOVABLE);
+        assert!(!immov_short.is_sso());
+        assert!(immov_short.is_owned_heap());
+        assert!(immov_short.is_immovable());
 
         // 23B ASCII SSO 原地单字节改写不升级堆分配
         s23.set_byte_same_char_count(0, b'Z');
