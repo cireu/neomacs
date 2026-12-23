@@ -4024,13 +4024,16 @@ dependencies = [
  "neomacs-test-fonts",
  "neovm-valloc",
  "parking_lot",
+ "quick_cache",
  "resvg",
+ "rustc-hash 2.1.3",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.20",
  "tiny-skia",
  "tracing",
  "ttf-parser",
+ "weak-table",
  "winapi",
  "yeslogic-fontconfig-sys",
 ]
@@ -4101,6 +4104,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-text",
  "once_cell",
+ "quick_cache",
  "rustc-hash 2.1.3",
  "serde_json",
  "static_assertions",
@@ -4203,6 +4207,7 @@ dependencies = [
  "neomacs-font-materializer",
  "neovm-valloc",
  "png",
+ "quick_cache",
  "rayon",
  "resvg",
  "rustc-hash 2.1.3",
@@ -4246,6 +4251,7 @@ dependencies = [
  "parking_lot",
  "png",
  "pollster",
+ "quick_cache",
  "resvg",
  "rustc-hash 2.1.3",
  "simplecss",
@@ -4256,6 +4262,7 @@ dependencies = [
  "tiny-skia",
  "tracing",
  "tracing-test",
+ "weak-table",
  "wgpu",
  "wgpu-hal",
  "winapi",
@@ -6130,6 +6137,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "quick_cache"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.0",
 ]
 
 [[package]]
@@ -8536,6 +8553,16 @@ dependencies = [
  "log",
  "once_cell",
  "pkg-config",
+]
+
+[[package]]
+name = "weak-table"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eba2ec791141b0bf4db542f6b038a8f9310cee33e076cb181245780b09a24ff"
+dependencies = [
+ "cfg-if",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]

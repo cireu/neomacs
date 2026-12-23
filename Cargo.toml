@@ -195,6 +195,9 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 memchr = "2"
 rustc-hash = "2"
 hashbrown = "0.17"
+# 统一有界缓存（S3-FIFO + 权重配额）与弱引用值映射底座
+quick_cache = { version = "0.8.0", default-features = false }
+weak-table = { version = "0.4.0", default-features = false, features = ["std"] }
 # 持久化有序 B+ 树容器（启用 serde 与无弱引用的 triomphe::Arc 共享指针）
 imbl = { version = "7.1", features = ["serde", "triomphe"] }
 allocator-api2 = "0.2.21"
