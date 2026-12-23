@@ -457,6 +457,7 @@ impl<'a> RopeCursor<'a> {
 
         let finder = memchr::memmem::Finder::new(needle);
         let max_start = limit - needle.len();
+        let mut seam_buf: Vec<u8> = Vec::new();
         let mut pos = start;
         while pos <= max_start {
             let chunk = self.chunk_in_range(pos, limit);
@@ -469,21 +470,54 @@ impl<'a> RopeCursor<'a> {
             {
                 return Some(pos + off);
             }
+            let next_pos = pos + chunk.len();
+            if next_pos >= limit {
+                break;
+            }
             // 2. 检查可能跨过本切片右边界的尾部候选（最多 needle.len() - 1 字节）
             let tail_start = chunk.len().saturating_sub(needle.len() - 1);
             let tail = &chunk[tail_start..];
             let mut scan = 0usize;
+            let mut cross_checks = 0usize;
             while let Some(rel) = memchr::memchr(first, &tail[scan..]) {
-                let cand = pos + tail_start + scan + rel;
+                let tail_off = scan + rel;
+                let cand = pos + tail_start + tail_off;
                 if cand > max_start {
                     return None;
                 }
-                if self.matches_bytes_at(cand, needle) {
-                    return Some(cand);
+                let in_chunk = &tail[tail_off..];
+                if in_chunk == &needle[..in_chunk.len()] {
+                    if self.matches_bytes_at(next_pos, &needle[in_chunk.len()..]) {
+                        return Some(cand);
+                    }
+                    cross_checks += 1;
+                    // 对抗性重复模式（如全 'a' 接缝匹配长 "aaa...b"）兜底：
+                    // 最多尝试 2 次跨叶比对，超限则把剩余接缝窗口拷入小缓冲跑一次预编译
+                    // Two-Way SIMD `finder.find`，严格保证 O(n + m) 线性最坏复杂度。
+                    if cross_checks >= 2 {
+                        let seam_start = cand + 1;
+                        let seam_end = next_pos.saturating_add(needle.len() - 1).min(limit);
+                        if seam_start <= max_start && seam_end - seam_start >= needle.len() {
+                            seam_buf.clear();
+                            let mut copy_pos = seam_start;
+                            while copy_pos < seam_end {
+                                let part = self.chunk_in_range(copy_pos, seam_end);
+                                if part.is_empty() {
+                                    break;
+                                }
+                                seam_buf.extend_from_slice(part);
+                                copy_pos += part.len();
+                            }
+                            if let Some(hit) = finder.find(&seam_buf) {
+                                return Some(seam_start + hit);
+                            }
+                        }
+                        break;
+                    }
                 }
-                scan += rel + 1;
+                scan = tail_off + 1;
             }
-            pos += chunk.len();
+            pos = next_pos;
         }
         None
     }
@@ -522,26 +556,56 @@ impl<'a> RopeCursor<'a> {
         }
 
         let finder = memchr::memmem::FinderRev::new(needle);
-        let max_start = end - needle.len();
+        // `memchr::memmem::FinderRev` 为标量 Two-Way，不含 AVX2 prefilter；
+        // 选取 `needle` 中最稀有的单字节做 AVX2 `memrchr` 预过滤，带线性预算耗尽后回退 `FinderRev`。
+        let (rare_idx, rare_byte) = pick_rare_needle_byte(needle);
+        let m = needle.len();
+        let max_start = end - m;
+        let mut seam_buf: Vec<u8> = Vec::new();
         let mut hi = end;
         while hi > floor {
             let (chunk_start, chunk) = self.chunk_before_in_range(floor, hi);
             if chunk.is_empty() {
                 break;
             }
-            // 1. 若本切片右侧之后还有足够字节（hi < end），先从右到左检查跨右边界的候选起点
+            // 1. 若本切片右侧之后还有足够字节（chunk_end < end），先从右到左检查跨右边界的候选起点
             let chunk_end = chunk_start + chunk.len();
             if chunk_end < end {
-                let cross_lo = chunk_end.saturating_sub(needle.len() - 1).max(chunk_start);
+                let cross_lo = chunk_end.saturating_sub(m - 1).max(chunk_start);
                 let cross_hi = chunk_end.min(max_start + 1);
                 if cross_lo < cross_hi {
                     let tail = &chunk[(cross_lo - chunk_start)..(cross_hi - chunk_start)];
                     let mut search_end = tail.len();
+                    let mut cross_checks = 0usize;
                     while search_end > 0 {
                         if let Some(rel) = memchr::memrchr(first, &tail[..search_end]) {
                             let cand = cross_lo + rel;
-                            if self.matches_bytes_at(cand, needle) {
-                                return Some(cand);
+                            let in_chunk = &chunk[(cand - chunk_start)..];
+                            if in_chunk == &needle[..in_chunk.len()] {
+                                if self.matches_bytes_at(chunk_end, &needle[in_chunk.len()..]) {
+                                    return Some(cand);
+                                }
+                                cross_checks += 1;
+                                if cross_checks >= 2 {
+                                    let seam_start = cross_lo;
+                                    let seam_end = cand.saturating_add(m - 1).min(end);
+                                    if seam_end > seam_start && seam_end - seam_start >= m {
+                                        seam_buf.clear();
+                                        let mut copy_pos = seam_start;
+                                        while copy_pos < seam_end {
+                                            let part = self.chunk_in_range(copy_pos, seam_end);
+                                            if part.is_empty() {
+                                                break;
+                                            }
+                                            seam_buf.extend_from_slice(part);
+                                            copy_pos += part.len();
+                                        }
+                                        if let Some(hit) = finder.rfind(&seam_buf) {
+                                            return Some(seam_start + hit);
+                                        }
+                                    }
+                                    break;
+                                }
                             }
                             search_end = rel;
                         } else {
@@ -550,11 +614,31 @@ impl<'a> RopeCursor<'a> {
                     }
                 }
             }
-            // 2. 切片内部完整匹配（最快路径）
-            if chunk.len() >= needle.len()
-                && let Some(off) = finder.rfind(chunk)
-            {
-                return Some(chunk_start + off);
+            // 2. 切片内部完整匹配：稀有单字节 AVX2 `memrchr` 预过滤 + `FinderRev` 线性兜底
+            if chunk.len() >= m {
+                let mut upto = chunk.len() - m + 1;
+                let mut budget = chunk.len().saturating_mul(2).saturating_add(256);
+                while upto > 0 {
+                    let Some(rel) = memchr::memrchr(rare_byte, &chunk[rare_idx..upto + rare_idx])
+                    else {
+                        break;
+                    };
+                    let start = rel;
+                    if chunk[start] == first
+                        && chunk[start + m - 1] == needle[m - 1]
+                        && &chunk[start..start + m] == needle
+                    {
+                        return Some(chunk_start + start);
+                    }
+                    budget = budget.saturating_sub(m);
+                    if budget == 0 {
+                        if let Some(off) = finder.rfind(&chunk[..start + m]) {
+                            return Some(chunk_start + off);
+                        }
+                        break;
+                    }
+                    upto = start;
+                }
             }
             hi = chunk_start;
         }
@@ -770,4 +854,45 @@ impl Read for RopeByteReader {
         }
         Ok(total_read)
     }
+}
+
+/// 供 `RopeCursor::find_bytes_backward` 挑选最稀有的单字节做 AVX2 `memrchr` 预过滤
+/// （值越小越稀有）。
+#[inline]
+fn byte_rarity_rank(b: u8) -> u8 {
+    const ASCII_RANK: [u8; 128] = [
+        10, 10, 10, 10, 10, 10, 10, 10, 10, 150, 225, 10, 10, 140, 10, 10,
+        10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+        255, 35, 95, 45, 35, 35, 40, 75, 120, 120, 60, 50, 145, 190, 190, 160,
+        205, 185, 175, 155, 150, 150, 145, 140, 145, 145, 205, 95, 65, 115, 70, 35,
+        40, 120, 55, 90, 85, 130, 60, 60, 70, 110, 20, 35, 85, 75, 100, 100,
+        80, 15, 100, 105, 115, 70, 35, 55, 20, 45, 15, 135, 50, 135, 25, 125,
+        25, 215, 95, 145, 155, 240, 110, 105, 140, 205, 25, 55, 155, 120, 195, 200,
+        130, 20, 190, 190, 225, 135, 60, 95, 35, 90, 20, 70, 45, 70, 30, 10,
+    ];
+    if b < 128 {
+        ASCII_RANK[b as usize]
+    } else if (0xE0..=0xEF).contains(&b) {
+        // UTF-8 3 字节汉字首字节在 CJK 文本中高频，避免作为首选锚点
+        120
+    } else {
+        // 续字节与其它多字节在纯 ASCII 日志中几乎为 0，在 CJK 文本中分布也较均匀
+        30
+    }
+}
+
+#[inline]
+fn pick_rare_needle_byte(needle: &[u8]) -> (usize, u8) {
+    let mut best_idx = 0usize;
+    let mut best_byte = needle[0];
+    let mut best_rank = byte_rarity_rank(best_byte);
+    for (i, &b) in needle.iter().enumerate().skip(1) {
+        let rank = byte_rarity_rank(b);
+        if rank < best_rank {
+            best_rank = rank;
+            best_idx = i;
+            best_byte = b;
+        }
+    }
+    (best_idx, best_byte)
 }
