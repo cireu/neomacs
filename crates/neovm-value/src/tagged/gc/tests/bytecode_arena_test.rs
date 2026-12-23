@@ -767,7 +767,12 @@ fn bytecode_freed_slot_garbage_never_read_body(verify: bool) {
                 "stale remembered bit must be rewritten"
             );
             assert_eq!(
-                (*ptr).header.class_flags, [0; 3],
+                (*ptr).header.slot_watch_flags.load(Ordering::Relaxed),
+                0,
+                "stale slot_watch_flags byte must be rewritten"
+            );
+            assert_eq!(
+                (*ptr).header.class_flags, [0; 2],
                 "stale class_flags bytes must be rewritten"
             );
         }

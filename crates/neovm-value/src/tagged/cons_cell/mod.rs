@@ -229,11 +229,26 @@ const _: () = assert!(std::mem::offset_of!(ConsCell, aux) == 4);
 const _: () = assert!(std::mem::offset_of!(ConsCell, car) == 8);
 const _: () = assert!(std::mem::offset_of!(ConsCell, cdr_or_next) == 16);
 
+/// `ConsCell::aux`（偏移 4..8，位于 `GcHeader::watch_mask` 之外）位定义：
+/// - `bit 0`: `CONS_AUX_SLOT_WATCH_INHIBITED`（粘性禁用 Car/Cdr 局部槽位监听）
+pub const CONS_AUX_SLOT_WATCH_INHIBITED: u32 = 1 << 0;
+
 impl ConsCell {
     /// Byte offset of `car` within [`ConsCell`] (pinned at 8 for JIT loads).
     pub const CAR_OFFSET: usize = std::mem::offset_of!(ConsCell, car);
     /// Byte offset of `cdr_or_next` within [`ConsCell`] (pinned at 16 for JIT loads).
     pub const CDR_OFFSET: usize = std::mem::offset_of!(ConsCell, cdr_or_next);
+    /// 本 ConsCell 是否已因高频无关槽写被粘性禁用局部槽位监听。
+    #[inline(always)]
+    pub fn is_slot_watch_inhibited(&self) -> bool {
+        (self.aux.load(Ordering::Relaxed) & CONS_AUX_SLOT_WATCH_INHIBITED) != 0
+    }
+    /// 粘性置位 `CONS_AUX_SLOT_WATCH_INHIBITED`（随对象死亡/块复用由 64-bit 头初始化自动归零）。
+    #[inline(always)]
+    pub fn set_slot_watch_inhibited(&self) {
+        self.aux
+            .fetch_or(CONS_AUX_SLOT_WATCH_INHIBITED, Ordering::Release);
+    }
     /// 新生白 ConsCell 的前 8 字节（`header` + `aux=0`）整字镜像，供 JIT 单条 64-bit store 初始化。
     pub const CONS_WHITE_HEADER_WORD: u64 = u64::from_ne_bytes([
         crate::tagged::riptide::DEFINITELY_WHITE,

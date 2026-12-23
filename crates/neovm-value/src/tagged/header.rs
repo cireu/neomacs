@@ -1623,16 +1623,27 @@ impl<'a> IntoIterator for &'a LispValueVec {
     }
 }
 
+/// `VecLikeHeader::slot_watch_flags`（偏移 5，位于 `GcHeader::watch_mask` 之外）位定义：
+/// - `bit 0`: `VECLIKE_FLAG_SLOT_WATCH_INHIBITED`（JSC 风格粘性禁用槽位监听，绝不污染 `cmp word ptr [obj], 2` 热路径）
+pub const VECLIKE_FLAG_SLOT_WATCH_INHIBITED: u8 = 1 << 0;
+
 /// 通用 VecLike 8 字节对象头（用于 9 类页式 ObjectArena 对象，不含侵入式链表指针）。
 ///
-/// 布局：`4B GcHeader + 1B VecLikeType + 3B class_flags = 8B, align(8)`。
+/// 布局：`4B GcHeader + 1B VecLikeType + 1B slot_watch_flags + 2B class_flags = 8B, align(8)`。
 /// 残余 Box 对象使用扩展头 [`BoxedVecLikeHeader`]（前缀完全同构于本结构）。
 #[repr(C, align(8))]
 pub struct VecLikeHeader {
     pub gc: GcHeader,
     pub type_tag: VecLikeType,
-    pub class_flags: [u8; 3],
+    /// 偏移 5：槽位监听粘性标志字节（独立于 `GcHeader::watch_mask`，归零即零热路径污染）。
+    pub slot_watch_flags: AtomicU8,
+    pub class_flags: [u8; 2],
 }
+
+const _: () = assert!(std::mem::size_of::<VecLikeHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<VecLikeHeader>() == 8);
+const _: () = assert!(std::mem::offset_of!(VecLikeHeader, slot_watch_flags) == 5);
+const _: () = assert!(std::mem::offset_of!(VecLikeHeader, class_flags) == 6);
 
 impl VecLikeHeader {
     #[inline]
@@ -1640,7 +1651,8 @@ impl VecLikeHeader {
         Self {
             gc: GcHeader::new(HeapObjectKind::VecLike),
             type_tag,
-            class_flags: [0; 3],
+            slot_watch_flags: AtomicU8::new(0),
+            class_flags: [0; 2],
         }
     }
 
@@ -1649,8 +1661,70 @@ impl VecLikeHeader {
         Self {
             gc: GcHeader::new_marked(HeapObjectKind::VecLike, parity),
             type_tag,
-            class_flags: [0; 3],
+            slot_watch_flags: AtomicU8::new(0),
+            class_flags: [0; 2],
         }
+    }
+
+    /// 本对象是否已因高频无关槽写被粘性禁用局部槽位监听。
+    #[inline(always)]
+    pub fn is_slot_watch_inhibited(&self) -> bool {
+        (self.slot_watch_flags.load(Ordering::Relaxed) & VECLIKE_FLAG_SLOT_WATCH_INHIBITED) != 0
+    }
+
+    /// 粘性置位 `VECLIKE_FLAG_SLOT_WATCH_INHIBITED`（单向不可逆，随对象死亡/槽复用自然归零）。
+    #[inline(always)]
+    pub fn set_slot_watch_inhibited(&self) {
+        self.slot_watch_flags
+            .fetch_or(VECLIKE_FLAG_SLOT_WATCH_INHIBITED, Ordering::Release);
+    }
+}
+
+/// 检查堆对象是否在冷保留字节置位 `SLOT_WATCH_INHIBITED`（不读取 `watch_mask`，免锁快拒）。
+///
+/// # Safety
+/// 当 `addr == (hdr as *const GcHeader as usize)` 时，`addr` 必须指向真实存活堆对象的起始 `GcHeader`。
+#[inline(always)]
+pub(crate) unsafe fn is_heap_object_slot_watch_inhibited(addr: usize, hdr: &GcHeader) -> bool {
+    if addr != (hdr as *const GcHeader as usize) {
+        return false;
+    }
+    match hdr.kind() {
+        HeapObjectKind::VecLike => {
+            // SAFETY: `hdr.kind() == VecLike` 且 `addr == hdr`，对象起始即为 `VecLikeHeader`。
+            unsafe { (*(addr as *const VecLikeHeader)).is_slot_watch_inhibited() }
+        }
+        HeapObjectKind::Cons => {
+            // SAFETY: `hdr.kind() == Cons` 且 `addr == hdr`，对象起始即为 24B `ConsCell`。
+            unsafe {
+                (*(addr as *const crate::tagged::cons_cell::ConsCell)).is_slot_watch_inhibited()
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 在堆对象冷保留字节置位 `SLOT_WATCH_INHIBITED`（单向粘性，绝不写入 `GcHeader::watch_mask`）。
+///
+/// # Safety
+/// 当 `addr == (hdr as *const GcHeader as usize)` 时，`addr` 必须指向真实存活堆对象的起始 `GcHeader`。
+#[inline(always)]
+pub(crate) unsafe fn mark_heap_object_slot_watch_inhibited(addr: usize, hdr: &GcHeader) {
+    if addr != (hdr as *const GcHeader as usize) {
+        return;
+    }
+    match hdr.kind() {
+        HeapObjectKind::VecLike => {
+            // SAFETY: `hdr.kind() == VecLike` 且 `addr == hdr`，对象起始即为 `VecLikeHeader`。
+            unsafe { (*(addr as *const VecLikeHeader)).set_slot_watch_inhibited() };
+        }
+        HeapObjectKind::Cons => {
+            // SAFETY: `hdr.kind() == Cons` 且 `addr == hdr`，对象起始即为 24B `ConsCell`。
+            unsafe {
+                (*(addr as *const crate::tagged::cons_cell::ConsCell)).set_slot_watch_inhibited()
+            };
+        }
+        _ => {}
     }
 }
 
