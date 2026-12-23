@@ -64,8 +64,11 @@ mod linux_mimalloc_init {
     // option initialized, so MIMALLOC_ARENA_EAGER_COMMIT can still override
     // it when mimalloc processes the environment.
     unsafe extern "C" fn configure_mimalloc_before_process_init() {
-        // mimalloc option 4 is `mi_option_arena_eager_commit`.
-        unsafe { libmimalloc_sys::mi_option_set_default(4, 0) };
+        // mimalloc option 4 = `mi_option_arena_eager_commit`, 40 = `mi_option_page_commit_on_demand`.
+        unsafe {
+            libmimalloc_sys::mi_option_set_default(4, 0);
+            libmimalloc_sys::mi_option_set_default(40, 1);
+        }
     }
 
     #[used]
@@ -6985,6 +6988,9 @@ fn configure_process_allocator() {
             }
             if std::env::var_os("MIMALLOC_ARENA_PURGE_MULT").is_none() {
                 libmimalloc_sys::mi_option_set(24, 2);
+            }
+            if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+                libmimalloc_sys::mi_option_set(40, 1);
             }
         }
         neomacs_display_runtime::memory_pressure::register_system_allocator_collect_hook(

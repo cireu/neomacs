@@ -333,13 +333,15 @@ pub use imp::{
 mod mimalloc_tuning {
     use std::ffi::{c_int, c_long};
 
-    // 与 libmimalloc-sys 0.1.49 (mimalloc v2/v3) `mi_option_e` 严格一致的选项编号：
+    // 与 libmimalloc-sys 0.1.49 (mimalloc v3) `mi_option_e` 严格一致的选项编号：
     const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
     const MI_OPTION_PURGE_DECOMMITS: c_int = 5;
     const MI_OPTION_PURGE_DELAY: c_int = 15;
     const MI_OPTION_ARENA_PURGE_MULT: c_int = 24;
+    const MI_OPTION_PAGE_COMMIT_ON_DEMAND: c_int = 40;
 
     unsafe extern "C" {
+        fn mi_option_get(option: c_int) -> c_long;
         fn mi_option_set(option: c_int, value: c_long);
         fn mi_collect(force: bool);
     }
@@ -353,12 +355,24 @@ mod mimalloc_tuning {
     }
 
     pub(super) fn configure_allocator_defaults() {
-        // 禁止提前整块提交 1 GiB arena；开启真正页归还（Windows MEM_DECOMMIT / Unix MADV_DONTNEED）
-        // 并缩短 arena 归还延迟（500ms * 2 = 1s）。用户显式设置的 MIMALLOC_* 环境变量始终保留最高优先级。
+        // 禁止提前整块提交 1 GiB arena；开启真正页归还（Windows MEM_DECOMMIT / Unix MADV_DONTNEED）、
+        // 缩短 arena 归还延迟（500ms * 2 = 1s），并开启大/中页按 64 KiB 切片按需提交，避免单次
+        // 64~512 KiB 分配触发整块 4 MiB Large Page 预提交。用户显式设置的 MIMALLOC_* 环境变量始终优先。
         set_if_env_unset("MIMALLOC_ARENA_EAGER_COMMIT", MI_OPTION_ARENA_EAGER_COMMIT, 0);
         set_if_env_unset("MIMALLOC_PURGE_DECOMMITS", MI_OPTION_PURGE_DECOMMITS, 1);
         set_if_env_unset("MIMALLOC_PURGE_DELAY", MI_OPTION_PURGE_DELAY, 500);
         set_if_env_unset("MIMALLOC_ARENA_PURGE_MULT", MI_OPTION_ARENA_PURGE_MULT, 2);
+        set_if_env_unset(
+            "MIMALLOC_PAGE_COMMIT_ON_DEMAND",
+            MI_OPTION_PAGE_COMMIT_ON_DEMAND,
+            1,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn page_commit_on_demand_value() -> c_long {
+        // SAFETY: `mi_option_get` 读取只读选项值，选项编号 40 经头文件核对一致。
+        unsafe { mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) }
     }
 
     pub(super) fn collect_idle(force: bool) {
@@ -405,6 +419,9 @@ mod tests {
     #[test]
     fn configure_defaults_and_collect_idle_work_without_error() {
         configure_allocator_defaults();
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(mimalloc_tuning::page_commit_on_demand_value(), 1);
+        }
         let buf = vec![0x5Au8; 256 * 1024];
         drop(buf);
         collect_idle(false);
