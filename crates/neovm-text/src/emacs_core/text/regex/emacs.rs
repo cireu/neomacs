@@ -886,6 +886,42 @@ impl CaseTranslation {
     /// takes `Unknown` (the per-character loops) rather than walk, unless the
     /// table was already walked at this write tick.
     #[inline]
+    pub(crate) fn table_identity_bits(&self) -> usize {
+        self.table.map_or(0, |t| t.bits())
+    }
+
+    /// 判断字符 `code` 在当前 `CaseTranslation` 下是否为单元素等价类（既不折叠到其它字符，
+    /// 也没有任何其它字符折叠到它）。
+    ///
+    /// - 无表（默认 ASCII 折叠）：除 `A..=Z` / `a..=z` 外均为单元素等价类；
+    /// - 有表（`case-canon-table`）：参考 GNU `search.c` 契约查询 `canon` 的 `extras[2]`
+    ///   （`case-eqv-table`），仅当 `eqv` 为有效 char-table、且 `translate(code) == code`
+    ///   且 `eqv[code]` 为 `nil` 或 `code` 时返回 `true`。
+    pub(crate) fn char_is_case_invariant(&self, code: u32) -> bool {
+        if self.translate(code) != code {
+            return false;
+        }
+        match self.table {
+            None => !((b'A' as u32..=b'Z' as u32).contains(&code)
+                || (b'a' as u32..=b'z' as u32).contains(&code)),
+            Some(canon) => {
+                let eqv = crate::emacs_core::casetab::case_table_extra(canon, 2);
+                if !crate::emacs_core::chartable::is_char_table(&eqv) {
+                    return false;
+                }
+                match crate::emacs_core::chartable::ct_lookup_with_symbols(
+                    &eqv,
+                    code as i64,
+                    self.symbol_mode,
+                ) {
+                    Ok(v) => v.is_nil() || v.as_fixnum() == Some(code as i64),
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn ascii_preimage_for_span(&self, span: usize) -> AsciiPreimage {
         self.ascii_preimage_for(if span >= CHAR_TABLE_WALK_MIN_SPAN {
             CharTableWalk::Allowed
@@ -962,7 +998,7 @@ enum CharTableWalk {
 /// per-character scan of this many bytes, at about 18 instructions a byte,
 /// repays; it recurs only after a char-table write.
 #[cfg(not(any(test, feature = "test-support")))]
-const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
+pub(crate) const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 #[cfg(any(test, feature = "test-support"))]
 pub const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 

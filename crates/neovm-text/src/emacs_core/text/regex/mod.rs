@@ -724,6 +724,11 @@ thread_local! {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     static LITERAL_TRT_CACHE: RefCell<Option<(usize, Rc<CaseTranslation>)>> =
         const { RefCell::new(None) };
+    /// 4-slot 折叠字面量预编译计划缓存：不持有任何 GC `Value`，以
+    /// `(table_bits, write_tick, symbol_mode, multibyte, literal)` 为键，
+    /// 消除高频循环 `while (search-forward ...)` 的重复建表与锚点枚举开销。
+    static FOLD_LITERAL_PLAN_CACHE: RefCell<Vec<FoldLiteralPlanCacheEntry>> =
+        const { RefCell::new(Vec::new()) };
     // Activation establishes cache ownership once, outside every search lookup.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     static REGEX_CACHE_HEAP: Cell<usize> = const { Cell::new(0) };
@@ -740,6 +745,7 @@ pub(crate) fn clear_regex_caches() {
     SEARCH_PATTERN_CACHE.with(|cache| cache.borrow_mut().clear());
     LISP_REGEX_PATTERN_CACHE.with(|cache| cache.borrow_mut().clear());
     LITERAL_TRT_CACHE.with(|cache| *cache.borrow_mut() = None);
+    FOLD_LITERAL_PLAN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 #[doc(hidden)]
@@ -2802,163 +2808,661 @@ fn single_group_match_data(start: usize, end: usize) -> EngineMatchData {
     EngineMatchData::new(gnu_single_group_vec(Some(MatchGroup::new(start, end))))
 }
 
-/// Leftmost ASCII-case-insensitive occurrence of `needle` in `haystack`,
-/// in guaranteed O(n+m) via KMP over ASCII-folded bytes (the sliding
-/// `windows()` scan this replaces was O(n*m) on adversarial repetitive
-/// inputs). An ASCII needle byte can never fold-match a UTF-8
-/// continuation byte (>= 0x80), so on valid UTF-8 haystacks every match
-/// offset is a char boundary.
-fn ascii_fold_find_bytes(
-    haystack: &[u8],
-    needle: &[u8],
-    translation: &CaseTranslation,
-) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+/// ASCII 字节背景频率估计（值越小越稀有），供大小写折叠 SIMD 扫描挑选稀有锚点。
+/// 参考英文文本、代码与日志语料，降低 `memchr`/`memchr2` 的假阳性回调次数。
+const ASCII_BYTE_FREQ_RANK: [u8; 128] = [
+    // 0x00..0x0F: 控制字符极稀有，\t(0x09)/\n(0x0A)/\r(0x0D) 较常见
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 150, 225, 10, 10, 140, 10, 10,
+    // 0x10..0x1F
+    10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    255, 35, 95, 45, 35, 35, 40, 75, 120, 120, 60, 50, 145, 190, 190, 160,
+    // 0x30..0x3F: 0..9 : ; < = > ?
+    205, 185, 175, 155, 150, 150, 145, 140, 145, 145, 205, 95, 65, 115, 70, 35,
+    // 0x40..0x4F: @ A B C D E F G H I J K L M N O
+    40, 120, 55, 90, 85, 130, 60, 60, 70, 110, 20, 35, 85, 75, 100, 100,
+    // 0x50..0x5F: P Q R S T U V W X Y Z [ \ ] ^ _
+    80, 15, 100, 105, 115, 70, 35, 55, 20, 45, 15, 135, 50, 135, 25, 125,
+    // 0x60..0x6F: ` a b c d e f g h i j k l m n o
+    25, 215, 95, 145, 155, 240, 110, 105, 140, 205, 25, 55, 155, 120, 195, 200,
+    // 0x70..0x7F: p q r s t u v w x y z { | } ~ DEL
+    130, 20, 190, 190, 225, 135, 60, 95, 35, 90, 20, 70, 45, 70, 30, 10,
+];
+
+/// 在 `ascii_fold[0..128]` 中枚举所有折叠后等于 `canon` 的 ASCII 字节（至多 2 个；超过则返回 `None`）。
+#[inline]
+fn ascii_anchors_from_fold(ascii_fold: &[u32; 128], canon: u32) -> Option<(usize, [u8; 2])> {
+    let mut anchors = [0u8; 2];
+    let mut n = 0usize;
+    for (b, &folded) in ascii_fold.iter().enumerate() {
+        if folded == canon {
+            if n == 2 {
+                return None;
+            }
+            anchors[n] = b as u8;
+            n += 1;
+        }
     }
-    if needle.len() > haystack.len() {
-        return None;
+    Some((n, anchors))
+}
+
+#[inline]
+fn anchor_rarity_score(count: usize, anchors: [u8; 2]) -> u16 {
+    match count {
+        0 => 0,
+        1 => ASCII_BYTE_FREQ_RANK[anchors[0] as usize] as u16,
+        _ => {
+            // 大小写字母对在同一位置互斥出现，总命中率约等于高频项 + 低频项/3；
+            // AVX2 `memchr2` 吞吐与单字节 `memchr` 相近，故不额外加惩罚避免误选日志高频标点如 `:`。
+            let r0 = ASCII_BYTE_FREQ_RANK[anchors[0] as usize] as u16;
+            let r1 = ASCII_BYTE_FREQ_RANK[anchors[1] as usize] as u16;
+            r0.max(r1) + r0.min(r1) / 3
+        }
     }
-    // SIMD scan for the first byte's two case variants, then verify the
-    // remainder at each candidate. On repetitive inputs where candidates
-    // are dense and verification keeps failing late, the spent-work budget
-    // drops to the guaranteed-linear KMP instead (no match starts before
-    // the first unresolved candidate, so resuming there is exact).
-    let fold = |b: u8| translation.translate(b as u32);
-    // Callers prove ASCII-only preimages. Derive candidates through the
-    // translator too; larger equivalence classes use the linear backstop.
-    let Some((count, anchors)) = ascii_canon_anchors(translation, fold(needle[0])) else {
-        return ascii_fold_find_bytes_kmp(haystack, needle, translation);
-    };
-    if count == 0 {
-        return None;
+}
+
+/// 折叠字面量预编译计划（纯值结构，无 GC 指针，可安全缓存在线程局部 4-slot 缓存中）。
+struct PreparedFoldPlan {
+    multibyte: bool,
+    /// 经 `trt.translate` 规范化后的模式字符码点序列。
+    pat: smallvec::SmallVec<[u32; 32]>,
+    /// 0..128 的 ASCII 折叠表（供混合路径 L1 快速查表）。
+    ascii_fold: [u32; 128],
+    /// 0..256 的字节折叠表：0..128 为 `ascii_fold[b]`，128..256 为 `u32::MAX` 哨兵
+    /// （在 `ascii_only_byte_lane` 或纯 ASCII 块上免分支查表）。
+    ascii_fold_256: [u32; 256],
+    /// 首字符 `pat[0]` 的 ASCII 原像锚点（0/1/2 个；>=3 个为 `None`）。
+    first_anchors: Option<(usize, [u8; 2])>,
+    /// 纯字节快路径选出的最稀有锚点 `(pat_idx, count, anchors)`（`count` 为 1 或 2）。
+    rare_anchor: Option<(usize, usize, [u8; 2])>,
+    /// 模式中是否存在任何在 0..128 中没有原像的字符；为 true 时，任何纯 ASCII 整叶都不可能匹配。
+    any_char_non_ascii_only: bool,
+    /// 模式纯 ASCII 且整个 `trt` 对 ASCII 目标不存在非 ASCII 原像（无 `K->k` / `ſ->s` 等）：
+    /// 此时即使文本含非 ASCII 字节，也可整叶直走纯字节 SIMD + KMP 路径。
+    ascii_only_byte_lane: bool,
+    /// 模式中每个字符在当前表下均为单元素等价类（如纯中文、数字、符号），
+    /// 此时折叠搜索在数学上 100% 等价于精确字节搜索，可直接走 `RopeCursor::find_bytes_*`。
+    all_chars_case_invariant: bool,
+    /// 是否已在 `span >= CHAR_TABLE_WALK_MIN_SPAN` 条件下探测过 `ascii_preimage`。
+    walked_preimage: bool,
+}
+
+const FOLD_LITERAL_PLAN_CACHE_CAP: usize = 4;
+const FOLD_LITERAL_PLAN_CACHE_MAX_BYTES: usize = 64;
+
+struct FoldLiteralPlanCacheEntry {
+    table_bits: usize,
+    write_tick: u64,
+    symbol_mode: SymbolMode,
+    multibyte: bool,
+    literal: smallvec::SmallVec<[u8; 64]>,
+    plan: Rc<PreparedFoldPlan>,
+}
+
+impl PreparedFoldPlan {
+    fn build(literal: &[u8], multibyte: bool, trt: &CaseTranslation, total_span: usize) -> Self {
+        let mut ascii_fold = [0u32; 128];
+        let mut ascii_fold_256 = [u32::MAX; 256];
+        for b in 0..128usize {
+            let folded = trt.translate(b as u32);
+            ascii_fold[b] = folded;
+            ascii_fold_256[b] = folded;
+        }
+
+        let mut pat = smallvec::SmallVec::<[u32; 32]>::new();
+        let mut all_chars_case_invariant = !literal.is_empty();
+        let mut i = 0usize;
+        while i < literal.len() {
+            let b = literal[i];
+            if b < 0x80 {
+                let code = b as u32;
+                pat.push(ascii_fold[b as usize]);
+                if all_chars_case_invariant && !trt.char_is_case_invariant(code) {
+                    all_chars_case_invariant = false;
+                }
+                i += 1;
+            } else {
+                let (code, len) = next_char_at(literal, i, multibyte);
+                pat.push(trt.translate(code));
+                if all_chars_case_invariant && !trt.char_is_case_invariant(code) {
+                    all_chars_case_invariant = false;
+                }
+                i += len;
+            }
+        }
+
+        let walked_preimage = total_span >= regex_emacs::CHAR_TABLE_WALK_MIN_SPAN;
+        let ascii_only_byte_lane = literal.is_ascii()
+            && trt.ascii_preimage_for_span(total_span) == regex_emacs::AsciiPreimage::AsciiOnly;
+
+        let mut first_anchors = None;
+        let mut rare_anchor: Option<(usize, usize, [u8; 2])> = None;
+        let mut best_score = u16::MAX;
+        let mut any_char_non_ascii_only = false;
+
+        for (idx, &pc) in pat.iter().enumerate() {
+            let anchors = ascii_anchors_from_fold(&ascii_fold, pc);
+            if idx == 0 {
+                first_anchors = anchors;
+            }
+            match anchors {
+                Some((0, _)) => {
+                    any_char_non_ascii_only = true;
+                }
+                Some((count, bytes)) => {
+                    let score = anchor_rarity_score(count, bytes);
+                    if score < best_score {
+                        best_score = score;
+                        rare_anchor = Some((idx, count, bytes));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        Self {
+            multibyte,
+            pat,
+            ascii_fold,
+            ascii_fold_256,
+            first_anchors,
+            rare_anchor,
+            any_char_non_ascii_only,
+            ascii_only_byte_lane,
+            all_chars_case_invariant,
+            walked_preimage: walked_preimage || ascii_only_byte_lane || all_chars_case_invariant,
+        }
     }
-    let lo = anchors[0];
-    let up = if count == 2 { anchors[1] } else { lo };
-    let tail = &needle[1..];
-    let mut budget = haystack.len().saturating_mul(2).saturating_add(256);
-    let mut at = 0usize;
-    while at + needle.len() <= haystack.len() {
-        let rel = if lo == up {
-            memchr::memchr(lo, &haystack[at..])
-        } else {
-            memchr::memchr2(lo, up, &haystack[at..])
-        };
-        let start = match rel {
-            Some(rel) => at + rel,
-            None => return None,
-        };
-        if start + needle.len() > haystack.len() {
+
+    /// 优先复用线程局部 4-slot 缓存中的预编译折叠计划，消除高频命中循环的重复建表开销。
+    fn cached_or_build(
+        literal: &[u8],
+        multibyte: bool,
+        trt: &CaseTranslation,
+        total_span: usize,
+    ) -> Rc<Self> {
+        if literal.len() > FOLD_LITERAL_PLAN_CACHE_MAX_BYTES {
+            return Rc::new(Self::build(literal, multibyte, trt, total_span));
+        }
+        let table_bits = trt.table_identity_bits();
+        let write_tick = crate::emacs_core::chartable::char_table_write_tick();
+        let symbol_mode = trt.symbol_mode();
+        let need_walk = total_span >= regex_emacs::CHAR_TABLE_WALK_MIN_SPAN;
+
+        FOLD_LITERAL_PLAN_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|e| {
+                e.table_bits == table_bits
+                    && e.write_tick == write_tick
+                    && e.symbol_mode == symbol_mode
+                    && e.multibyte == multibyte
+                    && e.literal.as_slice() == literal
+            }) {
+                if !need_walk || cache[pos].plan.walked_preimage {
+                    if pos > 0 {
+                        let entry = cache.remove(pos);
+                        cache.insert(0, entry);
+                    }
+                    return cache[0].plan.clone();
+                }
+                let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
+                cache[pos].plan = plan.clone();
+                if pos > 0 {
+                    let entry = cache.remove(pos);
+                    cache.insert(0, entry);
+                }
+                return plan;
+            }
+            let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
+            if cache.len() >= FOLD_LITERAL_PLAN_CACHE_CAP {
+                cache.pop();
+            }
+            let mut key_bytes = smallvec::SmallVec::<[u8; 64]>::new();
+            key_bytes.extend_from_slice(literal);
+            cache.insert(
+                0,
+                FoldLiteralPlanCacheEntry {
+                    table_bits,
+                    write_tick,
+                    symbol_mode,
+                    multibyte,
+                    literal: key_bytes,
+                    plan: plan.clone(),
+                },
+            );
+            plan
+        })
+    }
+}
+
+/// 绑定了当前搜索 `CaseTranslation` 的折叠字面量执行视图。
+struct PreparedFoldLiteral<'a> {
+    plan: &'a PreparedFoldPlan,
+    trt: &'a CaseTranslation,
+}
+
+impl<'a> PreparedFoldLiteral<'a> {
+    #[inline]
+    fn from_plan(plan: &'a PreparedFoldPlan, trt: &'a CaseTranslation) -> Self {
+        Self { plan, trt }
+    }
+
+    #[inline]
+    fn nchars(&self) -> usize {
+        self.plan.pat.len()
+    }
+
+    #[inline]
+    fn multibyte(&self) -> bool {
+        self.plan.multibyte
+    }
+
+    /// 接缝快速剪枝：判断 `left_tail` 中是否可能存在跨界匹配的起始字符。
+    /// 返回 `false` 时，数学上保证不存在任何以 `left_tail` 内字符开头的匹配。
+    #[inline]
+    fn left_tail_may_start_match(&self, left_tail: &[u8]) -> bool {
+        if left_tail.is_empty() {
+            return false;
+        }
+        if !self.plan.ascii_only_byte_lane && !left_tail.is_ascii() {
+            return true;
+        }
+        match self.plan.first_anchors {
+            Some((0, _)) => false,
+            Some((1, [a, _])) => memchr::memchr(a, left_tail).is_some(),
+            Some((_, [a, b])) => memchr::memchr2(a, b, left_tail).is_some(),
+            None => true,
+        }
+    }
+
+    /// 在 `text[at..]` 处逐字符折叠校验 `self.plan.pat`，匹配成功返回结束字节偏移。
+    #[inline]
+    fn match_at(&self, text: &[u8], at: usize) -> Option<usize> {
+        let mut ti = at;
+        for &pc in &self.plan.pat {
+            if ti >= text.len() {
+                return None;
+            }
+            let b = text[ti];
+            if b < 0x80 {
+                if self.plan.ascii_fold[b as usize] != pc {
+                    return None;
+                }
+                ti += 1;
+            } else {
+                let (code, len) = next_char_at(text, ti, self.plan.multibyte);
+                if self.trt.translate(code) != pc {
+                    return None;
+                }
+                ti += len;
+            }
+        }
+        Some(ti)
+    }
+
+    /// 纯字节快路径（`ascii_only_byte_lane` 或 `text.is_ascii()`）的逐字节验证。
+    #[inline]
+    fn byte_lane_verify(&self, haystack: &[u8], start: usize) -> (bool, usize) {
+        let pat = &self.plan.pat;
+        let fold = &self.plan.ascii_fold_256;
+        let m = pat.len();
+        // 先核对首末两字节以快速过滤常见碰撞
+        if fold[haystack[start] as usize] != pat[0] {
+            return (false, 1);
+        }
+        if m > 1 && fold[haystack[start + m - 1] as usize] != pat[m - 1] {
+            return (false, 2);
+        }
+        let mut used = 2usize;
+        for i in 1..m.saturating_sub(1) {
+            used += 1;
+            if fold[haystack[start + i] as usize] != pat[i] {
+                return (false, used);
+            }
+        }
+        (true, used)
+    }
+
+    /// 保证 O(n + m) 的正向 KMP 兜底（用于对抗性重复输入或 >=3 ASCII 锚点的特殊表）。
+    fn byte_lane_find_kmp(&self, haystack: &[u8]) -> Option<usize> {
+        let pat = &self.plan.pat;
+        let fold = &self.plan.ascii_fold_256;
+        let m = pat.len();
+        if m == 0 {
+            return Some(0);
+        }
+        if m > haystack.len() {
             return None;
         }
-        let mut used = 1usize;
-        let mut ok = true;
-        for (i, &nb) in tail.iter().enumerate() {
-            used += 1;
-            if fold(haystack[start + 1 + i]) != fold(nb) {
-                ok = false;
-                break;
+        let mut table: smallvec::SmallVec<[usize; 32]> = smallvec::smallvec![0usize; m];
+        let mut k = 0usize;
+        for i in 1..m {
+            let b = pat[i];
+            while k > 0 && pat[k] != b {
+                k = table[k - 1];
+            }
+            if pat[k] == b {
+                k += 1;
+            }
+            table[i] = k;
+        }
+        let mut k = 0usize;
+        for (i, &hb) in haystack.iter().enumerate() {
+            let hb = fold[hb as usize];
+            while k > 0 && pat[k] != hb {
+                k = table[k - 1];
+            }
+            if pat[k] == hb {
+                k += 1;
+                if k == m {
+                    return Some(i + 1 - m);
+                }
             }
         }
-        if ok {
-            return Some(start);
-        }
-        budget = budget.saturating_sub(used);
-        if budget == 0 {
-            return ascii_fold_find_bytes_kmp(&haystack[start..], needle, translation)
-                .map(|found| start + found);
-        }
-        at = start + 1;
+        None
     }
-    None
-}
 
-/// Guaranteed O(n+m) ASCII-case-insensitive find: KMP over the folded
-/// sequences. Backstop for [`ascii_fold_find_bytes`] on adversarial
-/// repetitive inputs.
-fn ascii_fold_find_bytes_kmp(
-    haystack: &[u8],
-    needle: &[u8],
-    translation: &CaseTranslation,
-) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    let fold = |b: u8| translation.translate(b as u32);
-    // KMP failure table over the folded needle.
-    let mut table = vec![0usize; needle.len()];
-    let mut k = 0;
-    for i in 1..needle.len() {
-        let b = fold(needle[i]);
-        while k > 0 && fold(needle[k]) != b {
-            k = table[k - 1];
+    /// 保证 O(n + m) 的反向 KMP 兜底。
+    fn byte_lane_rfind_kmp(&self, haystack: &[u8]) -> Option<usize> {
+        let pat = &self.plan.pat;
+        let fold = &self.plan.ascii_fold_256;
+        let n = haystack.len();
+        let m = pat.len();
+        if m == 0 {
+            return Some(n);
         }
-        if fold(needle[k]) == b {
-            k += 1;
+        if m > n {
+            return None;
         }
-        table[i] = k;
-    }
-    let mut k = 0;
-    for (i, &hb) in haystack.iter().enumerate() {
-        let hb = fold(hb);
-        while k > 0 && fold(needle[k]) != hb {
-            k = table[k - 1];
+        let mut table: smallvec::SmallVec<[usize; 32]> = smallvec::smallvec![0usize; m];
+        let mut k = 0usize;
+        for i in 1..m {
+            let b = pat[m - 1 - i];
+            while k > 0 && pat[m - 1 - k] != b {
+                k = table[k - 1];
+            }
+            if pat[m - 1 - k] == b {
+                k += 1;
+            }
+            table[i] = k;
         }
-        if fold(needle[k]) == hb {
-            k += 1;
-            if k == needle.len() {
-                return Some(i + 1 - k);
+        let mut k = 0usize;
+        for i in 0..n {
+            let hb = fold[haystack[n - 1 - i] as usize];
+            while k > 0 && pat[m - 1 - k] != hb {
+                k = table[k - 1];
+            }
+            if pat[m - 1 - k] == hb {
+                k += 1;
+                if k == m {
+                    return Some(n - 1 - i);
+                }
             }
         }
+        None
     }
-    None
-}
 
-/// Rightmost ASCII-case-insensitive occurrence: KMP over the reversed
-/// folded sequences, mapping the reversed hit back to the original start.
-fn ascii_fold_rfind_bytes(
-    haystack: &[u8],
-    needle: &[u8],
-    translation: &CaseTranslation,
-) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(haystack.len());
-    }
-    let n = haystack.len();
-    let m = needle.len();
-    if m > n {
-        return None;
-    }
-    let rn = |idx: usize| translation.translate(needle[m - 1 - idx] as u32);
-    let mut table = vec![0usize; m];
-    let mut k = 0;
-    for i in 1..m {
-        let b = rn(i);
-        while k > 0 && rn(k) != b {
-            k = table[k - 1];
+    /// 纯字节快路径正向搜索（稀有锚点 SIMD + KMP 线性兜底）。
+    fn byte_lane_find(&self, haystack: &[u8]) -> Option<usize> {
+        let m = self.plan.pat.len();
+        if m == 0 {
+            return Some(0);
         }
-        if rn(k) == b {
-            k += 1;
+        let n = haystack.len();
+        if m > n || self.plan.any_char_non_ascii_only {
+            return None;
         }
-        table[i] = k;
+        let Some((rare_idx, count, anchors)) = self.plan.rare_anchor else {
+            return self.byte_lane_find_kmp(haystack);
+        };
+        let lo = anchors[0];
+        let up = if count == 2 { anchors[1] } else { lo };
+        let max_start = n - m;
+        let search_end = max_start + rare_idx + 1;
+        let mut budget = n.saturating_mul(2).saturating_add(256);
+        let mut at = 0usize;
+        while at <= max_start {
+            let slice = &haystack[at + rare_idx..search_end];
+            let rel = if lo == up {
+                memchr::memchr(lo, slice)
+            } else {
+                memchr::memchr2(lo, up, slice)
+            };
+            let Some(rel) = rel else {
+                return None;
+            };
+            let start = at + rel;
+            if m == 1 {
+                return Some(start);
+            }
+            let (ok, used) = self.byte_lane_verify(haystack, start);
+            if ok {
+                return Some(start);
+            }
+            budget = budget.saturating_sub(used);
+            if budget == 0 {
+                return self
+                    .byte_lane_find_kmp(&haystack[start..])
+                    .map(|found| start + found);
+            }
+            at = start + 1;
+        }
+        None
     }
-    let mut k = 0;
-    for i in 0..n {
-        let hb = translation.translate(haystack[n - 1 - i] as u32);
-        while k > 0 && rn(k) != hb {
-            k = table[k - 1];
+
+    /// 纯字节快路径反向搜索（稀有锚点 `memrchr`/`memrchr2` SIMD + 反向 KMP 线性兜底）。
+    fn byte_lane_rfind(&self, haystack: &[u8]) -> Option<usize> {
+        let m = self.plan.pat.len();
+        let n = haystack.len();
+        if m == 0 {
+            return Some(n);
         }
-        if rn(k) == hb {
-            k += 1;
-            if k == m {
-                return Some(n - 1 - i);
+        if m > n || self.plan.any_char_non_ascii_only {
+            return None;
+        }
+        let Some((rare_idx, count, anchors)) = self.plan.rare_anchor else {
+            return self.byte_lane_rfind_kmp(haystack);
+        };
+        let lo = anchors[0];
+        let up = if count == 2 { anchors[1] } else { lo };
+        let mut budget = n.saturating_mul(2).saturating_add(256);
+        let mut upto = n - m + 1;
+        while upto > 0 {
+            let slice = &haystack[rare_idx..upto + rare_idx];
+            let rel = if lo == up {
+                memchr::memrchr(lo, slice)
+            } else {
+                memchr::memrchr2(lo, up, slice)
+            };
+            let Some(rel) = rel else {
+                return None;
+            };
+            let start = rel;
+            if m == 1 {
+                return Some(start);
+            }
+            let (ok, used) = self.byte_lane_verify(haystack, start);
+            if ok {
+                return Some(start);
+            }
+            budget = budget.saturating_sub(used);
+            if budget == 0 {
+                return self.byte_lane_rfind_kmp(&haystack[..start + m]);
+            }
+            upto = start;
+        }
+        None
+    }
+
+    /// 在整段切片 `text` 上执行正向折叠查找（自动识别整片纯 ASCII / `ascii_only_byte_lane`）。
+    fn find(&self, text: &[u8]) -> Option<MatchGroup> {
+        let m = self.plan.pat.len();
+        if m == 0 {
+            return Some(MatchGroup::new(0, 0));
+        }
+        if text.len() < m {
+            return None;
+        }
+        if self.plan.ascii_only_byte_lane || text.is_ascii() {
+            return self
+                .byte_lane_find(text)
+                .map(|start| MatchGroup::new(start, start + m));
+        }
+        // 含非 ASCII 字节的混合切片：保留 512B 窗口策略，纯 ASCII 子窗口走首字符锚点 SIMD，
+        // 含非 ASCII 字节的子窗口逐字符枚举所有 >=0x80 字节与首字符锚点。
+        if let Some((n_anchors, anchors)) = self.plan.first_anchors {
+            const WINDOW: usize = 512;
+            let mut at = 0usize;
+            let limit = text.len() - m + 1;
+            while at < limit {
+                let wend = at.saturating_add(WINDOW).min(limit);
+                let window = &text[at..wend];
+                if window.is_ascii() {
+                    let hit = match n_anchors {
+                        0 => None,
+                        1 => memchr::memchr(anchors[0], window),
+                        _ => memchr::memchr2(anchors[0], anchors[1], window),
+                    };
+                    match hit {
+                        Some(rel) => {
+                            let cand = at + rel;
+                            if let Some(end) = self.match_at(text, cand) {
+                                return Some(MatchGroup::new(cand, end));
+                            }
+                            at = cand + 1;
+                        }
+                        None => at = wend,
+                    }
+                } else {
+                    let mut wat = at;
+                    while wat < wend {
+                        let b = text[wat];
+                        if b < 0x80 {
+                            if ((n_anchors >= 1 && b == anchors[0])
+                                || (n_anchors == 2 && b == anchors[1]))
+                                && let Some(end) = self.match_at(text, wat)
+                            {
+                                return Some(MatchGroup::new(wat, end));
+                            }
+                            wat += 1;
+                        } else {
+                            if let Some(end) = self.match_at(text, wat) {
+                                return Some(MatchGroup::new(wat, end));
+                            }
+                            let (_code, len) = next_char_at(text, wat, self.plan.multibyte);
+                            wat += len;
+                        }
+                    }
+                    at = wat;
+                }
+            }
+            return None;
+        }
+        // 特殊表（>=3 个 ASCII 映射到 pat[0]）：逐字符遍历。
+        let mut at = 0usize;
+        let limit = text.len() - m + 1;
+        while at < limit {
+            if let Some(end) = self.match_at(text, at) {
+                return Some(MatchGroup::new(at, end));
+            }
+            let b = text[at];
+            if b < 0x80 {
+                at += 1;
+            } else {
+                let (_code, len) = next_char_at(text, at, self.plan.multibyte);
+                at += len;
             }
         }
+        None
     }
-    None
+
+    /// 在整段切片 `text` 上执行反向折叠查找（返回最靠右匹配）。
+    fn rfind(&self, text: &[u8]) -> Option<MatchGroup> {
+        let m = self.plan.pat.len();
+        if m == 0 {
+            return Some(MatchGroup::new(text.len(), text.len()));
+        }
+        if text.len() < m {
+            return None;
+        }
+        if self.plan.ascii_only_byte_lane || text.is_ascii() {
+            return self
+                .byte_lane_rfind(text)
+                .map(|start| MatchGroup::new(start, start + m));
+        }
+        let max_wend = text.len() - m + 1;
+        let Some((n_anchors, anchors)) = self.plan.first_anchors else {
+            let mut last = None;
+            let mut at = 0usize;
+            while at < max_wend {
+                if let Some(end) = self.match_at(text, at) {
+                    last = Some(MatchGroup::new(at, end));
+                }
+                let b = text[at];
+                if b < 0x80 {
+                    at += 1;
+                } else {
+                    let (_code, len) = next_char_at(text, at, self.plan.multibyte);
+                    at += len;
+                }
+            }
+            return last;
+        };
+        const WINDOW: usize = 512;
+        let mut wend = max_wend;
+        while wend > 0 {
+            let mut wstart = wend.saturating_sub(WINDOW);
+            if self.plan.multibyte {
+                let mut steps = 0usize;
+                while wstart > 0 && steps < 5 && text[wstart] & 0xC0 == 0x80 {
+                    wstart -= 1;
+                    steps += 1;
+                }
+            }
+            let window = &text[wstart..wend];
+            if window.is_ascii() {
+                let mut upto = window.len();
+                while upto > 0 {
+                    let rel = match n_anchors {
+                        0 => None,
+                        1 => memchr::memrchr(anchors[0], &window[..upto]),
+                        _ => memchr::memrchr2(anchors[0], anchors[1], &window[..upto]),
+                    };
+                    let Some(rel) = rel else { break };
+                    let cand = wstart + rel;
+                    if let Some(end) = self.match_at(text, cand) {
+                        return Some(MatchGroup::new(cand, end));
+                    }
+                    upto = rel;
+                }
+            } else {
+                let mut cands: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
+                let mut wat = wstart;
+                while wat < wend {
+                    let b = text[wat];
+                    if b < 0x80 {
+                        if (n_anchors >= 1 && b == anchors[0])
+                            || (n_anchors == 2 && b == anchors[1])
+                        {
+                            cands.push(wat);
+                        }
+                        wat += 1;
+                    } else {
+                        cands.push(wat);
+                        let (_code, len) = next_char_at(text, wat, self.plan.multibyte);
+                        wat += len;
+                    }
+                }
+                for &cand in cands.iter().rev() {
+                    if let Some(end) = self.match_at(text, cand) {
+                        return Some(MatchGroup::new(cand, end));
+                    }
+                }
+            }
+            wend = wstart;
+        }
+        None
+    }
 }
 
 /// Find a literal using the same representation-aware translation as search.
@@ -2980,41 +3484,6 @@ fn next_char_at(text: &[u8], at: usize, multibyte: bool) -> (u32, usize) {
     }
 }
 
-/// Canonicalize `literal` char-by-char through the buffer case-canon table.
-fn canon_fold_pattern(literal: &[u8], multibyte: bool, trt: &CaseTranslation) -> Vec<u32> {
-    let mut pat = Vec::new();
-    let mut i = 0;
-    while i < literal.len() {
-        let (code, len) = next_char_at(literal, i, multibyte);
-        pat.push(trt.translate(code));
-        i += len;
-    }
-    pat
-}
-
-/// True if `pat` (already canonicalized) matches `text` at byte offset `at`,
-/// canonicalizing each text char through `trt`. Returns the end byte offset.
-fn canon_fold_match_at(
-    text: &[u8],
-    at: usize,
-    pat: &[u32],
-    multibyte: bool,
-    trt: &CaseTranslation,
-) -> Option<usize> {
-    let mut ti = at;
-    for &pc in pat {
-        if ti >= text.len() {
-            return None;
-        }
-        let (code, len) = next_char_at(text, ti, multibyte);
-        if trt.translate(code) != pc {
-            return None;
-        }
-        ti += len;
-    }
-    Some(ti)
-}
-
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 /// Forward literal search that folds through the buffer's case-canon table
 /// (including the installed standard table). GNU's
@@ -3025,189 +3494,19 @@ fn canon_fold_literal_find(
     multibyte: bool,
     trt: &CaseTranslation,
 ) -> Option<MatchGroup> {
-    // Preserve the bounded SIMD/KMP path when an installed standard table
-    // replaces the old hardwired shortcut. This proof also excludes matches
-    // starting inside multibyte characters; custom wide folds stay decoded.
-    if literal.is_ascii()
-        && trt.ascii_preimage_for_span(text.len()) == regex_emacs::AsciiPreimage::AsciiOnly
-    {
-        return ascii_fold_find_bytes(text, literal, trt)
-            .map(|start| MatchGroup::new(start, start + literal.len()));
-    }
-    let pat = canon_fold_pattern(literal, multibyte, trt);
-    if pat.is_empty() {
-        return Some(MatchGroup::new(0, 0));
-    }
-    // Anchor lane instead of verifying at every char: enumerate the ASCII
-    // bytes that canonicalize to the pattern's first char (memo lookups),
-    // then scan ASCII stretches with SIMD (is_ascii + memchr) and verify
-    // only at anchor bytes. A non-ASCII char can also canonicalize into
-    // the anchor (e.g. U+212A KELVIN SIGN -> k), so any non-ASCII window
-    // falls back to the per-char verify walk for its span.
-    if let Some((n_anchors, anchors)) = ascii_canon_anchors(trt, pat[0]) {
-        const WINDOW: usize = 512;
-        let mut at = 0usize;
-        while at < text.len() {
-            let wend = at.saturating_add(WINDOW).min(text.len());
-            let window = &text[at..wend];
-            if window.is_ascii() {
-                let hit = match n_anchors {
-                    0 => None,
-                    1 => memchr::memchr(anchors[0], window),
-                    _ => memchr::memchr2(anchors[0], anchors[1], window),
-                };
-                match hit {
-                    Some(rel) => {
-                        let cand = at + rel;
-                        if let Some(end) = canon_fold_match_at(text, cand, &pat, multibyte, trt) {
-                            return Some(MatchGroup::new(cand, end));
-                        }
-                        at = cand + 1;
-                    }
-                    None => at = wend,
-                }
-            } else {
-                let mut wat = at;
-                while wat < wend {
-                    let b = text[wat];
-                    if (b >= 0x80
-                        || (n_anchors >= 1 && b == anchors[0])
-                        || (n_anchors == 2 && b == anchors[1]))
-                        && let Some(end) = canon_fold_match_at(text, wat, &pat, multibyte, trt)
-                    {
-                        return Some(MatchGroup::new(wat, end));
-                    }
-                    let (_code, len) = next_char_at(text, wat, multibyte);
-                    wat += len;
-                }
-                at = wat;
-            }
-        }
-        return None;
-    }
-    // Odd tables (3+ ASCII sources for one canonical char): original walk.
-    let mut at = 0;
-    loop {
-        if let Some(end) = canon_fold_match_at(text, at, &pat, multibyte, trt) {
-            return Some(MatchGroup::new(at, end));
-        }
-        if at >= text.len() {
-            return None;
-        }
-        let (_code, len) = next_char_at(text, at, multibyte);
-        at += len;
-    }
+    let plan = PreparedFoldPlan::cached_or_build(literal, multibyte, trt, text.len());
+    PreparedFoldLiteral::from_plan(&plan, trt).find(text)
 }
 
-/// Backward analogue of `canon_fold_literal_find`: returns the rightmost match.
-/// The ASCII bytes that canonicalize to `canon` under `trt` — the anchor
-/// set for SIMD candidate scans. `None` when more than two do (odd table);
-/// callers fall back to the verify-every-char walk then.
-fn ascii_canon_anchors(trt: &CaseTranslation, canon: u32) -> Option<(usize, [u8; 2])> {
-    let mut anchors = [0u8; 2];
-    let mut n_anchors = 0usize;
-    for b in 0..128u8 {
-        if trt.translate(b as u32) == canon {
-            if n_anchors == 2 {
-                return None;
-            }
-            anchors[n_anchors] = b;
-            n_anchors += 1;
-        }
-    }
-    Some((n_anchors, anchors))
-}
-
+#[allow(dead_code)]
 fn canon_fold_literal_rfind(
     text: &[u8],
     literal: &[u8],
     multibyte: bool,
     trt: &CaseTranslation,
 ) -> Option<MatchGroup> {
-    if literal.is_ascii()
-        && trt.ascii_preimage_for_span(text.len()) == regex_emacs::AsciiPreimage::AsciiOnly
-    {
-        return ascii_fold_rfind_bytes(text, literal, trt)
-            .map(|start| MatchGroup::new(start, start + literal.len()));
-    }
-    let pat = canon_fold_pattern(literal, multibyte, trt);
-    if pat.is_empty() {
-        return Some(MatchGroup::new(text.len(), text.len()));
-    }
-    let Some((n_anchors, anchors)) = ascii_canon_anchors(trt, pat[0]) else {
-        // Odd tables (3+ ASCII sources for one canonical char): the
-        // original verify-every-char walk, keeping the last hit.
-        let mut last = None;
-        let mut at = 0;
-        loop {
-            if let Some(end) = canon_fold_match_at(text, at, &pat, multibyte, trt) {
-                last = Some(MatchGroup::new(at, end));
-            }
-            if at >= text.len() {
-                return last;
-            }
-            let (_code, len) = next_char_at(text, at, multibyte);
-            at += len;
-        }
-    };
-    // Reverse windows, candidates checked right-to-left: the first verified
-    // candidate is the rightmost match start, which is what the forward
-    // walk's keep-the-last produced. An ASCII window implies its start is a
-    // char boundary (a multibyte char reaching in would put a continuation
-    // byte >= 0x80 inside); mixed windows walk forward per char and check
-    // their collected candidates in reverse — a non-ASCII char can
-    // canonicalize into the anchor (e.g. U+212A -> k), so every one is a
-    // candidate.
-    const WINDOW: usize = 512;
-    let mut wend = text.len();
-    while wend > 0 {
-        let mut wstart = wend.saturating_sub(WINDOW);
-        if multibyte {
-            let mut steps = 0;
-            while wstart > 0 && steps < 4 && text[wstart] & 0xC0 == 0x80 {
-                wstart -= 1;
-                steps += 1;
-            }
-        }
-        let window = &text[wstart..wend];
-        if window.is_ascii() {
-            let mut upto = window.len();
-            while upto > 0 {
-                let rel = match n_anchors {
-                    0 => None,
-                    1 => memchr::memrchr(anchors[0], &window[..upto]),
-                    _ => memchr::memrchr2(anchors[0], anchors[1], &window[..upto]),
-                };
-                let Some(rel) = rel else { break };
-                let cand = wstart + rel;
-                if let Some(end) = canon_fold_match_at(text, cand, &pat, multibyte, trt) {
-                    return Some(MatchGroup::new(cand, end));
-                }
-                upto = rel;
-            }
-        } else {
-            let mut cands: smallvec::SmallVec<[usize; 32]> = smallvec::SmallVec::new();
-            let mut wat = wstart;
-            while wat < wend {
-                let b = text[wat];
-                if b >= 0x80
-                    || (n_anchors >= 1 && b == anchors[0])
-                    || (n_anchors == 2 && b == anchors[1])
-                {
-                    cands.push(wat);
-                }
-                let (_code, len) = next_char_at(text, wat, multibyte);
-                wat += len;
-            }
-            for &cand in cands.iter().rev() {
-                if let Some(end) = canon_fold_match_at(text, cand, &pat, multibyte, trt) {
-                    return Some(MatchGroup::new(cand, end));
-                }
-            }
-        }
-        wend = wstart;
-    }
-    None
+    let plan = PreparedFoldPlan::cached_or_build(literal, multibyte, trt, text.len());
+    PreparedFoldLiteral::from_plan(&plan, trt).rfind(text)
 }
 
 /// Internal literal seam without an installed buffer table. Folded callers
@@ -3227,15 +3526,14 @@ fn literal_find_emacs_bytes(
                     .map(|start| MatchGroup::new(start, start + literal.len()));
             }
             let translation = CaseTranslation::standard();
-            if literal.is_ascii() {
-                return ascii_fold_find_bytes(text, literal, &translation)
-                    .map(|start| MatchGroup::new(start, start + literal.len()));
-            }
-            canon_fold_literal_find(text, literal, multibyte, &translation)
+            let plan =
+                PreparedFoldPlan::cached_or_build(literal, multibyte, &translation, text.len());
+            PreparedFoldLiteral::from_plan(&plan, &translation).find(text)
         },
     )
 }
 
+#[allow(dead_code)]
 fn literal_rfind_emacs_bytes(
     text: &[u8],
     literal: &[u8],
@@ -3250,11 +3548,9 @@ fn literal_rfind_emacs_bytes(
                     .map(|start| MatchGroup::new(start, start + literal.len()));
             }
             let translation = CaseTranslation::standard();
-            if literal.is_ascii() {
-                return ascii_fold_rfind_bytes(text, literal, &translation)
-                    .map(|start| MatchGroup::new(start, start + literal.len()));
-            }
-            canon_fold_literal_rfind(text, literal, multibyte, &translation)
+            let plan =
+                PreparedFoldPlan::cached_or_build(literal, multibyte, &translation, text.len());
+            PreparedFoldLiteral::from_plan(&plan, &translation).rfind(text)
         },
     )
 }
@@ -3274,7 +3570,7 @@ fn next_search_char_boundary(text: &[u8], pos: usize) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// Bytes a buffer search has copied out of a buffer because the range was not
-/// contiguous: the literal [`search_literal_span`] fallback and
+/// contiguous: the literal [`search_literal_in_buffer`] fallback and
 /// [`with_buffer_emacs_bytes`].  Test-only: the literal-search gap tests
 /// assert that a search loop copies nothing.
 #[cfg(test)]
@@ -3626,20 +3922,6 @@ pub(crate) fn search_forward_into(
     )
 }
 
-/// How many Emacs characters `bytes` holds. A unibyte buffer counts bytes.
-fn emacs_char_count(bytes: &[u8], multibyte: bool) -> usize {
-    if !multibyte {
-        return bytes.len();
-    }
-    let mut count = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        at += emacs_char_step(bytes, at, true);
-        count += 1;
-    }
-    count
-}
-
 fn emacs_char_step(bytes: &[u8], at: usize, multibyte: bool) -> usize {
     if !multibyte || at >= bytes.len() {
         return 1;
@@ -3714,135 +3996,296 @@ fn rope_advance_emacs_chars(
     pos.min(limit)
 }
 
-/// 在跨越物理分片边界 `split` 的极小字符窗口 `[seam_start, seam_end)` 上查找跨界字面量匹配。
+/// 在单个切片尾部回退最多 `nchars` 个 Emacs 字符，返回 `(起始字节偏移, 实际回退字符数)`。
+#[inline]
+fn slice_tail_emacs_chars(chunk: &[u8], nchars: usize, multibyte: bool) -> (usize, usize) {
+    if nchars == 0 || chunk.is_empty() {
+        return (chunk.len(), 0);
+    }
+    if !multibyte || chunk.is_ascii() {
+        let take = chunk.len().min(nchars);
+        return (chunk.len() - take, take);
+    }
+    let mut count = 0usize;
+    for (idx, &b) in chunk.iter().enumerate().rev() {
+        if (b & 0xC0) != 0x80 {
+            count += 1;
+            if count == nchars {
+                return (idx, count);
+            }
+        }
+    }
+    (0, count)
+}
+
+/// 在单个切片头部前进最多 `nchars` 个 Emacs 字符，返回 `(结束字节偏移, 实际前进字符数)`。
+#[inline]
+fn slice_head_emacs_chars(chunk: &[u8], nchars: usize, multibyte: bool) -> (usize, usize) {
+    if nchars == 0 || chunk.is_empty() {
+        return (0, 0);
+    }
+    if !multibyte || chunk.is_ascii() {
+        let take = chunk.len().min(nchars);
+        return (take, take);
+    }
+    let mut count = 0usize;
+    let mut off = 0usize;
+    while off < chunk.len() && count < nchars {
+        let step = emacs_char_step(chunk, off, true);
+        off = (off + step).min(chunk.len());
+        count += 1;
+    }
+    (off, count)
+}
+
+/// 在跨越物理分片边界 `split` 的极小字符窗口 `[seam_start, seam_end)` 上查找跨界折叠匹配。
+///
+/// 数学不变量：左侧 `[seam_start, split)` 与右侧 `[split, seam_end)` 各至多含 `nchars - 1`
+/// 个字符，而任何 1-to-1 字符折叠匹配必然消耗恰好 `nchars` 个字符，因此窗口内任意命中
+/// 必严格跨越 `split` —— 整窗只需单次 `find`/`rfind`，彻底消除旧实现的 `L - 1` 次循环。
 #[allow(clippy::too_many_arguments)]
-fn rope_straddling_literal_match(
+fn rope_straddling_folded_match(
     snap: &neovm_edit::buffer::SharedRopeSnapshot,
     cursor: &mut neovm_edit::buffer::RopeCursor<'_>,
     range_start: usize,
     range_end: usize,
+    left_pos: usize,
+    left_chunk: &[u8],
     split: usize,
-    keep_chars: usize,
-    multibyte: bool,
+    right_chunk: &[u8],
+    prepared: &PreparedFoldLiteral<'_>,
     forward: bool,
     seam_buf: &mut Vec<u8>,
-    find: &impl Fn(&[u8]) -> Option<MatchGroup>,
 ) -> Option<MatchGroup> {
+    let keep_chars = prepared.nchars().saturating_sub(1);
     if keep_chars == 0 || split <= range_start || split >= range_end {
         return None;
     }
-    let seam_start = rope_rewind_emacs_chars(cursor, range_start, split, keep_chars, multibyte);
-    let seam_end = rope_advance_emacs_chars(cursor, split, range_end, keep_chars, multibyte);
-    if seam_start >= split || seam_end <= split {
-        return None;
+    let multibyte = prepared.multibyte();
+    let (left_off, left_chars) = slice_tail_emacs_chars(left_chunk, keep_chars, multibyte);
+    let left_complete = left_chars == keep_chars || left_pos == range_start;
+    if left_complete {
+        // 跨界匹配的起点必落在 `[seam_start, split)` 内；若其中无任何首字符锚点，直接免拷贝跳过。
+        let left_tail = &left_chunk[left_off..];
+        if !prepared.left_tail_may_start_match(left_tail) {
+            return None;
+        }
     }
-    seam_buf.clear();
-    snap.copy_byte_range(seam_start, seam_end, seam_buf);
+    let (right_end, right_chars) = slice_head_emacs_chars(right_chunk, keep_chars, multibyte);
+    let right_complete =
+        right_chars == keep_chars || split.saturating_add(right_chunk.len()) >= range_end;
+
+    let seam_start = if left_complete && right_complete {
+        // 99.99% 快路径：直接拼接相邻两叶的首尾切片，零树下钻、零 cursor seek。
+        seam_buf.clear();
+        seam_buf.extend_from_slice(&left_chunk[left_off..]);
+        seam_buf.extend_from_slice(&right_chunk[..right_end]);
+        left_pos + left_off
+    } else {
+        // 慢路径：仅当某片叶子极短（不足 `keep_chars` 个字符）或模式跨越多片叶子时触发。
+        let seam_start = rope_rewind_emacs_chars(cursor, range_start, split, keep_chars, multibyte);
+        let seam_end = rope_advance_emacs_chars(cursor, split, range_end, keep_chars, multibyte);
+        if seam_start >= split || seam_end <= split {
+            return None;
+        }
+        seam_buf.clear();
+        snap.copy_byte_range(seam_start, seam_end, seam_buf);
+        seam_start
+    };
+
+    let matched = if forward {
+        prepared.find(seam_buf)
+    } else {
+        prepared.rfind(seam_buf)
+    }?;
     let boundary = split - seam_start;
-    let mut off = 0usize;
-    let mut best = None;
-    while off < boundary {
-        if let Some(matched) = find(&seam_buf[off..]) {
-            if matched.start() == 0 && matched.end() > boundary - off {
-                let hit = matched.shift((seam_start - range_start) + off);
-                if forward {
-                    return Some(hit);
-                }
-                best = Some(hit);
-            }
-        }
-        let step = emacs_char_step(seam_buf, off, multibyte);
-        off += step;
-        if step == 0 {
-            break;
-        }
-    }
-    best
+    debug_assert!(
+        matched.start() < boundary && matched.end() > boundary,
+        "接缝窗口内匹配必然严格跨越分片边界: matched={matched:?} boundary={boundary}"
+    );
+    Some(matched.shift(seam_start - range_start))
 }
 
-/// 零拷贝流式字面量搜索：直接在 Rope 各叶子物理切片上运行 `find`，
-/// 仅在跨叶接缝处拼出至多 `2 * (nchars - 1)` 个字符的极小窗口，彻底消除整段拷贝。
-fn search_literal_span(
+/// 零拷贝流式大小写折叠字面量搜索：整次搜索前预编译 `PreparedFoldLiteral`，
+/// 遍历 Rope 叶子时预取相邻切片以零树下钻构造接缝，并用首字符锚点剪枝绝大多数无命中接缝。
+fn search_folded_literal_span(
     buf: &Buffer,
     range: EmacsByteRange,
-    literal: &[u8],
-    multibyte: bool,
+    prepared: &PreparedFoldLiteral<'_>,
     forward: bool,
-    find: impl Fn(&[u8]) -> Option<MatchGroup>,
 ) -> Option<MatchGroup> {
     let range_start = range.start().get();
     let range_end = range.end().get();
-    if range_start >= range_end {
-        return find(&[]);
+    if prepared.nchars() == 0 {
+        return if forward {
+            Some(MatchGroup::new(0, 0))
+        } else {
+            let len = range_end.saturating_sub(range_start);
+            Some(MatchGroup::new(len, len))
+        };
     }
+    if range_start >= range_end || range_end - range_start < prepared.nchars() {
+        return None;
+    }
+
     let snap = buf.shared_rope_snapshot();
-    let nchars = emacs_char_count(literal, multibyte);
-    let keep_chars = nchars.saturating_sub(1);
+    let keep_chars = prepared.nchars().saturating_sub(1);
     let mut seam_buf = Vec::new();
 
     if forward {
         let mut cursor = snap.cursor_at_byte(range_start);
         let mut pos = range_start;
-        while pos < range_end {
-            let chunk = cursor.chunk_in_range(pos, range_end);
-            if chunk.is_empty() {
-                break;
-            }
-            if let Some(matched) = find(chunk) {
+        let mut cur_chunk = cursor.chunk_in_range(pos, range_end);
+        while !cur_chunk.is_empty() {
+            if let Some(matched) = prepared.find(cur_chunk) {
                 return Some(matched.shift(pos - range_start));
             }
-            let next_pos = pos + chunk.len();
-            if next_pos < range_end && keep_chars > 0 {
-                if let Some(matched) = rope_straddling_literal_match(
+            let next_pos = pos + cur_chunk.len();
+            if next_pos >= range_end {
+                break;
+            }
+            let next_chunk = cursor.chunk_in_range(next_pos, range_end);
+            if next_chunk.is_empty() {
+                break;
+            }
+            if keep_chars > 0
+                && let Some(matched) = rope_straddling_folded_match(
                     &snap,
                     &mut cursor,
                     range_start,
                     range_end,
+                    pos,
+                    cur_chunk,
                     next_pos,
-                    keep_chars,
-                    multibyte,
+                    next_chunk,
+                    prepared,
                     true,
                     &mut seam_buf,
-                    &find,
-                ) {
-                    return Some(matched);
-                }
+                )
+            {
+                return Some(matched);
             }
             pos = next_pos;
+            cur_chunk = next_chunk;
         }
         None
     } else {
         let mut cursor = snap.cursor_at_byte(range_end.saturating_sub(1));
-        let mut hi = range_end;
-        while hi > range_start {
-            let (chunk_start, chunk) = cursor.chunk_before_in_range(range_start, hi);
-            if chunk.is_empty() {
+        let (mut cur_start, mut cur_chunk) = cursor.chunk_before_in_range(range_start, range_end);
+        while !cur_chunk.is_empty() {
+            if let Some(matched) = prepared.rfind(cur_chunk) {
+                return Some(matched.shift(cur_start - range_start));
+            }
+            if cur_start <= range_start {
                 break;
             }
-            let chunk_end = chunk_start + chunk.len();
-            if chunk_end < range_end && keep_chars > 0 {
-                if let Some(matched) = rope_straddling_literal_match(
+            let (prev_start, prev_chunk) = cursor.chunk_before_in_range(range_start, cur_start);
+            if prev_chunk.is_empty() {
+                break;
+            }
+            if keep_chars > 0
+                && let Some(matched) = rope_straddling_folded_match(
                     &snap,
                     &mut cursor,
                     range_start,
                     range_end,
-                    chunk_end,
-                    keep_chars,
-                    multibyte,
+                    prev_start,
+                    prev_chunk,
+                    cur_start,
+                    cur_chunk,
+                    prepared,
                     false,
                     &mut seam_buf,
-                    &find,
-                ) {
-                    return Some(matched);
-                }
+                )
+            {
+                return Some(matched);
             }
-            if let Some(matched) = find(chunk) {
-                return Some(matched.shift(chunk_start - range_start));
-            }
-            hi = chunk_start;
+            cur_start = prev_start;
+            cur_chunk = prev_chunk;
         }
         None
     }
+}
+
+/// Buffer 字面量搜索统一入口（覆盖 `search-forward`/`search-backward` 与
+/// `CompiledSearchPattern::Literal`）：
+/// - `case_fold == false` 直走 `RopeCursor::find_bytes_forward`/`backward`，预编译
+///   `memmem::Finder`/`FinderRev` 一次，零分配、零拷贝、纯 AVX2 扫描；
+/// - `case_fold == true` 预编译 `PreparedFoldLiteral` 一次，走稀有锚点整叶 SIMD 与
+///   零树下钻单次接缝验证。
+fn search_literal_in_buffer(
+    buf: &Buffer,
+    range: EmacsByteRange,
+    literal: &[u8],
+    multibyte: bool,
+    forward: bool,
+    case_fold: bool,
+    translation: Option<&CaseTranslation>,
+) -> Option<MatchGroup> {
+    crate::emacs_core::substrate_hooks::time_op(
+        crate::emacs_core::substrate_hooks::TextPerfOp::RegexLiteralFind,
+        || {
+            let range_start = range.start().get();
+            let range_end = range.end().get();
+            if !case_fold {
+                if literal.is_empty() {
+                    return if forward {
+                        Some(MatchGroup::new(0, 0))
+                    } else {
+                        let len = range_end.saturating_sub(range_start);
+                        Some(MatchGroup::new(len, len))
+                    };
+                }
+                if range_start >= range_end || range_end - range_start < literal.len() {
+                    return None;
+                }
+                let snap = buf.shared_rope_snapshot();
+                let hit = if forward {
+                    let mut cursor = snap.cursor_at_byte(range_start);
+                    cursor.find_bytes_forward(range_start, range_end, literal)
+                } else {
+                    let mut cursor = snap.cursor_at_byte(range_end.saturating_sub(1));
+                    cursor.find_bytes_backward(range_start, range_end, literal)
+                }?;
+                let rel = hit - range_start;
+                return Some(MatchGroup::new(rel, rel + literal.len()));
+            }
+
+            let fallback_trt;
+            let trt = match translation {
+                Some(t) => t,
+                None => {
+                    fallback_trt = CaseTranslation::standard();
+                    &fallback_trt
+                }
+            };
+            let plan = PreparedFoldPlan::cached_or_build(
+                literal,
+                multibyte,
+                trt,
+                range_end.saturating_sub(range_start),
+            );
+            if plan.all_chars_case_invariant {
+                // 模式中所有字符均为单元素等价类（如纯 CJK、数字、符号），
+                // 折叠搜索与精确字节搜索 100% 等价，直走 RopeCursor AVX2 精确搜索。
+                if range_start >= range_end || range_end - range_start < literal.len() {
+                    return None;
+                }
+                let snap = buf.shared_rope_snapshot();
+                let hit = if forward {
+                    let mut cursor = snap.cursor_at_byte(range_start);
+                    cursor.find_bytes_forward(range_start, range_end, literal)
+                } else {
+                    let mut cursor = snap.cursor_at_byte(range_end.saturating_sub(1));
+                    cursor.find_bytes_backward(range_start, range_end, literal)
+                }?;
+                let rel = hit - range_start;
+                return Some(MatchGroup::new(rel, rel + literal.len()));
+            }
+            let prepared = PreparedFoldLiteral::from_plan(&plan, trt);
+            search_folded_literal_span(buf, range, &prepared, forward)
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -3877,16 +4320,14 @@ pub fn search_forward_into_with_symbols(
     // Both standard and buffer-local tables define the folding equivalence.
     // The fallback is only for a buffer without a valid installed table.
     let translation = buffer_search_translation_with_symbols(buf, case_fold, mode);
-    let found = search_literal_span(
+    let found = search_literal_in_buffer(
         buf,
         EmacsByteRange::new(start, limit),
         &literal,
         multibyte,
         true,
-        |text| match &translation {
-            Some(trt) => canon_fold_literal_find(text, &literal, multibyte, trt),
-            None => literal_find_emacs_bytes(text, &literal, multibyte, case_fold),
-        },
+        case_fold,
+        translation.as_deref(),
     );
 
     if let Some(found) = found {
@@ -3977,16 +4418,14 @@ pub fn search_backward_into_with_symbols(
     let multibyte = buf.get_multibyte();
     let literal = coerce_pattern_to_buffer_bytes(pattern, multibyte);
     let translation = buffer_search_translation_with_symbols(buf, case_fold, mode);
-    let found = search_literal_span(
+    let found = search_literal_in_buffer(
         buf,
         EmacsByteRange::new(limit, end),
         &literal,
         multibyte,
         false,
-        |text| match &translation {
-            Some(trt) => canon_fold_literal_rfind(text, &literal, multibyte, trt),
-            None => literal_rfind_emacs_bytes(text, &literal, multibyte, case_fold),
-        },
+        case_fold,
+        translation.as_deref(),
     );
 
     if let Some(found) = found {
@@ -4098,13 +4537,14 @@ pub(crate) fn re_search_forward_with_posix(
         // A literal pattern is searched over the gap halves in place, like
         // `search-forward`: GNU's literal search reads both halves through
         // BYTE_POS_ADDR and never moves the gap (search.c:1298/1556).
-        CompiledSearchPattern::Literal(literal) => search_literal_span(
+        CompiledSearchPattern::Literal(literal) => search_literal_in_buffer(
             buf,
             EmacsByteRange::new(start, limit),
             literal,
             multibyte,
             true,
-            |text| literal_find_emacs_bytes(text, literal, multibyte, case_fold),
+            case_fold,
+            None,
         )
         .map(|matched| {
             EngineMatchData::new(gnu_single_group_vec(Some(matched.shift(start.get()))))
@@ -4193,13 +4633,14 @@ pub(crate) fn re_search_backward_with_posix(
         compile_search_pattern_with_posix(&pattern_for_compile(pattern), case_fold, posix, &syn)?;
 
     let md_opt = match &compiled {
-        CompiledSearchPattern::Literal(literal) => search_literal_span(
+        CompiledSearchPattern::Literal(literal) => search_literal_in_buffer(
             buf,
             EmacsByteRange::new(limit, end),
             literal,
             multibyte,
             false,
-            |text| literal_rfind_emacs_bytes(text, literal, multibyte, case_fold),
+            case_fold,
+            None,
         )
         .map(|matched| {
             EngineMatchData::new(gnu_single_group_vec(Some(matched.shift(limit.get()))))

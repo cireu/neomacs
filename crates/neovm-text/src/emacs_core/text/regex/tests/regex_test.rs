@@ -3006,3 +3006,416 @@ fn multi_leaf_rope_regexp_and_literal_search_are_zero_copy_and_exact() {
         "all multi-leaf Rope regex/literal searches must do 0 full-range copies"
     );
 }
+
+/// 读取 `SearchRegisters` 中的第 0 捕获组（测试辅助）。
+fn regs_group0(regs: &SearchRegisters) -> Option<MatchGroup> {
+    match &regs.0 {
+        SearchRegistersKind::Groups(groups) => groups.group(0),
+        SearchRegistersKind::Engine { regs, offset } => {
+            let s = *regs.start.first()?;
+            let e = *regs.end.first()?;
+            if s < 0 || e < 0 {
+                None
+            } else {
+                Some(MatchGroup::new(s as usize + offset, e as usize + offset))
+            }
+        }
+    }
+}
+
+/// 收集 Rope 缓冲区中所有物理叶子边界（不含 0 和总长度），用于精确构造跨叶测试用例。
+fn collect_rope_leaf_splits(buf: &Buffer) -> Vec<usize> {
+    let snap = buf.shared_rope_snapshot();
+    let total = buf.total_emacs_byte_end_pos().get();
+    let mut cursor = snap.cursor_at_byte(0);
+    let mut pos = 0usize;
+    let mut splits = Vec::new();
+    while pos < total {
+        let chunk = cursor.chunk_in_range(pos, total);
+        if chunk.is_empty() {
+            break;
+        }
+        pos += chunk.len();
+        if pos < total {
+            splits.push(pos);
+        }
+    }
+    splits
+}
+
+#[test]
+fn literal_search_exact_and_folded_cross_leaf_boundaries_and_long_patterns() {
+    crate::test_utils::init_test_tracing();
+    // 构造约 16 KiB 多叶缓冲区（混合纯 ASCII 与中文 UTF-8 片段）
+    let mut text = String::new();
+    for i in 0..220 {
+        if i % 15 == 0 {
+            text.push_str(&format!("line-{i:04}: alpha 中文字段 tail_{i:04}!\n"));
+        } else {
+            text.push_str(&format!("line-{i:04}: plain_ascii_payload_segment_{i:04}\n"));
+        }
+    }
+    let mut buf = backward_search_buffer(&text);
+    let splits = collect_rope_leaf_splits(&buf);
+    assert!(
+        splits.len() >= 4,
+        "test buffer must span multiple Rope leaves, got {} splits",
+        splits.len()
+    );
+    let end = buf.total_emacs_byte_end_pos().get();
+    let copied_before = super::SEARCH_COPIED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+
+    // 1. 精确跨叶搜索（覆盖每个物理分片边界：正/反向、区分/忽略大小写）
+    for &split in &splits {
+        // 向前退到字符边界（至少 12 字节）并向后推进（至少 15 字节）
+        let mut lo = split.saturating_sub(12);
+        while lo > 0 && !text.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        let mut hi = (split + 15).min(text.len());
+        while hi < text.len() && !text.is_char_boundary(hi) {
+            hi += 1;
+        }
+        let exact_slice = &text[lo..hi];
+        let folded_pattern = exact_slice.to_ascii_uppercase();
+        let expected_first = text.find(exact_slice).unwrap();
+        let expected_last = text.rfind(exact_slice).unwrap();
+
+        for case_fold in [false, true] {
+            let pat = if case_fold {
+                LispString::from_utf8(&folded_pattern)
+            } else {
+                LispString::from_utf8(exact_slice)
+            };
+            let mut regs = SearchRegisters::default();
+            buf.goto_emacs_byte_pos(byte_pos(0));
+            let fwd = search_forward_into(&buf, &pat, None, true, case_fold, &mut regs)
+                .unwrap()
+                .expect("cross-leaf forward match");
+            assert_eq!(
+                fwd.get(),
+                expected_first + exact_slice.len(),
+                "forward split={split} case_fold={case_fold}"
+            );
+            assert_eq!(
+                regs_group0(&regs),
+                Some(MatchGroup::new(expected_first, expected_first + exact_slice.len()))
+            );
+
+            buf.goto_emacs_byte_pos(byte_pos(end));
+            let bwd = search_backward_into(&buf, &pat, None, true, case_fold, &mut regs)
+                .unwrap()
+                .expect("cross-leaf backward match");
+            assert_eq!(
+                bwd.get(),
+                expected_last,
+                "backward split={split} case_fold={case_fold}"
+            );
+            assert_eq!(
+                regs_group0(&regs),
+                Some(MatchGroup::new(expected_last, expected_last + exact_slice.len()))
+            );
+        }
+    }
+
+    // 2. 跨 3+ 片叶子的超长模式（> 4500 字节），检验 RopeCursor 与折叠慢路径
+    let mut long_lo = splits[0].saturating_sub(37);
+    while long_lo > 0 && !text.is_char_boundary(long_lo) {
+        long_lo -= 1;
+    }
+    let mut long_hi = (splits[2] + 91).min(text.len());
+    while long_hi < text.len() && !text.is_char_boundary(long_hi) {
+        long_hi += 1;
+    }
+    let long_exact = &text[long_lo..long_hi];
+    assert!(long_exact.len() > 3500);
+    let long_upper = long_exact.to_ascii_uppercase();
+    for case_fold in [false, true] {
+        let pat = if case_fold {
+            LispString::from_utf8(&long_upper)
+        } else {
+            LispString::from_utf8(long_exact)
+        };
+        let mut regs = SearchRegisters::default();
+        buf.goto_emacs_byte_pos(byte_pos(0));
+        let fwd = search_forward_into(&buf, &pat, None, true, case_fold, &mut regs)
+            .unwrap()
+            .expect("multi-leaf long pattern forward match");
+        assert_eq!(fwd.get(), long_hi);
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(long_lo, long_hi)));
+
+        buf.goto_emacs_byte_pos(byte_pos(end));
+        let bwd = search_backward_into(&buf, &pat, None, true, case_fold, &mut regs)
+            .unwrap()
+            .expect("multi-leaf long pattern backward match");
+        assert_eq!(bwd.get(), long_lo);
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(long_lo, long_hi)));
+    }
+
+    // 3. 单字节模式、空模式与全无命中模式（含纯中文在纯 ASCII 叶子上的快速跳过）
+    for case_fold in [false, true] {
+        let mut regs = SearchRegisters::default();
+        let empty = LispString::from_utf8("");
+        buf.goto_emacs_byte_pos(byte_pos(123));
+        assert_eq!(
+            search_forward_into(&buf, &empty, None, true, case_fold, &mut regs).unwrap(),
+            Some(byte_pos(123))
+        );
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(123, 123)));
+        assert_eq!(
+            search_backward_into(&buf, &empty, None, true, case_fold, &mut regs).unwrap(),
+            Some(byte_pos(123))
+        );
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(123, 123)));
+
+        let single = LispString::from_utf8("!");
+        let first_bang = text.find('!').unwrap();
+        let last_bang = text.rfind('!').unwrap();
+        buf.goto_emacs_byte_pos(byte_pos(0));
+        assert_eq!(
+            search_forward_into(&buf, &single, None, true, case_fold, &mut regs).unwrap(),
+            Some(byte_pos(first_bang + 1))
+        );
+        buf.goto_emacs_byte_pos(byte_pos(end));
+        assert_eq!(
+            search_backward_into(&buf, &single, None, true, case_fold, &mut regs).unwrap(),
+            Some(byte_pos(last_bang))
+        );
+
+        for miss in ["NONEXISTENT_XYZ_999", "不存在的中文日志"] {
+            let pat = LispString::from_utf8(miss);
+            buf.goto_emacs_byte_pos(byte_pos(0));
+            assert_eq!(
+                search_forward_into(&buf, &pat, None, true, case_fold, &mut regs).unwrap(),
+                None
+            );
+            buf.goto_emacs_byte_pos(byte_pos(end));
+            assert_eq!(
+                search_backward_into(&buf, &pat, None, true, case_fold, &mut regs).unwrap(),
+                None
+            );
+        }
+    }
+
+    let copied = super::SEARCH_COPIED_BYTES.load(std::sync::atomic::Ordering::Relaxed) - copied_before;
+    assert_eq!(copied, 0, "cross-leaf literal search must copy 0 full-range bytes");
+}
+
+#[test]
+fn literal_search_adversarial_repetitive_cross_leaf_exact_and_folded() {
+    crate::test_utils::init_test_tracing();
+    // 构造全 'a' 跨多叶缓冲（约 12 KiB），迫使跨叶候选反复触发失败预算与 KMP 兜底
+    let mut text = "a".repeat(12_000);
+    // 在多个跨叶区域附近嵌入末尾带 'b' 的命中
+    let hit1 = 2_000usize;
+    let hit2 = 8_150usize;
+    text.replace_range(hit1..hit1 + 1, "b");
+    text.replace_range(hit2..hit2 + 1, "b");
+    let mut buf = backward_search_buffer(&text);
+    let end = buf.total_emacs_byte_end_pos().get();
+
+    let hit_pat = format!("{}B", "A".repeat(250));
+    let hit_exact = format!("{}b", "a".repeat(250));
+    let miss_pat = format!("{}Z", "A".repeat(250));
+    let miss_exact = format!("{}z", "a".repeat(250));
+
+    for case_fold in [false, true] {
+        let pat_hit = LispString::from_utf8(if case_fold { &hit_pat } else { &hit_exact });
+        let pat_miss = LispString::from_utf8(if case_fold { &miss_pat } else { &miss_exact });
+        let mut regs = SearchRegisters::default();
+
+        buf.goto_emacs_byte_pos(byte_pos(0));
+        let fwd = search_forward_into(&buf, &pat_hit, None, true, case_fold, &mut regs)
+            .unwrap()
+            .expect("repetitive forward hit");
+        assert_eq!(fwd.get(), hit1 + 1);
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(hit1 - 250, hit1 + 1)));
+
+        buf.goto_emacs_byte_pos(byte_pos(end));
+        let bwd = search_backward_into(&buf, &pat_hit, None, true, case_fold, &mut regs)
+            .unwrap()
+            .expect("repetitive backward hit");
+        assert_eq!(bwd.get(), hit2 - 250);
+        assert_eq!(regs_group0(&regs), Some(MatchGroup::new(hit2 - 250, hit2 + 1)));
+
+        buf.goto_emacs_byte_pos(byte_pos(0));
+        assert_eq!(
+            search_forward_into(&buf, &pat_miss, None, true, case_fold, &mut regs).unwrap(),
+            None
+        );
+        buf.goto_emacs_byte_pos(byte_pos(end));
+        assert_eq!(
+            search_backward_into(&buf, &pat_miss, None, true, case_fold, &mut regs).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn literal_search_case_fold_non_ascii_preimage_kelvin_sign_across_leaf() {
+    crate::test_utils::init_test_tracing();
+    // 构造模拟 GNU standard case-canon-table：'K' -> 'k' 且 U+212A ('K') -> 'k'
+    let canon = Value::make_char_table(Value::symbol("case-table"), Value::NIL, 3);
+    for ch in 'A'..='Z' {
+        crate::emacs_core::chartable::ct_set_single(
+            &canon,
+            ch as i64,
+            Value::fixnum(ch.to_ascii_lowercase() as i64),
+        );
+    }
+    crate::emacs_core::chartable::ct_set_single(&canon, '\u{212A}' as i64, Value::fixnum('k' as i64));
+    let trt = CaseTranslation::from_char_table(canon);
+
+    // 构造 > 8 KiB 纯 ASCII 缓冲，再把真实叶子边界处的 "key" 替换成含 Kelvin Sign 的 "Key"
+    // 以及跨叶的 "abKey"（其中 "ab" 在左叶、"Key" 在右叶）和 "Ke" + "y" 跨叶。
+    let base = "x".repeat(10_000);
+    let probe_buf = backward_search_buffer(&base);
+    let splits = collect_rope_leaf_splits(&probe_buf);
+    assert!(splits.len() >= 3);
+
+    let split0 = splits[0];
+    let split1 = splits[1];
+    let mut text = String::new();
+    // 跨第 0 个叶边界："pr" + "Key"（'K' 落在右叶开头）
+    text.push_str(&"x".repeat(split0 - 2));
+    let hit1_start = text.len();
+    text.push_str("pr\u{212A}ey");
+    let hit1_end = text.len();
+    // 填到第 1 个叶边界，使 "PRK" 在左叶、"EY" 在右叶
+    while text.len() < split1 - 5 {
+        text.push('x');
+    }
+    let hit2_start = text.len();
+    text.push_str("PR\u{212A}EY");
+    let hit2_end = text.len();
+    text.push_str(&"x".repeat(3_000));
+
+    let buf = backward_search_buffer(&text);
+    let full_range = EmacsByteRange::new(byte_pos(0), byte_pos(text.len()));
+
+    // 用纯 ASCII 模式 "prkey" 折叠搜索，必须匹配 3 字节的 U+212A 并返回真实 UTF-8 字节跨度
+    let fwd = search_literal_in_buffer(&buf, full_range, b"prkey", true, true, true, Some(&trt))
+        .expect("forward kelvin-sign cross-leaf match");
+    assert_eq!(fwd, MatchGroup::new(hit1_start, hit1_end));
+
+    let bwd = search_literal_in_buffer(&buf, full_range, b"prkey", true, false, true, Some(&trt))
+        .expect("backward kelvin-sign cross-leaf match");
+    assert_eq!(bwd, MatchGroup::new(hit2_start, hit2_end));
+
+    // 纯 ASCII 左半 + 跨叶中文右半（验证 any_char_non_ascii_only 整叶剪枝不误杀跨叶接缝）
+    let mut mix = "a".repeat(split0 - 3);
+    let mix_start = mix.len();
+    mix.push_str("ABC中文");
+    let mix_end = mix.len();
+    mix.push_str(&"z".repeat(3_000));
+    let mix_buf = backward_search_buffer(&mix);
+    let mix_range = EmacsByteRange::new(byte_pos(0), byte_pos(mix.len()));
+    assert_eq!(
+        search_literal_in_buffer(
+            &mix_buf,
+            mix_range,
+            "abc中文".as_bytes(),
+            true,
+            true,
+            true,
+            Some(&trt),
+        ),
+        Some(MatchGroup::new(mix_start, mix_end))
+    );
+    assert_eq!(
+        search_literal_in_buffer(
+            &mix_buf,
+            mix_range,
+            "abc中文".as_bytes(),
+            true,
+            false,
+            true,
+            Some(&trt),
+        ),
+        Some(MatchGroup::new(mix_start, mix_end))
+    );
+}
+
+#[test]
+fn literal_search_case_eqv_invariant_fast_path_and_custom_cjk_fold_safety() {
+    crate::test_utils::init_test_tracing();
+    // 1. 构建带完整派生槽（up/canon/eqv）的标准风格 case-table：仅折叠 A..Z <-> a..z 与 K -> k
+    let case_table = Value::make_char_table(Value::symbol("case-table"), Value::NIL, 3);
+    for ch in 'A'..='Z' {
+        crate::emacs_core::chartable::ct_set_single(
+            &case_table,
+            ch as i64,
+            Value::fixnum(ch.to_ascii_lowercase() as i64),
+        );
+    }
+    crate::emacs_core::chartable::ct_set_single(
+        &case_table,
+        '\u{212A}' as i64,
+        Value::fixnum('k' as i64),
+    );
+    crate::emacs_core::casetab::ensure_case_table_derived_slots_with_symbols(
+        case_table,
+        SymbolMode::Bare,
+    )
+    .expect("derive standard-like case table slots");
+    let canon = crate::emacs_core::casetab::case_table_extra(case_table, 1);
+    let trt = CaseTranslation::from_char_table(canon);
+
+    // 中文字符与数字在标准表下均为单元素等价类 -> 应启用精确快速通道
+    let cjk_plan = PreparedFoldPlan::build("当前状态".as_bytes(), true, &trt, 65536);
+    assert!(cjk_plan.all_chars_case_invariant);
+    // 含字母 'k'（等价类 {k, K, K}）-> 绝不可判定为 case_invariant
+    let kelvin_plan = PreparedFoldPlan::build("key".as_bytes(), true, &trt, 65536);
+    assert!(!kelvin_plan.all_chars_case_invariant);
+
+    // 2. 自定义 case-table 将中文 '中' 折叠到 'é'：经过 ensure_case_table_derived_slots 后，
+    //    eqv 环包含 {'中', 'é'}，搜索 "中" 必须关闭 case_invariant 精确降级并正确匹配 "é"。
+    let custom_table = Value::make_char_table(Value::symbol("case-table"), Value::NIL, 3);
+    crate::emacs_core::chartable::ct_set_single(
+        &custom_table,
+        '中' as i64,
+        Value::fixnum('é' as i64),
+    );
+    crate::emacs_core::casetab::ensure_case_table_derived_slots_with_symbols(
+        custom_table,
+        SymbolMode::Bare,
+    )
+    .expect("derive custom case table slots");
+    let custom_canon = crate::emacs_core::casetab::case_table_extra(custom_table, 1);
+    let custom_trt = CaseTranslation::from_char_table(custom_canon);
+
+    let custom_plan = PreparedFoldPlan::build("中".as_bytes(), true, &custom_trt, 65536);
+    assert!(!custom_plan.all_chars_case_invariant);
+
+    let mut text = "a".repeat(5_000);
+    let hit_start = text.len();
+    text.push('é');
+    let hit_end = text.len();
+    text.push_str(&"b".repeat(3_000));
+    let buf = backward_search_buffer(&text);
+    let range = EmacsByteRange::new(byte_pos(0), byte_pos(text.len()));
+    assert_eq!(
+        search_literal_in_buffer(
+            &buf,
+            range,
+            "中".as_bytes(),
+            true,
+            true,
+            true,
+            Some(&custom_trt),
+        ),
+        Some(MatchGroup::new(hit_start, hit_end))
+    );
+    assert_eq!(
+        search_literal_in_buffer(
+            &buf,
+            range,
+            "中".as_bytes(),
+            true,
+            false,
+            true,
+            Some(&custom_trt),
+        ),
+        Some(MatchGroup::new(hit_start, hit_end))
+    );
+}
