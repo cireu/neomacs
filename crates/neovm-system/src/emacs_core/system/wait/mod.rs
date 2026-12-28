@@ -2221,6 +2221,7 @@ struct WaitWakeScratch {
     post_block_requeued_checked: bool,
     special_serviced: bool,
     timers_pending: bool,
+    staged_input_checked: bool,
     quit_serviced: bool,
     before_block_status: Option<WaitStatusNotifySite>,
     redisplay_before_block_status: bool,
@@ -2470,6 +2471,7 @@ enum PassSrc {
     SpecialInput,
     TimerDue,
     CommandInputRequeued,
+    CommandInputStaged,
     BeforeBlockStatus,
     TargetTerminated,
     ProcessIo,
@@ -2481,6 +2483,7 @@ enum PassEvent {
     SpecialInput,
     TimerDue,
     CommandInputRequeued,
+    CommandInputStaged,
     BeforeBlockStatus(WaitStatusNotifySite),
     TargetTerminated(ProcessId),
     ProcessIo(WaitProcessService),
@@ -2565,6 +2568,16 @@ impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
                 .requeued_command_input_for_wait_request(self.request)
                 == WaitCommandInput::Requeued)
                 .then_some(PassEvent::CommandInputRequeued)),
+            PassSrc::CommandInputStaged => {
+                let quit_char_counts = self.ctx.has_pending_quit_char_for_read_char()
+                    && (self.request.sets_waiting_for_user_input()
+                        || (self.request.completes_on_command_input()
+                            && self.ctx.is_inhibit_quit_live()));
+                Ok((!self.scratch.staged_input_checked
+                    && self.request.keyboard.input_query().is_some()
+                    && (quit_char_counts || self.ctx.has_pending_command_input_candidate()))
+                .then_some(PassEvent::CommandInputStaged))
+            }
             PassSrc::BeforeBlockStatus => {
                 let Some(site) = self.scratch.before_block_status.take() else {
                     return Ok(None);
@@ -2674,7 +2687,7 @@ fn classify_pass_completion(
 impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
     /// 通过细粒度一等 CML [`Event::choose`] 优先级仲裁驱动一轮非阻塞等待服务：
     /// `P1 AfterBlockStatus / PostBlockRequeued` > `P2 SpecialInput` >
-    /// `P3 TimerDue / CommandInputRequeued` >
+    /// `P3 TimerDue / CommandInputRequeued / CommandInputStaged` >
     /// `P4 BeforeBlockStatus / TargetTerminated / with_nack(ProcessIo)` > `P5 PassComplete`。
     fn run_cml_nonblocking_pass(
         &mut self,
@@ -2705,6 +2718,11 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                         || Event::base(EventPriority::Timer, PassSrc::TimerDue),
                     ),
                     Event::base(EventPriority::Timer, PassSrc::CommandInputRequeued),
+                    Event::when(
+                        !backend.scratch.staged_input_checked
+                            && backend.request.keyboard.input_query().is_some(),
+                        || Event::base(EventPriority::Timer, PassSrc::CommandInputStaged),
+                    ),
                     Event::when(backend.scratch.before_block_status.is_some(), || {
                         Event::base(EventPriority::ProcessIo, PassSrc::BeforeBlockStatus)
                     }),
@@ -2753,6 +2771,36 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                         self.requeued_command_input_for_wait_request(request),
                     );
                     return Ok(scratch.outcome);
+                }
+                PassEvent::CommandInputStaged => {
+                    // 按 GNU process.c:5903-5916 / keyboard.c:12074-12085，物理键盘输入在
+                    // SpecialInput（swallow_events）与到期定时器之后、BeforeBlockStatus 与
+                    // ProcessIo 之前抢占返回；若队首仅含被过滤事件则标记已查并继续进入 P4。
+                    scratch.staged_input_checked = true;
+                    let quit_char_counts = self.has_pending_quit_char_for_read_char()
+                        && (request.sets_waiting_for_user_input()
+                            || (request.completes_on_command_input()
+                                && self.is_inhibit_quit_live()));
+                    let staged = if quit_char_counts {
+                        true
+                    } else if let Some(query) = request.keyboard.input_query() {
+                        self.stage_pending_command_input_for_wait_request(query)?
+                    } else {
+                        false
+                    };
+                    if staged {
+                        scratch.ensure_quit_serviced(self, request)?;
+                        if request.redisplay
+                            && (scratch.special_input.redisplay_needed()
+                                || scratch.outcome.has_timer_activity())
+                        {
+                            self.redisplay()?;
+                        }
+                        scratch
+                            .outcome
+                            .record_command_input_pending(WaitCommandInput::Staged);
+                        return Ok(scratch.outcome);
+                    }
                 }
                 PassEvent::BeforeBlockStatus(site) => {
                     scratch.ensure_quit_serviced(self, request)?;
@@ -2990,7 +3038,10 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                             phase = WaitLoopPhase::Waiting;
                             continue;
                         }
-                        if from_post_block {
+                        if from_post_block
+                            && !(completion == WaitCompletion::CommandInputPending
+                                && !outcome.ran_process_callbacks())
+                        {
                             let late = notify_after_block_status(self, &request)?;
                             outcome.absorb_process_activity(late);
                         }

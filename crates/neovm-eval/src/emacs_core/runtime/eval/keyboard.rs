@@ -4379,6 +4379,16 @@ impl crate::emacs_core::eval::Context {
         Ok(self.has_frontend_input(query))
     }
 
+    /// O(1) 无副作用只读探针：检测是否存在尚未检查的待读命令输入候选
+    /// （kboard 缓冲、已入队前端事件或宿主输入通道非空），供 CML `CommandInputStaged (P3)` 门控。
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_command_input_candidate(&self) -> bool {
+        self.command_loop.keyboard.has_pending_kboard_input()
+            || !self.command_loop.keyboard.pending_input_events.is_empty()
+            || self.host_input_queued()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn service_wait_request_special_input_events(

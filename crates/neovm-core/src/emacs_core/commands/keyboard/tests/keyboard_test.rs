@@ -971,3 +971,107 @@ fn cml_wait_sentinel_and_minimum_drain_deliver_full_burst_and_exit() {
         .expect("sentinel and MINIMUM drain full burst");
     assert_eq!(res, Value::list(vec![Value::T, Value::T, Value::T]));
 }
+
+#[test]
+fn cml_wait_physical_host_key_preempts_process_io_before_filter() {
+    use crate::keyboard::{InputEvent, KeyEvent};
+    use neovm_system::emacs_core::wait::{WaitBlockActivity, WaitContextExt, WaitRequest};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+    let publisher = crate::host_input::HostInputPublisher::install(&mut eval);
+
+    // 1. 启动会立刻吐出数据的真实异步子进程，留出短窗口让内核/读线程把输出送达管道缓冲，
+    //    同时注册 0-delay 定时器并经真实宿主输入通道发送物理按键 ?z（不走 unread-command-events）。
+    let cmd = shell_async_command("echo payload-ready", "echo payload-ready");
+    let setup = format!(
+        "(progn
+           (setq cml-phys-filter-ran 0
+                 cml-phys-output \"\"
+                 cml-phys-timer-ran nil
+                 cml-phys-proc
+                 (make-process
+                  :name \"cml-phys-kbd-vs-proc\"
+                  :command {cmd}
+                  :connection-type 'pipe
+                  :filter (lambda (_p s)
+                            (setq cml-phys-filter-ran (1+ cml-phys-filter-ran)
+                                  cml-phys-output (concat cml-phys-output s)))
+                  :sentinel #'ignore))
+           (run-at-time 0 nil (lambda () (setq cml-phys-timer-ran t)))
+           t)"
+    );
+    eval.eval_str(&setup).expect("setup physical key preemption");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    publisher
+        .send(InputEvent::KeyPress {
+            key: KeyEvent::char('z'),
+            emacs_frame_id: 0,
+        })
+        .expect("publish physical host key");
+
+    // 2. read_command_input 醒来服务：
+    //    - P3 TimerDue 仍须先于 P3 CommandInputStaged 运行（GNU detect_input_pending_run_timers）；
+    //    - P3 CommandInputStaged 必须抢在 P4 ProcessIo 之前返回 CommandInputPending，
+    //      不得在返回按键前先执行进程 filter。
+    let req = WaitRequest::read_command_input_forever();
+    let outcome = eval
+        .service_wait_request_block_activity_for_test(&req, WaitBlockActivity::poll(), true)
+        .expect("post-block with physical host key");
+    assert!(
+        outcome.has_command_input_pending(),
+        "physical host key must report CommandInputPending"
+    );
+    assert!(
+        outcome.has_timer_activity(),
+        "P3 TimerDue must run ahead of P3 CommandInputStaged"
+    );
+    assert!(
+        !outcome.has_any_process_activity(),
+        "P3 CommandInputStaged must preempt P4 ProcessIo before running filter"
+    );
+    assert_eq!(
+        eval.eval_str("cml-phys-filter-ran")
+            .expect("read cml-phys-filter-ran"),
+        Value::fixnum(0),
+        "process filter must not execute ahead of pending physical host key"
+    );
+    assert_eq!(
+        eval.eval_str("cml-phys-timer-ran")
+            .expect("read cml-phys-timer-ran"),
+        Value::T
+    );
+
+    // 3. 物理按键被正常消费；随后 accept-process-output（read_kbd == 0）即使通道有新物理按键，
+    //    也绝不能被按键截胡，管道残留数据完整送达 filter 且新按键保持未消费。
+    let key = eval
+        .eval_str("(let ((noninteractive nil)) (read-event nil nil 0.2))")
+        .expect("read physical host key");
+    assert_eq!(key, Value::fixnum(b'z' as i64));
+
+    publisher
+        .send(InputEvent::KeyPress {
+            key: KeyEvent::char('q'),
+            emacs_frame_id: 0,
+        })
+        .expect("publish second physical host key");
+
+    let after = eval
+        .eval_str(
+            "(let ((guard 0))
+               (while (and (not (string-match-p \"payload-ready\" cml-phys-output))
+                           (< guard 20))
+                 (setq guard (1+ guard))
+                 (accept-process-output cml-phys-proc 0.1))
+               (when (process-live-p cml-phys-proc)
+                 (delete-process cml-phys-proc))
+               (list (and (string-match-p \"payload-ready\" cml-phys-output) t)
+                     (let ((noninteractive nil)) (read-event nil nil 0.2))))",
+        )
+        .expect("accept-process-output drains payload without consuming key");
+    assert_eq!(
+        after,
+        Value::list(vec![Value::T, Value::fixnum(b'q' as i64)])
+    );
+}
