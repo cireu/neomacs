@@ -750,3 +750,224 @@ fn cml_with_timeout_unwind_mid_prefix_restores_ime() {
     );
     assert_eq!(*host.events.lock().unwrap(), vec!["suspend", "restore"]);
 }
+
+/// 构造跨平台真实异步子进程命令（Windows 用 `cmd.exe /c`，Unix 用 `/bin/sh -c`）。
+fn shell_async_command(win_cmd: &str, unix_cmd: &str) -> String {
+    #[cfg(windows)]
+    {
+        let _ = unix_cmd;
+        let escaped = win_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("(list \"cmd.exe\" \"/c\" \"{escaped}\")")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win_cmd;
+        let escaped = unix_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("(list \"/bin/sh\" \"-c\" \"{escaped}\")")
+    }
+}
+
+#[test]
+fn cml_wait_timer_beats_process_io_and_invalidates_stale_snapshot() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    // 1. TimerDue (P3) 优先于 ProcessIoReady (P4)：0-delay 定时器删除目标进程时，
+    //    ProcessIoReady 的 with_nack(InvalidateProcessScratch) 使旧 fd 快照失效，安全退出不崩溃。
+    let cmd = shell_async_command("echo from-proc", "echo from-proc");
+    let timer_deletes_proc = format!(
+        "(let* ((log nil)
+                (proc (make-process
+                       :name \"cml-timer-del\"
+                       :command {cmd}
+                       :connection-type 'pipe
+                       :filter (lambda (_p out) (push (cons 'filter out) log))
+                       :sentinel (lambda (_p _ev) (push 'sentinel log)))))
+           (run-at-time 0 nil (lambda ()
+                                (push 'timer log)
+                                (when (process-live-p proc)
+                                  (delete-process proc))))
+           (accept-process-output proc 1.0)
+           (list (memq 'timer log) (not (process-live-p proc))))"
+    );
+    let res = eval
+        .eval_str(&timer_deletes_proc)
+        .expect("timer deleting process during accept-process-output");
+    assert_eq!(
+        res,
+        Value::list(vec![
+            Value::list(vec![Value::symbol("timer")]),
+            Value::T
+        ])
+    );
+
+    // 2. TimerDue 入队 unread-command-events 后，按 GNU process.c:5501-5504 立刻由
+    //    CommandInputRequeued 截断等待，不继续阻塞等待进程输出。
+    let cmd2 = shell_async_command("ping -n 3 127.0.0.1 >nul", "sleep 2");
+    let timer_requeues_input = format!(
+        "(let* ((proc (make-process
+                       :name \"cml-timer-unread\"
+                       :command {cmd2}
+                       :connection-type 'pipe
+                       :filter #'ignore)))
+           (unwind-protect
+               (let ((noninteractive nil)
+                     (unread-command-events nil))
+                 (run-at-time 0 nil (lambda ()
+                                      (setq unread-command-events (list ?z))))
+                 (list (sit-for 0.5 t) (read-event nil nil 0.5)))
+             (when (process-live-p proc)
+               (delete-process proc))))"
+    );
+    let res2 = eval
+        .eval_str(&timer_requeues_input)
+        .expect("timer queueing unread-command-events interrupts sit-for");
+    assert_eq!(
+        res2,
+        Value::list(vec![Value::NIL, Value::fixnum(b'z' as i64)])
+    );
+}
+
+#[test]
+fn cml_wait_deadline_suppresses_timer_when_run_timers_false_but_drains_process() {
+    use neovm_system::emacs_core::wait::{WaitBlockActivity, WaitContextExt, WaitRequest};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    // 1. 真实限时等待：短截止先于晚到期定时器返回，不提前触发定时器；随后继续等待才触发。
+    let deadline_order = eval
+        .eval_str(
+            "(let ((fired nil))
+               (run-at-time 0.12 nil (lambda () (setq fired t)))
+               (let ((before (progn (accept-process-output nil 0.02) fired)))
+                 (sleep-for 0.18)
+                 (list before fired)))",
+        )
+        .expect("deadline before later timer");
+    assert_eq!(deadline_order, Value::list(vec![Value::NIL, Value::T]));
+
+    // 2. 强制核验 I2（GNU process.c:5469-5499）：当 deadline_elapsed 使 PostBlock 的
+    //    run_timers = false 时，即便存在已到期的 0-delay 定时器也不触发 TimerDue，
+    //    但仍完整排空就绪进程输出。
+    let cmd = shell_async_command("echo i2-output", "echo i2-output");
+    let setup = format!(
+        "(progn
+           (setq cml-i2-timer-fired nil
+                 cml-i2-proc-output \"\")
+           (setq cml-i2-proc
+                 (make-process
+                  :name \"cml-i2-proc\"
+                  :command {cmd}
+                  :connection-type 'pipe
+                  :filter (lambda (_p s) (setq cml-i2-proc-output (concat cml-i2-proc-output s)))
+                  :sentinel #'ignore))
+           ;; 给子进程片刻将管道写入内核缓冲区，但不运行本次等待的 timer
+           (accept-process-output cml-i2-proc 0.001 nil t)
+           (run-at-time 0 nil (lambda () (setq cml-i2-timer-fired t)))
+           t)"
+    );
+    eval.eval_str(&setup).expect("setup I2 test");
+
+    // 显式走 Stage B 统一的 service_wait_request_block_activity_for_test(..., run_timers=false)
+    let req = WaitRequest::service_once(false);
+    let outcome = eval
+        .service_wait_request_block_activity_for_test(&req, WaitBlockActivity::poll(), false)
+        .expect("post-block with run_timers=false");
+    assert!(
+        !outcome.has_timer_activity(),
+        "I2: run_timers=false must suppress TimerDue arm"
+    );
+    let timer_fired_now = eval
+        .eval_str("cml-i2-timer-fired")
+        .expect("read cml-i2-timer-fired");
+    assert_eq!(
+        timer_fired_now,
+        Value::NIL,
+        "I2: 0-delay timer must not execute when allow_timers is false"
+    );
+
+    // 放开 timer 并收尾清理子进程，确认该定时器随后正常执行。
+    let cleanup = eval
+        .eval_str(
+            "(progn
+               (sleep-for 0.02)
+               (let ((saw-timer cml-i2-timer-fired))
+                 (when (process-live-p cml-i2-proc)
+                   (accept-process-output cml-i2-proc 1.0)
+                   (when (process-live-p cml-i2-proc)
+                     (delete-process cml-i2-proc)))
+                 saw-timer))",
+        )
+        .expect("cleanup I2 test");
+    assert_eq!(cleanup, Value::T);
+}
+
+#[test]
+fn cml_wait_keyboard_input_beats_active_process_filter() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    let cmd = shell_async_command(
+        "for /L %i in (1,1,15) do @echo burst-%i",
+        "i=1; while [ $i -le 15 ]; do echo burst-$i; i=$((i+1)); done",
+    );
+    let form = format!(
+        "(let* ((chunks 0)
+                (proc (make-process
+                       :name \"cml-kbd-vs-proc\"
+                       :command {cmd}
+                       :connection-type 'pipe
+                       :filter (lambda (_p _s) (setq chunks (1+ chunks)))
+                       :sentinel #'ignore)))
+           (unwind-protect
+               (let ((noninteractive nil)
+                     (unread-command-events (list ?k)))
+                 (list (sit-for 1.0 t) (read-event nil nil 0.5)))
+             (when (process-live-p proc)
+               (delete-process proc))))"
+    );
+    let res = eval
+        .eval_str(&form)
+        .expect("keyboard input preempts active process output");
+    assert_eq!(res, Value::list(vec![Value::NIL, Value::fixnum(b'k' as i64)]));
+}
+
+#[test]
+fn cml_wait_sentinel_and_minimum_drain_deliver_full_burst_and_exit() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    let cmd = shell_async_command(
+        "echo L1& echo L2& echo L3& echo L4",
+        "printf 'L1\\nL2\\nL3\\nL4\\n'",
+    );
+    let form = format!(
+        "(let* ((output \"\")
+                (events nil)
+                (proc (make-process
+                       :name \"cml-min-drain\"
+                       :command {cmd}
+                       :connection-type 'pipe
+                       :filter (lambda (_p s) (setq output (concat output s)))
+                       :sentinel (lambda (_p ev) (push ev events))))
+                (guard 0))
+           (while (and (or (process-live-p proc) (null events))
+                       (< guard 40))
+             (setq guard (1+ guard))
+             (accept-process-output proc 0.2))
+           (list (not (process-live-p proc))
+                 (and (string-match-p \"L1\" output)
+                      (string-match-p \"L2\" output)
+                      (string-match-p \"L3\" output)
+                      (string-match-p \"L4\" output)
+                      t)
+                 (and events
+                      (string-match-p \"finished\" (car events))
+                      t)))"
+    );
+    let res = eval
+        .eval_str(&form)
+        .expect("sentinel and MINIMUM drain full burst");
+    assert_eq!(res, Value::list(vec![Value::T, Value::T, Value::T]));
+}
