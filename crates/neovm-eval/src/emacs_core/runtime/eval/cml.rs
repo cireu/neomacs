@@ -19,16 +19,18 @@ pub const MAX_NACK_SCOPES: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum EventPriority {
-    /// 最高优先级：退出请求与 `C-g` 中断信号。
+    /// P0 最高优先级：挂起 `C-g`、退出请求与未屏蔽中断信号。
     Critical = 0,
-    /// 交互用户输入：键盘、指针、IME 提交、OS 阻塞唤醒。
+    /// P1 交互用户输入：键盘、宏、`unread-command-events`、IME 提交与目标进程终止排空。
     UserInput = 1,
-    /// 系统状态变更通知：窗口焦点、DPI 缩放、协程切换、打断维护。
+    /// P2 系统状态与前端事件：窗口焦点/缩放、线程事件、`file-notify`、`dbus` 与 `eval_tasks`。
     SystemNotification = 2,
-    /// 定时器、读键超时、延迟前缀回显、空闲自动保存、进程重绘合并与轮询。
+    /// P3 定时器域：调用者超时、回显、自动保存、重绘合并与 GNU 普通/空闲定时器。
     Timer = 3,
-    /// 最低优先级：显示空闲维护、EOF 与帧重绘。
-    Render = 4,
+    /// P4 进程 I/O 域：子进程状态通知（Sentinel）、TLS 握手、进程读写（Filter/Accept）与轮询补偿。
+    ProcessIo = 4,
+    /// P5 最低优先级：显示空闲维护、`MINIMUM` 排空收敛、帧重绘与动画步进。
+    Render = 5,
 }
 
 /// CML `withNack` 负确认回调触发原因。
@@ -514,7 +516,8 @@ mod tests {
         assert!(EventPriority::Critical < EventPriority::UserInput);
         assert!(EventPriority::UserInput < EventPriority::SystemNotification);
         assert!(EventPriority::SystemNotification < EventPriority::Timer);
-        assert!(EventPriority::Timer < EventPriority::Render);
+        assert!(EventPriority::Timer < EventPriority::ProcessIo);
+        assert!(EventPriority::ProcessIo < EventPriority::Render);
 
         let mut b = MockBackend::new(100);
         b.ready.push_back((MockSrc::Input, "a"));

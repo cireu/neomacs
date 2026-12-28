@@ -196,6 +196,8 @@ pub trait TimerContextExt {
     #[allow(dead_code)] // test/debug entry point around the shared timeout logic
     fn next_input_wait_timeout(&self) -> Option<Duration>;
 
+    fn has_due_gnu_timer_or_safe_funcall(&self) -> bool;
+
     #[allow(dead_code)] // test entry point
     fn fire_pending_timers(&mut self);
 
@@ -282,6 +284,27 @@ impl TimerContextExt for neovm_eval::emacs_core::eval::Context {
         }
 
         timeout
+    }
+
+    fn has_due_gnu_timer_or_safe_funcall(&self) -> bool {
+        if self.has_pending_safe_funcalls() {
+            return true;
+        }
+        let ordinary_val = self
+            .builtin_var_value(TIMER_LIST.id())
+            .unwrap_or(Value::NIL);
+        if !ordinary_val.is_nil()
+            && list_has_due_timer(ordinary_val, GnuTimerTimestamp::now(), pending_gnu_timer)
+        {
+            return true;
+        }
+        let Some(idle_now) = self.current_idle_timer_timestamp() else {
+            return false;
+        };
+        let idle_val = self
+            .builtin_var_value(TIMER_IDLE_LIST.id())
+            .unwrap_or(Value::NIL);
+        !idle_val.is_nil() && list_has_due_timer(idle_val, idle_now, pending_gnu_idle_timer)
     }
 
     #[allow(dead_code)] // test entry point

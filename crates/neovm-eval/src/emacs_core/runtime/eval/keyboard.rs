@@ -4389,6 +4389,28 @@ impl crate::emacs_core::eval::Context {
         )
     }
 
+    /// O(1) 只读探针：检测是否存在待处理的 `eval_tasks`、主线程邮箱事件、
+    /// `file-notify`、`dbus` 或前端特殊/缩放事件，供底层 CML `SpecialInputReady (P2)` 臂门控。
+    #[doc(hidden)]
+    pub fn has_pending_special_input_work(&self, services_special_input: bool) -> bool {
+        if self.has_pending_eval_tasks()
+            || (self.threads.current_thread_id() == 0
+                && self.threads.has_pending_main_thread_events())
+        {
+            return true;
+        }
+        if !services_special_input {
+            return false;
+        }
+        self.host_input_queued()
+            || !self.command_loop.keyboard.pending_input_events.is_empty()
+            || crate::emacs_core::builtins::file_notify_may_be_active()
+            || crate::emacs_core::eval::lifecycle::dbusbind_has_active_watches()
+            || self
+                .local_display_host_ref()
+                .is_some_and(|h| h.opening_gui_frame_pending())
+    }
+
     #[doc(hidden)]
     pub fn service_wait_request_special_input_events_with_idle_policy(
         &mut self,

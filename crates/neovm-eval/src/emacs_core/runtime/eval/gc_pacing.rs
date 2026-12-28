@@ -1115,6 +1115,13 @@ impl Context {
         self.eval_task_rx = Some(rx);
     }
 
+    /// O(1) 无副作用探测是否存在待执行的跨线程 `EvalThreadTask`。
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_eval_tasks(&self) -> bool {
+        self.eval_task_rx.as_ref().is_some_and(|rx| !rx.is_empty())
+    }
+
     /// Run any queued cross-thread tasks synchronously. Called at a Lisp-safe
     /// point (the `read_char` loop); a no-op when no channel is installed.
     #[doc(hidden)]

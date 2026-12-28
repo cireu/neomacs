@@ -4755,6 +4755,8 @@ pub trait SystemProcessExt {
     /// a split `:stderr` pipe, which is created BEFORE the process that owns
     /// it and therefore notified AFTER it (ledger 54).
     fn processes_with_unnotified_status_change(&self) -> Vec<ProcessId>;
+    /// 零分配只读探针：是否存在任意 `p->tick != p->update_tick` 的未通知状态变更进程。
+    fn has_unnotified_status_change(&self) -> bool;
 }
 
 /// Drop read interest for skipping adaptive-read channels for one wait.
@@ -8162,6 +8164,12 @@ impl SystemProcessExt for ProcessManager {
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         ids
+    }
+
+    fn has_unnotified_status_change(&self) -> bool {
+        self.process_map()
+            .values()
+            .any(|proc| proc.status_ticks.is_unnotified())
     }
 }
 

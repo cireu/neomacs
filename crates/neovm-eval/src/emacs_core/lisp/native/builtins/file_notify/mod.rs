@@ -175,7 +175,15 @@ pub(crate) fn prepare_deliveries_for_test<Event: FileNotifyEvent>(
     FILE_NOTIFY_STATE.with(|slot| prepare_deliveries(&slot.borrow().registry, batch))
 }
 
-pub(crate) fn drain_file_notify_events(
+/// O(1) 无副作用原子探测：当前进程是否存在可能活跃的 `file-notify` 监听。
+#[inline]
+#[doc(hidden)]
+pub fn file_notify_may_be_active() -> bool {
+    registry::FILE_NOTIFY_MAY_BE_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub fn drain_file_notify_events(
     ctx: &mut crate::emacs_core::eval::Context,
 ) -> Result<usize, Flow> {
     if !registry::FILE_NOTIFY_MAY_BE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
