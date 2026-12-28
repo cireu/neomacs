@@ -1,18 +1,21 @@
-//! 栈托管零分配 Concurrent ML (`CML`) 组合子与底层单线程优先级调度引擎。
+//! 一等值 Concurrent ML (`CML`) 组合子引擎与单线程优先级调度器。
 //!
 //! 为 Neomacs 单线程事件循环与底层 `wait_reading_process_output` / `read_char`
-//! 提供紧凑、零堆分配的一等事件同步抽象：
-//! - [`NackGuard`]：栈托管线性负确认 RAII 守卫，覆盖所有早退、`Flow` 展开与 panic；
-//! - [`CmlChoice`]：栈上 `SmallVec<[_; 8]>` 承载 `always`、`never`、`base`、`deadline`、
-//!   `guard`、`wrap`、`with_nack`（支持 64 层 `u64` 位掩码嵌套）与任意模块组合；
-//! - [`CmlReactor::sync`]：严格执行四步纯 Rust 调度（Step 1 懒展开 -> Step 2 按
-//!   [`EventPriority`] 稳定轮询 -> Step 3 汇总 `min_deadline` 与去重源阻塞 -> Step 4
-//!   按 LIFO 逆序触发落败臂 `NackReason::LostChoice` 并仅对胜出臂应用 `wrap`），
-//!   Step 5 Lisp 安全点严格留在 `sync()` 之外。
+//! 提供真正的一等可组合事件抽象：
+//! - [`NackGuard`]：纵向单作用域线性负确认 RAII 守卫，覆盖早退、`Flow` 展开与 panic；
+//! - [`Event`]：类型擦除的一等 CML 事件值，可在 `sync()` 外部自由构造、存储、跨函数返回，
+//!   并通过 `always`、`never`、`base`、`deadline`、`choose`、`guard`、`try_guard`、
+//!   可捕获闭包的 `wrap` 以及就地闭包式 `with_nack`（支持 64 层 `u64` 位掩码嵌套）任意组合；
+//! - [`Event::sync`]：严格执行四步纯 Rust 调度（Step 1 懒展开 -> Step 2 按
+//!   [`EventPriority`] 稳定轮询 -> Step 3 汇总 `min_deadline` 与去重源阻塞 -> Step 4a
+//!   按 LIFO 逆序触发落败子树 `NackReason::LostChoice` -> Step 4b 仅对唯一胜出臂执行
+//!   `wrap`），Step 5 Lisp 安全点严格留在 `sync()` 之外。
 
 use smallvec::SmallVec;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-/// 单次 `CmlReactor::sync` 内支持的 `with_nack` 作用域上限（对应 `u64` 位掩码宽度）。
+/// 单次 `Event::sync` 内支持的 `with_nack` 作用域上限（对应 `u64` 位掩码宽度）。
 pub const MAX_NACK_SCOPES: usize = 64;
 
 /// CML 多路选择（`choose`）的显式事件优先级层级（数值越小优先级越高）。
@@ -33,7 +36,7 @@ pub enum EventPriority {
     Render = 5,
 }
 
-/// CML `withNack` 负确认回调触发原因。
+/// CML `with_nack` 负确认回调触发原因。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NackReason {
     /// 同级 `choose` 竞争中另一分支胜出，当前分支落败被负确认。
@@ -48,7 +51,7 @@ pub enum NackReason {
     Closed,
 }
 
-/// 零堆分配、栈托管的 CML `withNack` RAII 守卫。
+/// 零堆分配、栈托管的纵向单作用域 CML `withNack` RAII 守卫。
 ///
 /// - 正常完成调用 [`Self::commit`]：抑制 `on_nack` 并交回内部状态 `S`；
 /// - 显式取消调用 [`Self::cancel`]：按给定 [`NackReason`] 触发一次 `on_nack`；
@@ -114,10 +117,10 @@ pub enum WaitStatus {
     DeadlineElapsed,
 }
 
-/// [`CmlReactor::sync`] 错误类型。
+/// [`Event::sync`] 错误类型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CmlSyncError<E> {
-    /// 后端在 `guard`、`try_poll` 或 `wait_until` 中返回错误（已按 LIFO 触发 `Unwound`）。
+    /// 后端在 `try_guard`、`try_poll` 或 `wait_until` 中返回错误（已按 LIFO 触发 `Unwound`）。
     Backend(E),
     /// 展开后没有任何可执行臂（例如仅含 `never`；已按 LIFO 触发 `Closed`）。
     NoArmedEvents,
@@ -125,12 +128,11 @@ pub enum CmlSyncError<E> {
     TooManyNackScopes,
 }
 
-/// CML 同步等待后端：将时钟、事件源轮询、阻塞等待与负确认动作绑定到具体运行时。
+/// CML 同步等待后端：仅绑定时钟、事件源轮询与阻塞原语；负确认逻辑由调用方在 `with_nack` 就地闭包声明。
 pub trait CmlBackend {
     type Time: Copy + Ord + std::fmt::Debug;
     type Source: Copy + Eq + std::fmt::Debug;
     type Payload;
-    type Nack: Copy;
     type Error;
 
     fn now(&mut self) -> Self::Time;
@@ -146,170 +148,269 @@ pub trait CmlBackend {
         min_deadline: Option<Self::Time>,
         armed_sources: &[Self::Source],
     ) -> Result<WaitStatus, Self::Error>;
-
-    /// Step 4a / 异常展开：按 LIFO 逆序结算落败或展开的 `with_nack` 令牌。
-    fn on_nack(&mut self, _nack: Self::Nack, _reason: NackReason) {}
 }
 
-enum ArmKind<B: CmlBackend, Out> {
-    Always(Option<Out>),
-    Deadline {
-        at: B::Time,
-        out: Option<Out>,
-    },
-    Source {
-        source: B::Source,
-        wrap: fn(B::Payload) -> Out,
-    },
+type NackCallback<'a, B> = Box<dyn FnOnce(&mut B, NackReason) + 'a>;
+
+struct NackTable<'a, B: CmlBackend + 'a> {
+    callbacks: SmallVec<[Option<NackCallback<'a, B>>; 8]>,
+    cur_mask: u64,
+    all_mask: u64,
 }
 
-struct ArmedBranch<B: CmlBackend, Out> {
-    priority: EventPriority,
-    owner_nack_mask: u64,
-    kind: ArmKind<B, Out>,
-}
-
-/// 栈托管零分配 CML `choose` 选择集（≤ 8 个臂与 ≤ 8 层 `with_nack` 零堆分配）。
-pub struct CmlChoice<B: CmlBackend, Out> {
-    arms: SmallVec<[ArmedBranch<B, Out>; 8]>,
-    nacks: SmallVec<[B::Nack; 8]>,
-    cur_nack_mask: u64,
-    all_nack_mask: u64,
-}
-
-impl<B: CmlBackend, Out> CmlChoice<B, Out> {
-    #[inline]
+impl<'a, B: CmlBackend + 'a> NackTable<'a, B> {
     fn new() -> Self {
         Self {
-            arms: SmallVec::new(),
-            nacks: SmallVec::new(),
-            cur_nack_mask: 0,
-            all_nack_mask: 0,
+            callbacks: SmallVec::new(),
+            cur_mask: 0,
+            all_mask: 0,
         }
     }
 
-    /// 永不就绪事件（`choose` 幺元，零开销剪枝）。
-    #[inline]
-    pub fn never(&mut self) {}
-
-    /// 立即就绪事件（CML `always`）。
-    #[inline]
-    pub fn always(&mut self, priority: EventPriority, value: Out) {
-        self.arms.push(ArmedBranch {
-            priority,
-            owner_nack_mask: self.cur_nack_mask,
-            kind: ArmKind::Always(Some(value)),
-        });
-    }
-
-    /// 基础事件源 + 胜出后纯变换（CML `base` + `wrap`，仅胜出臂调用 `wrap`）。
-    #[inline]
-    pub fn base(&mut self, priority: EventPriority, source: B::Source, wrap: fn(B::Payload) -> Out) {
-        self.arms.push(ArmedBranch {
-            priority,
-            owner_nack_mask: self.cur_nack_mask,
-            kind: ArmKind::Source { source, wrap },
-        });
-    }
-
-    /// 单调时钟截止臂（CML `atTimeEvt`）。
-    #[inline]
-    pub fn deadline(&mut self, priority: EventPriority, at: B::Time, value: Out) {
-        self.arms.push(ArmedBranch {
-            priority,
-            owner_nack_mask: self.cur_nack_mask,
-            kind: ArmKind::Deadline {
-                at,
-                out: Some(value),
-            },
-        });
-    }
-
-    /// 可选截止臂：`None` 等价于 `never()` 直接剪枝。
-    #[inline]
-    pub fn opt_deadline(&mut self, priority: EventPriority, at: Option<B::Time>, value: Out) {
-        if let Some(at) = at {
-            self.deadline(priority, at, value);
-        }
-    }
-
-    /// 负确认作用域（CML `withNack`）：为子树分配唯一 `u64` 位掩码，支持任意嵌套；
-    /// 仅当胜出臂不属于该子树时（或等待展开时）按全局 LIFO 逆序触发 `backend.on_nack`。
-    pub fn with_nack(
-        &mut self,
-        nack: B::Nack,
-        build: impl FnOnce(&mut Self) -> Result<(), CmlSyncError<B::Error>>,
-    ) -> Result<(), CmlSyncError<B::Error>> {
-        if self.nacks.len() >= MAX_NACK_SCOPES {
+    fn push(&mut self, cb: NackCallback<'a, B>) -> Result<u64, CmlSyncError<B::Error>> {
+        if self.callbacks.len() >= MAX_NACK_SCOPES {
             return Err(CmlSyncError::TooManyNackScopes);
         }
-        let bit = self.nacks.len() as u32;
-        self.nacks.push(nack);
+        let bit = self.callbacks.len() as u32;
+        self.callbacks.push(Some(cb));
         let bit_mask = 1_u64 << bit;
-        self.all_nack_mask |= bit_mask;
-        let prev = self.cur_nack_mask;
-        self.cur_nack_mask = prev | bit_mask;
-        let res = build(self);
-        self.cur_nack_mask = prev;
-        res
+        self.all_mask |= bit_mask;
+        Ok(bit_mask)
     }
 
-    /// 汇总所有活跃截止臂中的最早时刻。
-    #[inline]
-    pub fn min_deadline(&self) -> Option<B::Time> {
-        self.arms
-            .iter()
-            .filter_map(|arm| match arm.kind {
-                ArmKind::Deadline { at, .. } => Some(at),
-                ArmKind::Always(_) | ArmKind::Source { .. } => None,
-            })
-            .min()
-    }
-
-    #[inline]
-    fn fire_nacks_lifo(&self, backend: &mut B, mask: u64, reason: NackReason) {
+    fn fire_lifo(&mut self, backend: &mut B, mask: u64, reason: NackReason) {
         if mask == 0 {
             return;
         }
-        for bit in (0..self.nacks.len()).rev() {
-            if (mask & (1_u64 << bit)) != 0 {
-                backend.on_nack(self.nacks[bit], reason);
+        for bit in (0..self.callbacks.len()).rev() {
+            if (mask & (1_u64 << bit)) != 0
+                && let Some(cb) = self.callbacks[bit].take()
+            {
+                cb(backend, reason);
             }
         }
     }
 }
 
-/// 单线程零分配 CML 同步执行器（DESIGN §3.3 Step 1–4；Step 5 Lisp 安全点留给调用方）。
-pub struct CmlReactor;
+enum ArmKind<'a, B: CmlBackend + 'a, T: 'a> {
+    Always(Box<dyn FnOnce() -> T + 'a>),
+    Deadline {
+        at: B::Time,
+        produce: Box<dyn FnOnce() -> T + 'a>,
+    },
+    Source {
+        source: B::Source,
+        wrap: Box<dyn FnOnce(B::Payload) -> T + 'a>,
+    },
+}
 
-impl CmlReactor {
-    /// 懒求值 `guard_build` 并同步执行多路选择，返回唯一胜出臂产出。
-    pub fn sync<B, Out>(
-        backend: &mut B,
-        guard_build: impl FnOnce(&mut B, &mut CmlChoice<B, Out>) -> Result<(), CmlSyncError<B::Error>>,
-    ) -> Result<Out, CmlSyncError<B::Error>>
-    where
-        B: CmlBackend,
-    {
-        let mut choice = CmlChoice::<B, Out>::new();
+struct ArmedBranch<'a, B: CmlBackend + 'a, T: 'a> {
+    priority: EventPriority,
+    owner_nack_mask: u64,
+    kind: ArmKind<'a, B, T>,
+}
 
-        // Step 1: Expand & Guard（懒构造事件集与 with_nack 位掩码）
-        if let Err(err) = guard_build(backend, &mut choice) {
-            choice.fire_nacks_lifo(backend, choice.all_nack_mask, NackReason::Unwound);
+impl<'a, B: CmlBackend + 'a, T: 'a> ArmedBranch<'a, B, T> {
+    fn map_output<U: 'a>(self, f: impl FnOnce(T) -> U + 'a) -> ArmedBranch<'a, B, U> {
+        let kind = match self.kind {
+            ArmKind::Always(prod) => ArmKind::Always(Box::new(move || f(prod()))),
+            ArmKind::Deadline { at, produce } => ArmKind::Deadline {
+                at,
+                produce: Box::new(move || f(produce())),
+            },
+            ArmKind::Source { source, wrap } => ArmKind::Source {
+                source,
+                wrap: Box::new(move |payload| f(wrap(payload))),
+            },
+        };
+        ArmedBranch {
+            priority: self.priority,
+            owner_nack_mask: self.owner_nack_mask,
+            kind,
+        }
+    }
+}
+
+type ArmList<'a, B, T> = SmallVec<[ArmedBranch<'a, B, T>; 8]>;
+
+type ExpandFn<'a, B, T> = Box<
+    dyn FnOnce(&mut B, &mut NackTable<'a, B>, &mut ArmList<'a, B, T>) -> Result<(), CmlSyncError<<B as CmlBackend>::Error>>
+        + 'a,
+>;
+
+/// 真正的一等 Concurrent ML 事件值。
+///
+/// 与泛型 AST 方案不同，`Event<'a, B, T>` 经单次类型擦除装箱后类型完全扁平：
+/// 可在 `sync()` 外部自由构造、作为函数返回值传递、放入 `Vec` 动态拼装，
+/// 支持捕获局部变量的 `.wrap(...)` 与就地声明回滚闭包的 `.with_nack(...)`。
+pub struct Event<'a, B: CmlBackend + 'a, T: 'a> {
+    expand: ExpandFn<'a, B, T>,
+}
+
+impl<'a, B: CmlBackend + 'a, T: 'a> Event<'a, B, T> {
+    /// 永不就绪事件（`choose` 幺元，展开时零臂剪枝）。
+    pub fn never() -> Self {
+        Self {
+            expand: Box::new(|_, _, _| Ok(())),
+        }
+    }
+
+    /// 立即就绪事件（CML `always`）。
+    pub fn always(priority: EventPriority, value: T) -> Self {
+        Self {
+            expand: Box::new(move |_, nacks, arms| {
+                arms.push(ArmedBranch {
+                    priority,
+                    owner_nack_mask: nacks.cur_mask,
+                    kind: ArmKind::Always(Box::new(move || value)),
+                });
+                Ok(())
+            }),
+        }
+    }
+
+    /// 单调时钟截止事件（CML `atTimeEvt`）。
+    pub fn deadline(priority: EventPriority, at: B::Time, value: T) -> Self {
+        Self {
+            expand: Box::new(move |_, nacks, arms| {
+                arms.push(ArmedBranch {
+                    priority,
+                    owner_nack_mask: nacks.cur_mask,
+                    kind: ArmKind::Deadline {
+                        at,
+                        produce: Box::new(move || value),
+                    },
+                });
+                Ok(())
+            }),
+        }
+    }
+
+    /// 可选截止事件：`None` 等价于 [`Self::never`]。
+    pub fn opt_deadline(priority: EventPriority, at: Option<B::Time>, value: T) -> Self {
+        match at {
+            Some(at) => Self::deadline(priority, at, value),
+            None => Self::never(),
+        }
+    }
+
+    /// 条件事件：`false` 等价于 [`Self::never`]（不执行内部构造闭包）。
+    pub fn when(cond: bool, make: impl FnOnce() -> Self) -> Self {
+        if cond { make() } else { Self::never() }
+    }
+
+    /// 可选事件：`None` 等价于 [`Self::never`]。
+    pub fn opt(event: Option<Self>) -> Self {
+        event.unwrap_or_else(Self::never)
+    }
+
+    /// 多路互斥选择（CML `choose`）：接受任意长度事件序列（数组或 `Vec`）。
+    pub fn choose(events: impl IntoIterator<Item = Self>) -> Self {
+        let list: SmallVec<[Self; 8]> = events.into_iter().collect();
+        Self {
+            expand: Box::new(move |backend, nacks, arms| {
+                for ev in list {
+                    (ev.expand)(backend, nacks, arms)?;
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    /// 懒求值事件构造（CML `guard`）：闭包仅在 [`Self::sync`] Step 1 才执行。
+    pub fn guard(f: impl FnOnce(&mut B) -> Self + 'a) -> Self {
+        Self {
+            expand: Box::new(move |backend, nacks, arms| {
+                let ev = f(backend);
+                (ev.expand)(backend, nacks, arms)
+            }),
+        }
+    }
+
+    /// 可失败懒求值事件构造：若 `f` 返回 `Err(e)`，所有已注册 `with_nack` 按 LIFO 触发 `Unwound`。
+    pub fn try_guard(f: impl FnOnce(&mut B) -> Result<Self, B::Error> + 'a) -> Self {
+        Self {
+            expand: Box::new(move |backend, nacks, arms| {
+                let ev = f(backend).map_err(CmlSyncError::Backend)?;
+                (ev.expand)(backend, nacks, arms)
+            }),
+        }
+    }
+
+    /// 胜出后纯变换（CML `wrap`）：支持捕获局部变量，且严格仅对唯一胜出臂执行一次。
+    pub fn wrap<U: 'a>(self, f: impl FnOnce(T) -> U + 'a) -> Event<'a, B, U> {
+        let inner = self.expand;
+        Event {
+            expand: Box::new(move |backend, nacks, out_arms| {
+                let mut sub_arms = SmallVec::new();
+                inner(backend, nacks, &mut sub_arms)?;
+                if sub_arms.len() == 1 {
+                    let arm = sub_arms.pop().expect("single arm");
+                    out_arms.push(arm.map_output(f));
+                } else if !sub_arms.is_empty() {
+                    let shared = Rc::new(RefCell::new(Some(f)));
+                    for arm in sub_arms {
+                        let slot = Rc::clone(&shared);
+                        out_arms.push(arm.map_output(move |v| {
+                            let func = slot
+                                .borrow_mut()
+                                .take()
+                                .expect("winning CML wrap invoked once");
+                            func(v)
+                        }));
+                    }
+                }
+                Ok(())
+            }),
+        }
+    }
+
+    /// 就地负确认作用域（CML `withNack`）：支持任意嵌套并穿透 `wrap` / `choose` / `guard`；
+    /// 仅当胜出臂不属于当前子树（或同步因错误/空集退出）时按全局 LIFO 逆序调用 `on_nack`。
+    pub fn with_nack(self, on_nack: impl FnOnce(&mut B, NackReason) + 'a) -> Self {
+        let inner = self.expand;
+        Self {
+            expand: Box::new(move |backend, nacks, arms| {
+                let bit_mask = nacks.push(Box::new(on_nack))?;
+                let prev = nacks.cur_mask;
+                nacks.cur_mask = prev | bit_mask;
+                let res = inner(backend, nacks, arms);
+                nacks.cur_mask = prev;
+                res
+            }),
+        }
+    }
+
+    /// 同步执行事件（DESIGN §3.3 Step 1–4；Step 5 Lisp 安全点严格留给调用方）。
+    pub fn sync(self, backend: &mut B) -> Result<T, CmlSyncError<B::Error>> {
+        let mut nacks = NackTable::<B>::new();
+        let mut arms = ArmList::<B, T>::new();
+
+        // Step 1: Expand & Guard（懒展开事件树与 with_nack 位掩码）
+        if let Err(err) = (self.expand)(backend, &mut nacks, &mut arms) {
+            let all = nacks.all_mask;
+            nacks.fire_lifo(backend, all, NackReason::Unwound);
             return Err(err);
         }
 
-        if choice.arms.is_empty() {
-            choice.fire_nacks_lifo(backend, choice.all_nack_mask, NackReason::Closed);
+        if arms.is_empty() {
+            let all = nacks.all_mask;
+            nacks.fire_lifo(backend, all, NackReason::Closed);
             return Err(CmlSyncError::NoArmedEvents);
         }
 
         // 按 EventPriority 稳定排序（同优先级严格保持注册顺序）。
-        choice.arms.sort_by_key(|arm| arm.priority);
+        arms.sort_by_key(|arm| arm.priority);
 
-        let min_deadline = choice.min_deadline();
+        let min_deadline = arms
+            .iter()
+            .filter_map(|arm| match arm.kind {
+                ArmKind::Deadline { at, .. } => Some(at),
+                ArmKind::Always(_) | ArmKind::Source { .. } => None,
+            })
+            .min();
         let mut armed_sources = SmallVec::<[B::Source; 8]>::new();
-        for arm in &choice.arms {
+        for arm in &arms {
             if let ArmKind::Source { source, .. } = arm.kind
                 && !armed_sources.contains(&source)
             {
@@ -327,7 +428,7 @@ impl CmlReactor {
             };
 
             let mut ready = None;
-            for (idx, arm) in choice.arms.iter().enumerate() {
+            for (idx, arm) in arms.iter().enumerate() {
                 match arm.kind {
                     ArmKind::Always(_) => {
                         ready = Some((idx, None));
@@ -345,11 +446,8 @@ impl CmlReactor {
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            choice.fire_nacks_lifo(
-                                backend,
-                                choice.all_nack_mask,
-                                NackReason::Unwound,
-                            );
+                            let all = nacks.all_mask;
+                            nacks.fire_lifo(backend, all, NackReason::Unwound);
                             return Err(CmlSyncError::Backend(err));
                         }
                     },
@@ -364,22 +462,21 @@ impl CmlReactor {
             match backend.wait_until(min_deadline, &armed_sources) {
                 Ok(status) => last_wait_status = Some(status),
                 Err(err) => {
-                    choice.fire_nacks_lifo(backend, choice.all_nack_mask, NackReason::Unwound);
+                    let all = nacks.all_mask;
+                    nacks.fire_lifo(backend, all, NackReason::Unwound);
                     return Err(CmlSyncError::Backend(err));
                 }
             }
         };
 
         // Step 4a: 严格按 LIFO 逆序负确认所有落败子树
-        let winner_mask = choice.arms[winner_idx].owner_nack_mask;
-        let lost_mask = choice.all_nack_mask & !winner_mask;
-        choice.fire_nacks_lifo(backend, lost_mask, NackReason::LostChoice);
+        let winner = arms.swap_remove(winner_idx);
+        let lost_mask = nacks.all_mask & !winner.owner_nack_mask;
+        nacks.fire_lifo(backend, lost_mask, NackReason::LostChoice);
 
         // Step 4b: 仅对唯一胜出臂执行 wrap 变换并返回强类型结果
-        let output = match &mut choice.arms[winner_idx].kind {
-            ArmKind::Always(out) | ArmKind::Deadline { out, .. } => {
-                out.take().expect("winning CML arm settled once")
-            }
+        let output = match winner.kind {
+            ArmKind::Always(prod) | ArmKind::Deadline { produce: prod, .. } => prod(),
             ArmKind::Source { wrap, .. } => {
                 wrap(winner_payload.expect("winning source arm carries payload"))
             }
@@ -388,12 +485,32 @@ impl CmlReactor {
     }
 }
 
+impl<'a, B: CmlBackend + 'a> Event<'a, B, B::Payload>
+where
+    B::Payload: 'a,
+{
+    /// 基础事件源（CML `base`），产出 `B::Payload`，可继续链式 `.wrap(...)` 变换。
+    pub fn base(priority: EventPriority, source: B::Source) -> Self {
+        Self {
+            expand: Box::new(move |_, nacks, arms| {
+                arms.push(ArmedBranch {
+                    priority,
+                    owner_nack_mask: nacks.cur_mask,
+                    kind: ArmKind::Source {
+                        source,
+                        wrap: Box::new(|payload| payload),
+                    },
+                });
+                Ok(())
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
-    use std::rc::Rc;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum MockSrc {
@@ -430,13 +547,16 @@ mod tests {
                 log: Vec::new(),
             }
         }
+
+        fn note_nack(&mut self, tag: &str, reason: NackReason) {
+            self.log.push(format!("{tag}:{reason:?}"));
+        }
     }
 
     impl CmlBackend for MockBackend {
         type Time = u64;
         type Source = MockSrc;
         type Payload = &'static str;
-        type Nack = &'static str;
         type Error = &'static str;
 
         fn now(&mut self) -> u64 {
@@ -475,10 +595,6 @@ mod tests {
                 MockStep::Fail(err) => Err(err),
             }
         }
-
-        fn on_nack(&mut self, nack: &'static str, reason: NackReason) {
-            self.log.push(format!("{nack}:{reason:?}"));
-        }
     }
 
     #[test]
@@ -512,6 +628,41 @@ mod tests {
     }
 
     #[test]
+    fn first_class_events_compose_outside_sync_with_capturing_wrap() {
+        // 模拟不同模块各自在 sync() 外部构造并返回值，最后经 capturing wrap 汇入顶层 choose。
+        fn make_input_evt<'a>(prefix: String) -> Event<'a, MockBackend, String> {
+            Event::base(EventPriority::UserInput, MockSrc::Input)
+                .wrap(move |key| format!("{prefix}:{key}"))
+        }
+
+        fn make_timer_evt<'a>(at: u64, label: String) -> Event<'a, MockBackend, String> {
+            Event::deadline(EventPriority::Timer, at, label)
+        }
+
+        let wrap_calls = Rc::new(RefCell::new(0_usize));
+        let wc_loser = Rc::clone(&wrap_calls);
+        let wc_outer = Rc::clone(&wrap_calls);
+
+        let e_input = make_input_evt("kbd".to_string());
+        let e_timer = make_timer_evt(50, "timeout".to_string()).wrap(move |s| {
+            *wc_loser.borrow_mut() += 1;
+            format!("loser:{s}")
+        });
+        // 对整个 choose 施加外层 capturing wrap，验证仅胜出臂触发 1 次。
+        let suffix = String::from("!");
+        let combined = Event::choose([e_timer, e_input]).wrap(move |s| {
+            *wc_outer.borrow_mut() += 1;
+            format!("{s}{suffix}")
+        });
+
+        let mut b = MockBackend::new(100);
+        b.ready.push_back((MockSrc::Input, "C-x"));
+        let out = combined.sync(&mut b).unwrap();
+        assert_eq!(out, "kbd:C-x!");
+        assert_eq!(*wrap_calls.borrow(), 1);
+    }
+
+    #[test]
     fn priority_ordering_prunes_never_and_preserves_same_priority_order() {
         assert!(EventPriority::Critical < EventPriority::UserInput);
         assert!(EventPriority::UserInput < EventPriority::SystemNotification);
@@ -522,54 +673,48 @@ mod tests {
         let mut b = MockBackend::new(100);
         b.ready.push_back((MockSrc::Input, "a"));
         b.ready.push_back((MockSrc::Quit, "C-g"));
-        let winner = CmlReactor::sync(&mut b, |_, c| {
-            c.never();
-            c.always(EventPriority::Render, "render");
-            c.deadline(EventPriority::Timer, 50, "timer");
-            c.base(EventPriority::UserInput, MockSrc::Input, |s| s);
-            c.base(EventPriority::Critical, MockSrc::Quit, |s| s);
-            Ok(())
-        })
+        let winner = Event::choose([
+            Event::never(),
+            Event::always(EventPriority::Render, "render"),
+            Event::deadline(EventPriority::Timer, 50, "timer"),
+            Event::base(EventPriority::UserInput, MockSrc::Input),
+            Event::base(EventPriority::Critical, MockSrc::Quit),
+        ])
+        .sync(&mut b)
         .unwrap();
         assert_eq!(winner, "C-g");
         assert!(b.wait_calls.is_empty());
 
         // 同优先级按注册顺序保序。
-        let tie = CmlReactor::sync(&mut b, |_, c| {
-            c.deadline(EventPriority::Timer, 90, "first");
-            c.deadline(EventPriority::Timer, 10, "second");
-            Ok(())
-        })
+        let tie = Event::choose([
+            Event::deadline(EventPriority::Timer, 90, "first"),
+            Event::deadline(EventPriority::Timer, 10, "second"),
+        ])
+        .sync(&mut b)
         .unwrap();
         assert_eq!(tie, "first");
     }
 
     #[test]
-    fn nested_with_nack_fires_only_losing_subtrees_in_strict_lifo_order() {
+    fn nested_with_nack_penetrates_wrap_and_fires_only_losing_subtrees_lifo() {
         let mut b = MockBackend::new(0);
         b.ready.push_back((MockSrc::Input, "k"));
 
-        let out = CmlReactor::sync(&mut b, |_, c| {
-            c.with_nack("shared-outer", |c| {
-                c.with_nack("winner-nack", |c| {
-                    c.base(EventPriority::UserInput, MockSrc::Input, |s| s);
-                    Ok(())
-                })?;
-                c.with_nack("loser-outer", |c| {
-                    c.with_nack("loser-inner", |c| {
-                        c.deadline(EventPriority::Timer, 500, "timeout");
-                        Ok(())
-                    })
-                })?;
-                c.with_nack("sibling-never", |c| {
-                    c.never();
-                    Ok(())
-                })
-            })
-        })
-        .unwrap();
+        let winner_branch = Event::base(EventPriority::UserInput, MockSrc::Input)
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("winner-nack", r))
+            .wrap(|s| format!("got:{s}"));
+        let loser_branch = Event::deadline(EventPriority::Timer, 500, "timeout")
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("loser-inner", r))
+            .wrap(|s| s.to_string())
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("loser-outer", r));
+        let sibling_never = Event::<MockBackend, String>::never()
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("sibling-never", r));
 
-        assert_eq!(out, "k");
+        let ev = Event::choose([winner_branch, loser_branch, sibling_never])
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("shared-outer", r));
+
+        let out = ev.sync(&mut b).unwrap();
+        assert_eq!(out, "got:k");
         assert_eq!(
             b.log,
             vec![
@@ -585,22 +730,16 @@ mod tests {
         let mut b = MockBackend::new(100);
         b.script.push_back(MockStep::AdvanceToDeadline);
 
-        let out = CmlReactor::sync(&mut b, |_, c| {
-            c.with_nack("input", |c| {
-                c.base(EventPriority::UserInput, MockSrc::Input, |s| s);
-                Ok(())
-            })?;
-            c.opt_deadline(EventPriority::Timer, Some(500), "caller");
-            c.with_nack("echo", |c| {
-                c.opt_deadline(EventPriority::Timer, Some(120), "key-echo");
-                Ok(())
-            })?;
-            c.with_nack("idle", |c| {
-                c.opt_deadline(EventPriority::Render, Some(120), "display-idle");
-                Ok(())
-            })
-        })
-        .unwrap();
+        let ev = Event::choose([
+            Event::base(EventPriority::UserInput, MockSrc::Input)
+                .with_nack(|b: &mut MockBackend, r| b.note_nack("input", r)),
+            Event::opt_deadline(EventPriority::Timer, Some(500), "caller"),
+            Event::opt_deadline(EventPriority::Timer, Some(120), "key-echo")
+                .with_nack(|b: &mut MockBackend, r| b.note_nack("echo", r)),
+            Event::opt_deadline(EventPriority::Render, Some(120), "display-idle")
+                .with_nack(|b: &mut MockBackend, r| b.note_nack("idle", r)),
+        ]);
+        let out = ev.sync(&mut b).unwrap();
         assert_eq!(out, "key-echo");
         assert_eq!(b.wait_calls, vec![(Some(120), vec![MockSrc::Input])]);
         assert_eq!(b.log, vec!["idle:LostChoice", "input:LostChoice"]);
@@ -608,60 +747,83 @@ mod tests {
         // 后端报错 -> 所有已挂载 nack 按 LIFO 触发 Unwound。
         b.log.clear();
         b.script.push_back(MockStep::Fail("lisp-throw"));
-        let err = CmlReactor::sync(&mut b, |_, c| {
-            c.with_nack("outer", |c| {
-                c.with_nack("inner", |c| {
-                    c.base(EventPriority::UserInput, MockSrc::Resize, |s| s);
-                    Ok(())
-                })
-            })
-        })
-        .unwrap_err();
+        let err = Event::base(EventPriority::UserInput, MockSrc::Resize)
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("inner", r))
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("outer", r))
+            .sync(&mut b)
+            .unwrap_err();
         assert_eq!(err, CmlSyncError::Backend("lisp-throw"));
         assert_eq!(b.log, vec!["inner:Unwound", "outer:Unwound"]);
 
         // 仅含 never -> 触发 Closed 并返回 NoArmedEvents。
         b.log.clear();
-        let empty = CmlReactor::sync::<_, ()>(&mut b, |_, c| {
-            c.with_nack("only-never", |c| {
-                c.never();
-                Ok(())
-            })
-        })
-        .unwrap_err();
+        let empty = Event::<MockBackend, ()>::never()
+            .with_nack(|b: &mut MockBackend, r| b.note_nack("only-never", r))
+            .sync(&mut b)
+            .unwrap_err();
         assert_eq!(empty, CmlSyncError::NoArmedEvents);
         assert_eq!(b.log, vec!["only-never:Closed"]);
     }
 
     #[test]
-    fn guard_is_lazy_and_reentrant_sync_frames_stay_isolated() {
-        let mut b = MockBackend::new(10);
-        b.script.push_back(MockStep::Deliver {
+    fn guard_is_lazy_and_borrowed_backend_lifetimes_work_cleanly() {
+        // 1. 构造 guard 但不 sync -> 闭包绝不执行。
+        let ran = Rc::new(RefCell::new(false));
+        let ran_c = Rc::clone(&ran);
+        let unused = Event::guard(move |_b: &mut MockBackend| {
+            *ran_c.borrow_mut() = true;
+            Event::always(EventPriority::Timer, 1)
+        });
+        drop(unused);
+        assert!(!*ran.borrow());
+
+        // 1b. 实际 sync() 时懒求值 guard，经阻塞 wait_until(Deliver) 唤醒并胜出。
+        let mut mb = MockBackend::new(10);
+        mb.script.push_back(MockStep::Deliver {
             at: 25,
             src: MockSrc::Input,
-            payload: "outer",
+            payload: "woke",
         });
-
-        let first = CmlReactor::sync(&mut b, |backend, c| {
-            let now = backend.now();
-            c.deadline(EventPriority::Timer, now + 50, "late");
-            c.base(EventPriority::UserInput, MockSrc::Input, |s| s);
-            Ok(())
+        let woke = Event::guard(|b: &mut MockBackend| {
+            let now = b.now();
+            Event::choose([
+                Event::deadline(EventPriority::Timer, now + 50, "late"),
+                Event::base(EventPriority::UserInput, MockSrc::Input),
+            ])
         })
+        .sync(&mut mb)
         .unwrap();
-        assert_eq!(first, "outer");
+        assert_eq!(woke, "woke");
+        assert_eq!(mb.now, 25);
 
-        // 模拟 Step 5 回调内嵌套重入 sync()。
-        b.ready.push_back((MockSrc::Quit, "inner-quit"));
-        let second = CmlReactor::sync(&mut b, |_, c| {
-            c.base(EventPriority::Critical, MockSrc::Quit, |s| s);
-            c.with_nack("inner-timer", |c| {
-                c.deadline(EventPriority::Timer, 100, "timeout");
-                Ok(())
-            })
-        })
-        .unwrap();
-        assert_eq!(second, "inner-quit");
-        assert_eq!(b.log, vec!["inner-timer:LostChoice"]);
+        // 2. 验证带栈引用的 CmlBackend<'ctx> 与 Event<'a, B, T> 无生命周期阻碍。
+        struct BorrowedBackend<'ctx> {
+            state: &'ctx mut Vec<String>,
+        }
+        impl CmlBackend for BorrowedBackend<'_> {
+            type Time = u64;
+            type Source = u8;
+            type Payload = u8;
+            type Error = ();
+            fn now(&mut self) -> u64 {
+                0
+            }
+            fn try_poll(&mut self, source: u8, _now: u64) -> Result<Option<u8>, ()> {
+                Ok((source == 1).then_some(42))
+            }
+            fn wait_until(&mut self, _: Option<u64>, _: &[u8]) -> Result<WaitStatus, ()> {
+                unreachable!()
+            }
+        }
+
+        let mut log = Vec::new();
+        let mut borrowed = BorrowedBackend { state: &mut log };
+        let ev = Event::choose([
+            Event::base(EventPriority::UserInput, 1),
+            Event::base(EventPriority::ProcessIo, 2)
+                .with_nack(|b: &mut BorrowedBackend<'_>, r| b.state.push(format!("p2:{r:?}"))),
+        ]);
+        assert_eq!(ev.sync(&mut borrowed).unwrap(), 42);
+        assert_eq!(log, vec!["p2:LostChoice"]);
     }
 }
