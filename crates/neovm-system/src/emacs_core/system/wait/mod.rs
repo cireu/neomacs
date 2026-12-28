@@ -21,6 +21,8 @@ use neovm_eval::emacs_core::eval::GnuTimerTimestamp;
 use neovm_eval::emacs_core::reader::KeyboardInputRuntime;
 use neovm_value::error::Flow;
 
+mod cml_interp;
+
 /// Upper bound on the zero-time MINIMUM drain that follows a live read.
 ///
 /// GNU's loop (`process.c:6021-6032`) has no such counter; it returns when the
@@ -2477,6 +2479,7 @@ enum PassSrc {
     ProcessIo,
 }
 
+#[derive(Clone, Copy)]
 enum PassEvent {
     AfterBlockStatus(WaitStatusNotifySite),
     PostBlockRequeued,
@@ -2486,7 +2489,8 @@ enum PassEvent {
     CommandInputStaged,
     BeforeBlockStatus(WaitStatusNotifySite),
     TargetTerminated(ProcessId),
-    ProcessIo(WaitProcessService),
+    /// 进程 I/O 服务载荷留在 `scratch.process_service`，保持 `PassEvent` 紧凑（24B）。
+    ProcessIo,
     PassComplete,
 }
 
@@ -2518,7 +2522,7 @@ impl NonblockingPassBackend<'_> {
     }
 }
 
-impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
+impl cml_interp::WaitInterpOps for NonblockingPassBackend<'_> {
     type Time = ();
     type Source = PassSrc;
     type Payload = PassEvent;
@@ -2601,8 +2605,8 @@ impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
             PassSrc::ProcessIo => Ok(self
                 .scratch
                 .process_service
-                .take()
-                .map(PassEvent::ProcessIo)),
+                .is_some()
+                .then_some(PassEvent::ProcessIo)),
         }
     }
 
@@ -2685,7 +2689,7 @@ fn classify_pass_completion(
 }
 
 impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
-    /// 通过细粒度一等 CML [`Event::choose`] 优先级仲裁驱动一轮非阻塞等待服务：
+    /// 通过细粒度 Tagless Final CML（[`Cml`] + [`CmlInterpreter::sync`]）优先级仲裁驱动一轮非阻塞等待服务：
     /// `P1 AfterBlockStatus / PostBlockRequeued` > `P2 SpecialInput` >
     /// `P3 TimerDue / CommandInputRequeued / CommandInputStaged` >
     /// `P4 BeforeBlockStatus / TargetTerminated / with_nack(ProcessIo)` > `P5 PassComplete`。
@@ -2694,53 +2698,57 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         request: &WaitRequest,
         mut scratch: WaitWakeScratch,
     ) -> Result<WaitServiceOutcome, Flow> {
-        use neomacs_cml::{CmlSyncError, Event, EventPriority};
+        use self::cml_interp::NonblockingPassInterp;
+        use neomacs_cml::{Cml, CmlInterpreter, CmlSyncError, EventPriority};
 
         loop {
             let event = {
-                let mut backend = NonblockingPassBackend {
+                let mut interp = NonblockingPassInterp(NonblockingPassBackend {
                     ctx: self,
                     request,
                     scratch: &mut scratch,
-                };
-                let pass_event = Event::guard(|b: &mut NonblockingPassBackend<'_>| {
-                    Event::choose([
-                        Event::opt(b.scratch.after_block_status.is_some().then(|| {
-                            Event::base(EventPriority::UserInput, PassSrc::AfterBlockStatus)
+                });
+                let c = Cml::<NonblockingPassInterp<NonblockingPassBackend<'_>>>::NEW;
+                // 必须用 `move` 按值捕获 0 字节 `Cml` 见证句柄，避免按引用捕获 `&c` 产生 8 字节堆分配。
+                let pass_expr = c.guard(move |b| {
+                    c.choose([
+                        c.opt(b.scratch.after_block_status.is_some().then(|| {
+                            c.base(EventPriority::UserInput, PassSrc::AfterBlockStatus)
                         })),
-                        Event::opt((!b.scratch.post_block_requeued_checked).then(|| {
-                            Event::base(EventPriority::UserInput, PassSrc::PostBlockRequeued)
+                        c.opt((!b.scratch.post_block_requeued_checked).then(|| {
+                            c.base(EventPriority::UserInput, PassSrc::PostBlockRequeued)
                         })),
-                        Event::opt((!b.scratch.special_serviced).then(|| {
-                            Event::base(EventPriority::SystemNotification, PassSrc::SpecialInput)
+                        c.opt((!b.scratch.special_serviced).then(|| {
+                            c.base(EventPriority::SystemNotification, PassSrc::SpecialInput)
                         })),
-                        Event::opt((b.scratch.timers_pending && b.request.runs_timers()).then(
-                            || Event::base(EventPriority::Timer, PassSrc::TimerDue),
-                        )),
-                        Event::base(EventPriority::Timer, PassSrc::CommandInputRequeued),
-                        Event::opt(
+                        c.opt((b.scratch.timers_pending && b.request.runs_timers()).then(|| {
+                            c.base(EventPriority::Timer, PassSrc::TimerDue)
+                        })),
+                        c.base(EventPriority::Timer, PassSrc::CommandInputRequeued),
+                        c.opt(
                             (!b.scratch.staged_input_checked
                                 && b.request.keyboard.input_query().is_some())
                             .then(|| {
-                                Event::base(EventPriority::Timer, PassSrc::CommandInputStaged)
+                                c.base(EventPriority::Timer, PassSrc::CommandInputStaged)
                             }),
                         ),
-                        Event::opt(b.scratch.before_block_status.is_some().then(|| {
-                            Event::base(EventPriority::ProcessIo, PassSrc::BeforeBlockStatus)
+                        c.opt(b.scratch.before_block_status.is_some().then(|| {
+                            c.base(EventPriority::ProcessIo, PassSrc::BeforeBlockStatus)
                         })),
-                        Event::opt(b.scratch.process_service.is_some().then(|| {
-                            Event::choose([
-                                Event::base(EventPriority::ProcessIo, PassSrc::TargetTerminated),
-                                Event::base(EventPriority::ProcessIo, PassSrc::ProcessIo)
-                                    .with_nack(|b: &mut NonblockingPassBackend<'_>, reason| {
+                        c.opt(b.scratch.process_service.is_some().then(|| {
+                            c.choose([
+                                c.base(EventPriority::ProcessIo, PassSrc::TargetTerminated),
+                                c.base(EventPriority::ProcessIo, PassSrc::ProcessIo).with_nack(
+                                    |b, reason| {
                                         b.invalidate_process_scratch(reason);
-                                    }),
+                                    },
+                                ),
                             ])
                         })),
-                        Event::always(EventPriority::Render, PassEvent::PassComplete),
+                        c.always(EventPriority::Render, PassEvent::PassComplete),
                     ])
                 });
-                match pass_event.sync(&mut backend) {
+                match interp.sync(pass_expr) {
                     Ok(ev) => ev,
                     Err(CmlSyncError::Backend(flow)) => return Err(flow),
                     Err(CmlSyncError::NoArmedEvents | CmlSyncError::TooManyNackScopes) => {
@@ -2816,9 +2824,11 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     scratch.outcome.target_drain = WaitTargetDrain::Finished;
                     scratch.outcome.absorb_process_activity(drained);
                 }
-                PassEvent::ProcessIo(service) => {
-                    scratch.ensure_quit_serviced(self, request)?;
-                    scratch.dispatch_process_io(self, request, service)?;
+                PassEvent::ProcessIo => {
+                    if let Some(service) = scratch.process_service.take() {
+                        scratch.ensure_quit_serviced(self, request)?;
+                        scratch.dispatch_process_io(self, request, service)?;
+                    }
                 }
                 PassEvent::PassComplete => {
                     scratch.ensure_quit_serviced(self, request)?;
@@ -2867,9 +2877,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         &mut self,
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
-        use neomacs_cml::{
-            CmlBackend, CmlSyncError, Event, EventPriority, WaitStatus,
-        };
+        use self::cml_interp::{BlockingWaitInterp, WaitInterpOps};
+        use neomacs_cml::{Cml, CmlInterpreter, CmlSyncError, EventPriority, WaitStatus};
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum BlockWaitSrc {
@@ -2877,11 +2886,13 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             OsBlock,
         }
 
+        /// 阻塞等待结算结果：`Blocked` 的实际载荷留在 `pending_block`，保持本枚举仅 2 字节。
+        #[derive(Clone, Copy)]
         enum BlockWaitTurn {
             Immediate(WaitCompletion),
             FlushCoalescedRedisplay,
             ZeroTimeoutBlock { shortened_by_timer: bool },
-            Blocked(WaitBlockActivity, WaitTimeoutChoice),
+            Blocked,
         }
 
         struct BlockingWaitCmlBackend<'a> {
@@ -2894,7 +2905,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             pending_block: Option<(WaitBlockActivity, WaitTimeoutChoice)>,
         }
 
-        impl CmlBackend for BlockingWaitCmlBackend<'_> {
+        impl WaitInterpOps for BlockingWaitCmlBackend<'_> {
             type Time = Instant;
             type Source = BlockWaitSrc;
             type Payload = BlockWaitTurn;
@@ -2917,10 +2928,9 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     .then_some(BlockWaitTurn::Immediate(
                         WaitCompletion::CommandInputPending,
                     ))),
-                    BlockWaitSrc::OsBlock => Ok(self
-                        .pending_block
-                        .take()
-                        .map(|(a, c)| BlockWaitTurn::Blocked(a, c))),
+                    BlockWaitSrc::OsBlock => {
+                        Ok(self.pending_block.is_some().then_some(BlockWaitTurn::Blocked))
+                    }
                 }
             }
 
@@ -3150,10 +3160,11 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     .flatten()
                     .and_then(|d| turn_now.checked_add(d));
 
-                    let wait_event = Event::choose([
-                        Event::base(EventPriority::Critical, BlockWaitSrc::PendingQuitChar),
-                        Event::base(EventPriority::UserInput, BlockWaitSrc::OsBlock),
-                        Event::opt_deadline(
+                    let c = Cml::<BlockingWaitInterp<BlockingWaitCmlBackend<'_>>>::NEW;
+                    let wait_expr = c.choose([
+                        c.base(EventPriority::Critical, BlockWaitSrc::PendingQuitChar),
+                        c.base(EventPriority::UserInput, BlockWaitSrc::OsBlock),
+                        c.opt_deadline(
                             EventPriority::Timer,
                             match request.deadline {
                                 WaitDeadline::Until { instant, .. } => Some(instant),
@@ -3161,49 +3172,49 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                             },
                             BlockWaitTurn::Immediate(WaitCompletion::DeadlineElapsed),
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::Timer,
                             request.extra_deadlines.key_echo,
                             BlockWaitTurn::Immediate(WaitCompletion::KeyEchoDue),
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::Timer,
                             request.extra_deadlines.idle_auto_save,
                             BlockWaitTurn::Immediate(WaitCompletion::IdleAutoSaveDue),
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::Timer,
                             coalesce_at,
                             BlockWaitTurn::FlushCoalescedRedisplay,
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::Timer,
                             gnu_timer_at,
                             BlockWaitTurn::ZeroTimeoutBlock {
                                 shortened_by_timer: true,
                             },
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::ProcessIo,
                             periodic_poll_at,
                             BlockWaitTurn::ZeroTimeoutBlock {
                                 shortened_by_timer: false,
                             },
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::ProcessIo,
                             adaptive_read_at,
                             BlockWaitTurn::ZeroTimeoutBlock {
                                 shortened_by_timer: false,
                             },
                         ),
-                        Event::opt_deadline(
+                        c.opt_deadline(
                             EventPriority::Render,
                             request.extra_deadlines.display_idle,
                             BlockWaitTurn::Immediate(WaitCompletion::DisplayIdleMaintenanceDue),
                         ),
                     ]);
-                    let mut backend = BlockingWaitCmlBackend {
+                    let mut interp = BlockingWaitInterp(BlockingWaitCmlBackend {
                         ctx: self,
                         request: &request,
                         fd_release_guard: &mut fd_release_guard,
@@ -3211,14 +3222,15 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                         effective_finite_deadline,
                         gnu_timer_at,
                         pending_block: None,
-                    };
-                    let turn = match wait_event.sync(&mut backend) {
+                    });
+                    let turn = match interp.sync(wait_expr) {
                         Ok(turn) => turn,
                         Err(CmlSyncError::Backend(flow)) => return Err(flow),
                         Err(CmlSyncError::NoArmedEvents | CmlSyncError::TooManyNackScopes) => {
                             unreachable!("阻塞等待始终武装 PendingQuitChar 与 OsBlock")
                         }
                     };
+                    let blocked_payload = interp.pending_block.take();
 
                     match turn {
                         BlockWaitTurn::Immediate(completion) => {
@@ -3261,7 +3273,9 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                                 zero_wait_skips,
                             };
                         }
-                        BlockWaitTurn::Blocked(activity, wait_timeout) => {
+                        BlockWaitTurn::Blocked => {
+                            let (activity, wait_timeout) = blocked_payload
+                                .expect("OsBlock 胜出时 pending_block 必然就绪");
                             let zero_wait_skips = if wait_timeout.duration.is_zero()
                                 && request.target_process().is_none()
                             {
