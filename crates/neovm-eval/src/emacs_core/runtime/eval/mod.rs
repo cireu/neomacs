@@ -69,7 +69,7 @@ pub(crate) use neovm_value::tagged::gc::condition_snapshots::{
 use neovm_value::tagged::header::{CLOSURE_ARGLIST, SubrDispatchKind, SubrInteractivity};
 use neovm_value::value::*;
 
-pub mod cml;
+pub use neomacs_cml as cml;
 pub mod data;
 pub mod protocol;
 // Frontend input protocol and state re-homed under the eval manifest

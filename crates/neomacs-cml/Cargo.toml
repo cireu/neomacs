@@ -1,0 +1,14 @@
+[package]
+name = "neomacs-cml"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "First-class Concurrent ML (CML) event combinators and single-threaded priority synchronizer for Neomacs"
+
+[dependencies]
+smallvec.workspace = true
+
+[lints]
+workspace = true

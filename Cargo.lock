@@ -3905,6 +3905,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "neomacs-cml"
+version = "0.0.22"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
 name = "neomacs-diagnostics"
 version = "0.0.22"
 dependencies = [
@@ -4505,6 +4512,7 @@ dependencies = [
  "enum-map",
  "libc",
  "malachite",
+ "neomacs-cml",
  "neomacs-display-protocol",
  "neomacs-video-model",
  "neovm-edit",
@@ -4586,6 +4594,7 @@ dependencies = [
  "md-5",
  "memchr",
  "memmap2",
+ "neomacs-cml",
  "neomacs-display-protocol",
  "neomacs-infra",
  "neomacs-test-env",
@@ -4670,6 +4679,7 @@ dependencies = [
  "libc",
  "libloading 0.9.0",
  "malachite",
+ "neomacs-cml",
  "neomacs-test-env",
  "neovm-edit",
  "neovm-eval",

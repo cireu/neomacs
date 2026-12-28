@@ -3,6 +3,7 @@ members = [
     "crates/neomacs",
     "crates/neomacs-terminfo",
     "crates/neomacs-allocator",
+    "crates/neomacs-cml",
     "crates/neomacs-diagnostics",
     "crates/neomacs-logging",
     "crates/neomacs-display-protocol",
@@ -102,6 +103,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 # Internal crates
 neomacs-terminfo = { path = "crates/neomacs-terminfo" }
 neomacs-allocator = { path = "crates/neomacs-allocator" }
+neomacs-cml = { path = "crates/neomacs-cml" }
 neovm-core = { path = "crates/neovm-core", default-features = false }
 neovm-display-identity = { path = "crates/neovm-display-identity", default-features = false }
 neovm-gnu-ledgers = { path = "crates/neovm-gnu-ledgers", default-features = false }

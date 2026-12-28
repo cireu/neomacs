@@ -33,6 +33,7 @@ pkg-config.workspace = true
 
 [dependencies]
 rodio = { version = "0.20", optional = true }
+neomacs-cml.workspace = true
 neovm-value = { path = "../neovm-value", default-features = false }
 neovm-edit = { path = "../neovm-edit", default-features = false }
 neovm-text = { path = "../neovm-text", default-features = false }

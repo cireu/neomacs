@@ -1775,7 +1775,7 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                     && self.processes_mut().suspend_tls_handshake_polling(id)
             })
             .collect();
-        let mut tls_guard = neovm_eval::emacs_core::eval::cml::NackGuard::new(
+        let mut tls_guard = neomacs_cml::NackGuard::new(
             (&mut *self, suspended),
             |(ctx, suspended), _| {
                 for id in suspended {
@@ -1862,7 +1862,7 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         wait_time: Duration,
         fd_release_guard: &mut neovm_eval::emacs_core::eval::WaitFdClaimReleaseGuard,
     ) -> Result<WaitBlockActivity, Flow> {
-        use neovm_eval::emacs_core::eval::cml::NackGuard;
+        use neomacs_cml::NackGuard;
 
         // GNU computes this thread's select masks afresh for each select
         // (src/process.c:585-676): reads that a wait of another thread
@@ -2496,8 +2496,8 @@ struct NonblockingPassBackend<'a> {
 impl NonblockingPassBackend<'_> {
     /// 高优先级 Lisp 回调胜出或异常展开时使过期的进程 `Ready(events)` 快照失效（GNU `process.c:6025-6034`）；
     /// `SelectTurn::Switched` 的受限掩码保持受限，绝不扩宽为全量轮询（R1B1/R1C）。
-    fn invalidate_process_scratch(&mut self, reason: neovm_eval::emacs_core::eval::cml::NackReason) {
-        use neovm_eval::emacs_core::eval::cml::NackReason;
+    fn invalidate_process_scratch(&mut self, reason: neomacs_cml::NackReason) {
+        use neomacs_cml::NackReason;
         match reason {
             NackReason::Unwound | NackReason::Closed => self.scratch.process_service = None,
             NackReason::LostChoice | NackReason::Cancelled | NackReason::TimedOut => {
@@ -2515,7 +2515,7 @@ impl NonblockingPassBackend<'_> {
     }
 }
 
-impl neovm_eval::emacs_core::eval::cml::CmlBackend for NonblockingPassBackend<'_> {
+impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
     type Time = ();
     type Source = PassSrc;
     type Payload = PassEvent;
@@ -2597,7 +2597,7 @@ impl neovm_eval::emacs_core::eval::cml::CmlBackend for NonblockingPassBackend<'_
         &mut self,
         _min_deadline: Option<()>,
         _armed_sources: &[PassSrc],
-    ) -> Result<neovm_eval::emacs_core::eval::cml::WaitStatus, Flow> {
+    ) -> Result<neomacs_cml::WaitStatus, Flow> {
         unreachable!("非阻塞 pass 始终武装 P5 PassComplete 保底臂，不会进入阻塞")
     }
 }
@@ -2637,7 +2637,7 @@ fn with_adaptive_skip_guard<T>(
     skips: Vec<ProcessId>,
     f: impl FnOnce(&mut neovm_eval::emacs_core::eval::Context) -> Result<T, Flow>,
 ) -> Result<T, Flow> {
-    let mut guard = neovm_eval::emacs_core::eval::cml::NackGuard::new(
+    let mut guard = neomacs_cml::NackGuard::new(
         (&mut *ctx, skips),
         |(ctx, skips), _| {
             if !skips.is_empty() {
@@ -2681,7 +2681,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         request: &WaitRequest,
         mut scratch: WaitWakeScratch,
     ) -> Result<WaitServiceOutcome, Flow> {
-        use neovm_eval::emacs_core::eval::cml::{CmlSyncError, Event, EventPriority};
+        use neomacs_cml::{CmlSyncError, Event, EventPriority};
 
         loop {
             let event = {
@@ -2817,7 +2817,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         &mut self,
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
-        use neovm_eval::emacs_core::eval::cml::{
+        use neomacs_cml::{
             CmlBackend, CmlSyncError, Event, EventPriority, WaitStatus,
         };
 

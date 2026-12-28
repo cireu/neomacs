@@ -1953,7 +1953,7 @@ impl NativePopupSession<'_> {
         // not paint through the popup before teardown.
         ctx.try_specbind_or_unwind_to(specpdl_count, intern("inhibit-redisplay"), Value::T)?;
 
-        let mut popup_guard = neovm_eval::emacs_core::eval::cml::NackGuard::new(
+        let mut popup_guard = neomacs_cml::NackGuard::new(
             (&mut *ctx, neomacs_display_protocol::menu::MenuToken::fresh()),
             |(ctx, token), _reason| {
                 let _ = ctx.hide_popup_menu_host(token);
@@ -1991,10 +1991,10 @@ impl NativePopupSession<'_> {
                 let _ = ctx.hide_popup_menu_host(token);
             }
             Ok(_) => {
-                popup_guard.cancel(neovm_eval::emacs_core::eval::cml::NackReason::Cancelled);
+                popup_guard.cancel(neomacs_cml::NackReason::Cancelled);
             }
             Err(_) => {
-                popup_guard.cancel(neovm_eval::emacs_core::eval::cml::NackReason::Unwound);
+                popup_guard.cancel(neomacs_cml::NackReason::Unwound);
             }
         }
         let result = ctx.unbind_to_with_result(specpdl_count, result);
