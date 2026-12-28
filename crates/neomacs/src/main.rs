@@ -3585,6 +3585,264 @@ impl DisplayHost for PrimaryWindowDisplayHost {
             .map_err(|error| format!("display debug state JSON encode failed: {error}"))
     }
 
+    fn w32_get_ime_open_status(&mut self, frame_id: FrameId) -> Option<bool> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::GetOpenStatus { frame, reply },
+            )),
+            "failed to query Windows IME open status",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    fn w32_set_ime_open_status(&mut self, frame_id: FrameId, open: bool) {
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        if let Err(err) = self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::SetOpenStatus { frame, open },
+            )),
+            "failed to set Windows IME open status",
+        ) {
+            tracing::warn!("{err}");
+        }
+    }
+
+    fn w32_get_keyboard_layout(&mut self) -> Option<(u16, u16)> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::GetKeyboardLayout { reply },
+            )),
+            "failed to query Windows keyboard layout",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    fn w32_set_keyboard_layout(&mut self, lang_id: u16, layout_id: u16) -> Option<(u16, u16)> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::SetKeyboardLayout {
+                    lang_id,
+                    layout_id,
+                    reply,
+                },
+            )),
+            "failed to set Windows keyboard layout",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    fn w32_query_ime_snapshot(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Option<neomacs_display_protocol::ime::W32ImeSnapshot> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::QuerySnapshot { frame, reply },
+            )),
+            "failed to query Windows IME snapshot",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    fn w32_suspend_ime_to_ascii(
+        &mut self,
+        frame_id: FrameId,
+        strategy: neomacs_display_protocol::ime::W32AsciiSwitchStrategy,
+        cancel_preedit: bool,
+    ) -> Option<neomacs_display_protocol::ime::W32ImeSnapshot> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::SuspendToAscii {
+                    frame,
+                    strategy,
+                    cancel_preedit,
+                    reply,
+                },
+            )),
+            "failed to suspend Windows IME to ASCII",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
+    fn w32_apply_ime_target(
+        &mut self,
+        frame_id: FrameId,
+        target: neomacs_display_protocol::ime::W32ImeTargetState,
+        cancel_preedit: bool,
+    ) -> bool {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return false;
+        }
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        let (reply, received) = crossbeam_channel::bounded(1);
+        if self
+            .send_render_command(
+                RenderCommand::Window(WindowCommand::W32Ime(
+                    neomacs_display_runtime::thread_comm::W32ImeCommand::ApplyTargetState {
+                        frame,
+                        target,
+                        cancel_preedit,
+                        reply,
+                    },
+                )),
+                "failed to apply Windows IME target state",
+            )
+            .is_err()
+        {
+            return false;
+        }
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or(false)
+    }
+
+    fn w32_cancel_ime_composition(&mut self, frame_id: FrameId) {
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        if let Err(err) = self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::CancelComposition { frame },
+            )),
+            "failed to cancel Windows IME composition",
+        ) {
+            tracing::warn!("{err}");
+        }
+    }
+
+    fn w32_set_focus_ime_policy(
+        &mut self,
+        policy: neomacs_display_protocol::ime::W32FocusImePolicy,
+    ) {
+        if let Err(err) = self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::SetFocusPolicy { policy },
+            )),
+            "failed to update Windows focus IME policy",
+        ) {
+            tracing::warn!("{err}");
+        }
+    }
+
+    fn native_frame_window_id(&mut self, frame_id: FrameId) -> Option<u64> {
+        if self
+            .gui_startup
+            .as_ref()
+            .is_some_and(|startup| startup.publisher.is_waiting())
+        {
+            return None;
+        }
+        let frame = if self.primary_frame.id() == Some(frame_id) {
+            FrameRef::Primary
+        } else {
+            FrameRef::Frame(frame_id.0)
+        };
+        let (reply, received) = crossbeam_channel::bounded(1);
+        self.send_render_command(
+            RenderCommand::Window(WindowCommand::W32Ime(
+                neomacs_display_runtime::thread_comm::W32ImeCommand::GetNativeWindowId {
+                    frame,
+                    reply,
+                },
+            )),
+            "failed to query native frame window id",
+        )
+        .ok()?;
+        received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+    }
+
     fn begin_video_measurement_epoch(
         &self,
     ) -> Result<neomacs_video_model::VideoDiagnostics, String> {

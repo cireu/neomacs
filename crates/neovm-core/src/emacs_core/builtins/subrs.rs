@@ -77,6 +77,7 @@ pub(crate) fn localized_subr_catalog() -> Vec<SubrBatch> {
     batches.push(crate::emacs_core::neo::effects::SUBRS);
     batches.push(crate::emacs_core::neo::modifiers::SUBRS);
     batches.push(crate::emacs_core::neo::chrome::SUBRS);
+    batches.push(crate::emacs_core::neo::ime::SUBRS);
     batches.push(stage(SubrSegment::Stage13));
     batches.push(stage(SubrSegment::Stage14));
     batches.push(stage(SubrSegment::Stage15));

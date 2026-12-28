@@ -5,6 +5,8 @@ pub mod chrome;
 #[doc(hidden)]
 pub mod effects;
 #[doc(hidden)]
+pub mod ime;
+#[doc(hidden)]
 pub mod modifiers;
 #[doc(hidden)]
 pub mod terminal;

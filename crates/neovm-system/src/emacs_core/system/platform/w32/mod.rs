@@ -8,6 +8,13 @@
 
 pub(crate) mod filesystem;
 #[cfg(windows)]
+pub(crate) mod ime;
+#[cfg(windows)]
+pub(crate) use ime::{
+    w32_get_ime_open_status, w32_get_keyboard_layout, w32_get_valid_keyboard_layouts,
+    w32_set_ime_open_status, w32_set_keyboard_layout,
+};
+#[cfg(windows)]
 pub(crate) use neovm_value::system_vocab::w32_security as security;
 #[cfg(all(windows, not(feature = "test-support")))]
 pub(crate) mod select;

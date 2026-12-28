@@ -889,6 +889,17 @@ pub(crate) const POST_P3_WORLD_REGISTRATIONS: &[&str] = &[
     "w32-selection-exists-p",
     "w32-selection-targets",
     "w32--get-clipboard-data-media",
+    "w32-get-ime-open-status",
+    "w32-set-ime-open-status",
+    "w32-get-valid-keyboard-layouts",
+    "w32-get-keyboard-layout",
+    "w32-set-keyboard-layout",
+    "neomacs-w32-ime-state",
+    "neomacs-w32-set-ime-state",
+    "neomacs-w32-ime-cancel-composition",
+    "neomacs-w32-set-focus-ime-policy",
+    "neomacs-ime-set-prefix-policy",
+    "neomacs-ime-prefix-policy",
 ];
 
 /// Canonical P3 totals over the 1,718 classified names (18 retired `TierI::*`

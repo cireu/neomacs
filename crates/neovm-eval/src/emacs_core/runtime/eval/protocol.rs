@@ -1172,6 +1172,69 @@ pub trait DisplayHost {
     fn capture_display_debug_state(&self) -> Result<String, String> {
         Err("live GUI display debug capture is unavailable on this display host".to_owned())
     }
+
+    // ---- Windows 原生 IME 与窗口句柄协议（默认空实现以保持非 Windows/测试 host 兼容） ----
+
+    /// 读取指定 GUI frame 的 GNU 语义 Windows IME OpenStatus（`w32-get-ime-open-status`）。
+    fn w32_get_ime_open_status(&mut self, _frame_id: FrameId) -> Option<bool> {
+        None
+    }
+
+    /// 设置指定 GUI frame 的 GNU 语义 Windows IME OpenStatus（`w32-set-ime-open-status`）。
+    fn w32_set_ime_open_status(&mut self, _frame_id: FrameId, _open: bool) {}
+
+    /// 查询 UI 线程当前激活的 Windows 键盘布局 `(lang_id, layout_id)`（`w32-get-keyboard-layout`）。
+    fn w32_get_keyboard_layout(&mut self) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// 在 UI 线程激活指定 Windows 键盘布局，成功返回实际激活的 `(lang_id, layout_id)`。
+    fn w32_set_keyboard_layout(&mut self, _lang_id: u16, _layout_id: u16) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// 查询指定 GUI frame 的完整 Windows IME 快照（HKL + OpenStatus + ConversionMode + SentenceMode）。
+    fn w32_query_ime_snapshot(
+        &mut self,
+        _frame_id: FrameId,
+    ) -> Option<neomacs_display_protocol::ime::W32ImeSnapshot> {
+        None
+    }
+
+    /// 原子保存原 IME 快照并切到英文/ASCII 态（供前缀键护盾和显式切英命令使用）。
+    fn w32_suspend_ime_to_ascii(
+        &mut self,
+        _frame_id: FrameId,
+        _strategy: neomacs_display_protocol::ime::W32AsciiSwitchStrategy,
+        _cancel_preedit: bool,
+    ) -> Option<neomacs_display_protocol::ime::W32ImeSnapshot> {
+        None
+    }
+
+    /// 将指定 GUI frame 的 IME 切换到目标态（ASCII / Native / 快照恢复）。
+    fn w32_apply_ime_target(
+        &mut self,
+        _frame_id: FrameId,
+        _target: neomacs_display_protocol::ime::W32ImeTargetState,
+        _cancel_preedit: bool,
+    ) -> bool {
+        false
+    }
+
+    /// 取消指定 GUI frame 正在进行的 IME 组合并清除渲染层 preedit。
+    fn w32_cancel_ime_composition(&mut self, _frame_id: FrameId) {}
+
+    /// 更新 UI 线程本地焦点自动关/防抖恢复系统 IME 策略。
+    fn w32_set_focus_ime_policy(
+        &mut self,
+        _policy: neomacs_display_protocol::ime::W32FocusImePolicy,
+    ) {
+    }
+
+    /// 查询指定 GUI frame 对应的原生窗口句柄数值（Windows 上为 `HWND as u64`，用于 `'window-id`）。
+    fn native_frame_window_id(&mut self, _frame_id: FrameId) -> Option<u64> {
+        None
+    }
 }
 
 /// Typed request crossing from frame-local face state into native font

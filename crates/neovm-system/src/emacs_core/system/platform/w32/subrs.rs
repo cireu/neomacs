@@ -57,4 +57,26 @@ neovm_eval::emacs_core::subr::define_subrs! {
         NativeFn::ContextVec(w32_get_clipboard_data_media),
         SubrArity::new(3, Some(3)),
     )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed0(
+        "w32-get-ime-open-status",
+        w32_get_ime_open_status,
+    )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "w32-set-ime-open-status",
+        w32_set_ime_open_status,
+        FixedMin1::One,
+    )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed0(
+        "w32-get-valid-keyboard-layouts",
+        w32_get_valid_keyboard_layouts,
+    )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed0(
+        "w32-get-keyboard-layout",
+        w32_get_keyboard_layout,
+    )),
+    neovm_eval::emacs_core::subr::world_subr!(SubrSpec::fixed1(
+        "w32-set-keyboard-layout",
+        w32_set_keyboard_layout,
+        FixedMin1::One,
+    )),
 }

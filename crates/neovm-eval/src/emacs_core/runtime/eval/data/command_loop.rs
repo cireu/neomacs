@@ -1692,6 +1692,19 @@ impl ReadCharInputPendingLatch {
     }
 }
 
+/// 进入前缀键等待态时持有的系统 IME 租约（纯 Rust 值类型，不引入额外 GC 根）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixImeLease {
+    /// 触发前缀护盾时选中的 GUI frame。
+    pub frame_id: FrameId,
+    /// 进入前缀前保存的原生 IME 快照，供退出或命令完成后按策略恢复。
+    pub saved_snapshot: neomacs_display_protocol::ime::W32ImeSnapshot,
+    /// 进入前缀前系统 IME 是否处于中文/打开态（仅当原本为中文时才需要恢复）。
+    pub was_native_or_open: bool,
+    /// 获取租约时生效的策略快照。
+    pub policy: neomacs_display_protocol::ime::PrefixImePolicy,
+}
+
 /// State of the command loop.
 pub struct CommandLoop {
     /// Keyboard-local runtime state.
@@ -1732,6 +1745,14 @@ pub struct CommandLoop {
     /// should scale idle auto-save latency from the edited buffer, not from
     /// the tiny minibuffer (`src/keyboard.c:229,2939-2941`).
     pub(crate) last_non_minibuffer_size: usize,
+    /// 前缀键自动切英策略（默认 `Disabled`，保持 100% GNU Emacs 默认行为）。
+    pub prefix_ime_policy: neomacs_display_protocol::ime::PrefixImePolicy,
+    /// 前缀键护盾切英所用的 Windows IMM32 切换策略。
+    pub prefix_ime_ascii_strategy: neomacs_display_protocol::ime::W32AsciiSwitchStrategy,
+    /// 当前正在 `read_key_sequence_inner` 内部激活的前缀 IME 租约（防重入覆盖原快照）。
+    pub active_prefix_ime_lease: Option<PrefixImeLease>,
+    /// 完整键序列提交后移交给 `command_loop_1`、等待 `post-command-hook` 结算的 IME 租约。
+    pub pending_command_ime_lease: Option<PrefixImeLease>,
 }
 
 impl CommandLoop {
@@ -1764,6 +1785,11 @@ impl CommandLoop {
             last_auto_save_input_events: 0,
             timers_run: 0,
             last_non_minibuffer_size: 0,
+            prefix_ime_policy: neomacs_display_protocol::ime::PrefixImePolicy::Disabled,
+            prefix_ime_ascii_strategy:
+                neomacs_display_protocol::ime::W32AsciiSwitchStrategy::default(),
+            active_prefix_ime_lease: None,
+            pending_command_ime_lease: None,
         }
     }
 

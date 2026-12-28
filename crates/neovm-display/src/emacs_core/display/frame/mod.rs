@@ -2279,12 +2279,32 @@ pub fn builtin_frame_parameter(
     let Some(param_key) = FrameParamKey::from_symbol_value(args[1]) else {
         return Ok(Value::NIL);
     };
-    let frame = eval
-        .frame_manager()
-        .get(fid)
-        .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
+    let (val, is_gui_frame) = {
+        let frame = eval
+            .frame_manager()
+            .get(fid)
+            .ok_or_else(|| signal("error", vec![Value::string("Frame not found")]))?;
+        (
+            frame_parameter_value(frame, param_key),
+            frame.effective_window_system().is_some(),
+        )
+    };
+    if val.is_nil()
+        && is_gui_frame
+        && matches!(
+            args[1].as_symbol_name(eval.symbol_mode()),
+            Some("window-id" | "outer-window-id")
+        )
+        && let Some(hwnd) = eval
+            .with_reclaim_suspended_for_display_host("frame-parameter-window-id", |host| {
+                host.native_frame_window_id(fid)
+            })
+            .flatten()
+    {
+        return Ok(Value::string(hwnd.to_string()));
+    }
 
-    Ok(frame_parameter_value(frame, param_key))
+    Ok(val)
 }
 
 /// `(frame-parameters &optional FRAME)` -> alist.
@@ -2381,6 +2401,9 @@ pub fn builtin_frame_parameters(
             Value::list(buried),
         ));
     }
+    let mut has_window_id = false;
+    let mut has_outer_window_id = false;
+    let is_gui_frame = frame.effective_window_system().is_some();
     // User parameters.
     for (k, v) in &frame.parameters {
         if frame.effective_window_system().is_none()
@@ -2401,12 +2424,33 @@ pub fn builtin_frame_parameters(
         if k.as_symbol_name(symbol_mode) == Some("font-parameter") {
             continue;
         }
+        match k.as_symbol_name(symbol_mode) {
+            Some("window-id") if !v.is_nil() => has_window_id = true,
+            Some("outer-window-id") if !v.is_nil() => has_outer_window_id = true,
+            _ => {}
+        }
         let value = k
             .as_symbol_id(symbol_mode)
             .and_then(FrameParam::from_symbol_id)
             .filter(|param| *param == FrameParam::Font)
             .map_or(*v, |_| super::font::public_frame_font_parameter_value(*v));
         pairs.push(Value::cons(*k, value));
+    }
+    if is_gui_frame
+        && (!has_window_id || !has_outer_window_id)
+        && let Some(hwnd) = eval
+            .with_reclaim_suspended_for_display_host("frame-parameters-window-id", |host| {
+                host.native_frame_window_id(fid)
+            })
+            .flatten()
+    {
+        let id_str = Value::string(hwnd.to_string());
+        if !has_window_id {
+            pairs.push(Value::cons(Value::symbol("window-id"), id_str));
+        }
+        if !has_outer_window_id {
+            pairs.push(Value::cons(Value::symbol("outer-window-id"), id_str));
+        }
     }
     Ok(Value::list(pairs))
 }

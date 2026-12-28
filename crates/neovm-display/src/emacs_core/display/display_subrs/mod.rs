@@ -2269,6 +2269,7 @@ pub fn register_effects_modifiers_chrome(ctx: &mut Context) {
     crate::emacs_core::neo::effects::register_subrs(ctx);
     crate::emacs_core::neo::modifiers::register_subrs(ctx);
     crate::emacs_core::neo::chrome::register_subrs(ctx);
+    crate::emacs_core::neo::ime::register_subrs(ctx);
 }
 
 /// Canonical display step `window_discard_buffer_from_window` (4 registrations).
