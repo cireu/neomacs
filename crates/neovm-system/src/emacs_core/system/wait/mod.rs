@@ -408,6 +408,7 @@ impl WaitQuitPolicy {
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 struct WaitRequest {
     deadline: WaitDeadline,
+    extra_deadlines: neovm_eval::emacs_core::eval::input_hooks::CommandInputDeadlines,
     keyboard: KeyboardWaitPolicy,
     processes: ProcessWaitPolicy,
     timers: TimerWaitPolicy,
@@ -459,6 +460,7 @@ impl WaitRequest {
     ) -> Self {
         Self {
             deadline,
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ServiceSpecialOnly,
             processes,
             timers,
@@ -527,6 +529,7 @@ impl WaitRequest {
     fn read_command_input(deadline: WaitDeadline) -> Self {
         Self {
             deadline,
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ReadCommandInput,
             processes: ProcessWaitPolicy::ServiceAny,
             timers: TimerWaitPolicy::Run,
@@ -553,6 +556,7 @@ impl WaitRequest {
     fn service_once(redisplay: bool) -> Self {
         Self {
             deadline: WaitDeadline::Poll,
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ServiceSpecialOnly,
             processes: ProcessWaitPolicy::ServiceAny,
             timers: TimerWaitPolicy::Run,
@@ -568,6 +572,7 @@ impl WaitRequest {
     fn input_pending_poll(timers: TimerWaitPolicy) -> Self {
         Self {
             deadline: WaitDeadline::Poll,
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::YieldOnCommandInput,
             processes: ProcessWaitPolicy::None,
             timers,
@@ -595,6 +600,7 @@ impl WaitRequest {
     fn timer_service(redisplay: bool) -> Self {
         Self {
             deadline: WaitDeadline::Poll,
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ServiceSpecialOnly,
             processes: ProcessWaitPolicy::None,
             timers: TimerWaitPolicy::Run,
@@ -614,6 +620,7 @@ impl WaitRequest {
     fn sleep_until(deadline: Instant) -> Self {
         Self {
             deadline: WaitDeadline::until(deadline),
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ServiceSpecialOnly,
             processes: ProcessWaitPolicy::ServiceAny,
             timers: TimerWaitPolicy::Run,
@@ -631,6 +638,7 @@ impl WaitRequest {
     ) -> Self {
         Self {
             deadline: WaitDeadline::for_duration_with_timer_deadline(duration, timer_deadline),
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::ServiceSpecialOnly,
             processes: ProcessWaitPolicy::ServiceAny,
             timers: TimerWaitPolicy::Run,
@@ -646,6 +654,7 @@ impl WaitRequest {
     fn resize_ack(deadline: Instant) -> Self {
         Self {
             deadline: WaitDeadline::until(deadline),
+            extra_deadlines: Default::default(),
             keyboard: KeyboardWaitPolicy::WaitForSpecialInput,
             processes: ProcessWaitPolicy::None,
             timers: TimerWaitPolicy::Suppress,
@@ -806,13 +815,62 @@ impl WaitRequest {
         self.processes.target_process()
     }
 
-    #[cfg_attr(feature = "test-support", visibility::make(pub))]
-    fn poll_or_deadline_elapsed(self, now: Instant) -> bool {
-        matches!(self.deadline, WaitDeadline::Poll) || self.deadline.expired(now)
+    fn effective_finite_deadline(self) -> Option<Instant> {
+        let base = match self.deadline {
+            WaitDeadline::Until { instant, .. } => Some(instant),
+            WaitDeadline::Poll | WaitDeadline::Forever => None,
+        };
+        [base, self.extra_deadlines.earliest()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    fn deadline_elapsed(self, now: Instant) -> bool {
-        self.deadline.expired(now)
+    fn effective_timer_deadline(self, now: Instant) -> Option<GnuTimerTimestamp> {
+        let earliest = self.effective_finite_deadline()?;
+        if let WaitDeadline::Until {
+            instant,
+            timer_deadline,
+        } = self.deadline
+            && earliest == instant
+        {
+            return Some(timer_deadline);
+        }
+        Some(GnuTimerTimestamp::now().add_duration(earliest.saturating_duration_since(now)))
+    }
+
+    fn any_caller_deadline_elapsed(self, now: Instant) -> bool {
+        self.deadline.expired(now) || self.extra_deadlines.any_expired(now)
+    }
+
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    fn poll_or_deadline_elapsed(self, now: Instant) -> bool {
+        matches!(self.deadline, WaitDeadline::Poll) || self.any_caller_deadline_elapsed(now)
+    }
+
+    /// 按 GNU 优先级（调用者超时 > 延迟回显 > 空闲自动保存 > 显示空闲维护）检查已到期的外部截止点。
+    fn expired_caller_completion(self, now: Instant) -> Option<WaitCompletion> {
+        if self.deadline.expired(now) {
+            return Some(WaitCompletion::DeadlineElapsed);
+        }
+        if self.extra_deadlines.key_echo.is_some_and(|at| now >= at) {
+            return Some(WaitCompletion::KeyEchoDue);
+        }
+        if self
+            .extra_deadlines
+            .idle_auto_save
+            .is_some_and(|at| now >= at)
+        {
+            return Some(WaitCompletion::IdleAutoSaveDue);
+        }
+        if self
+            .extra_deadlines
+            .display_idle
+            .is_some_and(|at| now >= at)
+        {
+            return Some(WaitCompletion::DisplayIdleMaintenanceDue);
+        }
+        None
     }
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
@@ -911,6 +969,9 @@ enum WaitCompletion {
     CommandInputPending,
     SpecialInputActivity,
     DeadlineElapsed,
+    KeyEchoDue,
+    IdleAutoSaveDue,
+    DisplayIdleMaintenanceDue,
     /// The wait's target process reached a status that ends the wait in GNU
     /// (`wait_reading_process_output` breaks when WAIT_PROC's status is
     /// neither `run` nor a pending connect) or no longer exists (reaped).
@@ -919,7 +980,9 @@ enum WaitCompletion {
 }
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
-pub(crate) use neovm_eval::emacs_core::eval::input_hooks::CommandInputWaitOutcome;
+pub(crate) use neovm_eval::emacs_core::eval::input_hooks::{
+    CommandInputDeadlines, CommandInputWaitOutcome,
+};
 
 #[cfg_attr(feature = "test-support", visibility::make(pub))]
 fn command_input_outcome_from_completion(completion: WaitCompletion) -> CommandInputWaitOutcome {
@@ -927,6 +990,11 @@ fn command_input_outcome_from_completion(completion: WaitCompletion) -> CommandI
         WaitCompletion::CommandInputPending => CommandInputWaitOutcome::InputPending,
         WaitCompletion::DeadlineElapsed | WaitCompletion::TargetProcessTerminated => {
             CommandInputWaitOutcome::DeadlineElapsed
+        }
+        WaitCompletion::KeyEchoDue => CommandInputWaitOutcome::KeyEchoDue,
+        WaitCompletion::IdleAutoSaveDue => CommandInputWaitOutcome::IdleAutoSaveDue,
+        WaitCompletion::DisplayIdleMaintenanceDue => {
+            CommandInputWaitOutcome::DisplayIdleMaintenanceDue
         }
         WaitCompletion::DisplayActivity
         | WaitCompletion::ProcessActivity
@@ -949,6 +1017,9 @@ impl ProcessOutputWaitOutcome {
             | WaitCompletion::CommandInputPending
             | WaitCompletion::SpecialInputActivity
             | WaitCompletion::DeadlineElapsed
+            | WaitCompletion::KeyEchoDue
+            | WaitCompletion::IdleAutoSaveDue
+            | WaitCompletion::DisplayIdleMaintenanceDue
             | WaitCompletion::TargetProcessTerminated => Self::NoProcessActivity,
         }
     }
@@ -1386,7 +1457,7 @@ pub trait WaitContextExt {
 
     fn wait_for_command_input_with_idle_policy(
         &mut self,
-        deadline: Option<Instant>,
+        deadlines: CommandInputDeadlines,
         idle_policy: neovm_eval::emacs_core::eval::keyboard::IdleTransitionPolicy,
     ) -> Result<CommandInputWaitOutcome, Flow>;
 
@@ -1399,14 +1470,8 @@ pub trait WaitContextExt {
 
     fn green_resumed_select_activity(&self, select_mask: &[ProcessId]) -> WaitBlockActivity;
 
-    fn begin_waiting_for_user_input_if_requested(&mut self, request: &WaitRequest) -> Option<bool>;
-
-    fn end_waiting_for_user_input(&mut self, restore: Option<bool>);
-
     fn next_gnu_timer_timeout(&self, timer_deadline: Option<GnuTimerTimestamp>)
     -> Option<Duration>;
-
-    fn next_wait_request_timeout(&self, request: &WaitRequest, now: Instant) -> WaitTimeoutChoice;
 
     fn wait_block(&self, request: &WaitRequest, wait_time: Duration) -> WaitBlock;
 }
@@ -1722,7 +1787,7 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
         // A reentrant wait must not repeatedly wake on its suspended caller's
-        // TLS descriptor. Restore only still-live streams on every Flow exit.
+        // TLS descriptor. 用栈托管 NackGuard 保证正常返回、Flow 展开或 panic 均恢复轮询。
         let candidates = self.processes().tls_handshake_process_ids();
         let suspended: Vec<_> = candidates
             .into_iter()
@@ -1731,16 +1796,21 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                     && self.processes_mut().suspend_tls_handshake_polling(id)
             })
             .collect();
-        let result = {
-            let mut depth_guard = self.enter_wait_reading_process_output_depth();
-            depth_guard
-                .context_mut()
-                .wait_reading_process_output_inner(request)
-        };
-        for id in suspended {
-            self.processes_mut().resume_tls_handshake_polling(id);
-        }
-        result
+        let mut tls_guard = neovm_eval::emacs_core::eval::cml::NackGuard::new(
+            (&mut *self, suspended),
+            |(ctx, suspended), _| {
+                for id in suspended {
+                    ctx.processes_mut().resume_tls_handshake_polling(id);
+                }
+            },
+        );
+        let mut depth_guard = tls_guard
+            .state_mut()
+            .0
+            .enter_wait_reading_process_output_depth();
+        depth_guard
+            .context_mut()
+            .wait_reading_process_output_inner(request)
     }
 
     fn wait_for_process_output(
@@ -1779,25 +1849,30 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         deadline: Option<Instant>,
     ) -> Result<CommandInputWaitOutcome, Flow> {
         self.wait_for_command_input_with_idle_policy(
-            deadline,
+            CommandInputDeadlines::caller_only(deadline),
             neovm_eval::emacs_core::eval::keyboard::IdleTransitionPolicy::Manage,
         )
     }
 
     fn wait_for_command_input_with_idle_policy(
         &mut self,
-        deadline: Option<Instant>,
+        deadlines: CommandInputDeadlines,
         idle_policy: neovm_eval::emacs_core::eval::keyboard::IdleTransitionPolicy,
     ) -> Result<CommandInputWaitOutcome, Flow> {
-        let mut request = if let Some(deadline) = deadline {
-            if deadline <= Instant::now() {
-                return Ok(CommandInputWaitOutcome::DeadlineElapsed);
-            }
-            WaitRequest::read_command_input_until(deadline)
+        let now = Instant::now();
+        let mut request = if let Some(caller) = deadlines.caller {
+            WaitRequest::read_command_input_until(caller)
         } else {
             WaitRequest::read_command_input_forever()
         };
+        request.extra_deadlines = CommandInputDeadlines {
+            caller: None,
+            ..deadlines
+        };
         request.idle_policy = idle_policy;
+        if let Some(expired) = request.expired_caller_completion(now) {
+            return Ok(command_input_outcome_from_completion(expired));
+        }
         self.wait_reading_process_output(request)
             .map(command_input_outcome_from_completion)
     }
@@ -1808,6 +1883,8 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         wait_time: Duration,
         fd_release_guard: &mut neovm_eval::emacs_core::eval::WaitFdClaimReleaseGuard,
     ) -> Result<WaitBlockActivity, Flow> {
+        use neovm_eval::emacs_core::eval::cml::NackGuard;
+
         // GNU computes this thread's select masks afresh for each select
         // (src/process.c:585-676): reads that a wait of another thread
         // withheld for a lock or claim that now admits this one go back into
@@ -1818,30 +1895,15 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // (`green_select_switch` and the OS wait block) so parallel owners can
         // claim keyboard `C-g` while Main is parked in `read_char` (#18052 F5/S4).
         let read_char_idle = matches!(request.quit, WaitQuitPolicy::PreserveForReadChar);
-        struct ReadCharIdleWaitGuard<'a> {
-            ctx: &'a mut neovm_eval::emacs_core::eval::Context,
-            prev: bool,
-            active: bool,
-        }
-        impl Drop for ReadCharIdleWaitGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    self.ctx.set_read_char_idle_state(self.prev);
-                }
+        let prev_idle = read_char_idle.then(|| self.set_read_char_idle_state(true));
+        let mut idle_guard = NackGuard::new((&mut *self, prev_idle), |(ctx, prev), _| {
+            if let Some(prev) = prev {
+                ctx.set_read_char_idle_state(prev);
             }
-        }
-        let prev_idle = if read_char_idle {
-            self.set_read_char_idle_state(true)
-        } else {
-            false
-        };
-        let idle_guard = ReadCharIdleWaitGuard {
-            ctx: self,
-            prev: prev_idle,
-            active: read_char_idle,
-        };
-        let interest = request.to_fd_wait_interest(idle_guard.ctx.active_keyboard_terminal_id());
-        let wait_time = match idle_guard.ctx.green_select_switch_with_interest(
+        });
+        let interest =
+            request.to_fd_wait_interest(idle_guard.state().0.active_keyboard_terminal_id());
+        let wait_time = match idle_guard.state_mut().0.green_select_switch_with_interest(
             wait_time,
             interest,
             Some(fd_release_guard),
@@ -1854,10 +1916,13 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 // changed while this thread was parked (attested GNU Emacs 31.1
                 // R1B1 / R1C, `src/process.c:5605-5625, 5964-6005`).
                 let select_mask = super::process::types::rearm_claimed_reads_for_resumed_select(
-                    idle_guard.ctx,
+                    idle_guard.state_mut().0,
                     request.resumed_select_process_mask(),
                 );
-                return Ok(idle_guard.ctx.green_resumed_select_activity(&select_mask));
+                return Ok(idle_guard
+                    .state()
+                    .0
+                    .green_resumed_select_activity(&select_mask));
             }
             neovm_eval::emacs_core::eval::SelectTurn::Block(wait_time) => wait_time,
         };
@@ -1866,9 +1931,9 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // must not occupy the one OS thread. The caller that released the
         // global lock continues. `thread-signal` does not wake the park
         // (src/thread.c:974-982). A poll or a forever wait stays here.
-        if idle_guard.ctx.threads().current_thread_id() != 0
-            && !idle_guard.ctx.green_threads_running()
-            && !idle_guard.ctx.green_runtime_started()
+        if idle_guard.state().0.threads().current_thread_id() != 0
+            && !idle_guard.state_mut().0.green_threads_running()
+            && !idle_guard.state().0.green_runtime_started()
         {
             if let Some(remaining) = request.deadline.remaining(Instant::now()) {
                 if !remaining.is_zero() {
@@ -1885,118 +1950,114 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
         // `thread_select` performs (src/thread.c:613-643) is its only
         // chance to run created workers and resume unblocked waiters.
         // Green (Baton and parallel owners) and no-thread cases skip this.
-        if !idle_guard.ctx.green_runtime_started() {
+        if !idle_guard.state().0.green_runtime_started() {
             // Simulated threads execute Lisp on this OS thread, so drop the
             // non-Lisp idle marker before running `sim_release_point`.
             if read_char_idle {
-                idle_guard.ctx.set_read_char_idle_state(false);
+                idle_guard.state_mut().0.set_read_char_idle_state(false);
             }
             idle_guard
-                .ctx
+                .state_mut()
+                .0
                 .sim_release_point(neovm_eval::emacs_core::threads::SimReleasePoint::Select)?;
             if read_char_idle {
-                idle_guard.ctx.set_read_char_idle_state(true);
+                idle_guard.state_mut().0.set_read_char_idle_state(true);
             }
         }
         // GNU FD_CLRs skipping channels for this one select and bounds that
         // select by the minimum `read_output_delay` (src/process.c:5684-5709).
-        // `next_wait_request_timeout` already applied the minimum. A
-        // level-triggered poller still reports a readable skipped fd at once,
-        // so the fd has to leave the poll set for the wait. N skippers share
-        // this one wait. The flags are cleared when it returns.
         let defer_adaptive = request.services_process_output()
             && request.target_process().is_none()
             && !wait_time.is_zero();
         let suspended = if defer_adaptive {
-            super::process::types::suspend_skipping_adaptive_reads(idle_guard.ctx.processes())
+            super::process::types::suspend_skipping_adaptive_reads(
+                idle_guard.state().0.processes(),
+            )
         } else {
             Vec::new()
         };
         let _fd_block_guard = if !wait_time.is_zero() {
-            let guard = idle_guard
-                .ctx
-                .green_fd_wait_claim_for_block(interest, Some(fd_release_guard));
-            if guard.as_ref().is_some_and(|g| g.outcome().already_ready) {
-                if defer_adaptive {
-                    super::process::types::restore_skipping_adaptive_reads(
-                        idle_guard.ctx.processes_mut(),
-                        &suspended,
-                    );
-                }
-                return Ok(WaitBlockActivity::poll());
-            }
-            guard
+            idle_guard
+                .state_mut()
+                .0
+                .green_fd_wait_claim_for_block(interest, Some(fd_release_guard))
         } else {
             None
         };
+        // 栈托管 NackGuard：无论 already_ready 早退、正常返回还是 Flow 异常展开，
+        // 均在 _fd_block_guard 释放前确定性恢复 adaptive read 跳过标记。
+        let mut adaptive_guard = NackGuard::new(
+            (&mut *idle_guard.state_mut().0, suspended),
+            |(ctx, suspended), _| {
+                if !suspended.is_empty() {
+                    super::process::types::restore_skipping_adaptive_reads(
+                        ctx.processes_mut(),
+                        &suspended,
+                    );
+                }
+            },
+        );
+        if _fd_block_guard
+            .as_ref()
+            .is_some_and(|g| g.outcome().already_ready)
+        {
+            return Ok(WaitBlockActivity::poll());
+        }
         // Central F6 blocking-wait boundary: `block_for_wait_request` is the
         // one OS wait primitive under `read-event`, `read-char`, idle input
-        // wait, `sleep-for`, `sit-for`, and `accept-process-output`. Suspend
-        // Main/Context's QSBR pin to `EPOCH_INACTIVE (0)` ONLY around each
-        // non-`Context`, zero-`Value` OS wait (`with_reclaim_suspended_for_wait_backend` /
-        // `with_reclaim_suspended_for_os_wait`), keeping every `Context` / `Process`
-        // state read and quit check pinned (Item 3 / N1 / B.5).
-        let block_kind = idle_guard.ctx.wait_block(request, wait_time);
-        let blocked = match block_kind {
+        // wait, `sleep-for`, `sit-for`, and `accept-process-output`.
+        let ctx = &mut *adaptive_guard.state_mut().0;
+        let block_kind = ctx.wait_block(request, wait_time);
+        match block_kind {
             WaitBlock::Poll => Ok(WaitBlockActivity::poll()),
             WaitBlock::Poller(interest) => {
                 // Mirror GNU: while blocked reading a command key,
-                // `waiting-for-user-input-p` must report t. The channel path
-                // sets this itself (see `wait_for_next_host_input_event`); the
-                // poller path must set it explicitly around the block.
-                let restore = idle_guard
-                    .ctx
-                    .begin_waiting_for_user_input_if_requested(request);
+                // `waiting-for-user-input-p` must report t.
+                let prev_waiting = request.sets_waiting_for_user_input().then(|| {
+                    let prev = ctx.waiting_for_user_input();
+                    ctx.set_waiting_for_user_input(true);
+                    prev
+                });
+                let mut waiting_guard = NackGuard::new((ctx, prev_waiting), |(ctx, prev), _| {
+                    if let Some(prev) = prev {
+                        ctx.set_waiting_for_user_input(prev);
+                    }
+                });
+                let ctx = &mut *waiting_guard.state_mut().0;
                 let snapshot = if interest.wants_processes() {
-                    idle_guard.ctx.processes().snapshot_wait_interests()
+                    ctx.processes().snapshot_wait_interests()
                 } else {
                     Default::default()
                 };
-                let raw_events = idle_guard.ctx.with_reclaim_suspended_for_wait_backend(
+                let raw_events = ctx.with_reclaim_suspended_for_wait_backend(
                     "block_for_wait_request::poller",
                     |backend| backend.wait_for_events_snapshot(&snapshot, wait_time, interest),
                 );
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(events) = &raw_events {
-                    idle_guard
-                        .ctx
-                        .processes()
+                    ctx.processes()
                         .observe_native_connect_writable_for_test(events);
                 }
                 let activity = match raw_events {
                     Some(events) => {
-                        // `#22572` M1 (`SelectTurn::Block`): if a `SIGCHLD` or
-                        // child-status `pidfd` woke this direct poller wait,
-                        // fan out the signal wake to any `ParallelSelect`
-                        // workers parked waiting on child status transitions.
-                        //
-                        // Note (`#22630` N3): `poll_events`/`poll_zero_timeout_linux`
-                        // fold `SIGNAL_KEY` into `notification_wakeup` while
-                        // `CHILD_SIGNAL_SEEN` stays true until a status walk
-                        // clears it. If another thread ran a status walk and
-                        // cleared `child_signal_seen()` between the handler and
-                        // this check, that walk already harvested and published
-                        // the child transition itself (no lost wake).
                         if events.has_child_status_processes()
                             || (events.has_notification_wakeup()
                                 && crate::emacs_core::os_signal::child_signal_seen())
                         {
-                            idle_guard.ctx.green_wake_selects_for_os_signal();
+                            ctx.green_wake_selects_for_os_signal();
                         }
                         WaitBlockActivity::from_source_events(events)
                     }
                     None => WaitBlockActivity::poll_contended(),
                 };
-                idle_guard.ctx.end_waiting_for_user_input(restore);
                 Ok(activity)
             }
-            WaitBlock::HostInputChannel => idle_guard
-                .ctx
+            WaitBlock::HostInputChannel => ctx
                 .wait_for_next_host_input_event(wait_time, request.sets_waiting_for_user_input())
                 .map(|_| WaitBlockActivity::poll()),
             WaitBlock::ProcessOutputSleep => {
-                let snapshot = idle_guard.ctx.processes().snapshot_wait_interests();
-                let raw_events = idle_guard.ctx.with_reclaim_suspended_for_wait_backend(
+                let snapshot = ctx.processes().snapshot_wait_interests();
+                let raw_events = ctx.with_reclaim_suspended_for_wait_backend(
                     "block_for_wait_request::process_output_sleep",
                     |backend| {
                         backend.wait_for_events_snapshot(
@@ -2008,45 +2069,31 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
                 );
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(events) = &raw_events {
-                    idle_guard
-                        .ctx
-                        .processes()
+                    ctx.processes()
                         .observe_native_connect_writable_for_test(events);
                 }
                 let events = match raw_events {
                     Some(events) => events,
                     None => {
                         let fallback_sleep = wait_time.min(Duration::from_millis(10));
-                        idle_guard.ctx.with_reclaim_suspended_for_os_wait(
+                        ctx.with_reclaim_suspended_for_os_wait(
                             "block_for_wait_request::process_output_sleep_fallback",
                             |_| {
                                 std::thread::sleep(fallback_sleep);
                             },
                         );
-                        ProcessWaitEvents::ready_processes(
-                            idle_guard.ctx.processes().live_process_ids(),
-                        )
+                        ProcessWaitEvents::ready_processes(ctx.processes().live_process_ids())
                     }
                 };
                 Ok(WaitBlockActivity::from_source_events(events))
             }
             WaitBlock::Sleep => {
-                idle_guard.ctx.with_reclaim_suspended_for_os_wait(
-                    "block_for_wait_request::sleep",
-                    |_| {
-                        std::thread::sleep(wait_time);
-                    },
-                );
+                ctx.with_reclaim_suspended_for_os_wait("block_for_wait_request::sleep", |_| {
+                    std::thread::sleep(wait_time);
+                });
                 Ok(WaitBlockActivity::ready_processes(Vec::new()))
             }
-        };
-        if defer_adaptive {
-            super::process::types::restore_skipping_adaptive_reads(
-                idle_guard.ctx.processes_mut(),
-                &suspended,
-            );
         }
-        blocked
     }
 
     /// Decode readiness only after the Green owner reacquired the Baton.
@@ -2108,24 +2155,6 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
             )
     }
 
-    /// Set `waiting_for_user_input` for the duration of a poller block when the
-    /// request reads a command key, returning the previous value to restore.
-    fn begin_waiting_for_user_input_if_requested(&mut self, request: &WaitRequest) -> Option<bool> {
-        if request.sets_waiting_for_user_input() {
-            let previous = self.waiting_for_user_input();
-            self.set_waiting_for_user_input(true);
-            Some(previous)
-        } else {
-            None
-        }
-    }
-
-    fn end_waiting_for_user_input(&mut self, restore: Option<bool>) {
-        if let Some(previous) = restore {
-            self.set_waiting_for_user_input(previous);
-        }
-    }
-
     fn next_gnu_timer_timeout(
         &self,
         timer_deadline: Option<GnuTimerTimestamp>,
@@ -2137,37 +2166,6 @@ impl WaitContextExt for neovm_eval::emacs_core::eval::Context {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
             (None, None) => None,
-        }
-    }
-
-    fn next_wait_request_timeout(&self, request: &WaitRequest, now: Instant) -> WaitTimeoutChoice {
-        let base_timeout = request.base_timeout(now);
-        let mut timeout = base_timeout;
-        let mut shortened_by_timer = false;
-
-        if request.runs_timers() {
-            if let Some(next) = self.next_gnu_timer_timeout(request.timer_deadline())
-                && next < timeout
-            {
-                timeout = next;
-                shortened_by_timer = true;
-            }
-
-            if self.processes().needs_periodic_process_poll() {
-                timeout = timeout.min(Duration::from_millis(100));
-            }
-        }
-        if request.services_process_output()
-            && request.target_process().is_none()
-            && let Some(next) = self.processes().adaptive_read_timeout()
-        {
-            timeout = timeout.min(next);
-        }
-
-        WaitTimeoutChoice {
-            duration: timeout,
-            finite_deadline_timeout: request.deadline_is_finite() && timeout == base_timeout,
-            shortened_by_timer,
         }
     }
 
@@ -2679,29 +2677,139 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         &mut self,
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
+        use neovm_eval::emacs_core::eval::cml::{
+            CmlBackend, CmlReactor, CmlSyncError, EventPriority, NackGuard, WaitStatus,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SysWaitSrc {
+            PendingQuitChar,
+            OsBlock,
+        }
+
+        enum SysWaitPayload {
+            QuitChar,
+            Blocked(WaitBlockActivity, WaitTimeoutChoice),
+        }
+
+        enum SysWaitTurn {
+            Immediate(WaitCompletion),
+            FlushCoalescedRedisplay,
+            ZeroTimeoutBlock { shortened_by_timer: bool },
+            Blocked(WaitBlockActivity, WaitTimeoutChoice),
+        }
+
+        struct SystemWaitCmlBackend<'a> {
+            ctx: &'a mut neovm_eval::emacs_core::eval::Context,
+            request: &'a WaitRequest,
+            fd_release_guard: &'a mut neovm_eval::emacs_core::eval::WaitFdClaimReleaseGuard,
+            turn_now: Instant,
+            effective_finite_deadline: Option<Instant>,
+            gnu_timer_at: Option<Instant>,
+            pending_block: Option<(WaitBlockActivity, WaitTimeoutChoice)>,
+        }
+
+        impl CmlBackend for SystemWaitCmlBackend<'_> {
+            type Time = Instant;
+            type Source = SysWaitSrc;
+            type Payload = SysWaitPayload;
+            type Nack = ();
+            type Error = Flow;
+
+            #[inline]
+            fn now(&mut self) -> Instant {
+                self.turn_now
+            }
+
+            #[inline]
+            fn try_poll(
+                &mut self,
+                source: SysWaitSrc,
+                _now: Instant,
+            ) -> Result<Option<SysWaitPayload>, Flow> {
+                match source {
+                    SysWaitSrc::PendingQuitChar => Ok((self.request.sets_waiting_for_user_input()
+                        && self.ctx.has_pending_quit_char_for_read_char())
+                    .then_some(SysWaitPayload::QuitChar)),
+                    SysWaitSrc::OsBlock => Ok(self
+                        .pending_block
+                        .take()
+                        .map(|(a, c)| SysWaitPayload::Blocked(a, c))),
+                }
+            }
+
+            fn wait_until(
+                &mut self,
+                min_deadline: Option<Instant>,
+                _armed_sources: &[SysWaitSrc],
+            ) -> Result<WaitStatus, Flow> {
+                let base_timeout = self.request.base_timeout(self.turn_now);
+                let wait_time = min_deadline
+                    .map_or(base_timeout, |at| {
+                        at.saturating_duration_since(self.turn_now)
+                            .min(base_timeout)
+                    });
+                let shortened_by_timer = self
+                    .gnu_timer_at
+                    .is_some_and(|t| t.saturating_duration_since(self.turn_now) < base_timeout);
+                let finite_deadline_timeout = self
+                    .effective_finite_deadline
+                    .is_some_and(|d| min_deadline == Some(d));
+                let choice = WaitTimeoutChoice {
+                    duration: wait_time,
+                    finite_deadline_timeout,
+                    shortened_by_timer,
+                };
+                let activity = self.ctx.block_for_wait_request(
+                    self.request,
+                    wait_time,
+                    self.fd_release_guard,
+                )?;
+                self.pending_block = Some((activity, choice));
+                Ok(WaitStatus::Woke)
+            }
+        }
+
+        /// 统一刷新延后的 16ms 合并进程重绘（替代原 10 处分散收尾）。
+        fn flush_deferred(
+            ctx: &mut neovm_eval::emacs_core::eval::Context,
+            deferred: &mut bool,
+        ) -> Result<(), Flow> {
+            if *deferred {
+                *deferred = false;
+                ctx.redisplay()?;
+                ctx.processes_mut().note_process_redisplay(Instant::now());
+            }
+            Ok(())
+        }
+
+        fn notify_after_block(
+            ctx: &mut neovm_eval::emacs_core::eval::Context,
+            request: &WaitRequest,
+        ) -> Result<ProcessOutputServiceOutcome, Flow> {
+            if matches!(request.quit, WaitQuitPolicy::PreserveForReadChar) {
+                ctx.run_main_lisp_in_read_char(|ctx| {
+                    record_notify_and_redisplay_status_changes(
+                        ctx,
+                        request,
+                        WaitStatusNotifySite::after_the_block(),
+                    )
+                })
+            } else {
+                record_notify_and_redisplay_status_changes(
+                    ctx,
+                    request,
+                    WaitStatusNotifySite::after_the_block(),
+                )
+            }
+        }
+
         // GNU `wait_reading_process_output_unwind` -> `clear_waiting_thread_info`
-        // (`src/process.c:5265-5269, 5372, 682-692`): keep this thread's
-        // `FdWaitTable` claims active across the post-select service/read pass
-        // and clear ALL of this thread's claims on normal return or unwind
-        // (including nested waits; an enclosing outer wait re-claims on its
-        // next iteration).
         let mut fd_release_guard = self.new_wait_fd_claim_release_guard();
-        // GNU `prev_wait_proc_nbytes_read` (`src/process.c:5868-5870, 6190-6192`):
-        // complete a targeted wait when `wait_proc->nbytes_read` changes, even
-        // if another thread performed the read.
         let prev_wait_proc_nbytes_read = request
             .target_pid()
             .map(|pid| self.processes().nbytes_read(pid));
 
-        // GNU src/process.c:5540-5556, on the first pass through the loop:
-        // before anything blocks, notify any status that changed while Lisp
-        // was busy.  Here that means running `handle_child_signal`'s walk
-        // first, because this port could not run it in the handler.
-        // A zero-timeout wait never reaches the blocking select. GNU still
-        // clears `read_output_skip` for that select (src/process.c:5702-5709)
-        // without reading the skipped channels, so the next accept reads them.
-        // Snapshot the ids first: the pass may arm a new skip on a channel it
-        // does read.
         let zero_poll_skips = if matches!(request.deadline, WaitDeadline::Poll)
             && request.target_process().is_none()
         {
@@ -2709,20 +2817,26 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         } else {
             Vec::new()
         };
-        let mut outcome = self.service_wait_request_first_pass(&request)?;
+        let mut outcome = {
+            let mut skip_guard = NackGuard::new((&mut *self, zero_poll_skips), |(ctx, skips), _| {
+                if !skips.is_empty() {
+                    ctx.processes_mut().clear_adaptive_read_skips(&skips);
+                }
+            });
+            skip_guard
+                .state_mut()
+                .0
+                .service_wait_request_first_pass(&request)?
+        };
         let mut deferred_process_redisplay = outcome.deferred_process_redisplay;
-        if !zero_poll_skips.is_empty() {
-            self.processes_mut()
-                .clear_adaptive_read_skips(&zero_poll_skips);
-        }
+
         if let Some(completion) =
             self.complete_wait_after_required_minimum_drain(&request, &mut outcome)?
         {
             // 若本次仅因纯进程回调进入 16ms 合并窗口且是无界命令等待，留在循环内继续吸纳本窗口内的后续输出。
             if !(deferred_process_redisplay && completion == WaitCompletion::DisplayActivity) {
-                if deferred_process_redisplay && completion != WaitCompletion::CommandInputPending {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
+                if completion != WaitCompletion::CommandInputPending {
+                    flush_deferred(self, &mut deferred_process_redisplay)?;
                 }
                 return Ok(completion);
             }
@@ -2730,135 +2844,199 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         if let (Some(pid), Some(prev)) = (request.target_pid(), prev_wait_proc_nbytes_read)
             && self.processes().nbytes_read(pid) != prev
         {
-            if deferred_process_redisplay {
-                self.redisplay()?;
-                self.processes_mut().note_process_redisplay(Instant::now());
-            }
+            flush_deferred(self, &mut deferred_process_redisplay)?;
             return Ok(WaitCompletion::ProcessActivity);
         }
         if outcome.target_drain == WaitTargetDrain::Finished
             || self.wait_request_target_terminated(&request)
         {
-            if deferred_process_redisplay {
-                self.redisplay()?;
-                self.processes_mut().note_process_redisplay(Instant::now());
-            }
+            flush_deferred(self, &mut deferred_process_redisplay)?;
             return Ok(WaitCompletion::TargetProcessTerminated);
         }
-        if request.poll_or_deadline_elapsed(Instant::now()) {
-            if deferred_process_redisplay {
-                self.redisplay()?;
-                self.processes_mut().note_process_redisplay(Instant::now());
-            }
-            return Ok(WaitCompletion::DeadlineElapsed);
+        let first_now = Instant::now();
+        if request.poll_or_deadline_elapsed(first_now) {
+            let completion = request
+                .expired_caller_completion(first_now)
+                .unwrap_or(WaitCompletion::DeadlineElapsed);
+            flush_deferred(self, &mut deferred_process_redisplay)?;
+            return Ok(completion);
         }
 
         loop {
-            // GNU `kbd_buffer_get_event` (`src/keyboard.c:4097-4100`): while
-            // `read_char` is waiting for user input (`local_getcjmp` active),
-            // a pending quit-char completes the wait as available input so
-            // `read_char` synthesizes `quit_char`, records it, and clears
-            // `Vquit_flag` only if `inhibit-quit` is non-nil (instead of
-            // `maybe_quit` throwing `quit` out of the wait directly).
+            // GNU `kbd_buffer_get_event`: read_char 等待期间的挂起 C-g 优先返回为可读输入，
+            // 绝不能被下方 `quit.service` 提前抛出。
             if request.sets_waiting_for_user_input() && self.has_pending_quit_char_for_read_char() {
                 return Ok(WaitCompletion::CommandInputPending);
             }
-            // GNU `wait_reading_process_output` (`src/process.c:5396-5402`):
-            //
-            //     if (read_kbd >= 0)
-            //       maybe_quit ();
-            //     else if (pending_signals)
-            //       process_pending_signals ();
-            //
-            // `CheckQuit` (`read_kbd >= 0`: `sleep-for`, `accept-process-output`,
-            // etc.) calls `maybe_quit()` every iteration so C-g interrupts the
-            // wait promptly (and returns Ok under `inhibit-quit`).
-            // `PreserveForReadChar` (`read_kbd < 0`: `read_char` /
-            // `kbd_buffer_get_event`) only services non-quit async signals so a
-            // pending cross-thread `QuitRequest` is never drained into
-            // `Vquit_flag` before `try_synthesize_quit_char_for_read_char`'s
-            // atomic `Control::claim_quit_for_idle_reader`.
             request.quit.service(self)?;
 
-            let now = Instant::now();
-            if request.deadline_elapsed(now) {
-                if deferred_process_redisplay {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
-                }
-                return Ok(WaitCompletion::DeadlineElapsed);
-            }
-
-            // 若存在延迟的异步进程重绘，检查 16ms 合并窗口是否已到期；到期则立即补刷终帧。
-            let mut coalesce_cap: Option<Duration> = None;
-            if deferred_process_redisplay {
-                let remaining = self
-                    .processes()
+            let turn_now = Instant::now();
+            let effective_finite_deadline = request.effective_finite_deadline();
+            let coalesce_at = deferred_process_redisplay.then(|| {
+                self.processes()
                     .last_process_redisplay()
-                    .map_or(Duration::ZERO, |last| {
-                        PROCESS_REDISPLAY_COALESCE_INTERVAL
-                            .saturating_sub(now.saturating_duration_since(last))
-                    });
-                if remaining.is_zero() {
-                    deferred_process_redisplay = false;
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
+                    .map_or(turn_now, |last| last + PROCESS_REDISPLAY_COALESCE_INTERVAL)
+            });
+            let gnu_timer_at = if request.runs_timers() {
+                self.next_gnu_timer_timeout(request.effective_timer_deadline(turn_now))
+                    .and_then(|d| turn_now.checked_add(d))
+            } else {
+                None
+            };
+            let periodic_poll_at = (request.runs_timers()
+                && self.processes().needs_periodic_process_poll())
+            .then(|| turn_now + Duration::from_millis(100));
+            let adaptive_read_at = (request.services_process_output()
+                && request.target_process().is_none())
+            .then(|| self.processes().adaptive_read_timeout())
+            .flatten()
+            .and_then(|d| turn_now.checked_add(d));
+
+            // 底层单一 CmlReactor::sync：在同一平面统一仲裁全部 9 路事件源与截止时间
+            // （P0 PendingQuitChar > P1 OsBlock > P3 调用者/回显/自动保存/重绘合并/定时器/轮询 > P4 显示空闲维护）。
+            let mut backend = SystemWaitCmlBackend {
+                ctx: self,
+                request: &request,
+                fd_release_guard: &mut fd_release_guard,
+                turn_now,
+                effective_finite_deadline,
+                gnu_timer_at,
+                pending_block: None,
+            };
+            let turn = match CmlReactor::sync(&mut backend, |_, c| {
+                c.base(EventPriority::Critical, SysWaitSrc::PendingQuitChar, |_| {
+                    SysWaitTurn::Immediate(WaitCompletion::CommandInputPending)
+                });
+                c.base(EventPriority::UserInput, SysWaitSrc::OsBlock, |payload| {
+                    match payload {
+                        SysWaitPayload::Blocked(activity, choice) => {
+                            SysWaitTurn::Blocked(activity, choice)
+                        }
+                        SysWaitPayload::QuitChar => unreachable!("OsBlock carries Blocked payload"),
+                    }
+                });
+                if let WaitDeadline::Until { instant, .. } = request.deadline {
+                    c.deadline(
+                        EventPriority::Timer,
+                        instant,
+                        SysWaitTurn::Immediate(WaitCompletion::DeadlineElapsed),
+                    );
+                }
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    request.extra_deadlines.key_echo,
+                    SysWaitTurn::Immediate(WaitCompletion::KeyEchoDue),
+                );
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    request.extra_deadlines.idle_auto_save,
+                    SysWaitTurn::Immediate(WaitCompletion::IdleAutoSaveDue),
+                );
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    coalesce_at,
+                    SysWaitTurn::FlushCoalescedRedisplay,
+                );
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    gnu_timer_at,
+                    SysWaitTurn::ZeroTimeoutBlock {
+                        shortened_by_timer: true,
+                    },
+                );
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    periodic_poll_at,
+                    SysWaitTurn::ZeroTimeoutBlock {
+                        shortened_by_timer: false,
+                    },
+                );
+                c.opt_deadline(
+                    EventPriority::Timer,
+                    adaptive_read_at,
+                    SysWaitTurn::ZeroTimeoutBlock {
+                        shortened_by_timer: false,
+                    },
+                );
+                c.opt_deadline(
+                    EventPriority::Render,
+                    request.extra_deadlines.display_idle,
+                    SysWaitTurn::Immediate(WaitCompletion::DisplayIdleMaintenanceDue),
+                );
+                Ok(())
+            }) {
+                Ok(turn) => turn,
+                Err(CmlSyncError::Backend(flow)) => return Err(flow),
+                Err(CmlSyncError::NoArmedEvents | CmlSyncError::TooManyNackScopes) => {
+                    unreachable!("system wait always arms PendingQuitChar and OsBlock")
+                }
+            };
+
+            // Step 5: Lisp / 宿主安全点结算本轮胜出分支。
+            let (activity, wait_timeout, zero_wait_skips) = match turn {
+                SysWaitTurn::Immediate(completion) => {
+                    if completion != WaitCompletion::CommandInputPending {
+                        flush_deferred(self, &mut deferred_process_redisplay)?;
+                    }
+                    return Ok(completion);
+                }
+                SysWaitTurn::FlushCoalescedRedisplay => {
+                    flush_deferred(self, &mut deferred_process_redisplay)?;
                     if matches!(
                         (request.keyboard, request.deadline),
                         (KeyboardWaitPolicy::ReadCommandInput, WaitDeadline::Forever)
-                    ) {
+                    ) && request.extra_deadlines.is_empty()
+                    {
                         return Ok(WaitCompletion::DisplayActivity);
                     }
-                } else {
-                    coalesce_cap = Some(remaining);
+                    continue;
                 }
-            }
-
-            let mut wait_timeout = self.next_wait_request_timeout(&request, now);
-            if let Some(cap) = coalesce_cap {
-                wait_timeout.duration = wait_timeout.duration.min(cap);
-            }
-            // A zero-time block does not enter the poller, and its following
-            // service walks every live process. Leave the skip flags set
-            // across that walk so the deferred channels are not read in the
-            // same turn, then clear the snapshot. A positive wait clears the
-            // flags inside `block_for_wait_request` after the poll returns.
-            let zero_wait_skips =
-                if wait_timeout.duration.is_zero() && request.target_process().is_none() {
-                    self.processes().skipping_adaptive_read_ids()
-                } else {
-                    Vec::new()
-                };
-            let activity = self.block_for_wait_request(
-                &request,
-                wait_timeout.duration,
-                &mut fd_release_guard,
-            )?;
-            // Service cross-thread eval-tasks (e.g. a diagnostics profile
-            // capture) here: a `Poller::notify()` wakes this inner block without
-            // host input, and the block would otherwise re-loop without ever
-            // returning to the outer read_char drain point. Tasks are only the
-            // diagnostics profiler ops today (safe at any wait point); a general
-            // task must stay non-reentrant here.
-            self.drain_eval_tasks();
-            let deadline_elapsed = request.deadline_elapsed(Instant::now());
-            let run_timers = wait_timeout.run_timers_after_block(&activity, deadline_elapsed);
-            let notified = if matches!(request.quit, WaitQuitPolicy::PreserveForReadChar) {
-                self.run_main_lisp_in_read_char(|ctx| {
-                    record_notify_and_redisplay_status_changes(
-                        ctx,
+                SysWaitTurn::ZeroTimeoutBlock { shortened_by_timer } => {
+                    let skips = if request.target_process().is_none() {
+                        self.processes().skipping_adaptive_read_ids()
+                    } else {
+                        Vec::new()
+                    };
+                    let activity = self.block_for_wait_request(
                         &request,
-                        WaitStatusNotifySite::after_the_block(),
-                    )
-                })?
-            } else {
-                record_notify_and_redisplay_status_changes(
-                    self,
-                    &request,
-                    WaitStatusNotifySite::after_the_block(),
-                )?
+                        Duration::ZERO,
+                        &mut fd_release_guard,
+                    )?;
+                    let choice = WaitTimeoutChoice {
+                        duration: Duration::ZERO,
+                        finite_deadline_timeout: false,
+                        shortened_by_timer,
+                    };
+                    (activity, choice, skips)
+                }
+                SysWaitTurn::Blocked(activity, choice) => {
+                    let skips = if choice.duration.is_zero() && request.target_process().is_none() {
+                        self.processes().skipping_adaptive_read_ids()
+                    } else {
+                        Vec::new()
+                    };
+                    (activity, choice, skips)
+                }
             };
-            outcome = self.service_wait_request_block_activity(&request, activity, run_timers)?;
+
+            // 保护 zero_wait_skips：即使下方回调抛 Flow 展开也确定性清除跳过标记。
+            let (notified, block_outcome) = {
+                let mut skip_guard =
+                    NackGuard::new((&mut *self, zero_wait_skips), |(ctx, skips), _| {
+                        if !skips.is_empty() {
+                            ctx.processes_mut().clear_adaptive_read_skips(&skips);
+                        }
+                    });
+                let ctx = &mut *skip_guard.state_mut().0;
+                ctx.drain_eval_tasks();
+                let deadline_elapsed = request.any_caller_deadline_elapsed(Instant::now());
+                let run_timers = wait_timeout.run_timers_after_block(&activity, deadline_elapsed);
+                let notified = notify_after_block(ctx, &request)?;
+                let block_outcome =
+                    ctx.service_wait_request_block_activity(&request, activity, run_timers)?;
+                (notified, block_outcome)
+            };
+            outcome = block_outcome;
             outcome.absorb_process_activity(notified);
             if outcome.deferred_process_redisplay {
                 deferred_process_redisplay = true;
@@ -2869,55 +3047,28 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             {
                 deferred_process_redisplay = false;
             }
-            if !zero_wait_skips.is_empty() {
-                self.processes_mut()
-                    .clear_adaptive_read_skips(&zero_wait_skips);
-            }
 
             let completion =
                 self.complete_wait_after_required_minimum_drain(&request, &mut outcome)?;
-            // GNU's ended-target arm breaks directly (process.c:5600).
-            // The terminal drain may have run in a nested MINIMUM turn.
             if outcome.target_drain == WaitTargetDrain::Finished {
-                if deferred_process_redisplay {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
-                }
+                flush_deferred(self, &mut deferred_process_redisplay)?;
                 return Ok(completion.unwrap_or(WaitCompletion::TargetProcessTerminated));
             }
             if let Some(completion) = completion {
                 if deferred_process_redisplay && completion == WaitCompletion::DisplayActivity {
                     continue;
                 }
-                let late = if matches!(request.quit, WaitQuitPolicy::PreserveForReadChar) {
-                    self.run_main_lisp_in_read_char(|ctx| {
-                        record_notify_and_redisplay_status_changes(
-                            ctx,
-                            &request,
-                            WaitStatusNotifySite::after_the_block(),
-                        )
-                    })?
-                } else {
-                    record_notify_and_redisplay_status_changes(
-                        self,
-                        &request,
-                        WaitStatusNotifySite::after_the_block(),
-                    )?
-                };
+                let late = notify_after_block(self, &request)?;
                 outcome.absorb_process_activity(late);
-                if deferred_process_redisplay && completion != WaitCompletion::CommandInputPending {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
+                if completion != WaitCompletion::CommandInputPending {
+                    flush_deferred(self, &mut deferred_process_redisplay)?;
                 }
                 return Ok(completion);
             }
             if let (Some(pid), Some(prev)) = (request.target_pid(), prev_wait_proc_nbytes_read)
                 && self.processes().nbytes_read(pid) != prev
             {
-                if deferred_process_redisplay {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
-                }
+                flush_deferred(self, &mut deferred_process_redisplay)?;
                 return Ok(WaitCompletion::ProcessActivity);
             }
             if self.wait_request_target_terminated(&request) {
@@ -2927,10 +3078,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     WaitStatusNotifySite::after_the_block(),
                 )?;
                 outcome.absorb_process_activity(late);
-                if deferred_process_redisplay {
-                    self.redisplay()?;
-                    self.processes_mut().note_process_redisplay(Instant::now());
-                }
+                flush_deferred(self, &mut deferred_process_redisplay)?;
                 return Ok(WaitCompletion::TargetProcessTerminated);
             }
         }

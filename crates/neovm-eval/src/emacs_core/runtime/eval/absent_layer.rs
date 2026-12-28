@@ -25,7 +25,9 @@ macro_rules! eval_absent_layer_slots {
                 Frame, FrameManager, MiniWindowResize, PresentationGeometry, PresentationId, WindowDomain, WindowRegions, WindowTree,
             };
             use $crate::emacs_core::eval::keyboard::{FrontendWebViewEvent, IdleTransitionPolicy, InputEvent, ReadCharRedisplayPhase};
-            use $crate::emacs_core::eval::input_hooks::CommandInputWaitOutcome;
+            use $crate::emacs_core::eval::input_hooks::{
+                CommandInputDeadlines, CommandInputWaitOutcome,
+            };
             use $crate::emacs_core::eval::call_interactively::CallInteractivelyPlan;
             use $crate::emacs_core::eval::data::process_state::{ChildOwnership, WaitNotifier};
             use $crate::emacs_core::eval::perf::PerfOp;
@@ -873,7 +875,7 @@ macro_rules! eval_absent_layer_slots {
                 absent_layer_panic("ABSENT-LAYER core::wait.swallow_events");
             }
 
-            pub(crate) fn wait_for_command_input_with_idle_policy(ctx: &mut Context, deadline: Option<std::time::Instant>, idle_policy: IdleTransitionPolicy) -> Result<CommandInputWaitOutcome, Flow> {
+            pub(crate) fn wait_for_command_input_with_idle_policy(ctx: &mut Context, deadlines: CommandInputDeadlines, idle_policy: IdleTransitionPolicy) -> Result<CommandInputWaitOutcome, Flow> {
                 absent_layer_panic("ABSENT-LAYER core::wait.wait_for_command_input_with_idle_policy");
             }
 

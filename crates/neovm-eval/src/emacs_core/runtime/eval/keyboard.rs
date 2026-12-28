@@ -800,183 +800,6 @@ enum ReadCharInputOutcome {
     SuppressedMotion,
 }
 
-/// 无外部输入源路径（batch / 无宿主无进程无 watch）的 CML 等待源。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadCharNoSourceWake {
-    GreenSwitched,
-}
-
-/// 无外部输入源路径的 CML 竞争胜出结果。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadCharNoSourceWinner {
-    TimerOrWake,
-    Eof,
-}
-
-/// 将 `read_char` 无外部输入源时的定时器/协程切片休眠接入 [`super::cml::CmlReactor`]。
-struct ReadCharNoSourceWaitBackend<'a> {
-    ctx: &'a mut super::Context,
-    green_switched: bool,
-}
-
-impl super::cml::CmlBackend for ReadCharNoSourceWaitBackend<'_> {
-    type Time = std::time::Instant;
-    type Source = ReadCharNoSourceWake;
-    type Payload = ();
-    type Error = neovm_value::error::Flow;
-
-    #[inline]
-    fn now(&mut self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
-
-    #[inline]
-    fn try_poll(
-        &mut self,
-        source: ReadCharNoSourceWake,
-        _now: std::time::Instant,
-    ) -> Result<Option<()>, neovm_value::error::Flow> {
-        match source {
-            ReadCharNoSourceWake::GreenSwitched if self.green_switched => {
-                self.green_switched = false;
-                Ok(Some(()))
-            }
-            ReadCharNoSourceWake::GreenSwitched => Ok(None),
-        }
-    }
-
-    fn wait_until(
-        &mut self,
-        min_deadline: Option<std::time::Instant>,
-        _armed_sources: &[ReadCharNoSourceWake],
-    ) -> Result<super::cml::WaitStatus, neovm_value::error::Flow> {
-        let timeout = min_deadline
-            .map(|at| at.saturating_duration_since(std::time::Instant::now()))
-            .unwrap_or(std::time::Duration::ZERO);
-        if timeout.is_zero() {
-            return Ok(super::cml::WaitStatus::DeadlineElapsed);
-        }
-        let prev_idle = self.ctx.set_read_char_idle_state(true);
-        // 栈托管 NackGuard：无论 green_select_switch 正常返回还是抛 Flow 展开，
-        // 均确定性恢复 read_char_idle_state。
-        let mut idle_guard = super::cml::NackGuard::new(
-            (&mut *self.ctx, prev_idle),
-            |(ctx, prev), _reason| {
-                ctx.set_read_char_idle_state(prev);
-            },
-        );
-        let switched = match idle_guard.state_mut().0.green_select_switch(timeout)? {
-            crate::host_effect::wake::SelectTurn::Switched => true,
-            crate::host_effect::wake::SelectTurn::Block(block_timeout) => {
-                idle_guard
-                    .state_mut()
-                    .0
-                    .with_reclaim_suspended_for_os_wait("read_char_idle_timer_sleep", |_| {
-                        std::thread::sleep(block_timeout);
-                    });
-                false
-            }
-        };
-        let (ctx, prev) = idle_guard.commit();
-        ctx.set_read_char_idle_state(prev);
-        if switched {
-            self.green_switched = true;
-            Ok(super::cml::WaitStatus::Woke)
-        } else {
-            Ok(super::cml::WaitStatus::DeadlineElapsed)
-        }
-    }
-}
-
-/// `read_char` 统一阻塞等待阶段的 CML 事件源。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadCharWaitSource {
-    Shutdown,
-    HostInput,
-    SystemInterrupted,
-    /// 无 deadline 臂时底层等待仍返回 `DeadlineElapsed`（例如目标进程退出）的兜底唤醒。
-    WaitTurnElapsed,
-}
-
-/// `read_char` 统一阻塞等待阶段的 CML 唯一胜出结果（纯 Rust 值，Step 5 再进入 Lisp 安全点）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadCharWaitWinner {
-    Shutdown,
-    HostInput,
-    SystemInterrupted,
-    WaitTurnElapsed,
-    CallerTimeout,
-    KeyEcho,
-    IdleAutoSave,
-    DisplayIdleMaintenance,
-}
-
-/// 将 `wait_for_command_input_with_idle_policy` 适配为 [`super::cml::CmlBackend`]。
-struct ReadCharWaitBackend<'a> {
-    ctx: &'a mut super::Context,
-    idle_policy: IdleTransitionPolicy,
-    pending_wake: Option<ReadCharWaitSource>,
-}
-
-impl super::cml::CmlBackend for ReadCharWaitBackend<'_> {
-    type Time = std::time::Instant;
-    type Source = ReadCharWaitSource;
-    type Payload = ();
-    type Error = neovm_value::error::Flow;
-
-    #[inline]
-    fn now(&mut self) -> std::time::Instant {
-        std::time::Instant::now()
-    }
-
-    #[inline]
-    fn try_poll(
-        &mut self,
-        source: ReadCharWaitSource,
-        _now: std::time::Instant,
-    ) -> Result<Option<()>, neovm_value::error::Flow> {
-        match source {
-            ReadCharWaitSource::Shutdown => {
-                Ok(self.ctx.shutdown_request.is_some().then_some(()))
-            }
-            other if self.pending_wake == Some(other) => {
-                self.pending_wake = None;
-                Ok(Some(()))
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn wait_until(
-        &mut self,
-        min_deadline: Option<std::time::Instant>,
-        _armed_sources: &[ReadCharWaitSource],
-    ) -> Result<super::cml::WaitStatus, neovm_value::error::Flow> {
-        match crate::emacs_core::eval::hooks_proof::wait::wait_for_command_input_with_idle_policy(
-            self.ctx,
-            min_deadline,
-            self.idle_policy,
-        )? {
-            CommandInputWaitOutcome::InputPending => {
-                self.pending_wake = Some(ReadCharWaitSource::HostInput);
-                Ok(super::cml::WaitStatus::Woke)
-            }
-            CommandInputWaitOutcome::Interrupted => {
-                self.pending_wake = Some(ReadCharWaitSource::SystemInterrupted);
-                Ok(super::cml::WaitStatus::Woke)
-            }
-            CommandInputWaitOutcome::DeadlineElapsed => {
-                if min_deadline.is_some() {
-                    Ok(super::cml::WaitStatus::DeadlineElapsed)
-                } else {
-                    self.pending_wake = Some(ReadCharWaitSource::WaitTurnElapsed);
-                    Ok(super::cml::WaitStatus::Woke)
-                }
-            }
-        }
-    }
-}
-
 impl ReadCharInputOutcome {
     fn into_event(self) -> Option<Value> {
         match self {
@@ -7743,89 +7566,44 @@ impl crate::emacs_core::eval::Context {
                 && !crate::emacs_core::eval::lifecycle::dbusbind_has_active_watches()
                 && self.processes.live_process_ids().is_empty()
             {
-                // With no host input, file-notify watch, or live process, this
-                // evaluator has no external source to keep an unbounded read
-                // alive. A pending ordinary timer can still become due and
-                // throw - GNU blocks in select with the timer deadline as its
-                // timeout, which is how
-                //   (with-timeout (0.01) (read-key-sequence "p"))
-                // returns nil in batch: the timer fires mid-wait and its
-                // handler throws out of the read. Wait out the earliest
-                // pending timer and service it (a thrown Flow propagates);
-                // report EOF only when no timer can ever fire.
-                //
-                // IDLE timers count too: GNU `read_char` starts the idle epoch
-                // before it waits for an unbounded read (keyboard.c:2869-2875)
-                // and services `timer-idle-list` from the same `timer_check`
-                // pass, so `(run-with-idle-timer 0 nil F)` runs F while the
-                // read blocks.  Helm's `helm--reset-update-flag` clears its
-                // update flag from a zero-delay idle timer, so a read that
-                // reported EOF here without servicing idle timers stalled the
-                // whole helm session.
-                use super::cml::CmlCombinators as _;
+                // 无外部输入/watch/活进程时，仍需等待最早的普通或空闲定时器（如 batch 下
+                // with-timeout 抛跳出或 0 延迟 idle timer），无任何挂起定时器才报 EOF。
                 idle_policy.start_idle(self);
-                let ordinary_timeout =
-                    crate::emacs_core::eval::hooks_proof::timer::next_ordinary_gnu_timer_timeout_before(self);
-                let idle_timeout =
-                    crate::emacs_core::eval::hooks_proof::timer::next_idle_gnu_timer_timeout(self);
-                let has_timer = ordinary_timeout.is_some() || idle_timeout.is_some();
-                let now = std::time::Instant::now();
-                let no_source_event = super::cml::choose((
-                    super::cml::base(
-                        super::cml::EventPriority::SystemNotification,
-                        ReadCharNoSourceWake::GreenSwitched,
-                    )
-                    .wrap(|_| ReadCharNoSourceWinner::TimerOrWake),
-                    ordinary_timeout.map(|delay| {
-                        super::cml::deadline(super::cml::EventPriority::Timer, now + delay)
-                            .wrap(|_| ReadCharNoSourceWinner::TimerOrWake)
-                    }),
-                    idle_timeout.map(|delay| {
-                        super::cml::deadline(super::cml::EventPriority::Render, now + delay)
-                            .wrap(|_| ReadCharNoSourceWinner::TimerOrWake)
-                    }),
-                    // 存在挂起定时器时以 50ms 切片保活，避免长休眠阻塞后续动态注册的定时器或任务。
-                    has_timer.then(|| {
-                        super::cml::deadline(
-                            super::cml::EventPriority::Render,
-                            now + std::time::Duration::from_millis(50),
-                        )
-                        .wrap(|_| ReadCharNoSourceWinner::TimerOrWake)
-                    }),
-                    (!has_timer).then(|| {
-                        super::cml::always(
-                            super::cml::EventPriority::Render,
-                            ReadCharNoSourceWinner::Eof,
-                        )
-                    }),
-                ));
-                let mut no_source_backend = ReadCharNoSourceWaitBackend {
-                    ctx: self,
-                    green_switched: false,
-                };
-                let winner = match super::cml::CmlReactor::sync(
-                    &mut no_source_backend,
-                    no_source_event,
-                ) {
-                    Ok(winner) => winner,
-                    Err(super::cml::CmlSyncError::Backend(flow)) => return Err(flow),
-                    Err(
-                        super::cml::CmlSyncError::NoArmedEvents
-                        | super::cml::CmlSyncError::TooManyNackScopes,
-                    ) => unreachable!("no-source wait always arms GreenSwitched or Eof"),
-                };
-                match winner {
-                    ReadCharNoSourceWinner::TimerOrWake => {
-                        crate::emacs_core::eval::hooks_proof::wait::service_timers_without_redisplay(
-                            self,
-                        )?;
-                        continue;
+                let next_timer_timeout = [
+                    crate::emacs_core::eval::hooks_proof::timer::next_ordinary_gnu_timer_timeout_before(self),
+                    crate::emacs_core::eval::hooks_proof::timer::next_idle_gnu_timer_timeout(self),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                if let Some(timer_timeout) = next_timer_timeout {
+                    if !timer_timeout.is_zero() {
+                        let slice = timer_timeout.min(std::time::Duration::from_millis(50));
+                        let prev_idle = self.set_read_char_idle_state(true);
+                        let mut idle_guard = super::cml::NackGuard::new(
+                            (&mut *self, prev_idle),
+                            |(ctx, prev), _| {
+                                ctx.set_read_char_idle_state(prev);
+                            },
+                        );
+                        if let crate::host_effect::wake::SelectTurn::Block(timeout) =
+                            idle_guard.state_mut().0.green_select_switch(slice)?
+                        {
+                            idle_guard.state_mut().0.with_reclaim_suspended_for_os_wait(
+                                "read_char_idle_timer_sleep",
+                                |_| std::thread::sleep(timeout),
+                            );
+                        }
+                        let (ctx, prev) = idle_guard.commit();
+                        ctx.set_read_char_idle_state(prev);
                     }
-                    ReadCharNoSourceWinner::Eof => {
-                        idle_policy.stop_idle(self);
-                        return Ok(None);
-                    }
+                    crate::emacs_core::eval::hooks_proof::wait::service_timers_without_redisplay(
+                        self,
+                    )?;
+                    continue;
                 }
+                idle_policy.stop_idle(self);
+                return Ok(None);
             }
 
             // GNU starts the idle epoch only for an unbounded read. A timed
@@ -7846,94 +7624,34 @@ impl crate::emacs_core::eval::Context {
             let display_idle_deadline =
                 self.display_idle_maintenance_deadline(command_input, timeout.is_some())?;
 
-            // 通过栈托管零分配 CML `choose` 统一仲裁外部输入、系统打断与 4 组时间源，
-            // Step 1–4 仅做纯 Rust 优先级选择与阻塞汇总，Step 5 回到外层安全点跑 Lisp。
-            use super::cml::CmlCombinators as _;
-            let external_events = super::cml::choose((
-                super::cml::base(
-                    super::cml::EventPriority::Critical,
-                    ReadCharWaitSource::Shutdown,
-                )
-                .wrap(|_| ReadCharWaitWinner::Shutdown),
-                super::cml::base(
-                    super::cml::EventPriority::UserInput,
-                    ReadCharWaitSource::HostInput,
-                )
-                .wrap(|_| ReadCharWaitWinner::HostInput),
-                super::cml::base(
-                    super::cml::EventPriority::SystemNotification,
-                    ReadCharWaitSource::SystemInterrupted,
-                )
-                .wrap(|_| ReadCharWaitWinner::SystemInterrupted),
-                super::cml::base(
-                    super::cml::EventPriority::Render,
-                    ReadCharWaitSource::WaitTurnElapsed,
-                )
-                .wrap(|_| ReadCharWaitWinner::WaitTurnElapsed),
-            ));
-            let timer_events = super::cml::choose((
-                // Timer 优先级同级按注册顺序保序：调用者超时 > 延迟前缀回显 > 空闲自动保存；
-                // DisplayIdleMaintenance 位于更低 Render 优先级，自然保证 GNU `only_maintenance` 语义。
-                deadline.map(|at| {
-                    super::cml::deadline(super::cml::EventPriority::Timer, at)
-                        .wrap(|_| ReadCharWaitWinner::CallerTimeout)
-                }),
-                key_echo_deadline.map(|at| {
-                    super::cml::deadline(super::cml::EventPriority::Timer, at)
-                        .wrap(|_| ReadCharWaitWinner::KeyEcho)
-                }),
-                idle_auto_save_deadline.map(|at| {
-                    super::cml::deadline(super::cml::EventPriority::Timer, at)
-                        .wrap(|_| ReadCharWaitWinner::IdleAutoSave)
-                }),
-                display_idle_deadline.map(|at| {
-                    super::cml::deadline(super::cml::EventPriority::Render, at)
-                        .wrap(|_| ReadCharWaitWinner::DisplayIdleMaintenance)
-                }),
-            ));
-            let wait_event = super::cml::choose((external_events, timer_events));
-            let mut wait_backend = ReadCharWaitBackend {
-                ctx: self,
+            // 将 4 组截止时间直接下传到底层 `wait_reading_process_output_inner` 的单一
+            // `CmlReactor::sync`，与进程/定时器/重绘合并在同一平面完成优先级仲裁。
+            let deadlines = super::input_hooks::CommandInputDeadlines {
+                caller: deadline,
+                key_echo: key_echo_deadline,
+                idle_auto_save: idle_auto_save_deadline,
+                display_idle: display_idle_deadline,
+            };
+            match crate::emacs_core::eval::hooks_proof::wait::wait_for_command_input_with_idle_policy(
+                self,
+                deadlines,
                 idle_policy,
-                pending_wake: None,
-            };
-            let winner = match super::cml::CmlReactor::sync(&mut wait_backend, wait_event) {
-                Ok(winner) => winner,
-                Err(super::cml::CmlSyncError::Backend(flow)) => return Err(flow),
-                Err(
-                    super::cml::CmlSyncError::NoArmedEvents
-                    | super::cml::CmlSyncError::TooManyNackScopes,
-                ) => unreachable!("read_char wait always arms external event sources"),
-            };
-
-            // Step 5: Lisp Safepoint（严格在 CmlReactor::sync 之外执行 Lisp 回调与重绘）。
-            match winner {
-                ReadCharWaitWinner::Shutdown => {
-                    return Err(neovm_value::error::signal(LispCondition::Quit, vec![]));
-                }
-                ReadCharWaitWinner::HostInput => {
+            )? {
+                CommandInputWaitOutcome::InputPending => {
                     idle_policy.stop_idle(self);
                     pass_cause = ReadCharPassCause::HostInput;
                     continue;
                 }
-                ReadCharWaitWinner::SystemInterrupted => {
-                    // Resize/focus/display maintenance is not user input. Its
-                    // handlers preserve the idle epoch; do not start a fresh
-                    // epoch (and re-arm repeating idle timers) merely because
-                    // the unified wait was interrupted.
+                CommandInputWaitOutcome::Interrupted => {
                     idle_policy.resume_idle(self);
                     preliminary_redisplay_done = false;
                     continue;
                 }
-                ReadCharWaitWinner::WaitTurnElapsed => {
-                    preliminary_redisplay_done = false;
-                    continue;
-                }
-                ReadCharWaitWinner::CallerTimeout => {
+                CommandInputWaitOutcome::DeadlineElapsed => {
                     idle_policy.stop_idle(self);
                     return Ok(None);
                 }
-                ReadCharWaitWinner::KeyEcho => {
+                CommandInputWaitOutcome::KeyEchoDue => {
                     key_echo_deadline = None;
                     if self.current_message_value().is_none()
                         && matches!(
@@ -7954,7 +7672,7 @@ impl crate::emacs_core::eval::Context {
                     preliminary_redisplay_done = false;
                     continue;
                 }
-                ReadCharWaitWinner::IdleAutoSave => {
+                CommandInputWaitOutcome::IdleAutoSaveDue => {
                     idle_auto_save_deadline = None;
                     self.run_main_lisp_in_read_char(|ctx| {
                         ctx.run_command_loop_auto_save("idle timeout");
@@ -7963,7 +7681,7 @@ impl crate::emacs_core::eval::Context {
                     preliminary_redisplay_done = false;
                     continue;
                 }
-                ReadCharWaitWinner::DisplayIdleMaintenance => {
+                CommandInputWaitOutcome::DisplayIdleMaintenanceDue => {
                     redisplay_phase = ReadCharRedisplayPhase::IdleMaintenance;
                     continue;
                 }

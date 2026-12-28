@@ -120,11 +120,11 @@ fn wait_swallow_events(
 
 fn wait_for_command_input_with_idle_policy(
     ctx: &mut crate::emacs_core::eval::Context,
-    deadline: Option<std::time::Instant>,
+    deadlines: crate::emacs_core::eval::input_hooks::CommandInputDeadlines,
     idle_policy: crate::emacs_core::eval::keyboard::IdleTransitionPolicy,
 ) -> Result<crate::emacs_core::eval::input_hooks::CommandInputWaitOutcome, neovm_value::error::Flow>
 {
-    ctx.wait_for_command_input_with_idle_policy(deadline, idle_policy)
+    ctx.wait_for_command_input_with_idle_policy(deadlines, idle_policy)
 }
 
 fn wait_for_resize_ack_until(

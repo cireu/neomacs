@@ -15,12 +15,55 @@ use super::*;
 use neovm_value::{HookInstallError, HookInstallStatus};
 use std::sync::OnceLock;
 
+/// `read_char` 统一交由底层 `CmlReactor` 单次仲裁的 4 组截止时间（避免上下两层重复多路复用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandInputDeadlines {
+    pub caller: Option<std::time::Instant>,
+    pub key_echo: Option<std::time::Instant>,
+    pub idle_auto_save: Option<std::time::Instant>,
+    pub display_idle: Option<std::time::Instant>,
+}
+
+impl CommandInputDeadlines {
+    #[inline]
+    pub fn caller_only(caller: Option<std::time::Instant>) -> Self {
+        Self {
+            caller,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        self.caller.is_none()
+            && self.key_echo.is_none()
+            && self.idle_auto_save.is_none()
+            && self.display_idle.is_none()
+    }
+
+    #[inline]
+    pub fn earliest(self) -> Option<std::time::Instant> {
+        [self.caller, self.key_echo, self.idle_auto_save, self.display_idle]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    #[inline]
+    pub fn any_expired(self, now: std::time::Instant) -> bool {
+        self.earliest().is_some_and(|at| now >= at)
+    }
+}
+
 /// Why a command-input wait returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandInputWaitOutcome {
     InputPending,
     Interrupted,
     DeadlineElapsed,
+    KeyEchoDue,
+    IdleAutoSaveDue,
+    DisplayIdleMaintenanceDue,
 }
 
 /// Apply GNU's command-loop interrupt policy to one special input event.
