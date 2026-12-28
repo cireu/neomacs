@@ -56,6 +56,8 @@ mod thread_handle;
 mod toolbar;
 mod transitions;
 mod ui_commands;
+#[doc(hidden)]
+pub mod w32_ime;
 mod window_commands;
 mod window_events;
 #[cfg(any(target_os = "linux", test))]

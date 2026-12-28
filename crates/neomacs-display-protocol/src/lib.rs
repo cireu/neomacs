@@ -28,6 +28,7 @@ pub mod glyph_matrix_capacity;
 pub mod gradient;
 pub mod image;
 pub mod image_diagnostic;
+pub mod ime;
 pub mod input_progress;
 pub mod interaction_projection;
 pub mod media_clock;

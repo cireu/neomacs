@@ -938,6 +938,11 @@ impl RenderApp {
         if let Some(tooltip_deadline) = self.menus.tooltip_deadline() {
             deadline = Some(deadline.map_or(tooltip_deadline, |d| d.min(tooltip_deadline)));
         }
+        // 在睡眠前先执行到期的焦点失焦防抖 IME 恢复，再将尚未到期的截止点合入 WaitUntil。
+        self.w32_ime.poll_due_restore(now.into_instant());
+        if let Some(ime_deadline) = self.w32_ime.next_deadline() {
+            deadline = Some(deadline.map_or(ime_deadline, |d| d.min(ime_deadline)));
+        }
         if let Some(watch) = self.startup_watch_deadline() {
             deadline = Some(deadline.map_or(watch, |existing| existing.min(watch)));
         }
@@ -1577,6 +1582,9 @@ impl RenderApp {
     }
 
     pub(super) fn handle_exiting(&mut self) {
+        // 退出前在销毁任何原生窗口之前先同步恢复所有已保存的系统 IME 快照，
+        // 确保不会将外部应用的输入法遗留在关闭状态。
+        self.w32_ime.restore_all_on_exit();
         // Retire image-command obligations first: publish the exit so a cache
         // read aborts instead of waiting for an acknowledgement this renderer
         // will never send, then drop every buffered command (and with it each

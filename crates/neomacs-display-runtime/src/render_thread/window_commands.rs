@@ -1,7 +1,8 @@
 //! Window and chrome render commands.
 
 use super::RenderApp;
-use crate::thread_comm::{InputEvent, WindowCommand};
+use super::w32_ime::{NativeWindowHandle, native_window_handle_from_winit};
+use crate::thread_comm::{FrameRef, InputEvent, W32ImeCommand, WindowCommand};
 use winit::cursor::CursorIcon;
 use winit::dpi::PhysicalPosition;
 use winit::window::UserAttentionType;
@@ -41,6 +42,114 @@ impl RenderApp {
         }
         self.pending_child_frames
             .retain(|id, _| !subtree.contains(id));
+    }
+
+    fn resolve_ime_window_handle(&self, frame: FrameRef) -> NativeWindowHandle {
+        let raw_id = frame.raw_id();
+        let window_state = self.frame_windows.get(raw_id).or_else(|| {
+            if raw_id == 0 || self.frame_windows.is_primary_frame_id(raw_id) {
+                self.frame_windows.primary_window()
+            } else {
+                None
+            }
+        });
+        window_state
+            .and_then(|ws| ws.window())
+            .map(|win| native_window_handle_from_winit(win.as_ref()))
+            .unwrap_or(NativeWindowHandle::INVALID)
+    }
+
+    fn clear_frame_ime_preedit(&mut self, frame: FrameRef) {
+        let raw_id = frame.raw_id();
+        if let Some(ws) = self.frame_windows.get_mut(raw_id) {
+            ws.clear_ime_preedit();
+            ws.request_redraw();
+        } else if (raw_id == 0 || self.frame_windows.is_primary_frame_id(raw_id))
+            && let Some(primary) = self.frame_windows.primary_window_mut()
+        {
+            primary.clear_ime_preedit();
+            primary.request_redraw();
+        }
+    }
+
+    fn handle_w32_ime(&mut self, cmd: W32ImeCommand) {
+        match cmd {
+            W32ImeCommand::GetOpenStatus { frame, reply } => {
+                let win = self.resolve_ime_window_handle(frame);
+                let status = if win.is_valid() {
+                    Some(self.w32_ime.get_open_status(win))
+                } else {
+                    None
+                };
+                let _ = reply.send(status);
+            }
+            W32ImeCommand::SetOpenStatus { frame, open } => {
+                let win = self.resolve_ime_window_handle(frame);
+                if win.is_valid() {
+                    self.w32_ime.set_open_status(win, open);
+                }
+            }
+            W32ImeCommand::GetKeyboardLayout { reply } => {
+                let _ = reply.send(self.w32_ime.get_keyboard_layout());
+            }
+            W32ImeCommand::SetKeyboardLayout {
+                lang_id,
+                layout_id,
+                reply,
+            } => {
+                let _ = reply.send(self.w32_ime.set_keyboard_layout(lang_id, layout_id));
+            }
+            W32ImeCommand::QuerySnapshot { frame, reply } => {
+                let win = self.resolve_ime_window_handle(frame);
+                let _ = reply.send(self.w32_ime.query_snapshot(win));
+            }
+            W32ImeCommand::SuspendToAscii {
+                frame,
+                strategy,
+                cancel_preedit,
+                reply,
+            } => {
+                let win = self.resolve_ime_window_handle(frame);
+                if cancel_preedit {
+                    self.clear_frame_ime_preedit(frame);
+                }
+                let snap = self.w32_ime.suspend_to_ascii(win, strategy, cancel_preedit);
+                let _ = reply.send(snap);
+            }
+            W32ImeCommand::ApplyTargetState {
+                frame,
+                target,
+                cancel_preedit,
+                reply,
+            } => {
+                let win = self.resolve_ime_window_handle(frame);
+                if cancel_preedit {
+                    self.clear_frame_ime_preedit(frame);
+                }
+                let ok = self
+                    .w32_ime
+                    .apply_target_state(win, target, cancel_preedit);
+                let _ = reply.send(ok);
+            }
+            W32ImeCommand::CancelComposition { frame } => {
+                let win = self.resolve_ime_window_handle(frame);
+                self.clear_frame_ime_preedit(frame);
+                self.w32_ime.cancel_composition(win);
+            }
+            W32ImeCommand::SetFocusPolicy { policy } => {
+                self.w32_ime
+                    .set_policy(policy, std::time::Instant::now());
+            }
+            W32ImeCommand::GetNativeWindowId { frame, reply } => {
+                let win = self.resolve_ime_window_handle(frame);
+                let id = if win.is_valid() {
+                    Some(win.0 as u64)
+                } else {
+                    None
+                };
+                let _ = reply.send(id);
+            }
+        }
     }
 
     pub(super) fn handle_window(&mut self, cmd: WindowCommand) {
@@ -405,6 +514,8 @@ impl RenderApp {
                 } else {
                     self.frame_windows.request_destroy(emacs_frame_id);
                 }
+                self.w32_ime
+                    .on_frame_destroyed(emacs_frame_id, std::time::Instant::now());
             }
             WindowCommand::AdoptPrimaryFrame { frame } => {
                 let emacs_frame_id = frame.raw_id();
@@ -413,18 +524,32 @@ impl RenderApp {
                 if let Some(state) = self.frame_windows.get_mut(emacs_frame_id) {
                     state.publish_initial_position_and_fullscreen(&self.comms, emacs_frame_id);
                 }
-                if self
+                let primary_focus = self
                     .frame_windows
                     .get(emacs_frame_id)
                     .and_then(|state| state.window())
-                    .is_some_and(|window| window.has_focus())
-                {
-                    self.comms
-                        .frame_opacity
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .focus(emacs_frame_id, true);
-                    self.refresh_frame_opacity();
+                    .map(|window| {
+                        (
+                            native_window_handle_from_winit(window.as_ref()),
+                            window.has_focus(),
+                        )
+                    });
+                if let Some((hwnd, has_focus)) = primary_focus {
+                    self.w32_ime.adopt_frame_id(
+                        0,
+                        emacs_frame_id,
+                        hwnd,
+                        has_focus,
+                        std::time::Instant::now(),
+                    );
+                    if has_focus {
+                        self.comms
+                            .frame_opacity
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .focus(emacs_frame_id, true);
+                        self.refresh_frame_opacity();
+                    }
                 }
                 // The window's scheduling identity moves from the pending id
                 // (0) to the adopted Emacs frame id; retire the old entry so
@@ -465,6 +590,9 @@ impl RenderApp {
             }
             WindowCommand::ScrollBlit { .. } => {
                 // handled above in dispatch, here as exhaustive match
+            }
+            WindowCommand::W32Ime(ime_cmd) => {
+                self.handle_w32_ime(ime_cmd);
             }
         }
     }

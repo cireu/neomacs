@@ -1186,6 +1186,8 @@ pub(super) struct RenderApp {
     /// Demand-driven frame scheduler: owns per-window redraw coalescing and
     /// wake deadlines (frame scheduling plan, Stage 2).
     pub(super) frame_coordinator: super::frame_sched::FrameCoordinator,
+    /// 原生 Windows IME 控制器与 UI 线程本地焦点防抖状态机（非 Windows 退化为无开销空实现）。
+    pub(super) w32_ime: super::w32_ime::PlatformFocusImeController,
 }
 
 /// Only terminal causes may authorize display teardown. A native close
@@ -1415,6 +1417,7 @@ impl RenderApp {
             }),
             lifecycle_flags: RenderLifecycle::new(poll_when_idle),
             frame_coordinator: super::frame_sched::FrameCoordinator::new(),
+            w32_ime: super::w32_ime::FocusImeController::new(Default::default()),
         }
     }
 }

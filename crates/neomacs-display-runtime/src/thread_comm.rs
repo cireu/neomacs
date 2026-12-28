@@ -535,6 +535,60 @@ pub enum WindowCommand {
     /// Activate a GUI frame's native window (GNU `x-focus-frame`).
     /// `frame.raw_id() == 0` also targets the adopted primary window.
     FocusWindow { frame: FrameRef },
+    /// 原生 Windows IME 查询与控制命令（统一在渲染/UI 线程执行，规避跨线程 `ImmGetContext` 竞态）。
+    W32Ime(W32ImeCommand),
+}
+
+/// 渲染/UI 线程执行的 Windows 原生 IME 与窗口句柄命令。
+#[derive(Debug)]
+pub enum W32ImeCommand {
+    /// 读取指定 frame 窗口的 GNU 语义 IME OpenStatus（`w32-get-ime-open-status`）。
+    GetOpenStatus {
+        frame: FrameRef,
+        reply: crossbeam_channel::Sender<Option<bool>>,
+    },
+    /// 设置指定 frame 窗口的 GNU 语义 IME OpenStatus（`w32-set-ime-open-status`）。
+    SetOpenStatus { frame: FrameRef, open: bool },
+    /// 查询 UI 线程当前键盘布局 `(lang_id, layout_id)`（`w32-get-keyboard-layout`）。
+    GetKeyboardLayout {
+        reply: crossbeam_channel::Sender<Option<(u16, u16)>>,
+    },
+    /// 切换 UI 线程键盘布局（`w32-set-keyboard-layout`）。
+    SetKeyboardLayout {
+        lang_id: u16,
+        layout_id: u16,
+        reply: crossbeam_channel::Sender<Option<(u16, u16)>>,
+    },
+    /// 查询完整 IME 快照（HKL + OpenStatus + ConversionMode + SentenceMode）。
+    QuerySnapshot {
+        frame: FrameRef,
+        reply: crossbeam_channel::Sender<Option<neomacs_display_protocol::ime::W32ImeSnapshot>>,
+    },
+    /// 原子保存原 IME 快照并切到英文/ASCII 态（前缀键护盾 / 焦点策略共用）。
+    SuspendToAscii {
+        frame: FrameRef,
+        strategy: neomacs_display_protocol::ime::W32AsciiSwitchStrategy,
+        cancel_preedit: bool,
+        reply: crossbeam_channel::Sender<Option<neomacs_display_protocol::ime::W32ImeSnapshot>>,
+    },
+    /// 将指定 frame 窗口切换到目标 IME 状态（ASCII / Native / 快照恢复）。
+    ApplyTargetState {
+        frame: FrameRef,
+        target: neomacs_display_protocol::ime::W32ImeTargetState,
+        cancel_preedit: bool,
+        reply: crossbeam_channel::Sender<bool>,
+    },
+    /// 取消当前正在进行的 IME 组合串并同步清除渲染层 preedit。
+    CancelComposition { frame: FrameRef },
+    /// 更新 UI 线程本地焦点自动关/恢复系统 IME 策略。
+    SetFocusPolicy {
+        policy: neomacs_display_protocol::ime::W32FocusImePolicy,
+    },
+    /// 查询指定 frame 对应的原生窗口句柄数值（Windows `HWND` 转为 `u64`，供 `'window-id` 使用）。
+    GetNativeWindowId {
+        frame: FrameRef,
+        reply: crossbeam_channel::Sender<Option<u64>>,
+    },
 }
 
 /// Typed commands for one stable compositor-owned video session.

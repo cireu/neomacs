@@ -284,6 +284,8 @@ impl RenderApp {
                     self.handle_exiting();
                     event_loop.exit();
                 } else {
+                    self.w32_ime
+                        .on_frame_destroyed(emacs_fid, std::time::Instant::now());
                     self.frame_windows.request_destroy(emacs_fid);
                 }
             }
@@ -311,6 +313,18 @@ impl RenderApp {
 
             WindowEvent::Focused(focused) => {
                 let emacs_fid = self.emacs_frame_for_window_event(window_id);
+                let ime_hwnd = self
+                    .frame_windows
+                    .get_by_winit(window_id)
+                    .and_then(|ws| ws.window())
+                    .map(|win| super::w32_ime::native_window_handle_from_winit(win.as_ref()))
+                    .unwrap_or(super::w32_ime::NativeWindowHandle::INVALID);
+                self.w32_ime.on_focus_change(
+                    emacs_fid,
+                    ime_hwnd,
+                    focused,
+                    std::time::Instant::now(),
+                );
                 if let Some(sched_id) = self.frame_windows.event_frame_for_winit(window_id) {
                     self.frame_coordinator
                         .set_focused(super::frame_sched::NativeWindowId(sched_id), focused);
