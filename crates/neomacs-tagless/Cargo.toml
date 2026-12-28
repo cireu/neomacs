@@ -1,0 +1,13 @@
+[package]
+name = "neomacs-tagless"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency GAT Tagless Final DSL foundation and pure macro_rules! algebra generators for Neomacs"
+
+[dependencies]
+
+[lints]
+workspace = true

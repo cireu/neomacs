@@ -4277,6 +4277,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "neomacs-tagless"
+version = "0.0.22"
+
+[[package]]
 name = "neomacs-terminfo"
 version = "0.0.22"
 dependencies = [
