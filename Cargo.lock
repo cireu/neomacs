@@ -3908,6 +3908,7 @@ dependencies = [
 name = "neomacs-cml"
 version = "0.0.22"
 dependencies = [
+ "neomacs-tagless",
  "smallvec",
 ]
 

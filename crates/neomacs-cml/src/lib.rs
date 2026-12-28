@@ -10,14 +10,25 @@
 //!   [`EventPriority`] 稳定轮询 -> Step 3 汇总 `min_deadline` 与去重源阻塞 -> Step 4a
 //!   按 LIFO 逆序触发落败子树 `NackReason::LostChoice` -> Step 4b 仅对唯一胜出臂执行
 //!   `wrap`），Step 5 Lisp 安全点严格留在 `sync()` 之外；
-//! - [`CmlAlgebra`] / [`SourceAlgebra`] / [`CmlInterpreter`] / [`Cml`] / [`Expr`]：基于 GAT 的
-//!   Tagless Final 代数层，由 [`Cml<Interp>`] 统一构造、[`Expr<'a, Interp, T>`] 提供链式变换，
-//!   使事件与增量策略描述脱离具体解释器，并支持子系统按需扩展独立子代数与多解释器复用。
+//! - [`CmlAlgebra`] / [`SourceAlgebra`] / [`CmlInterpreter`] / [`Cml`] / [`Expr`]：基于
+//!   [`neomacs_tagless`]（GAT [`TaglessBase`] + `define_algebra!`）构建的 Tagless Final 代数层，
+//!   由 [`Cml<Interp>`] 统一构造、[`Expr<'a, Interp, T>`] 提供链式变换、[`EventSync<B>`] 作为任意
+//!   [`CmlBackend`] 的标准同步解释器，使事件与增量策略描述脱离具体解释器并支持零堆分配特化解释器。
 
 use smallvec::SmallVec;
 use std::cell::RefCell;
-use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+
+pub use neomacs_tagless::{
+    Dsl, Expr, TaglessBase, define_algebra, delegate_tagless_base, tagless_do,
+};
+
+/// 0 字节 `Copy` 的 CML Tagless Final 代数见证句柄（[`neomacs_tagless::Dsl`] 的领域别名）。
+///
+/// 与全仓其他基于 `neomacs-tagless` 的 DSL 共享同一句柄类型，支持在同一 `c = Cml::<Interp>::NEW`
+/// 上无缝混写 CML 原语与任意扩展子代数。
+pub type Cml<Interp> = Dsl<Interp>;
 
 /// 单次 `Event::sync` 内支持的 `with_nack` 作用域上限（对应 `u64` 位掩码宽度）。
 pub const MAX_NACK_SCOPES: usize = 64;
@@ -506,177 +517,54 @@ where
     }
 }
 
-/// CML 核心 Tagless Final 代数契约（以 GAT [`Self::Repr`] 模拟 HKT `repr a`）。
-///
-/// 代数构造器均设计为无 `self` 关联函数，避免嵌套组合 `choose([base(..), deadline(..)])`
-/// 时触发 `&mut self` 双重借用冲突；上层通过 [`Cml<Interp>`] 构造、[`Expr<'a, Interp, T>`]
-/// 做后缀链式变换。
-pub trait CmlAlgebra: Sized {
-    /// 解释器的语义域表示（例如同步调度闭包 [`Event`]、干跑计划树或增量计算策略表示）。
-    type Repr<'a, T: 'a>
-    where
-        Self: 'a;
-    type Time: Copy + Ord + std::fmt::Debug;
-    type Error;
+define_algebra! {
+    /// CML 核心 Tagless Final 代数契约（基于 [`TaglessBase`] 的 GAT `Repr<'a, T>`）。
+    ///
+    /// 由 [`neomacs_tagless::define_algebra!`] 自动生成代数 Trait、0 字节句柄扩展 [`CmlOps`]
+    /// 与 `Expr` 后缀链扩展 [`CmlExprExt`]（`.wrap(...)` / `.with_nack(...)`）。
+    pub trait CmlAlgebra {
+        ops = CmlOps;
+        expr_ext = CmlExprExt;
 
-    fn never<'a, T: 'a>() -> Self::Repr<'a, T>
-    where
-        Self: 'a;
+        type Time: Copy + Ord + std::fmt::Debug;
+        type Error;
 
-    fn always<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-
-    fn deadline<'a, T: 'a>(
-        priority: EventPriority,
-        at: Self::Time,
-        value: T,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-
-    fn choose<'a, T: 'a>(
-        events: impl IntoIterator<Item = Self::Repr<'a, T>>,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-
-    fn guard<'a, T: 'a>(
-        f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-
-    fn try_guard<'a, T: 'a>(
-        f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, Self::Error> + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-
-    fn wrap<'a, T: 'a, U: 'a>(
-        expr: Self::Repr<'a, T>,
-        f: impl FnOnce(T) -> U + 'a,
-    ) -> Self::Repr<'a, U>
-    where
-        Self: 'a;
-
-    fn with_nack<'a, T: 'a>(
-        expr: Self::Repr<'a, T>,
-        on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a;
-}
-
-/// 模块化子代数：为 [`CmlAlgebra`] 扩展基于离散事件源的 [`Self::base`] 原语。
-pub trait SourceAlgebra: CmlAlgebra {
-    type Source: Copy + Eq + std::fmt::Debug;
-    type Payload;
-
-    fn base<'a>(priority: EventPriority, source: Self::Source) -> Self::Repr<'a, Self::Payload>
-    where
-        Self: 'a,
-        Self::Payload: 'a;
-}
-
-/// Tagless Final 解释器执行契约：将 [`Expr`] 结算为唯一胜出值。
-pub trait CmlInterpreter: CmlAlgebra {
-    fn sync<'a, T: 'a>(
-        &mut self,
-        expr: Expr<'a, Self, T>,
-    ) -> Result<T, CmlSyncError<Self::Error>>
-    where
-        Self: 'a;
-}
-
-/// 面向 [`CmlAlgebra`] 的零开销表达式包装（`#[repr(transparent)]`）。
-///
-/// 职责专一：只承载解释器 `Interp` 的产出项 `T` 与后缀链式变换（[`Self::wrap`]、
-/// [`Self::with_nack`]）；所有构造原语统一由 [`Cml<Interp>`] 提供。
-#[repr(transparent)]
-pub struct Expr<'a, Interp: CmlAlgebra + 'a, T: 'a>(pub Interp::Repr<'a, T>);
-
-impl<'a, Interp: CmlAlgebra + 'a, T: 'a> Expr<'a, Interp, T> {
-    #[inline]
-    pub fn from_repr(repr: Interp::Repr<'a, T>) -> Self {
-        Self(repr)
-    }
-
-    #[inline]
-    pub fn into_repr(self) -> Interp::Repr<'a, T> {
-        self.0
-    }
-
-    #[inline]
-    pub fn wrap<U: 'a>(self, f: impl FnOnce(T) -> U + 'a) -> Expr<'a, Interp, U> {
-        Expr(Interp::wrap(self.0, f))
-    }
-
-    #[inline]
-    pub fn with_nack(self, on_nack: impl FnOnce(&mut Interp, NackReason) + 'a) -> Self {
-        Self(Interp::with_nack(self.0, on_nack))
+        fn never<T>() -> T;
+        fn always<T>(priority: EventPriority, value: T) -> T;
+        fn deadline<T>(priority: EventPriority, at: Self::Time, value: T) -> T;
+        fn choose<T>(iter_expr events: T) -> T;
+        fn guard<T>(guard_fn f -> T) -> T;
+        fn try_guard<T>(try_guard_fn f -> T) -> T;
+        postfix fn wrap<U>(expr this: This, f: impl FnOnce(This) -> U + 'a) -> U;
+        postfix fn with_nack(
+            expr this: This,
+            on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
+        ) -> This;
     }
 }
 
-/// 0 字节 `Copy` 的 Tagless Final 代数见证句柄（`let c = Cml::<Interp>::NEW;`）。
-///
-/// 作为全部组合子的唯一构造入口：按值 `Copy` 传参，既不存在 `&mut self` 嵌套借用冲突
-/// （`c.choose([c.base(..), ...])`），又能把解释器类型 `Interp` 一次性钉死在 `c` 上，
-/// 使子树内所有 `guard(|i| ...)`、`.wrap(|v| ...)`、`.with_nack(|i, r| ...)` 闭包参数均自动推导。
-pub struct Cml<Interp>(PhantomData<fn() -> Interp>);
+define_algebra! {
+    /// 模块化子代数：为 [`CmlAlgebra`] 扩展基于离散事件源的 `base` 原语。
+    pub trait SourceAlgebra: CmlAlgebra {
+        ops = SourceOps;
 
-impl<Interp> Copy for Cml<Interp> {}
+        type Source: Copy + Eq + std::fmt::Debug;
+        type Payload;
 
-impl<Interp> Clone for Cml<Interp> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
+        fn base(priority: EventPriority, source: Self::Source) -> Self::Payload
+        where
+            Self::Payload: 'a;
     }
 }
 
-impl<Interp> Default for Cml<Interp> {
-    #[inline]
-    fn default() -> Self {
-        Self::NEW
-    }
-}
-
-impl<Interp> Cml<Interp> {
-    pub const NEW: Self = Self(PhantomData);
-}
-
-impl<Interp: CmlAlgebra> Cml<Interp> {
-    #[inline]
-    pub fn never<'a, T: 'a>(self) -> Expr<'a, Interp, T>
+/// 面向 [`CmlAlgebra`] 的便捷派生构造组合子（`opt` / `opt_deadline`），统一挂于 [`Cml<Interp>`]。
+pub trait CmlDerivedOps<Interp: CmlAlgebra>: Copy {
+    fn opt<'a, T>(self, expr: Option<Expr<'a, Interp, T>>) -> Expr<'a, Interp, T>
     where
         Interp: 'a,
-    {
-        Expr(Interp::never())
-    }
+        T: 'a;
 
-    #[inline]
-    pub fn always<'a, T: 'a>(self, priority: EventPriority, value: T) -> Expr<'a, Interp, T>
-    where
-        Interp: 'a,
-    {
-        Expr(Interp::always(priority, value))
-    }
-
-    #[inline]
-    pub fn deadline<'a, T: 'a>(
-        self,
-        priority: EventPriority,
-        at: Interp::Time,
-        value: T,
-    ) -> Expr<'a, Interp, T>
-    where
-        Interp: 'a,
-    {
-        Expr(Interp::deadline(priority, at, value))
-    }
-
-    #[inline]
-    pub fn opt_deadline<'a, T: 'a>(
+    fn opt_deadline<'a, T>(
         self,
         priority: EventPriority,
         at: Option<Interp::Time>,
@@ -684,161 +572,200 @@ impl<Interp: CmlAlgebra> Cml<Interp> {
     ) -> Expr<'a, Interp, T>
     where
         Interp: 'a,
+        T: 'a;
+}
+
+impl<Interp: CmlAlgebra> CmlDerivedOps<Interp> for Dsl<Interp> {
+    #[inline]
+    fn opt<'a, T>(self, expr: Option<Expr<'a, Interp, T>>) -> Expr<'a, Interp, T>
+    where
+        Interp: 'a,
+        T: 'a,
+    {
+        expr.unwrap_or_else(|| self.never())
+    }
+
+    #[inline]
+    fn opt_deadline<'a, T>(
+        self,
+        priority: EventPriority,
+        at: Option<Interp::Time>,
+        value: T,
+    ) -> Expr<'a, Interp, T>
+    where
+        Interp: 'a,
+        T: 'a,
     {
         match at {
             Some(at) => self.deadline(priority, at, value),
             None => self.never(),
         }
     }
+}
 
-    #[inline]
-    pub fn opt<'a, T: 'a>(self, expr: Option<Expr<'a, Interp, T>>) -> Expr<'a, Interp, T>
+/// Tagless Final 解释器执行契约：将 [`Expr`] 结算为唯一胜出值。
+pub trait CmlInterpreter: CmlAlgebra {
+    fn sync<'a, T>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, CmlSyncError<Self::Error>>
     where
-        Interp: 'a,
-    {
-        expr.unwrap_or_else(|| self.never())
-    }
+        Self: 'a,
+        T: 'a;
+}
 
-    #[inline]
-    pub fn choose<'a, T: 'a>(
-        self,
-        exprs: impl IntoIterator<Item = Expr<'a, Interp, T>>,
-    ) -> Expr<'a, Interp, T>
-    where
-        Interp: 'a,
-    {
-        Expr(Interp::choose(exprs.into_iter().map(Expr::into_repr)))
-    }
+/// 面向任意 [`CmlBackend`] 的标准通用同步解释器包装（以 [`Event`] 为语义域表示）。
+///
+/// 采用显式新类型包装而非对所有 `B: CmlBackend` 做 blanket impl，既遵守 Rust orphan 规则
+/// 融入全仓统一的 [`TaglessBase`]，又允许下游为同一 [`CmlBackend`] 自由编写零堆分配特化解释器
+/// 而无 coherence 冲突；同时实现 [`Deref`] / [`DerefMut`] 透传底层后端方法。
+#[derive(Debug)]
+pub struct EventSync<B>(pub B);
 
+impl<B> EventSync<B> {
     #[inline]
-    pub fn guard<'a, T: 'a>(
-        self,
-        f: impl FnOnce(&mut Interp) -> Expr<'a, Interp, T> + 'a,
-    ) -> Expr<'a, Interp, T>
-    where
-        Interp: 'a,
-    {
-        Expr(Interp::guard(move |interp| f(interp).0))
-    }
-
-    #[inline]
-    pub fn try_guard<'a, T: 'a>(
-        self,
-        f: impl FnOnce(&mut Interp) -> Result<Expr<'a, Interp, T>, Interp::Error> + 'a,
-    ) -> Expr<'a, Interp, T>
-    where
-        Interp: 'a,
-    {
-        Expr(Interp::try_guard(move |interp| f(interp).map(Expr::into_repr)))
+    pub fn into_inner(self) -> B {
+        self.0
     }
 }
 
-impl<Interp: SourceAlgebra> Cml<Interp> {
+impl<B> Deref for EventSync<B> {
+    type Target = B;
+
     #[inline]
-    pub fn base<'a>(
-        self,
-        priority: EventPriority,
-        source: Interp::Source,
-    ) -> Expr<'a, Interp, Interp::Payload>
-    where
-        Interp: 'a,
-        Interp::Payload: 'a,
-    {
-        Expr(Interp::base(priority, source))
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// 所有 [`CmlBackend`] 自动成为标准同步解释器（零重复调度逻辑）。
-impl<B: CmlBackend> CmlAlgebra for B {
+impl<B> DerefMut for EventSync<B> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<B: CmlBackend> CmlBackend for EventSync<B> {
+    type Time = B::Time;
+    type Source = B::Source;
+    type Payload = B::Payload;
+    type Error = B::Error;
+
+    #[inline]
+    fn now(&mut self) -> Self::Time {
+        self.0.now()
+    }
+
+    #[inline]
+    fn try_poll(
+        &mut self,
+        source: Self::Source,
+        now: Self::Time,
+    ) -> Result<Option<Self::Payload>, Self::Error> {
+        self.0.try_poll(source, now)
+    }
+
+    #[inline]
+    fn wait_until(
+        &mut self,
+        min_deadline: Option<Self::Time>,
+        armed_sources: &[Self::Source],
+    ) -> Result<WaitStatus, Self::Error> {
+        self.0.wait_until(min_deadline, armed_sources)
+    }
+}
+
+impl<B: CmlBackend> TaglessBase for EventSync<B> {
     type Repr<'a, T: 'a>
-        = Event<'a, B, T>
+        = Event<'a, Self, T>
     where
         Self: 'a;
+}
+
+impl<B: CmlBackend> CmlAlgebra for EventSync<B> {
     type Time = B::Time;
     type Error = B::Error;
 
     #[inline]
-    fn never<'a, T: 'a>() -> Self::Repr<'a, T>
+    fn never<'a, T>() -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::never()
     }
 
     #[inline]
-    fn always<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
+    fn always<'a, T>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::always(priority, value)
     }
 
     #[inline]
-    fn deadline<'a, T: 'a>(
-        priority: EventPriority,
-        at: Self::Time,
-        value: T,
-    ) -> Self::Repr<'a, T>
+    fn deadline<'a, T>(priority: EventPriority, at: Self::Time, value: T) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::deadline(priority, at, value)
     }
 
     #[inline]
-    fn choose<'a, T: 'a>(
-        events: impl IntoIterator<Item = Self::Repr<'a, T>>,
-    ) -> Self::Repr<'a, T>
+    fn choose<'a, T>(events: impl IntoIterator<Item = Self::Repr<'a, T>>) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::choose(events)
     }
 
     #[inline]
-    fn guard<'a, T: 'a>(
-        f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a,
-    ) -> Self::Repr<'a, T>
+    fn guard<'a, T>(f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::guard(f)
     }
 
     #[inline]
-    fn try_guard<'a, T: 'a>(
+    fn try_guard<'a, T>(
         f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, Self::Error> + 'a,
     ) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         Event::try_guard(f)
     }
 
     #[inline]
-    fn wrap<'a, T: 'a, U: 'a>(
-        expr: Self::Repr<'a, T>,
-        f: impl FnOnce(T) -> U + 'a,
+    fn wrap<'a, This, U>(
+        this: Self::Repr<'a, This>,
+        f: impl FnOnce(This) -> U + 'a,
     ) -> Self::Repr<'a, U>
     where
         Self: 'a,
+        This: 'a,
+        U: 'a,
     {
-        expr.wrap(f)
+        this.wrap(f)
     }
 
     #[inline]
-    fn with_nack<'a, T: 'a>(
-        expr: Self::Repr<'a, T>,
+    fn with_nack<'a, This>(
+        this: Self::Repr<'a, This>,
         on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, T>
+    ) -> Self::Repr<'a, This>
     where
         Self: 'a,
+        This: 'a,
     {
-        expr.with_nack(on_nack)
+        this.with_nack(on_nack)
     }
 }
 
-impl<B: CmlBackend> SourceAlgebra for B {
+impl<B: CmlBackend> SourceAlgebra for EventSync<B> {
     type Source = B::Source;
     type Payload = B::Payload;
 
@@ -852,20 +779,31 @@ impl<B: CmlBackend> SourceAlgebra for B {
     }
 }
 
-impl<B: CmlBackend> CmlInterpreter for B {
+impl<B: CmlBackend> CmlInterpreter for EventSync<B> {
     #[inline]
-    fn sync<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, CmlSyncError<Self::Error>>
+    fn sync<'a, T>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, CmlSyncError<Self::Error>>
     where
         Self: 'a,
+        T: 'a,
     {
         expr.into_repr().sync(self)
     }
+}
+
+/// 便捷 prelude：一次性导入 CML 全部代数、句柄扩展、后缀链扩展与调度原语。
+pub mod prelude {
+    pub use crate::{
+        Cml, CmlAlgebra, CmlBackend, CmlDerivedOps, CmlExprExt, CmlInterpreter, CmlOps,
+        CmlSyncError, Dsl, EventPriority, EventSync, Expr, NackGuard, NackReason, SourceAlgebra,
+        SourceOps, TaglessBase, WaitStatus,
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::marker::PhantomData;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum MockSrc {
@@ -1192,7 +1130,7 @@ mod tests {
             fn record_nack(&mut self, tag: &str, reason: NackReason);
         }
 
-        impl AuditOps for MockBackend {
+        impl AuditOps for EventSync<MockBackend> {
             fn prefix(&self) -> &'static str {
                 "live"
             }
@@ -1228,8 +1166,8 @@ mod tests {
             })
         }
 
-        // 1. 交给标准同步执行解释器（MockBackend 自动获得 CmlInterpreter::sync）。
-        let mut live = MockBackend::new(10);
+        // 1. 交给标准同步执行解释器（EventSync<MockBackend> 自动获得 CmlInterpreter::sync）。
+        let mut live = EventSync(MockBackend::new(10));
         live.ready.push_back((MockSrc::Input, "C-c"));
         let out = live.sync(build_race(50)).unwrap();
         assert_eq!(out, "live:C-c");
@@ -1266,39 +1204,54 @@ mod tests {
             fn record_nack(&mut self, _tag: &str, _reason: NackReason) {}
         }
 
-        impl CmlAlgebra for ExplainInterp {
+        impl TaglessBase for ExplainInterp {
             type Repr<'a, T: 'a>
                 = ExplainRepr<'a, Self, T>
             where
                 Self: 'a;
+        }
+
+        impl CmlAlgebra for ExplainInterp {
             type Time = u64;
             type Error = &'static str;
 
-            fn never<'a, T: 'a>() -> Self::Repr<'a, T> {
+            fn never<'a, T>() -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(|_| PlanNode::Never),
                     _marker: PhantomData,
                 }
             }
-            fn always<'a, T: 'a>(priority: EventPriority, _value: T) -> Self::Repr<'a, T> {
+            fn always<'a, T>(priority: EventPriority, _value: T) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(move |_| PlanNode::Always(priority)),
                     _marker: PhantomData,
                 }
             }
-            fn deadline<'a, T: 'a>(
-                priority: EventPriority,
-                at: u64,
-                _value: T,
-            ) -> Self::Repr<'a, T> {
+            fn deadline<'a, T>(priority: EventPriority, at: u64, _value: T) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(move |_| PlanNode::Deadline(priority, at)),
                     _marker: PhantomData,
                 }
             }
-            fn choose<'a, T: 'a>(
+            fn choose<'a, T>(
                 events: impl IntoIterator<Item = Self::Repr<'a, T>>,
-            ) -> Self::Repr<'a, T> {
+            ) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 let list: Vec<_> = events.into_iter().collect();
                 ExplainRepr {
                     run: Box::new(move |i| {
@@ -1307,9 +1260,13 @@ mod tests {
                     _marker: PhantomData,
                 }
             }
-            fn guard<'a, T: 'a>(
+            fn guard<'a, T>(
                 f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a,
-            ) -> Self::Repr<'a, T> {
+            ) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(move |i| {
                         let inner = f(i);
@@ -1318,9 +1275,13 @@ mod tests {
                     _marker: PhantomData,
                 }
             }
-            fn try_guard<'a, T: 'a>(
+            fn try_guard<'a, T>(
                 f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, Self::Error> + 'a,
-            ) -> Self::Repr<'a, T> {
+            ) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(move |i| match f(i) {
                         Ok(inner) => PlanNode::Guard(Box::new((inner.run)(i))),
@@ -1329,21 +1290,30 @@ mod tests {
                     _marker: PhantomData,
                 }
             }
-            fn wrap<'a, T: 'a, U: 'a>(
-                expr: Self::Repr<'a, T>,
-                _f: impl FnOnce(T) -> U + 'a,
-            ) -> Self::Repr<'a, U> {
+            fn wrap<'a, This, U>(
+                this: Self::Repr<'a, This>,
+                _f: impl FnOnce(This) -> U + 'a,
+            ) -> Self::Repr<'a, U>
+            where
+                Self: 'a,
+                This: 'a,
+                U: 'a,
+            {
                 ExplainRepr {
-                    run: expr.run,
+                    run: this.run,
                     _marker: PhantomData,
                 }
             }
-            fn with_nack<'a, T: 'a>(
-                expr: Self::Repr<'a, T>,
+            fn with_nack<'a, This>(
+                this: Self::Repr<'a, This>,
                 _on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
-            ) -> Self::Repr<'a, T> {
+            ) -> Self::Repr<'a, This>
+            where
+                Self: 'a,
+                This: 'a,
+            {
                 ExplainRepr {
-                    run: Box::new(move |i| PlanNode::WithNack(Box::new((expr.run)(i)))),
+                    run: Box::new(move |i| PlanNode::WithNack(Box::new((this.run)(i)))),
                     _marker: PhantomData,
                 }
             }
@@ -1352,7 +1322,11 @@ mod tests {
         impl SourceAlgebra for ExplainInterp {
             type Source = MockSrc;
             type Payload = &'static str;
-            fn base<'a>(priority: EventPriority, source: MockSrc) -> Self::Repr<'a, &'static str> {
+            fn base<'a>(priority: EventPriority, source: MockSrc) -> Self::Repr<'a, &'static str>
+            where
+                Self: 'a,
+                Self::Payload: 'a,
+            {
                 ExplainRepr {
                     run: Box::new(move |_| PlanNode::Base(priority, source)),
                     _marker: PhantomData,
@@ -1381,80 +1355,15 @@ mod tests {
 
     #[test]
     fn tagless_final_modular_incremental_algebra_switches_strategy_by_interpreter() {
-        // 领域扩展子代数：模拟增量视图推进（零侵入 CmlAlgebra 核心）。
-        trait IncrementalAlgebra: CmlAlgebra<Time = u64, Error = ()> {
-            fn on_dirty<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
-            where
-                Self: 'a;
-            fn apply_changes<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
-            where
-                Self: 'a;
-            fn sync_budget<'a, T: 'a>(
-                priority: EventPriority,
-                budget_ms: u64,
-                value: T,
-            ) -> Self::Repr<'a, T>
-            where
-                Self: 'a;
-        }
+        // 领域扩展子代数：用 `neomacs_tagless::define_algebra!` 8 行声明即自动生成
+        // `IncrementalAlgebra` + 挂在 `Cml<Interp>` 上的 `IncrementalOps` 与转发实现！
+        define_algebra! {
+            trait IncrementalAlgebra: CmlAlgebra<Time = u64, Error = ()> {
+                ops = IncrementalOps;
 
-        // 下游模块也可以通过扩展 Trait 直接把子代数方法挂到同一个 `Cml<Interp>` 见证句柄上。
-        trait IncrementalOps<Interp: IncrementalAlgebra>: Copy {
-            fn on_dirty<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a;
-            fn apply_changes<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a;
-            fn sync_budget<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                budget_ms: u64,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a;
-        }
-
-        impl<Interp: IncrementalAlgebra> IncrementalOps<Interp> for Cml<Interp> {
-            fn on_dirty<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a,
-            {
-                Expr::from_repr(Interp::on_dirty(priority, value))
-            }
-            fn apply_changes<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a,
-            {
-                Expr::from_repr(Interp::apply_changes(priority, value))
-            }
-            fn sync_budget<'a, T: 'a>(
-                self,
-                priority: EventPriority,
-                budget_ms: u64,
-                value: T,
-            ) -> Expr<'a, Interp, T>
-            where
-                Interp: 'a,
-            {
-                Expr::from_repr(Interp::sync_budget(priority, budget_ms, value))
+                fn on_dirty<T>(priority: EventPriority, value: T) -> T;
+                fn apply_changes<T>(priority: EventPriority, value: T) -> T;
+                fn sync_budget<T>(priority: EventPriority, budget_ms: u64, value: T) -> T;
             }
         }
 
@@ -1519,20 +1428,32 @@ mod tests {
             }
         }
 
-        impl IncrementalAlgebra for MvPolicyInterp {
-            fn on_dirty<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T> {
+        impl IncrementalAlgebra for EventSync<MvPolicyInterp> {
+            fn on_dirty<'a, T>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 Event::base(priority, MvSrc::Dirty).wrap(move |()| value)
             }
 
-            fn apply_changes<'a, T: 'a>(priority: EventPriority, value: T) -> Self::Repr<'a, T> {
+            fn apply_changes<'a, T>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 Event::base(priority, MvSrc::DeltaDone).wrap(move |()| value)
             }
 
-            fn sync_budget<'a, T: 'a>(
+            fn sync_budget<'a, T>(
                 priority: EventPriority,
                 budget_ms: u64,
                 value: T,
-            ) -> Self::Repr<'a, T> {
+            ) -> Self::Repr<'a, T>
+            where
+                Self: 'a,
+                T: 'a,
+            {
                 Event::guard(move |interp: &mut Self| {
                     if interp.allow_budget_defer {
                         Event::deadline(priority, interp.now + budget_ms, value)
@@ -1544,36 +1465,36 @@ mod tests {
         }
 
         // 1. BudgetedIncremental（1ms 预算 < 5ms 耗时 -> 平滑让渡到后台）
-        let mut frame_interp = MvPolicyInterp {
+        let mut frame_interp = EventSync(MvPolicyInterp {
             now: 0,
             dirty: false,
             delta_ready_at: 5,
             allow_budget_defer: true,
-        };
+        });
         assert_eq!(
             frame_interp.sync(sync_view_program(1)).unwrap(),
             "deferred-in-background"
         );
 
         // 2. PushImmediately（同一份程序、忽略放弃预算 -> 同步等到 5ms 直出）
-        let mut urgent_interp = MvPolicyInterp {
+        let mut urgent_interp = EventSync(MvPolicyInterp {
             now: 0,
             dirty: false,
             delta_ready_at: 5,
             allow_budget_defer: false,
-        };
+        });
         assert_eq!(
             urgent_interp.sync(sync_view_program(1)).unwrap(),
             "committed-delta"
         );
 
         // 3. Push-Dirty 失效抢占（最高优先级直接降级）
-        let mut dirty_interp = MvPolicyInterp {
+        let mut dirty_interp = EventSync(MvPolicyInterp {
             now: 0,
             dirty: true,
             delta_ready_at: 5,
             allow_budget_defer: false,
-        };
+        });
         assert_eq!(
             dirty_interp.sync(sync_view_program(1)).unwrap(),
             "downgraded-to-dirty"

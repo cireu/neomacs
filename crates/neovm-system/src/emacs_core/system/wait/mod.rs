@@ -2522,7 +2522,7 @@ impl NonblockingPassBackend<'_> {
     }
 }
 
-impl cml_interp::WaitInterpOps for NonblockingPassBackend<'_> {
+impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
     type Time = ();
     type Source = PassSrc;
     type Payload = PassEvent;
@@ -2699,7 +2699,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         mut scratch: WaitWakeScratch,
     ) -> Result<WaitServiceOutcome, Flow> {
         use self::cml_interp::NonblockingPassInterp;
-        use neomacs_cml::{Cml, CmlInterpreter, CmlSyncError, EventPriority};
+        use neomacs_cml::prelude::*;
 
         loop {
             let event = {
@@ -2877,8 +2877,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         &mut self,
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
-        use self::cml_interp::{BlockingWaitInterp, WaitInterpOps};
-        use neomacs_cml::{Cml, CmlInterpreter, CmlSyncError, EventPriority, WaitStatus};
+        use self::cml_interp::BlockingWaitInterp;
+        use neomacs_cml::prelude::*;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum BlockWaitSrc {
@@ -2905,7 +2905,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
             pending_block: Option<(WaitBlockActivity, WaitTimeoutChoice)>,
         }
 
-        impl WaitInterpOps for BlockingWaitCmlBackend<'_> {
+        impl CmlBackend for BlockingWaitCmlBackend<'_> {
             type Time = Instant;
             type Source = BlockWaitSrc;
             type Payload = BlockWaitTurn;
