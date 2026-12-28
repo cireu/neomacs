@@ -2757,6 +2757,15 @@ enum QueuedReadCharEvent {
     Event(ReadCharEvent),
 }
 
+/// 单次 `read_key_sequence_inner` 调用内的栈托管清理状态（由 `cml::NackGuard` 统一收口）。
+#[derive(Default)]
+struct KeySeqScopeState {
+    delayed_selection_event: Option<Value>,
+    saved_current_buffer: Option<neovm_edit::buffer::BufferId>,
+    /// 本次 `read_key_sequence_inner` 申请的前缀键系统 IME 租约（若外层已持有或策略禁用则为 `None`）。
+    owned_prefix_ime_lease: Option<super::data::command_loop::PrefixImeLease>,
+}
+
 impl crate::emacs_core::eval::Context {
     /// [`Self::try_service_leading_internal_frontend_events`] for callers that
     /// cannot propagate a Flow (the auto-save pending-input probe, fixtures).
@@ -5092,6 +5101,193 @@ impl crate::emacs_core::eval::Context {
         })
     }
 
+    /// 检查当前是否正在回放键盘宏（Rust kboard 或 Lisp `executing-kbd-macro`）。
+    fn is_executing_kbd_macro_for_prefix_ime(&self) -> bool {
+        self.command_loop
+            .keyboard
+            .kboard
+            .executing_kbd_macro
+            .is_some()
+            || self
+                .eval_symbol("executing-kbd-macro")
+                .ok()
+                .is_some_and(|v| !v.is_nil())
+    }
+
+    /// 检查 `overriding-terminal-local-map` 当前是否激活（例如 `C-u` / `set-transient-map` / `transient`）。
+    fn is_overriding_terminal_local_map_active(&self) -> bool {
+        self.eval_symbol("overriding-terminal-local-map")
+            .ok()
+            .is_some_and(|v| !v.is_nil())
+    }
+
+    /// 按需进入前缀键系统 IME 护盾（Lazy `guard` 语义）：
+    /// 仅在策略启用、非宏回放、无重入租约且当前 frame 拥有 GUI 宿主时原子拍快照并切英。
+    fn maybe_acquire_prefix_ime_lease(
+        &mut self,
+        owned_lease: &mut Option<super::data::command_loop::PrefixImeLease>,
+    ) {
+        use neomacs_display_protocol::ime::PrefixImePolicy;
+        let policy = self.command_loop.prefix_ime_policy;
+        if policy == PrefixImePolicy::Disabled {
+            return;
+        }
+        if owned_lease.is_some() || self.command_loop.active_prefix_ime_lease.is_some() {
+            return;
+        }
+        if self.is_executing_kbd_macro_for_prefix_ime() {
+            return;
+        }
+        let Some(fid) = self.frame_manager().selected_frame().map(|frame| frame.id) else {
+            return;
+        };
+        let strategy = self.command_loop.prefix_ime_ascii_strategy;
+        let Some(saved_snapshot) = self
+            .with_reclaim_suspended_for_display_host("prefix-ime-suspend", |host| {
+                host.w32_suspend_ime_to_ascii(fid, strategy, true)
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let lease = super::data::command_loop::PrefixImeLease {
+            frame_id: fid,
+            saved_snapshot,
+            was_native_or_open: saved_snapshot.is_native_active(),
+            policy,
+        };
+        self.command_loop.active_prefix_ime_lease = Some(lease);
+        *owned_lease = Some(lease);
+        if let Err(err) = self.run_hook_if_bound("neomacs-prefix-key-enter-hook") {
+            tracing::warn!(?err, "neomacs-prefix-key-enter-hook failed");
+        }
+    }
+
+    /// 尝试按守卫规则恢复先前保存的系统 IME 快照：
+    /// 仅在原为中文、不在 minibuffer、无瞬态键表、非只读 buffer 且用户未手动切回中文时恢复。
+    fn maybe_restore_prefix_ime_snapshot(
+        &mut self,
+        lease: super::data::command_loop::PrefixImeLease,
+    ) {
+        use neomacs_display_protocol::ime::{PrefixImePolicy, W32ImeTargetState};
+        if lease.policy != PrefixImePolicy::RestoreAfterCommand || !lease.was_native_or_open {
+            return;
+        }
+        if self.active_minibuffer_window_id().is_some() {
+            return;
+        }
+        if self.is_overriding_terminal_local_map_active() {
+            return;
+        }
+        let is_read_only = self
+            .eval_symbol("buffer-read-only")
+            .ok()
+            .is_some_and(|v| !v.is_nil());
+        if is_read_only {
+            return;
+        }
+        // 查询当前实时 IME 快照：若用户在命令期间已手动切回中文/打开输入法，则尊重用户操作不覆盖。
+        let user_already_switched_back = self
+            .with_reclaim_suspended_for_display_host("prefix-ime-check-restore", |host| {
+                host.w32_query_ime_snapshot(lease.frame_id)
+            })
+            .flatten()
+            .is_some_and(|cur| cur.is_native_active());
+        if user_already_switched_back {
+            return;
+        }
+        let _ = self.with_reclaim_suspended_for_display_host("prefix-ime-restore", |host| {
+            host.w32_apply_ime_target(
+                lease.frame_id,
+                W32ImeTargetState::Snapshot(lease.saved_snapshot),
+                false,
+            )
+        });
+    }
+
+    /// 读键序列异常中止/取消（CML `withNack` 路径）时的前缀 IME 租约结算。
+    fn settle_aborted_prefix_ime_lease(
+        &mut self,
+        lease: super::data::command_loop::PrefixImeLease,
+        reason: super::cml::NackReason,
+    ) {
+        self.command_loop.active_prefix_ime_lease = None;
+        tracing::debug!(?reason, ?lease, "settling aborted prefix IME lease");
+        self.maybe_restore_prefix_ime_snapshot(lease);
+        if let Err(err) = self.run_hook_if_bound("neomacs-prefix-key-exit-hook") {
+            tracing::warn!(?err, "neomacs-prefix-key-exit-hook failed");
+        }
+    }
+
+    /// 完整键序列提交时将前缀 IME 租约移交 `command_loop_1` 延迟到 `post-command-hook` 结算。
+    fn commit_prefix_ime_lease_to_command_loop(
+        &mut self,
+        lease: super::data::command_loop::PrefixImeLease,
+    ) {
+        self.command_loop.active_prefix_ime_lease = None;
+        // 保留更早（外层）原始快照，避免命令内部嵌套读键覆盖最初的中文状态。
+        if self.command_loop.pending_command_ime_lease.is_none() {
+            self.command_loop.pending_command_ime_lease = Some(lease);
+        }
+    }
+
+    /// 命令执行完成（`post-command-hook` 之后）或非局部展开前统一结算前缀 IME 租约，
+    /// 同时检测是否刚刚进入 `overriding-terminal-local-map`（`C-u` / `set-transient-map` / `transient`）。
+    pub fn settle_prefix_ime_lease_after_command(
+        &mut self,
+        outer_lease: Option<super::data::command_loop::PrefixImeLease>,
+    ) {
+        let nested_lease = self.command_loop.pending_command_ime_lease.take();
+        let effective_lease = outer_lease.or(nested_lease);
+
+        if let Some(lease) = effective_lease {
+            // 若当前命令刚刚激活了瞬态键映射（如 C-u / repeat-mode / transient），
+            // 暂缓结算并将原租约延后至瞬态键映射退出后再统一结算。
+            if self.is_overriding_terminal_local_map_active() {
+                self.command_loop.pending_command_ime_lease = Some(lease);
+                return;
+            }
+            self.maybe_restore_prefix_ime_snapshot(lease);
+            if let Err(err) = self.run_hook_if_bound("neomacs-prefix-key-exit-hook") {
+                tracing::warn!(?err, "neomacs-prefix-key-exit-hook failed");
+            }
+        } else {
+            self.guard_transient_map_ime_if_active();
+        }
+    }
+
+    /// 若命令激活了 `overriding-terminal-local-map`（如 `C-u` 自身并非 prefix keymap 而是命令），
+    /// 在策略启用时主动切英并挂起租约，确保后续瞬态单字母/数字键不被系统 IME 拦截。
+    pub fn guard_transient_map_ime_if_active(&mut self) {
+        use neomacs_display_protocol::ime::PrefixImePolicy;
+        let policy = self.command_loop.prefix_ime_policy;
+        if policy == PrefixImePolicy::Disabled
+            || self.command_loop.pending_command_ime_lease.is_some()
+            || self.is_executing_kbd_macro_for_prefix_ime()
+            || !self.is_overriding_terminal_local_map_active()
+        {
+            return;
+        }
+        let Some(fid) = self.frame_manager().selected_frame().map(|frame| frame.id) else {
+            return;
+        };
+        let strategy = self.command_loop.prefix_ime_ascii_strategy;
+        if let Some(saved_snapshot) = self
+            .with_reclaim_suspended_for_display_host("transient-map-ime-suspend", |host| {
+                host.w32_suspend_ime_to_ascii(fid, strategy, true)
+            })
+            .flatten()
+        {
+            self.command_loop.pending_command_ime_lease =
+                Some(super::data::command_loop::PrefixImeLease {
+                    frame_id: fid,
+                    saved_snapshot,
+                    was_native_or_open: saved_snapshot.is_native_active(),
+                    policy,
+                });
+        }
+    }
+
     /// Returns the key events and the command pair GNU's `done` label
     /// publishes: the keymaps' binding plus its one-level remapping.  The
     /// command loop executes the latter and records the former, so it must
@@ -5099,6 +5295,49 @@ impl crate::emacs_core::eval::Context {
     fn read_key_sequence_inner(
         &mut self,
         options: ReadKeySequenceOptions,
+    ) -> Result<(Vec<Value>, ReadCommandBinding), neovm_value::error::Flow> {
+        let mut scope = KeySeqScopeState::default();
+        let result = self.read_key_sequence_loop(options, &mut scope);
+        // 单一 CML `NackGuard` 收口：无论读键是正常完成、空返回、菜单取消还是异常展开，
+        // 统一结算延迟选择事件、临时切换缓冲区以及前缀键系统 IME 租约，消除重复手动清理。
+        let mut guard = super::cml::NackGuard::new(scope, |mut state, reason| {
+            self.restore_delayed_selection_event(&mut state.delayed_selection_event);
+            self.restore_key_sequence_current_buffer(&mut state.saved_current_buffer);
+            if let Some(lease) = state.owned_prefix_ime_lease.take() {
+                self.settle_aborted_prefix_ime_lease(lease, reason);
+            }
+        });
+        match result {
+            Ok((keys, binding)) if !keys.is_empty() => {
+                let mut state = guard.commit();
+                self.restore_delayed_selection_event(&mut state.delayed_selection_event);
+                self.restore_key_sequence_current_buffer(&mut state.saved_current_buffer);
+                if let Some(lease) = state.owned_prefix_ime_lease.take() {
+                    self.commit_prefix_ime_lease_to_command_loop(lease);
+                }
+                Ok((keys, binding))
+            }
+            Ok(empty) => {
+                guard.cancel(super::cml::NackReason::Closed);
+                Ok(empty)
+            }
+            Err(err) => {
+                let reason = match err.kind() {
+                    neovm_value::error::FlowRef::Signal(sig) if sig.symbol_name() == "quit" => {
+                        super::cml::NackReason::Cancelled
+                    }
+                    _ => super::cml::NackReason::Unwound,
+                };
+                guard.cancel(reason);
+                Err(err)
+            }
+        }
+    }
+
+    fn read_key_sequence_loop(
+        &mut self,
+        options: ReadKeySequenceOptions,
+        scope: &mut KeySeqScopeState,
     ) -> Result<(Vec<Value>, ReadCommandBinding), neovm_value::error::Flow> {
         use super::keymap_lookup::resolve_active_key_binding;
         use crate::emacs_core::eval::keymap_lookup::{
@@ -5128,8 +5367,6 @@ impl crate::emacs_core::eval::Context {
 
         self.assign_by_id(THIS_COMMAND_KEYS_SHIFT_TRANSLATED.id(), Value::NIL);
         let mut shift_translation: Option<KeySequenceShiftTranslation> = None;
-        let mut delayed_selection_event: Option<Value> = None;
-        let mut saved_current_buffer: Option<neovm_edit::buffer::BufferId> = None;
         let mut replay_current_sequence = false;
         // GNU's per-iteration `used_mouse_menu` (keyboard.c:11087): the
         // event that just entered the sequence came from a mouse popup menu
@@ -5152,30 +5389,18 @@ impl crate::emacs_core::eval::Context {
                 // events are drained first, so this fires only once the queue
                 // is empty.
                 if self.command_input_kbd_macro_iteration_is_exhausted() {
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
                     self.command_loop
                         .set_command_key_sequences(Vec::new(), Vec::new());
                     return Ok((Vec::new(), ReadCommandBinding::unremapped(Value::NIL)));
                 }
-                let read_event = match self.read_char_event_with_timeout_for_key_sequence() {
-                    Ok(Some(event)) => event,
-                    Ok(None) => {
-                        // GNU command_loop_2 treats EOF from command input as
-                        // a nil return from command_loop_1. In a no-receiver
-                        // context, looping here just retries the same EOF
-                        // forever after queued events are exhausted.
-                        self.restore_delayed_selection_event(&mut delayed_selection_event);
-                        self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
-                        self.command_loop
-                            .set_command_key_sequences(Vec::new(), Vec::new());
-                        return Ok((Vec::new(), ReadCommandBinding::unremapped(Value::NIL)));
-                    }
-                    Err(err) => {
-                        self.restore_delayed_selection_event(&mut delayed_selection_event);
-                        self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
-                        return Err(err);
-                    }
+                let Some(read_event) = self.read_char_event_with_timeout_for_key_sequence()? else {
+                    // GNU command_loop_2 treats EOF from command input as
+                    // a nil return from command_loop_1. In a no-receiver
+                    // context, looping here just retries the same EOF
+                    // forever after queued events are exhausted.
+                    self.command_loop
+                        .set_command_key_sequences(Vec::new(), Vec::new());
+                    return Ok((Vec::new(), ReadCommandBinding::unremapped(Value::NIL)));
                 };
                 let mut emacs_event = read_event.event;
                 // GNU's NS_NONKEY_EVENT sets used_mouse_menu regardless of
@@ -5204,7 +5429,7 @@ impl crate::emacs_core::eval::Context {
                         .is_empty()
                         || !options.can_return_switch_frame)
                 {
-                    delayed_selection_event = Some(emacs_event);
+                    scope.delayed_selection_event = Some(emacs_event);
                     tracing::debug!("read_key_sequence: deferring selection event");
                     continue;
                 }
@@ -5293,17 +5518,11 @@ impl crate::emacs_core::eval::Context {
                 .translated_events()
                 .to_vec();
 
-            let input_decode_translation = match self.apply_translation_map_to_events(
+            let input_decode_translation = self.apply_translation_map_to_events(
                 self.command_loop.keyboard.input_decode_map(),
                 translated_events,
                 options.prompt,
-            ) {
-                Ok(translation) => translation,
-                Err(err) => {
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    return Err(err);
-                }
-            };
+            )?;
             translated_events = input_decode_translation.translated_events;
             self.rewrite_key_sequence_translation(
                 translated_events.clone(),
@@ -5330,20 +5549,13 @@ impl crate::emacs_core::eval::Context {
 
             let lookup_position =
                 Self::key_sequence_lookup_position(&translated_events, self.symbol_mode());
-            let pre_function_key_resolution = match resolve_active_key_binding(
+            let pre_function_key_resolution = resolve_active_key_binding(
                 self,
                 &translated_events,
                 DefaultBindingMode::Accept,
                 false,
                 lookup_position.as_ref(),
-            ) {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
-                    return Err(err);
-                }
-            };
+            )?;
             let pre_function_key_binding = pre_function_key_resolution.binding;
             let pre_function_key_undefined = pre_function_key_resolution.lookup.is_nil()
                 || self
@@ -5365,17 +5577,11 @@ impl crate::emacs_core::eval::Context {
             let mut has_pending_translation_prefix =
                 input_decode_translation.has_pending_translation_prefix;
             if pre_function_key_undefined || pre_function_key_is_prefix {
-                let function_key_translation = match self.apply_translation_map_to_events(
+                let function_key_translation = self.apply_translation_map_to_events(
                     self.command_loop.keyboard.local_function_key_map(),
                     translated_events,
                     options.prompt,
-                ) {
-                    Ok(translation) => translation,
-                    Err(err) => {
-                        self.restore_delayed_selection_event(&mut delayed_selection_event);
-                        return Err(err);
-                    }
-                };
+                )?;
                 translated_events = function_key_translation.translated_events;
                 has_pending_translation_prefix |=
                     function_key_translation.has_pending_translation_prefix;
@@ -5387,18 +5593,12 @@ impl crate::emacs_core::eval::Context {
                 );
             }
 
-            let key_translation = match self.apply_translation_map_to_events(
+            let key_translation = self.apply_translation_map_to_events(
                 self.eval_symbol_by_id(KEY_TRANSLATION_MAP.id())
                     .unwrap_or(Value::NIL),
                 translated_events,
                 options.prompt,
-            ) {
-                Ok(translation) => translation,
-                Err(err) => {
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    return Err(err);
-                }
-            };
+            )?;
             translated_events = key_translation.translated_events;
             has_pending_translation_prefix |= key_translation.has_pending_translation_prefix;
             command_binding_resolution.invalidate_if_applied(key_translation.application);
@@ -5433,7 +5633,7 @@ impl crate::emacs_core::eval::Context {
                 .raw_events()
                 .len()
                 == 1
-                && saved_current_buffer.is_none()
+                && scope.saved_current_buffer.is_none()
                 && let Some(target_buffer_id) = Self::key_sequence_target_buffer_id(
                     &translated_events,
                     &self.frames,
@@ -5441,12 +5641,8 @@ impl crate::emacs_core::eval::Context {
                 )
                 && self.edit.buffers.current_buffer_id() != Some(target_buffer_id)
             {
-                saved_current_buffer = self.edit.buffers.current_buffer_id();
-                if let Err(err) = self.switch_current_buffer(target_buffer_id) {
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
-                    return Err(err);
-                }
+                scope.saved_current_buffer = self.edit.buffers.current_buffer_id();
+                self.switch_current_buffer(target_buffer_id)?;
                 command_binding_resolution.invalidate();
             }
             let lookup_position =
@@ -5461,22 +5657,13 @@ impl crate::emacs_core::eval::Context {
             );
             let mut resolved = match command_binding_resolution {
                 CommandBindingResolution::Current(resolved) => resolved,
-                CommandBindingResolution::Stale => {
-                    match resolve_active_key_binding(
-                        self,
-                        &translated_events,
-                        DefaultBindingMode::Accept,
-                        false,
-                        lookup_position.as_ref(),
-                    ) {
-                        Ok(resolved) => resolved,
-                        Err(err) => {
-                            self.restore_delayed_selection_event(&mut delayed_selection_event);
-                            self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
-                            return Err(err);
-                        }
-                    }
-                }
+                CommandBindingResolution::Stale => resolve_active_key_binding(
+                    self,
+                    &translated_events,
+                    DefaultBindingMode::Accept,
+                    false,
+                    lookup_position.as_ref(),
+                )?,
             };
             let mut binding = ReadCommandBinding::from_resolution(resolved);
             let mut lookup_is_undefined = resolved.lookup.is_nil()
@@ -5495,6 +5682,7 @@ impl crate::emacs_core::eval::Context {
                     tracing::debug!(
                         "read_key_sequence: continuing because translation suffix is still a prefix"
                     );
+                    self.maybe_acquire_prefix_ime_lease(&mut scope.owned_prefix_ime_lease);
                     continue;
                 }
                 if let Some(fallback) = self.resolve_undefined_mouse_sequence_fallback(
@@ -5595,8 +5783,6 @@ impl crate::emacs_core::eval::Context {
                             options,
                             shift_translation.take(),
                         );
-                        self.restore_delayed_selection_event(&mut delayed_selection_event);
-                        self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
                         let (translated, _) = self.command_loop.keyboard.key_sequence_snapshot();
                         return Ok((translated, binding));
                     }
@@ -5616,8 +5802,6 @@ impl crate::emacs_core::eval::Context {
                         options,
                         shift_translation.take(),
                     );
-                    self.restore_delayed_selection_event(&mut delayed_selection_event);
-                    self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
                     let (translated, _) = self.command_loop.keyboard.key_sequence_snapshot();
                     return Ok((translated, binding));
                 }
@@ -5653,8 +5837,6 @@ impl crate::emacs_core::eval::Context {
                     // (keyboard.c:11297-11302) -- no command runs and the
                     // command loop reads a fresh sequence.
                     Some(dismissed) if dismissed.is_t() => {
-                        self.restore_delayed_selection_event(&mut delayed_selection_event);
-                        self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
                         // this_command_key_count = 0 (keyboard.c:1439-1440),
                         // done here once for both consumers of the -1 result.
                         self.command_loop
@@ -5689,7 +5871,10 @@ impl crate::emacs_core::eval::Context {
                     // previous event, unread input pending, or `menu-prompting`
                     // off): read the next event normally.  The nested popup
                     // never ran, so the accumulator is untouched.
-                    None => {}
+                    None => {
+                        // 真正需要继续读取前缀键的后续键位：进入系统 IME 英文护盾。
+                        self.maybe_acquire_prefix_ime_lease(&mut scope.owned_prefix_ime_lease);
+                    }
                 }
                 // GNU doesn't publish a prefix merely because lookup found a
                 // prefix map.  The following unbounded `read_char` owns the
@@ -5707,8 +5892,6 @@ impl crate::emacs_core::eval::Context {
                 options,
                 shift_translation.take(),
             );
-            self.restore_delayed_selection_event(&mut delayed_selection_event);
-            self.restore_key_sequence_current_buffer(&mut saved_current_buffer);
             let (translated, _) = self.command_loop.keyboard.key_sequence_snapshot();
             return Ok((translated, binding));
         }

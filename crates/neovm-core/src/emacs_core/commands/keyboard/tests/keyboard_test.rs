@@ -121,3 +121,468 @@ fn tty_erase_char_defaults_to_nil_and_is_special_like_gnu() {
         "a let of tty-erase-char must bind dynamically, as DEFVAR_LISP makes it special"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn w32_ime_gnu_subrs_and_window_id_integration() {
+    use crate::emacs_core::display_host::DisplayHost;
+    use crate::emacs_core::eval::GuiFrameHostRequest;
+    use crate::window::FrameId;
+    use neomacs_display_protocol::ime::{
+        PrefixImePolicy, W32AsciiSwitchStrategy, W32FocusImePolicy, W32ImeSnapshot,
+        W32ImeTargetState,
+    };
+    use neovm_display::window::DisplayFrameManagerExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct MockCoreImeHost {
+        snapshot: Arc<Mutex<W32ImeSnapshot>>,
+        layout: Arc<Mutex<(u16, u16)>>,
+        focus_policy: Arc<Mutex<Option<W32FocusImePolicy>>>,
+        cancel_count: Arc<Mutex<usize>>,
+        native_hwnd: u64,
+    }
+
+    impl DisplayHost for MockCoreImeHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn w32_get_ime_open_status(&mut self, _frame_id: FrameId) -> Option<bool> {
+            Some(self.snapshot.lock().unwrap().open_status)
+        }
+        fn w32_set_ime_open_status(&mut self, _frame_id: FrameId, open: bool) {
+            self.snapshot.lock().unwrap().open_status = open;
+        }
+        fn w32_get_keyboard_layout(&mut self) -> Option<(u16, u16)> {
+            Some(*self.layout.lock().unwrap())
+        }
+        fn w32_set_keyboard_layout(&mut self, lang_id: u16, layout_id: u16) -> Option<(u16, u16)> {
+            let next = (lang_id, layout_id);
+            *self.layout.lock().unwrap() = next;
+            Some(next)
+        }
+        fn w32_query_ime_snapshot(&mut self, _frame_id: FrameId) -> Option<W32ImeSnapshot> {
+            Some(*self.snapshot.lock().unwrap())
+        }
+        fn w32_apply_ime_target(
+            &mut self,
+            _frame_id: FrameId,
+            target: W32ImeTargetState,
+            _cancel_preedit: bool,
+        ) -> bool {
+            let mut s = self.snapshot.lock().unwrap();
+            match target {
+                W32ImeTargetState::Ascii(_) => {
+                    s.open_status = false;
+                    s.conversion_mode &= !W32ImeSnapshot::IME_CMODE_NATIVE;
+                }
+                W32ImeTargetState::Native => {
+                    s.open_status = true;
+                    s.conversion_mode |= W32ImeSnapshot::IME_CMODE_NATIVE;
+                }
+                W32ImeTargetState::Snapshot(restored) => {
+                    *s = restored;
+                }
+            }
+            true
+        }
+        fn w32_cancel_ime_composition(&mut self, _frame_id: FrameId) {
+            *self.cancel_count.lock().unwrap() += 1;
+        }
+        fn w32_set_focus_ime_policy(&mut self, policy: W32FocusImePolicy) {
+            *self.focus_policy.lock().unwrap() = Some(policy);
+        }
+        fn native_frame_window_id(&mut self, _frame_id: FrameId) -> Option<u64> {
+            Some(self.native_hwnd)
+        }
+    }
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let buf_id = eval.edit.buffers.current_buffer_id().expect("initial buffer");
+    let fid = eval.frame_manager_mut().create_frame("F1", 960, 640, buf_id);
+    if let Some(frame) = eval.frame_manager_mut().get_mut(fid) {
+        frame.window_system = Some(Value::symbol("w32"));
+    }
+    let host = MockCoreImeHost {
+        snapshot: Arc::new(Mutex::new(W32ImeSnapshot {
+            hkl_raw: (0x0804 << 16) | 0x0804,
+            open_status: false,
+            conversion_mode: W32ImeSnapshot::IME_CMODE_NATIVE | 0x400,
+            sentence_mode: 0x0008,
+        })),
+        layout: Arc::new(Mutex::new((0x0804, 0x0804))),
+        focus_policy: Arc::new(Mutex::new(None)),
+        cancel_count: Arc::new(Mutex::new(0)),
+        native_hwnd: 1193046,
+    };
+    eval.set_display_host(Box::new(host.clone()));
+
+    // 1. 全部 5 个 GNU w32-* 与 6 个 neomacs-* 原语均已注册为 fboundp
+    let fbound = eval
+        .eval_str(
+            "(list (fboundp 'w32-get-ime-open-status)
+                   (fboundp 'w32-set-ime-open-status)
+                   (fboundp 'w32-get-valid-keyboard-layouts)
+                   (fboundp 'w32-get-keyboard-layout)
+                   (fboundp 'w32-set-keyboard-layout)
+                   (fboundp 'neomacs-w32-ime-state)
+                   (fboundp 'neomacs-w32-set-ime-state)
+                   (fboundp 'neomacs-w32-ime-cancel-composition)
+                   (fboundp 'neomacs-w32-set-focus-ime-policy)
+                   (fboundp 'neomacs-ime-set-prefix-policy)
+                   (fboundp 'neomacs-ime-prefix-policy))",
+        )
+        .expect("fboundp check");
+    assert_eq!(fbound, Value::list(vec![Value::T; 11]));
+
+    // 2. w32-get/set-ime-open-status 契约（set 始终返回 nil）
+    assert_eq!(
+        eval.eval_str("(w32-get-ime-open-status)").unwrap(),
+        Value::NIL
+    );
+    assert_eq!(
+        eval.eval_str("(w32-set-ime-open-status t)").unwrap(),
+        Value::NIL
+    );
+    assert_eq!(
+        eval.eval_str("(w32-get-ime-open-status)").unwrap(),
+        Value::T
+    );
+    assert_eq!(
+        eval.eval_str("(w32-set-ime-open-status nil)").unwrap(),
+        Value::NIL
+    );
+    assert_eq!(
+        eval.eval_str("(w32-get-ime-open-status)").unwrap(),
+        Value::NIL
+    );
+
+    // 3. w32-get/set-keyboard-layout 与类型校验（consp / fixnump）
+    let cur = eval.eval_str("(w32-get-keyboard-layout)").unwrap();
+    assert_eq!(cur, Value::cons(Value::fixnum(0x0804), Value::fixnum(0x0804)));
+    let next = eval
+        .eval_str("(w32-set-keyboard-layout '(1033 . 1033))")
+        .unwrap();
+    assert_eq!(
+        next,
+        Value::cons(Value::fixnum(1033), Value::fixnum(1033))
+    );
+    let err_non_cons = eval.eval_str("(w32-set-keyboard-layout 42)").unwrap_err();
+    assert!(format!("{err_non_cons:?}").contains("wrong-type-argument"));
+    let err_bad_car = eval
+        .eval_str("(w32-set-keyboard-layout '(nil . 0))")
+        .unwrap_err();
+    assert!(format!("{err_bad_car:?}").contains("wrong-type-argument"));
+
+    // 4. w32-get-valid-keyboard-layouts 返回非空 cons 对列表
+    let valid = eval.eval_str("(w32-get-valid-keyboard-layouts)").unwrap();
+    assert!(valid.is_cons());
+    assert!(valid.cons_car().is_cons());
+
+    // 5. GUI frame `'window-id` 与 `'outer-window-id` 返回十进制原生 HWND 字符串
+    assert_eq!(
+        eval.eval_str("(frame-parameter nil 'window-id)").unwrap(),
+        Value::string("1193046")
+    );
+    assert_eq!(
+        eval.eval_str("(frame-parameter nil 'outer-window-id)").unwrap(),
+        Value::string("1193046")
+    );
+    assert_eq!(
+        eval.eval_str("(cdr (assq 'window-id (frame-parameters)))")
+            .unwrap(),
+        Value::string("1193046")
+    );
+
+    // 6. 6 个 neomacs-* 扩展原语端到端测试（快照保存/切英/恢复 + 取消组合 + 焦点策略 + 前缀策略）
+    eval.eval_str("(neomacs-w32-set-ime-state :native)").unwrap();
+    let snap_roundtrip = eval
+        .eval_str(
+            "(let ((saved (neomacs-w32-ime-state)))
+               (neomacs-w32-set-ime-state :ascii nil :close-and-clear-native t)
+               (let ((after-ascii (plist-get (neomacs-w32-ime-state) :native)))
+                 (neomacs-w32-set-ime-state saved)
+                 (list after-ascii (plist-get (neomacs-w32-ime-state) :native))))",
+        )
+        .unwrap();
+    assert_eq!(snap_roundtrip, Value::list(vec![Value::NIL, Value::T]));
+
+    eval.eval_str("(neomacs-w32-ime-cancel-composition)").unwrap();
+    assert_eq!(*host.cancel_count.lock().unwrap(), 1);
+
+    eval.eval_str("(neomacs-w32-set-focus-ime-policy t 80 :clear-native-bit)")
+        .unwrap();
+    let focus = host.focus_policy.lock().unwrap().unwrap();
+    assert!(focus.enabled);
+    assert_eq!(focus.restore_debounce_ms, 80);
+    assert_eq!(focus.ascii_strategy, W32AsciiSwitchStrategy::ClearNativeConversionBit);
+
+    assert_eq!(eval.eval_str("(neomacs-ime-prefix-policy)").unwrap(), Value::NIL);
+    assert_eq!(
+        eval.eval_str("(neomacs-ime-set-prefix-policy 'restore-after-command)")
+            .unwrap(),
+        Value::symbol("restore-after-command")
+    );
+    assert_eq!(
+        eval.command_loop().prefix_ime_policy,
+        PrefixImePolicy::RestoreAfterCommand
+    );
+    assert_eq!(
+        eval.eval_str("(neomacs-ime-set-prefix-policy nil)").unwrap(),
+        Value::NIL
+    );
+}
+
+#[test]
+fn prefix_ime_shield_end_to_end_lifecycle_and_guards() {
+    use crate::emacs_core::display_host::DisplayHost;
+    use crate::emacs_core::eval::GuiFrameHostRequest;
+    use crate::window::FrameId;
+    use neomacs_display_protocol::ime::{
+        PrefixImePolicy, W32AsciiSwitchStrategy, W32ImeSnapshot, W32ImeTargetState,
+    };
+    use neovm_display::window::DisplayFrameManagerExt;
+    use neovm_value::system_vocab::input::ReadKeySequenceOptions;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct MockPrefixImeHost {
+        state: Arc<Mutex<W32ImeSnapshot>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl MockPrefixImeHost {
+        fn new_chinese() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(W32ImeSnapshot {
+                    hkl_raw: (0x0804 << 16) | 0x0804,
+                    open_status: true,
+                    conversion_mode: W32ImeSnapshot::IME_CMODE_NATIVE,
+                    sentence_mode: 0x0008,
+                })),
+                events: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn is_native(&self) -> bool {
+            self.state.lock().unwrap().is_native_active()
+        }
+    }
+
+    impl DisplayHost for MockPrefixImeHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn w32_query_ime_snapshot(&mut self, _frame_id: FrameId) -> Option<W32ImeSnapshot> {
+            Some(*self.state.lock().unwrap())
+        }
+        fn w32_suspend_ime_to_ascii(
+            &mut self,
+            _frame_id: FrameId,
+            _strategy: W32AsciiSwitchStrategy,
+            _cancel_preedit: bool,
+        ) -> Option<W32ImeSnapshot> {
+            let mut s = self.state.lock().unwrap();
+            let before = *s;
+            s.open_status = false;
+            s.conversion_mode &= !W32ImeSnapshot::IME_CMODE_NATIVE;
+            self.events.lock().unwrap().push("suspend");
+            Some(before)
+        }
+        fn w32_apply_ime_target(
+            &mut self,
+            _frame_id: FrameId,
+            target: W32ImeTargetState,
+            _cancel_preedit: bool,
+        ) -> bool {
+            let mut s = self.state.lock().unwrap();
+            match target {
+                W32ImeTargetState::Ascii(_) => {
+                    s.open_status = false;
+                    s.conversion_mode &= !W32ImeSnapshot::IME_CMODE_NATIVE;
+                    self.events.lock().unwrap().push("ascii");
+                }
+                W32ImeTargetState::Native => {
+                    s.open_status = true;
+                    s.conversion_mode |= W32ImeSnapshot::IME_CMODE_NATIVE;
+                    self.events.lock().unwrap().push("native");
+                }
+                W32ImeTargetState::Snapshot(snap) => {
+                    *s = snap;
+                    self.events.lock().unwrap().push("restore");
+                }
+            }
+            true
+        }
+    }
+
+    crate::test_utils::init_test_tracing();
+    let mut ctx = crate::test_utils::new_context();
+    let buf_id = ctx.edit.buffers.current_buffer_id().expect("initial buffer");
+    let fid = ctx.frame_manager_mut().create_frame("F1", 800, 600, buf_id);
+    if let Some(frame) = ctx.frame_manager_mut().get_mut(fid) {
+        frame.window_system = Some(Value::symbol("w32"));
+    }
+    let host = MockPrefixImeHost::new_chinese();
+    ctx.set_display_host(Box::new(host.clone()));
+
+    ctx.eval_str(
+        "(progn
+           (use-global-map (make-sparse-keymap))
+           (defvar neomacs-prefix-key-enter-hook nil)
+           (defvar neomacs-prefix-key-exit-hook nil)
+           (defvar prefix-ime-log nil)
+           (setq neomacs-prefix-key-enter-hook
+                 (list (lambda () (setq prefix-ime-log (cons 'enter prefix-ime-log)))))
+           (setq neomacs-prefix-key-exit-hook
+                 (list (lambda () (setq prefix-ime-log (cons 'exit prefix-ime-log)))))
+           (let ((sub (make-sparse-keymap)))
+             (define-key sub [102] 'ignore)
+             (define-key (current-global-map) [3] sub)))",
+    )
+    .expect("setup prefix keymap");
+
+    // 1. 默认 Disabled：绝不干扰 IME。
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let disabled_read = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .expect("disabled read");
+    assert!(matches!(
+        disabled_read,
+        crate::keyboard::CommandKeySequenceRead::Command { ref keys, .. }
+            if *keys == vec![Value::fixnum(3), Value::fixnum(102)]
+    ));
+    assert!(host.is_native());
+    assert!(host.events.lock().unwrap().is_empty());
+
+    // 2. RestoreAfterCommand：C-c 进入前缀即切英，读键提交后由 command_loop 结算恢复中文并触发 hooks。
+    ctx.eval_str("(neomacs-ime-set-prefix-policy 'restore-after-command)")
+        .unwrap();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let read = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .expect("read C-c f");
+    assert!(matches!(
+        read,
+        crate::keyboard::CommandKeySequenceRead::Command { ref keys, ref binding }
+            if *keys == vec![Value::fixnum(3), Value::fixnum(102)]
+                && binding.executed() == Value::symbol("ignore")
+    ));
+    assert!(!host.is_native(), "must stay ASCII until command settles");
+    let lease = ctx.command_loop_mut().pending_command_ime_lease.take();
+    assert!(lease.is_some());
+    ctx.settle_prefix_ime_lease_after_command(lease);
+    assert!(host.is_native(), "must restore Chinese after command");
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend", "restore"]);
+    assert_eq!(
+        ctx.eval_str("prefix-ime-log").unwrap(),
+        Value::list(vec![Value::symbol("exit"), Value::symbol("enter")])
+    );
+
+    // 3. 键盘宏回放期间完全免疫，不切 IME。
+    host.events.lock().unwrap().clear();
+    ctx.eval_str("(setq executing-kbd-macro [3 102])").unwrap();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let macro_read = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .expect("macro read");
+    assert!(matches!(
+        macro_read,
+        crate::keyboard::CommandKeySequenceRead::Command { ref keys, .. }
+            if *keys == vec![Value::fixnum(3), Value::fixnum(102)]
+    ));
+    assert!(host.is_native());
+    assert!(host.events.lock().unwrap().is_empty());
+    ctx.eval_str("(setq executing-kbd-macro nil)").unwrap();
+
+    // 4. 半截前缀 C-c 后遇 EOF -> CML NackGuard 自动取消并恢复中文。
+    host.events.lock().unwrap().clear();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    let eof_read = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .expect("eof after prefix");
+    assert!(
+        matches!(eof_read, crate::keyboard::CommandKeySequenceRead::End(_)),
+        "expected End on EOF after prefix, got {eof_read:?}"
+    );
+    assert!(host.is_native());
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend", "restore"]);
+
+    // 5. 瞬态键映射（overriding-terminal-local-map）激活期间暂缓恢复，退出后恢复中文。
+    host.events.lock().unwrap().clear();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let _ = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .unwrap();
+    let lease_tr = ctx.command_loop_mut().pending_command_ime_lease.take();
+    ctx.eval_str("(setq overriding-terminal-local-map (make-sparse-keymap))")
+        .unwrap();
+    ctx.settle_prefix_ime_lease_after_command(lease_tr);
+    assert!(!host.is_native(), "transient map active must remain ASCII");
+    assert!(ctx.command_loop().pending_command_ime_lease.is_some());
+    ctx.eval_str("(setq overriding-terminal-local-map nil)")
+        .unwrap();
+    let deferred = ctx.command_loop_mut().pending_command_ime_lease.take();
+    ctx.settle_prefix_ime_lease_after_command(deferred);
+    assert!(host.is_native());
+
+    // 6. 只读 buffer 下不恢复中文（dired/help/magit 友好）。
+    host.events.lock().unwrap().clear();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let _ = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .unwrap();
+    let lease_ro = ctx.command_loop_mut().pending_command_ime_lease.take();
+    ctx.eval_str("(setq buffer-read-only t)").unwrap();
+    ctx.settle_prefix_ime_lease_after_command(lease_ro);
+    assert!(!host.is_native(), "read-only buffer must stay ASCII");
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend"]);
+
+    // 7. 用户在命令期间手动切回中文时，结算阶段尊重用户状态不强行覆写。
+    ctx.eval_str("(setq buffer-read-only nil)").unwrap();
+    host.state.lock().unwrap().open_status = true;
+    host.state.lock().unwrap().conversion_mode = W32ImeSnapshot::IME_CMODE_NATIVE;
+    host.events.lock().unwrap().clear();
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let _ = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .unwrap();
+    let lease_manual = ctx.command_loop_mut().pending_command_ime_lease.take();
+    // 模拟用户在命令期间手动切换回中文（带上不同的 sentence_mode）
+    {
+        let mut s = host.state.lock().unwrap();
+        s.open_status = true;
+        s.conversion_mode = W32ImeSnapshot::IME_CMODE_NATIVE;
+        s.sentence_mode = 0x1234;
+    }
+    ctx.settle_prefix_ime_lease_after_command(lease_manual);
+    assert_eq!(host.state.lock().unwrap().sentence_mode, 0x1234);
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend"]);
+
+    // 8. KeepAscii 策略下命令完成后保持英文。
+    host.events.lock().unwrap().clear();
+    ctx.command_loop_mut().prefix_ime_policy = PrefixImePolicy::KeepAscii;
+    ctx.command_loop_mut().unread_event(Value::fixnum(3));
+    ctx.command_loop_mut().unread_event(Value::fixnum(102));
+    let _ = ctx
+        .read_command_key_sequence_with_options(ReadKeySequenceOptions::for_command_loop())
+        .unwrap();
+    let lease_keep = ctx.command_loop_mut().pending_command_ime_lease.take();
+    ctx.settle_prefix_ime_lease_after_command(lease_keep);
+    assert!(!host.is_native());
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend"]);
+}

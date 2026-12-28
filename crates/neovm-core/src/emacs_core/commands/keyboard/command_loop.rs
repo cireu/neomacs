@@ -748,7 +748,12 @@ impl CommandLoopHost for Context {
 
             sync_current_buffer_to_selected_window(self);
 
+            // 从读键阶段接管本层命令周期的前缀 IME 租约到当前栈帧局部变量，
+            // 保证递归编辑（minibuffer / recursive-edit）下外层与内层租约完全隔离。
+            let mut command_ime_lease = self.command_loop_mut().pending_command_ime_lease.take();
+
             let Some(binding) = binding else {
+                self.settle_prefix_ime_lease_after_command(command_ime_lease.take());
                 // The read reached a typed input boundary: GNU's
                 // `i == 0` return from `read_key_sequence`.
                 self.assign_by_id(CommandLoopSymbol::ThisCommand.id(), Value::NIL);
@@ -850,7 +855,10 @@ impl CommandLoopHost for Context {
             // hook function is removed instead of re-firing on every
             // command. Finding 7 — GNU `keyboard.c:1510`
             // (`safe_run_hooks_maybe_narrowed (Qpre_command_hook, ...)`).
-            self.safe_run_hook_maybe_narrowed(CommandLoopHook::PreCommand.id())?;
+            if let Err(err) = self.safe_run_hook_maybe_narrowed(CommandLoopHook::PreCommand.id()) {
+                self.settle_prefix_ime_lease_after_command(command_ime_lease.take());
+                return Err(err);
+            }
 
             // GNU `keyboard.c:1530-1534` adds undo boundaries here, after
             // `pre-command-hook` and before command execution, so the
@@ -910,12 +918,21 @@ impl CommandLoopHost for Context {
             // history finalization do not run) and lets `command_loop_2' make
             // the exhaustive Flow decision. In particular, a Signal must not
             // be flattened into a plain echo-area `message' here.
-            exec_result?;
+            if let Err(err) = exec_result {
+                // 命令执行抛出 quit（例如 C-c C-g -> keyboard-quit）或错误展开前先结算前缀 IME 租约。
+                self.settle_prefix_ime_lease_after_command(command_ime_lease.take());
+                return Err(err);
+            }
 
             // Run post-command-hook via safe-run-hooks (Finding 7).
             // GNU `command_loop_1` calls `safe_run_hooks (Qpost_command_hook)`
             // at keyboard.c:1563.
-            self.safe_run_hook_maybe_narrowed(CommandLoopHook::PostCommand.id())?;
+            if let Err(err) = self.safe_run_hook_maybe_narrowed(CommandLoopHook::PostCommand.id()) {
+                self.settle_prefix_ime_lease_after_command(command_ime_lease.take());
+                return Err(err);
+            }
+            // 在 post-command-hook 完成后统一结算前缀键 IME 租约并检查瞬态键表保护。
+            self.settle_prefix_ime_lease_after_command(command_ime_lease.take());
             input_measurement.complete(|frame| self.input_latency_viewport(frame));
 
             // GNU `command_loop_1` (src/keyboard.c:1342-1345): "If displaying a
