@@ -1953,25 +1953,50 @@ impl NativePopupSession<'_> {
         // not paint through the popup before teardown.
         ctx.try_specbind_or_unwind_to(specpdl_count, intern("inhibit-redisplay"), Value::T)?;
 
-        let mut token = neomacs_display_protocol::menu::MenuToken::fresh();
-        let result = x_popup_menu_interactive_loop(
-            ctx,
-            self.request_id,
-            self.position,
-            self.entries,
-            self.events,
-            self.visible_rows,
-            self.placement,
-            self.frame_id,
-            self.title.as_deref(),
-            &mut self.selected,
-            &mut token,
-            self.quit_on_cancel,
+        let mut popup_guard = neovm_eval::emacs_core::eval::cml::NackGuard::new(
+            (&mut *ctx, neomacs_display_protocol::menu::MenuToken::fresh()),
+            |(ctx, token), _reason| {
+                let _ = ctx.hide_popup_menu_host(token);
+            },
         );
+        let result = {
+            let (guard_ctx, guard_token) = popup_guard.state_mut();
+            x_popup_menu_interactive_loop(
+                guard_ctx,
+                self.request_id,
+                self.position,
+                self.entries,
+                self.events,
+                self.visible_rows,
+                self.placement,
+                self.frame_id,
+                self.title.as_deref(),
+                &mut self.selected,
+                guard_token,
+                self.quit_on_cancel,
+            )
+        };
 
-        let result_root_scope = ctx.save_vm_roots();
-        ctx.push_eval_result_roots(&result);
-        let _ = ctx.hide_popup_menu_host(token);
+        // 先将 result 压入 VM root 再隐藏原生弹窗（避免 host hop 期间 GC 移动 result），
+        // 随后由栈托管 CML NackGuard 按实际退出语义完成唯一一次原生弹窗回收。
+        let result_root_scope = {
+            let (guard_ctx, _) = popup_guard.state_mut();
+            let scope = guard_ctx.save_vm_roots();
+            guard_ctx.push_eval_result_roots(&result);
+            scope
+        };
+        match &result {
+            Ok(val) if !val.is_nil() => {
+                let (ctx, token) = popup_guard.commit();
+                let _ = ctx.hide_popup_menu_host(token);
+            }
+            Ok(_) => {
+                popup_guard.cancel(neovm_eval::emacs_core::eval::cml::NackReason::Cancelled);
+            }
+            Err(_) => {
+                popup_guard.cancel(neovm_eval::emacs_core::eval::cml::NackReason::Unwound);
+            }
+        }
         let result = ctx.unbind_to_with_result(specpdl_count, result);
         // TTY popups paint outside the redisplay screen model. GNU's
         // tty_menu_activate restores screen_behind on exit; invalidate here
@@ -2246,6 +2271,48 @@ pub(crate) fn read_popup_menu_key_sequence_for_test(
     read_popup_menu_key_sequence(ctx)
 }
 
+/// 模态弹窗单轮事件仲裁的纯 Rust CML 后端（Step 1–4 零 Lisp 重入）。
+struct PopupTurnCmlBackend;
+
+impl neovm_eval::emacs_core::eval::cml::CmlBackend for PopupTurnCmlBackend {
+    type Time = u64;
+    type Source = ();
+    type Payload = ();
+    type Error = std::convert::Infallible;
+
+    #[inline]
+    fn now(&mut self) -> u64 {
+        0
+    }
+
+    #[inline]
+    fn try_poll(&mut self, _source: (), _now: u64) -> Result<Option<()>, Self::Error> {
+        Ok(None)
+    }
+
+    #[inline]
+    fn wait_until(
+        &mut self,
+        _min_deadline: Option<u64>,
+        _armed_sources: &[()],
+    ) -> Result<neovm_eval::emacs_core::eval::cml::WaitStatus, Self::Error> {
+        unreachable!("popup modal turn arbitration always arms a fallback Continue leaf")
+    }
+}
+
+/// 模态弹窗单轮 CML 优先级选择后的强类型动作（在 Step 5 安全点执行 Lisp/宿主副作用）。
+enum PopupModalAction {
+    MenuBarPreempt,
+    NativeCancelled,
+    NativeEntry(usize),
+    NavigateNext,
+    NavigatePrev,
+    SwitchMenu(MenuBarNavigationDirection),
+    KeyboardSelect,
+    KeyboardCancel,
+    Continue,
+}
+
 #[allow(clippy::too_many_arguments)] // popup-loop inputs mirror the display-host boundary
 fn x_popup_menu_interactive_loop(
     ctx: &mut Context,
@@ -2261,6 +2328,8 @@ fn x_popup_menu_interactive_loop(
     token: &mut neomacs_display_protocol::menu::MenuToken,
     quit_on_cancel: bool,
 ) -> EvalResult {
+    use neovm_eval::emacs_core::eval::cml::{self, EventPriority};
+
     let symbol_mode = ctx.symbol_mode();
     let mut help = TtyMenuHelpTracker::default();
     let submenus_are_selections = selected_frame_window_system_symbol(ctx).is_none();
@@ -2273,106 +2342,150 @@ fn x_popup_menu_interactive_loop(
         // input clears the previous logical echo message even though the TTY
         // menu keeps ordinary redisplay inhibited while it owns the screen.
         let (keys, binding) = read_popup_menu_key_sequence(ctx)?;
-        if keys
+
+        let is_menu_bar_preempt = keys
             .first()
-            .is_some_and(|key| key.as_symbol_name(symbol_mode) == Some("menu-bar"))
-        {
-            // A newer native heading request can arrive before cancellation
-            // of this modal transaction. Hand it back to ordinary dispatch;
-            // swallowing it would leave the runtime waiting for contents that
-            // will never be requested. Keep its pending native anchor intact.
-            let mut unread = ctx
-                .builtin_var_value_by_name("unread-command-events")
-                .unwrap_or(Value::NIL);
-            for key in keys.iter().rev() {
-                unread = Value::cons(*key, unread);
-            }
-            ctx.assign("unread-command-events", unread);
-            return Ok(Value::NIL);
-        }
-        if let Some(selection) = popup_menu_selection(&keys, *token) {
-            match selection {
-                NativePopupSelection::Stale => continue,
-                NativePopupSelection::Cancelled => {
-                    return if quit_on_cancel {
-                        Err(signal(LispCondition::Quit, vec![]))
-                    } else {
-                        Ok(Value::NIL)
-                    };
-                }
-                NativePopupSelection::Entry(index) => {
-                    if !entries.get(index).is_some_and(|entry| {
-                        if submenus_are_selections {
-                            entry.enabled()
-                        } else {
-                            entry.actionable()
-                        }
-                    }) {
-                        continue;
+            .is_some_and(|key| key.as_symbol_name(symbol_mode) == Some("menu-bar"));
+        let native_selection = (!is_menu_bar_preempt)
+            .then(|| popup_menu_selection(&keys, *token))
+            .flatten();
+        let nav_command = (!is_menu_bar_preempt && native_selection.is_none())
+            .then(|| {
+                binding
+                    .as_symbol_name(symbol_mode)
+                    .and_then(TtyMenuNavigationCommand::from_symbol_name)
+                    .or_else(|| native_popup_navigation_command(&keys))
+            })
+            .flatten();
+
+        // 通过栈托管 CML `choose` 按显式优先级仲裁本轮模态动作：
+        // Critical（菜单栏抢占 / 取消退出）> UserInput（原生选中 / 键盘确认 / 切换菜单栏）
+        // > SystemNotification（上下导航）> Render（忽略过期/无关输入继续等待）。
+        let modal_event = cml::choose((
+            is_menu_bar_preempt
+                .then(|| cml::always(EventPriority::Critical, PopupModalAction::MenuBarPreempt)),
+            native_selection.map(|selection| match selection {
+                NativePopupSelection::Cancelled => cml::either_left(cml::always(
+                    EventPriority::Critical,
+                    PopupModalAction::NativeCancelled,
+                )),
+                NativePopupSelection::Entry(index) => cml::either_right(cml::always(
+                    EventPriority::UserInput,
+                    PopupModalAction::NativeEntry(index),
+                )),
+                NativePopupSelection::Stale => cml::either_right(cml::always(
+                    EventPriority::Render,
+                    PopupModalAction::Continue,
+                )),
+            }),
+            nav_command.map(|cmd| {
+                let (priority, action) = match cmd {
+                    TtyMenuNavigationCommand::TtyMenuExit
+                    | TtyMenuNavigationCommand::KeyboardQuit
+                    | TtyMenuNavigationCommand::KeyboardEscapeQuit => {
+                        (EventPriority::Critical, PopupModalAction::KeyboardCancel)
                     }
-                    let Some(event) = events.get(index).copied() else {
-                        continue;
-                    };
-                    *selected = index;
-                    // The host has already dismissed its popup with this
-                    // selection; only the selected item's help is still owed
-                    // (GNU shows a popup once). Re-showing it here made every
-                    // native dialog appear twice.
-                    help.select(
-                        entries
-                            .get(*selected)
-                            .and_then(|entry| entry.help.as_deref()),
-                    )
-                    .publish(ctx, *selected)?;
-                    return Ok(event);
+                    TtyMenuNavigationCommand::TtyMenuSelect => {
+                        (EventPriority::UserInput, PopupModalAction::KeyboardSelect)
+                    }
+                    TtyMenuNavigationCommand::TtyMenuNextMenu => (
+                        EventPriority::UserInput,
+                        PopupModalAction::SwitchMenu(MenuBarNavigationDirection::Right),
+                    ),
+                    TtyMenuNavigationCommand::TtyMenuPrevMenu => (
+                        EventPriority::UserInput,
+                        PopupModalAction::SwitchMenu(MenuBarNavigationDirection::Left),
+                    ),
+                    TtyMenuNavigationCommand::TtyMenuNextItem => {
+                        (EventPriority::SystemNotification, PopupModalAction::NavigateNext)
+                    }
+                    TtyMenuNavigationCommand::TtyMenuPrevItem => {
+                        (EventPriority::SystemNotification, PopupModalAction::NavigatePrev)
+                    }
+                };
+                cml::always(priority, action)
+            }),
+            cml::always(EventPriority::Render, PopupModalAction::Continue),
+        ));
+
+        let mut backend = PopupTurnCmlBackend;
+        let action = cml::CmlReactor::sync(&mut backend, modal_event)
+            .expect("popup modal turn arbitration never fails");
+
+        // Step 5: Lisp/宿主安全点执行胜出动作。
+        match action {
+            PopupModalAction::MenuBarPreempt => {
+                // A newer native heading request can arrive before cancellation
+                // of this modal transaction. Hand it back to ordinary dispatch;
+                // swallowing it would leave the runtime waiting for contents that
+                // will never be requested. Keep its pending native anchor intact.
+                let mut unread = ctx
+                    .builtin_var_value_by_name("unread-command-events")
+                    .unwrap_or(Value::NIL);
+                for key in keys.iter().rev() {
+                    unread = Value::cons(*key, unread);
                 }
+                ctx.assign("unread-command-events", unread);
+                return Ok(Value::NIL);
             }
-        }
-
-        let command = binding
-            .as_symbol_name(symbol_mode)
-            .and_then(TtyMenuNavigationCommand::from_symbol_name)
-            .or_else(|| native_popup_navigation_command(&keys));
-
-        match command {
-            Some(TtyMenuNavigationCommand::TtyMenuNextItem) => {
+            PopupModalAction::NativeCancelled => {
+                return if quit_on_cancel {
+                    Err(signal(LispCondition::Quit, vec![]))
+                } else {
+                    Ok(Value::NIL)
+                };
+            }
+            PopupModalAction::NativeEntry(index) => {
+                if !entries.get(index).is_some_and(|entry| {
+                    if submenus_are_selections {
+                        entry.enabled()
+                    } else {
+                        entry.actionable()
+                    }
+                }) {
+                    continue;
+                }
+                let Some(event) = events.get(index).copied() else {
+                    continue;
+                };
+                *selected = index;
+                // The host has already dismissed its popup with this
+                // selection; only the selected item's help is still owed
+                // (GNU shows a popup once). Re-showing it here made every
+                // native dialog appear twice.
+                help.select(
+                    entries
+                        .get(*selected)
+                        .and_then(|entry| entry.help.as_deref()),
+                )
+                .publish(ctx, *selected)?;
+                return Ok(event);
+            }
+            PopupModalAction::NavigateNext => {
                 *selected = (*selected + 1).min(visible_rows.saturating_sub(1));
                 show_popup_menu_selection(
                     ctx, request_id, frame_id, placement, title, entries, *selected, &mut help,
                     token,
                 )?;
             }
-            Some(TtyMenuNavigationCommand::TtyMenuPrevItem) => {
+            PopupModalAction::NavigatePrev => {
                 *selected = (*selected).saturating_sub(1);
                 show_popup_menu_selection(
                     ctx, request_id, frame_id, placement, title, entries, *selected, &mut help,
                     token,
                 )?;
             }
-            Some(TtyMenuNavigationCommand::TtyMenuNextMenu) => {
-                if let Some(new_position) =
-                    menu_bar_navigation_position(ctx, position, MenuBarNavigationDirection::Right)
-                {
+            PopupModalAction::SwitchMenu(direction) => {
+                if let Some(new_position) = menu_bar_navigation_position(ctx, position, direction) {
                     return Ok(new_position);
                 }
             }
-            Some(TtyMenuNavigationCommand::TtyMenuPrevMenu) => {
-                if let Some(new_position) =
-                    menu_bar_navigation_position(ctx, position, MenuBarNavigationDirection::Left)
-                {
-                    return Ok(new_position);
-                }
-            }
-            Some(TtyMenuNavigationCommand::TtyMenuSelect) => {
+            PopupModalAction::KeyboardSelect => {
                 if popup_menu_entry_selectable(entries, *selected) {
                     return Ok(events.get(*selected).copied().unwrap_or(Value::NIL));
                 }
             }
-            Some(
-                TtyMenuNavigationCommand::TtyMenuExit
-                | TtyMenuNavigationCommand::KeyboardQuit
-                | TtyMenuNavigationCommand::KeyboardEscapeQuit,
-            ) => {
+            PopupModalAction::KeyboardCancel => {
                 // GNU `read_menu_input` maps all three to MI_QUIT_MENU, and
                 // `tty_menu_activate` removes the last help-echo before
                 // returning TTYM_NO_SELECT (`src/term.c:3639-3643`). Then
@@ -2386,7 +2499,7 @@ fn x_popup_menu_interactive_loop(
                     Ok(Value::NIL)
                 };
             }
-            _ => {}
+            PopupModalAction::Continue => {}
         }
     }
 }

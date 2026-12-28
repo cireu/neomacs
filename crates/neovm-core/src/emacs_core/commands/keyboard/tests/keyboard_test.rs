@@ -586,3 +586,167 @@ fn prefix_ime_shield_end_to_end_lifecycle_and_guards() {
     assert!(!host.is_native());
     assert_eq!(*host.events.lock().unwrap(), vec!["suspend"]);
 }
+
+#[test]
+fn cml_read_char_timed_timeout_and_sit_for_complete_via_reactor() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    // 1. 限时 read-char 无输入时经 CmlReactor CallerTimeout 返回 nil，不阻塞挂起。
+    let timed_nil = eval
+        .eval_str("(read-char nil nil 0.02)")
+        .expect("timed read-char");
+    assert_eq!(timed_nil, Value::NIL);
+
+    // 2. 交互模式下 sit-for 超时经 read-event -> CmlReactor::sync 返回 t；
+    //    有待读输入时立即返回 nil（UserInput 优先于 CallerTimeout），且不消费该输入。
+    let sit_done = eval
+        .eval_str("(let ((noninteractive nil)) (sit-for 0.02 t))")
+        .expect("interactive sit-for timeout");
+    assert_eq!(sit_done, Value::T);
+
+    let sit_interrupted = eval
+        .eval_str(
+            "(let ((noninteractive nil) (unread-command-events '(?a)))
+               (list (sit-for 0.5 t) (read-event nil nil 0.5)))",
+        )
+        .expect("interactive sit-for interrupted by unread input");
+    assert_eq!(
+        sit_interrupted,
+        Value::list(vec![Value::NIL, Value::fixnum(b'a' as i64)])
+    );
+}
+
+#[test]
+fn cml_read_char_no_source_ordinary_and_idle_timer_race() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    // 1. 无外源无界等待下，with-timeout 普通定时器胜出并在 Step 5 安全点抛出非局部跳转。
+    let timed_out = eval
+        .eval_str("(with-timeout (0.02 'timed-out) (read-key-sequence \"p: \"))")
+        .expect("with-timeout over read-key-sequence");
+    assert_eq!(timed_out, Value::symbol("timed-out"));
+
+    // 2. 无外源无界等待下，0 延迟空闲定时器必须在 EOF 之前触发。
+    let idle_ran = eval
+        .eval_str(
+            "(let ((ran nil))
+               (run-with-idle-timer 0 nil (lambda () (setq ran 'idle-ok)))
+               (ignore-errors (read-char))
+               ran)",
+        )
+        .expect("idle timer before EOF");
+    assert_eq!(idle_ran, Value::symbol("idle-ok"));
+}
+
+#[cfg(windows)]
+#[test]
+fn cml_with_timeout_unwind_mid_prefix_restores_ime() {
+    use crate::emacs_core::display_host::DisplayHost;
+    use crate::emacs_core::eval::GuiFrameHostRequest;
+    use crate::window::FrameId;
+    use neomacs_display_protocol::ime::{
+        W32AsciiSwitchStrategy, W32ImeSnapshot, W32ImeTargetState,
+    };
+    use neovm_display::window::DisplayFrameManagerExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct MockUnwindImeHost {
+        state: Arc<Mutex<W32ImeSnapshot>>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl DisplayHost for MockUnwindImeHost {
+        fn realize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize_gui_frame(&mut self, _request: GuiFrameHostRequest) -> Result<(), String> {
+            Ok(())
+        }
+        fn w32_query_ime_snapshot(&mut self, _frame_id: FrameId) -> Option<W32ImeSnapshot> {
+            Some(*self.state.lock().unwrap())
+        }
+        fn w32_suspend_ime_to_ascii(
+            &mut self,
+            _frame_id: FrameId,
+            _strategy: W32AsciiSwitchStrategy,
+            _cancel_preedit: bool,
+        ) -> Option<W32ImeSnapshot> {
+            let mut s = self.state.lock().unwrap();
+            let before = *s;
+            s.open_status = false;
+            s.conversion_mode &= !W32ImeSnapshot::IME_CMODE_NATIVE;
+            self.events.lock().unwrap().push("suspend");
+            Some(before)
+        }
+        fn w32_apply_ime_target(
+            &mut self,
+            _frame_id: FrameId,
+            target: W32ImeTargetState,
+            _cancel_preedit: bool,
+        ) -> bool {
+            let mut s = self.state.lock().unwrap();
+            match target {
+                W32ImeTargetState::Snapshot(snap) => {
+                    *s = snap;
+                    self.events.lock().unwrap().push("restore");
+                }
+                W32ImeTargetState::Ascii(_) => {
+                    s.open_status = false;
+                    s.conversion_mode &= !W32ImeSnapshot::IME_CMODE_NATIVE;
+                    self.events.lock().unwrap().push("ascii");
+                }
+                W32ImeTargetState::Native => {
+                    s.open_status = true;
+                    s.conversion_mode |= W32ImeSnapshot::IME_CMODE_NATIVE;
+                    self.events.lock().unwrap().push("native");
+                }
+            }
+            true
+        }
+    }
+
+    crate::test_utils::init_test_tracing();
+    let mut ctx = crate::test_utils::runtime_startup_context();
+    let buf_id = ctx.edit.buffers.current_buffer_id().expect("initial buffer");
+    let fid = ctx.frame_manager_mut().create_frame("F1", 800, 600, buf_id);
+    if let Some(frame) = ctx.frame_manager_mut().get_mut(fid) {
+        frame.window_system = Some(Value::symbol("w32"));
+    }
+    let host = MockUnwindImeHost {
+        state: Arc::new(Mutex::new(W32ImeSnapshot {
+            hkl_raw: (0x0804 << 16) | 0x0804,
+            open_status: true,
+            conversion_mode: W32ImeSnapshot::IME_CMODE_NATIVE,
+            sentence_mode: 0x0008,
+        })),
+        events: Arc::new(Mutex::new(Vec::new())),
+    };
+    ctx.set_display_host(Box::new(host.clone()));
+
+    // 构造 C-c 前缀键映射并开启 restore-after-command，仅塞入前缀键 C-c（无续键），
+    // 再经 with-timeout 在 read_char 的 CmlReactor::sync 等待中抛非局部跳转展开栈，
+    // 验证 KeySeqScope 的 CML NackGuard 在 Flow::Throw 展开时确定性恢复中文 IME。
+    let outcome = ctx
+        .eval_str(
+            "(progn
+               (use-global-map (make-sparse-keymap))
+               (let ((sub (make-sparse-keymap)))
+                 (define-key sub [102] 'ignore)
+                 (define-key (current-global-map) [3] sub))
+               (neomacs-ime-set-prefix-policy 'restore-after-command)
+               (let ((unread-command-events '(3)))
+                 (with-timeout (0.02 'timeout-unwound)
+                   (read-key-sequence nil))))",
+        )
+        .expect("with-timeout mid-prefix unwind");
+
+    assert_eq!(outcome, Value::symbol("timeout-unwound"));
+    assert!(
+        host.state.lock().unwrap().is_native_active(),
+        "mid-prefix with-timeout unwind must restore Chinese IME via NackGuard"
+    );
+    assert_eq!(*host.events.lock().unwrap(), vec!["suspend", "restore"]);
+}
