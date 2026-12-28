@@ -553,14 +553,24 @@ pub(crate) fn child_signal_wake_active() -> bool {
     }
 }
 
-/// Whether a SIGCHLD was delivered since the last full status walk.
+/// Whether a SIGCHLD (or native Windows child-exit callback) was delivered since the last full status walk.
 pub(crate) fn child_signal_seen() -> bool {
-    CHILD_SIGNAL_SEEN.load(Ordering::Acquire)
+    #[cfg(windows)]
+    {
+        CHILD_SIGNAL_SEEN.load(Ordering::Acquire)
+            || neovm_eval::emacs_core::eval::data::process_state::windows_child_exit_seen()
+    }
+    #[cfg(not(windows))]
+    {
+        CHILD_SIGNAL_SEEN.load(Ordering::Acquire)
+    }
 }
 
 /// Clear the latch at the start of the wait's full status walk.
 pub(crate) fn clear_child_signal_seen() {
     CHILD_SIGNAL_SEEN.store(false, Ordering::Release);
+    #[cfg(windows)]
+    neovm_eval::emacs_core::eval::data::process_state::clear_windows_child_exit_seen();
 }
 
 /// Re-arm the latch when a status walk skips a child with an already-pending

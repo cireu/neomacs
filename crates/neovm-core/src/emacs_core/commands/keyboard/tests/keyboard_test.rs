@@ -1075,3 +1075,118 @@ fn cml_wait_physical_host_key_preempts_process_io_before_filter() {
         Value::list(vec![Value::T, Value::fixnum(b'q' as i64)])
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_child_status_source_wakes_and_shortcuts_idle_walks() {
+    use neovm_system::emacs_core::process::{
+        SystemProcessExt, child_status::status_notify_totals,
+    };
+    use neovm_system::emacs_core::wait::{WaitBlockActivity, WaitContextExt, WaitRequest};
+
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::runtime_startup_context();
+
+    // 1. 启动常驻静默 Windows 子进程（直接起 ping.exe 避免 cmd.exe 孙进程句柄残留）：
+    //    必须挂上原生 ChildStatusSource，不再依赖 100ms 周期轮询。
+    eval.eval_str(
+        "(setq cml-w32-long-proc
+               (make-process
+                :name \"cml-w32-long\"
+                :command '(\"ping.exe\" \"-n\" \"6\" \"127.0.0.1\")
+                :connection-type 'pipe
+                :filter #'ignore
+                :sentinel #'ignore))",
+    )
+    .expect("spawn long-lived windows child");
+
+    assert!(
+        !eval.processes().needs_periodic_process_poll(),
+        "Windows live child with native ChildStatusSource must not require 100ms periodic poll"
+    );
+
+    // 2. 子进程存活且未退出期间，连续等待轮次必须 O(1) 短路 record_child_status_changes（零全表扫描）。
+    let (walks_before, _, _) = status_notify_totals();
+    let req = WaitRequest::read_command_input_forever();
+    let _ = eval
+        .service_wait_request_first_pass_for_test(&req)
+        .expect("first pass while child live");
+    let _ = eval
+        .service_wait_request_block_activity_for_test(&req, WaitBlockActivity::poll(), false)
+        .expect("post-block pass while child live");
+    let _ = eval
+        .service_wait_request_once_outcome(&WaitRequest::service_once(false))
+        .expect("poll pass while child live");
+    let (walks_after, _, _) = status_notify_totals();
+    assert_eq!(
+        walks_after, walks_before,
+        "Windows wait passes must short-circuit record_child_status_changes while no child exited"
+    );
+
+    // 3. 启动静默快速退出的子进程：原生 RegisterWaitForSingleObject 回调必须立刻唤醒阻塞等待并派发 sentinel。
+    eval.eval_str(
+        "(progn
+           (setq cml-w32-fast-sentinel nil
+                 cml-w32-fast-proc
+                 (make-process
+                  :name \"cml-w32-fast\"
+                  :command '(\"cmd.exe\" \"/c\" \"exit 0\")
+                  :connection-type 'pipe
+                  :filter #'ignore
+                  :sentinel (lambda (_p ev) (setq cml-w32-fast-sentinel ev))))
+           t)",
+    )
+    .expect("spawn fast quiet windows child");
+
+    let start = std::time::Instant::now();
+    let res = eval
+        .eval_str(
+            "(let ((guard 0))
+               (while (and (or (process-live-p cml-w32-fast-proc)
+                               (null cml-w32-fast-sentinel))
+                           (< guard 20))
+                 (setq guard (1+ guard))
+                 (accept-process-output cml-w32-fast-proc 1.0))
+               (list (not (process-live-p cml-w32-fast-proc))
+                     (and cml-w32-fast-sentinel
+                          (string-match-p \"finished\" cml-w32-fast-sentinel)
+                          t)))",
+        )
+        .expect("wait for fast quiet windows child exit");
+    let elapsed = start.elapsed();
+    assert_eq!(res, Value::list(vec![Value::T, Value::T]));
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "Windows child exit must wake promptly via native event, took {elapsed:?}"
+    );
+
+    // 4. 验证原生退出锁存同步打通 reap_observed_child：子进程静默退出后不经 accept-process-output，
+    //    直接查询 (process-status) 也能观察到 'exit（对齐 GNU SIGCHLD 语义）。
+    eval.eval_str(
+        "(setq cml-w32-obs-proc
+               (make-process
+                :name \"cml-w32-obs\"
+                :command '(\"cmd.exe\" \"/c\" \"exit 0\")
+                :connection-type 'pipe
+                :filter #'ignore
+                :sentinel #'ignore))",
+    )
+    .expect("spawn observed windows child");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let obs_status = eval
+        .eval_str(
+            "(prog1 (process-status cml-w32-obs-proc)
+               (accept-process-output cml-w32-obs-proc 0.2)
+               (when (process-live-p cml-w32-obs-proc)
+                 (delete-process cml-w32-obs-proc)))",
+        )
+        .expect("observe exited windows child status");
+    assert_eq!(obs_status, Value::symbol("exit"));
+
+    // 5. 清理常驻子进程并回收其句柄。
+    eval.eval_str(
+        "(when (process-live-p cml-w32-long-proc)
+           (delete-process cml-w32-long-proc))",
+    )
+    .expect("cleanup long-lived windows child");
+}

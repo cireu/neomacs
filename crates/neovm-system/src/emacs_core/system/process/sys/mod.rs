@@ -136,7 +136,16 @@ cfg_select! {
 pub(crate) trait ChildStatusSourceIo {
     /// Open a status source for `pid`, or `None` when this platform has no
     /// native pollable source (the caller then keeps using the periodic poll).
+    #[cfg_attr(windows, allow(dead_code))]
     fn open(pid: u32) -> Option<ChildStatusSource>;
+
+    /// 优先基于已生成的 `SpawnedChild` 打开原生退出事件源（Windows 复制其进程句柄并挂接
+    /// `RegisterWaitForSingleObject` + `Poller::notify()`；Linux 复用 `pidfd_open`）。
+    fn open_for_child(
+        child: &neovm_eval::emacs_core::eval::data::process_spawn::SpawnedChild,
+        #[cfg(windows)] manager_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        poller: Option<std::sync::Arc<polling::Poller>>,
+    ) -> Option<ChildStatusSource>;
 }
 
 impl ChildStatusSourceIo for ChildStatusSource {
@@ -144,6 +153,28 @@ impl ChildStatusSourceIo for ChildStatusSource {
     /// native pollable source (the caller then keeps using the periodic poll).
     fn open(pid: u32) -> Option<Self> {
         backend::open(pid).map(Self)
+    }
+
+    fn open_for_child(
+        child: &neovm_eval::emacs_core::eval::data::process_spawn::SpawnedChild,
+        #[cfg(windows)] manager_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        poller: Option<std::sync::Arc<polling::Poller>>,
+    ) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let handle = child.windows_raw_handle()?;
+            neovm_eval::emacs_core::eval::data::process_state::Source::open_windows(
+                handle,
+                manager_latch,
+                poller,
+            )
+            .map(Self)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = poller;
+            Self::open(child.id())
+        }
     }
 }
 

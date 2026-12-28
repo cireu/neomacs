@@ -53,6 +53,18 @@ fn child_status_poll_needed() -> bool {
         || crate::emacs_core::os_signal::child_signal_seen()
 }
 
+/// Windows 上检测是否所有活跃未回收子进程都已挂载原生退出事件源（零堆分配、无系统调用）。
+#[cfg(windows)]
+#[inline]
+fn all_unreaped_children_have_status_source(processes: &ProcessManager) -> bool {
+    processes.process_map().values().all(|proc| {
+        !matches!(
+            proc.live_io().child(),
+            neovm_eval::emacs_core::eval::data::process_state::ChildOwnership::Unreaped(_)
+        ) || proc.live_io().child_status_source().is_some()
+    })
+}
+
 use super::NetworkSocketIo;
 use super::reap::{ChildOwnershipIo, ReapableChildIo};
 use super::sys::ChildStatusSourceIo;
@@ -5351,9 +5363,15 @@ impl SystemProcessExt for ProcessManager {
         // GNU records the child's real OS pid (create_process sets
         // p->pid = pid). `std::process::Child::id` exposes it as a `u32`.
         let os_pid = Some(child.id());
-        let child_status_source = os_pid.and_then(ChildStatusSource::open);
-
         let wait_poller = stderr_transfer.wait_backend.poller_arc();
+        #[cfg(windows)]
+        let child_status_source = ChildStatusSource::open_for_child(
+            &child,
+            stderr_transfer.processes.windows_child_exit_latch(),
+            wait_poller.clone(),
+        );
+        #[cfg(not(windows))]
+        let child_status_source = ChildStatusSource::open_for_child(&child, wait_poller.clone());
         let stdout = match shared_output_reader {
             Some(reader) => Some(ChildOutputReader::from_shared_with_poller(
                 reader,
@@ -5705,7 +5723,15 @@ impl SystemProcessExt for ProcessManager {
         // observation before the delivery sees the stale status, exactly as
         // GNU's observation does, which is what keeps a caller's await loop
         // entering its wait (ledger 180's sentinel-in-the-let shape).
-        if !crate::emacs_core::os_signal::child_signal_seen() {
+        #[cfg(windows)]
+        let signal_seen = crate::emacs_core::os_signal::child_signal_seen()
+            || self
+                .ids
+                .windows_child_exit_latch
+                .load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(windows))]
+        let signal_seen = crate::emacs_core::os_signal::child_signal_seen();
+        if !signal_seen {
             return;
         }
         if self
@@ -6263,8 +6289,15 @@ impl SystemProcessExt for ProcessManager {
         if !has_unreaped_child {
             return false;
         }
-        !(self.wait_backend.has_signal_wake_pipe()
-            && crate::emacs_core::os_signal::child_signal_wake_active())
+        #[cfg(windows)]
+        {
+            !all_unreaped_children_have_status_source(self)
+        }
+        #[cfg(not(windows))]
+        {
+            !(self.wait_backend.has_signal_wake_pipe()
+                && crate::emacs_core::os_signal::child_signal_wake_active())
+        }
     }
 
     /// Cross-platform handle for producers to wake a blocked wait after
@@ -8051,9 +8084,26 @@ impl SystemProcessExt for ProcessManager {
         {
             return 0;
         }
+        // Windows 上当所有活跃未回收子进程都挂载了原生 `RegisterWaitForSingleObject` 退出事件源，
+        // 且本管理器锁存与进程级退出标志均为 false 时，O(1) 直接短路，避免每轮等待全表扫描与 `try_wait`。
+        #[cfg(windows)]
+        if !self
+            .ids
+            .windows_child_exit_latch
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !crate::emacs_core::os_signal::child_signal_seen()
+            && !super::reap::has_safe_point_fallback()
+            && all_unreaped_children_have_status_source(self)
+        {
+            return 0;
+        }
         // The full walk covers every live child, so it is the point that
-        // consumes the SIGCHLD latch. Clear before polling: a delivery during
-        // the walk sets it again and stays visible to the next observation.
+        // consumes the SIGCHLD / Windows exit latch. Clear before polling:
+        // a delivery during the walk sets it again and stays visible to the next observation.
+        #[cfg(windows)]
+        self.ids
+            .windows_child_exit_latch
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::emacs_core::os_signal::clear_child_signal_seen();
         super::reap::collect_deferred_child_status_changes();
         STATUS_NOTIFY_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8098,6 +8148,10 @@ impl SystemProcessExt for ProcessManager {
         }
         if rearm_signal_latch {
             crate::emacs_core::os_signal::mark_child_signal_seen();
+            #[cfg(windows)]
+            self.ids
+                .windows_child_exit_latch
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         STATUS_NOTIFY_STAMPED.fetch_add(stamped as u64, std::sync::atomic::Ordering::Relaxed);
         stamped

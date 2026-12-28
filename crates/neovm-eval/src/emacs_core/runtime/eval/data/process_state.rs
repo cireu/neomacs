@@ -810,8 +810,10 @@ impl PollRegistration<TlsStream> {
     }
 }
 
-// SAFETY: `ChildStatusSource` registers and deletes its owned `pidfd` on Linux
-// and is uninhabited on non-Linux targets.
+// SAFETY: `ChildStatusSource` registers and deletes its owned `pidfd` on Linux;
+// on Windows it notifies the poller from its `RegisterWaitForSingleObject`
+// threadpool callback and unregisters synchronously in `Drop`; on other targets
+// it is uninhabited.
 unsafe impl PollableResource for ChildStatusSource {
     type RegistrationToken = ();
 
@@ -829,7 +831,12 @@ unsafe impl PollableResource for ChildStatusSource {
             // SAFETY: caller upholds `PollableResource::add_to_poller` contract.
             unsafe { poller.add_with_mode(&self.0.pidfd, event, mode) }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = (poller, event, mode);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (poller, event, mode);
             match self.0 {}
@@ -847,7 +854,12 @@ unsafe impl PollableResource for ChildStatusSource {
         {
             poller.modify_with_mode(&self.0.pidfd, event, mode)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = (poller, event, mode);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (poller, event, mode);
             match self.0 {}
@@ -859,7 +871,11 @@ unsafe impl PollableResource for ChildStatusSource {
         {
             let _ = poller.delete(&self.0.pidfd);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = poller;
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = poller;
             match self.0 {}
@@ -2065,6 +2081,10 @@ pub struct ProcessIdState {
     pub(crate) scheduler_withhold: Arc<SchedulerWithholdTable>,
     /// 最近一次由异步进程输出触发的 redisplay 完成时刻，用于 16ms 合并节流。
     pub(crate) last_process_redisplay: Option<Instant>,
+    /// Windows 原生子进程退出事件锁存（每个 `ProcessManager` 独立拥有，由
+    /// `RegisterWaitForSingleObject` 回调置位，供 `record_child_status_changes` O(1) 短路）。
+    #[cfg(windows)]
+    pub windows_child_exit_latch: Arc<AtomicBool>,
 }
 
 /// GNU `fd_callback_info[fd].thread`: the one Lisp thread whose waits may
@@ -2276,6 +2296,8 @@ pub struct ProcessWaitInterestSnapshot {
     async_dns_ready: Vec<(ProcessId, Arc<AtomicBool>)>,
     #[cfg(windows)]
     child_pipe_ready: Vec<(ProcessId, Arc<AtomicBool>)>,
+    #[cfg(windows)]
+    child_status_ready: Vec<(ProcessId, Arc<AtomicBool>)>,
 }
 
 enum ProcessWaitInterestSource<'a> {
@@ -2362,6 +2384,32 @@ impl ProcessWaitInterestSource<'_> {
             }
         }
     }
+
+    #[cfg(windows)]
+    fn extend_ready_child_status(&self, out: &mut Vec<ProcessId>) {
+        match self {
+            Self::Live(processes) => {
+                for (&id, process) in processes.iter() {
+                    if !process_has_observable_child_status(process) {
+                        continue;
+                    }
+                    if let Some(source) = process.live_io.child_status_source()
+                        && source.windows_exited_flag().load(Ordering::Acquire)
+                        && !out.contains(&id)
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+            Self::Snapshot(snapshot) => {
+                for (id, exited) in &snapshot.child_status_ready {
+                    if exited.load(Ordering::Acquire) && !out.contains(id) {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ProcessManager {
@@ -2374,6 +2422,8 @@ impl ProcessManager {
         let mut async_dns_ready = Vec::new();
         #[cfg(windows)]
         let mut child_pipe_ready = Vec::new();
+        #[cfg(windows)]
+        let mut child_status_ready = Vec::new();
         for (&id, process) in &self.processes {
             let child_status = process_has_observable_child_status(process);
             let readable_io = process_has_readable_process_io(process);
@@ -2403,12 +2453,20 @@ impl ProcessManager {
             {
                 child_pipe_ready.push((id, flag));
             }
+            #[cfg(windows)]
+            if child_status
+                && let Some(status_source) = process.live_io.child_status_source()
+            {
+                child_status_ready.push((id, status_source.windows_exited_flag()));
+            }
         }
         ProcessWaitInterestSnapshot {
             flags,
             async_dns_ready,
             #[cfg(windows)]
             child_pipe_ready,
+            #[cfg(windows)]
+            child_status_ready,
         }
     }
 }
@@ -2842,7 +2900,180 @@ pub struct Source {
     pub pidfd: OwnedFd,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+static WINDOWS_CHILD_EXIT_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Windows 原生子进程退出事件进程级锁存：对齐 Unix `SIGCHLD` 语义，
+/// 由 `RegisterWaitForSingleObject` 回调置位，仅作事件到达信号，不在回调内修改 `ProcessManager`。
+#[cfg(windows)]
+#[inline]
+pub fn windows_child_exit_seen() -> bool {
+    WINDOWS_CHILD_EXIT_SEEN.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+#[inline]
+pub fn clear_windows_child_exit_seen() {
+    WINDOWS_CHILD_EXIT_SEEN.store(false, Ordering::Release);
+}
+
+#[cfg(windows)]
+struct WindowsChildExitState {
+    exited: Arc<AtomicBool>,
+    manager_latch: Arc<AtomicBool>,
+    poller: Option<Arc<polling::Poller>>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn windows_child_exit_callback(
+    context: *mut std::ffi::c_void,
+    _timer_or_wait_fired: bool,
+) {
+    // SAFETY: `Source::drop` 会以 `INVALID_HANDLE_VALUE` 同步调用 `UnregisterWaitEx`，
+    // 保证本回调完全返回后才会释放 `WindowsChildExitState` 与关闭进程句柄。
+    let state = unsafe { &*(context as *const WindowsChildExitState) };
+    state.exited.store(true, Ordering::Release);
+    state.manager_latch.store(true, Ordering::Release);
+    WINDOWS_CHILD_EXIT_SEEN.store(true, Ordering::Release);
+    if let Some(poller) = &state.poller {
+        let _ = poller.notify();
+    }
+}
+
+/// Windows 原生子进程退出事件源：复制 `SYNCHRONIZE` 进程句柄并向系统等待线程池注册
+/// 一次性 `RegisterWaitForSingleObject`，退出时置位原子锁存并经 `Poller::notify()` 唤醒主循环。
+#[cfg(windows)]
+pub struct Source {
+    _process_handle: OwnedHandle,
+    wait_handle: usize,
+    state_ptr: *mut WindowsChildExitState,
+    exited: Arc<AtomicBool>,
+}
+
+// SAFETY: `Source` 独占 `_process_handle`、`wait_handle` 与指向 `Send + Sync`
+// `WindowsChildExitState` 的 `state_ptr`，且 `Drop` 先同步注销等待再释放内存与句柄。
+#[cfg(windows)]
+unsafe impl Send for Source {}
+#[cfg(windows)]
+unsafe impl Sync for Source {}
+
+#[cfg(windows)]
+impl Source {
+    pub fn open_windows(
+        child_handle: std::os::windows::io::RawHandle,
+        manager_latch: Arc<AtomicBool>,
+        poller: Option<Arc<polling::Poller>>,
+    ) -> Option<Self> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{
+            DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, INFINITE, PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject,
+            WT_EXECUTEONLYONCE, WaitForSingleObject,
+        };
+
+        let mut dup_raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: `child_handle` 是当前进程内活着的 `std::process::Child` 内核句柄，
+        // 仅申请 `PROCESS_SYNCHRONIZE` 权限复制出独立 `OwnedHandle`，避免 PID 复用竞态。
+        let ok = unsafe {
+            let current = GetCurrentProcess();
+            DuplicateHandle(
+                current,
+                child_handle as HANDLE,
+                current,
+                &mut dup_raw,
+                PROCESS_SYNCHRONIZE,
+                0,
+                0,
+            )
+        };
+        if ok == 0 || dup_raw.is_null() || dup_raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: `DuplicateHandle` 返回了当前进程独占拥有的新句柄。
+        let process_handle = unsafe { OwnedHandle::from_raw_handle(dup_raw as _) };
+
+        // 快路径：子进程在 `spawn` 到挂接监听的窗口内已退出，直接置位锁存并唤醒，
+        // 避免向线程池注册后在首轮零超时轮询前产生竞态窗口。
+        // SAFETY: `process_handle` 为有效 `PROCESS_SYNCHRONIZE` 句柄，0ms 非阻塞探测。
+        if unsafe { WaitForSingleObject(process_handle.as_raw_handle() as HANDLE, 0) }
+            == WAIT_OBJECT_0
+        {
+            let exited = Arc::new(AtomicBool::new(true));
+            manager_latch.store(true, Ordering::Release);
+            WINDOWS_CHILD_EXIT_SEEN.store(true, Ordering::Release);
+            if let Some(poller) = &poller {
+                let _ = poller.notify();
+            }
+            return Some(Self {
+                _process_handle: process_handle,
+                wait_handle: 0,
+                state_ptr: std::ptr::null_mut(),
+                exited,
+            });
+        }
+
+        let exited = Arc::new(AtomicBool::new(false));
+        let state_ptr = Box::into_raw(Box::new(WindowsChildExitState {
+            exited: Arc::clone(&exited),
+            manager_latch,
+            poller,
+        }));
+        let mut wait_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `process_handle` 在 `Drop` 中晚于 `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` 关闭；
+        // `state_ptr` 同样仅在同步注销完成后释放。
+        let reg_ok = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait_handle,
+                process_handle.as_raw_handle() as HANDLE,
+                Some(windows_child_exit_callback),
+                state_ptr.cast(),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if reg_ok == 0 || wait_handle.is_null() {
+            // SAFETY: 注册失败后回调绝不会执行，立即回收堆状态。
+            unsafe {
+                drop(Box::from_raw(state_ptr));
+            }
+            return None;
+        }
+        Some(Self {
+            _process_handle: process_handle,
+            wait_handle: wait_handle as usize,
+            state_ptr,
+            exited,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Source {
+    fn drop(&mut self) {
+        if self.wait_handle != 0 {
+            // SAFETY: `wait_handle` 由 `RegisterWaitForSingleObject` 创建；传入
+            // `INVALID_HANDLE_VALUE` 同步等待正在运行的回调结束，杜绝释放后使用与句柄竞态。
+            unsafe {
+                windows_sys::Win32::System::Threading::UnregisterWaitEx(
+                    self.wait_handle as windows_sys::Win32::Foundation::HANDLE,
+                    windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                );
+            }
+            self.wait_handle = 0;
+        }
+        if !self.state_ptr.is_null() {
+            // SAFETY: 同步注销完成后不会再有任何回调访问 `state_ptr`。
+            unsafe {
+                drop(Box::from_raw(self.state_ptr));
+            }
+            self.state_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub enum Source {}
 
 #[cfg(unix)]
@@ -3413,6 +3644,14 @@ impl std::io::Write for SerialPort {
 }
 
 pub struct ChildStatusSource(pub Source);
+
+impl ChildStatusSource {
+    #[cfg(windows)]
+    #[inline]
+    pub fn windows_exited_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0.exited)
+    }
+}
 
 // Self-contained state impls (A3b-1).
 
@@ -4104,13 +4343,15 @@ impl ProcessWaitBackend {
             #[cfg(windows)]
             if interest.wants_processes() {
                 let mut pre_ready = Vec::new();
+                let mut pre_child_status = Vec::new();
                 source.extend_ready_child_pipes(&mut pre_ready);
-                if !pre_ready.is_empty() {
+                source.extend_ready_child_status(&mut pre_child_status);
+                if !pre_ready.is_empty() || !pre_child_status.is_empty() {
                     return Some(ProcessWaitEvents::from_sources_full(
                         false,
                         pre_ready,
                         Vec::new(),
-                        Vec::new(),
+                        pre_child_status,
                     ));
                 }
             }
@@ -4318,15 +4559,17 @@ impl ProcessWaitBackend {
             #[cfg(windows)]
             if interest.wants_processes() {
                 let mut ready_processes = Vec::new();
+                let mut child_status_processes = Vec::new();
                 source.extend_ready_child_pipes(&mut ready_processes);
-                if !ready_processes.is_empty() {
+                source.extend_ready_child_status(&mut child_status_processes);
+                if !ready_processes.is_empty() || !child_status_processes.is_empty() {
                     let notification_wakeup = interest.wants_notifications()
                         && self.notification_pending.swap(false, Ordering::AcqRel);
                     return Some(ProcessWaitEvents::from_sources_full(
                         notification_wakeup,
                         ready_processes,
                         Vec::new(),
-                        Vec::new(),
+                        child_status_processes,
                     ));
                 }
             }
@@ -4373,7 +4616,10 @@ impl ProcessWaitBackend {
                     if interest.wants_processes() {
                         source.extend_ready_async_dns(&mut ready_processes);
                         #[cfg(windows)]
-                        source.extend_ready_child_pipes(&mut ready_processes);
+                        {
+                            source.extend_ready_child_pipes(&mut ready_processes);
+                            source.extend_ready_child_status(&mut child_status_processes);
+                        }
                     }
                     let backend = ProcessWaitEvents::from_sources_full(
                         notification_wakeup,
@@ -4933,6 +5179,8 @@ impl ProcessManager {
                 green_fd_wait_control: None,
                 scheduler_withhold: Arc::new(SchedulerWithholdTable::new()),
                 last_process_redisplay: None,
+                #[cfg(windows)]
+                windows_child_exit_latch: Arc::new(AtomicBool::new(false)),
             }),
             process_tick: 0,
             default_read_config: ProcessReadConfig::default(),
@@ -4976,6 +5224,12 @@ impl ProcessManager {
     #[inline]
     pub fn note_process_redisplay(&mut self, now: Instant) {
         self.ids.last_process_redisplay = Some(now);
+    }
+
+    #[cfg(windows)]
+    #[inline]
+    pub fn windows_child_exit_latch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ids.windows_child_exit_latch)
     }
 
     /// Record that `id` just retired and still owes its deciding major.

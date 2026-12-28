@@ -118,6 +118,15 @@ impl SpawnedChild {
     pub fn id(&self) -> u32 {
         self.pid
     }
+
+    /// 返回 Windows 子进程的原始内核进程句柄，供原生退出监听通过 `DuplicateHandle` 复制。
+    #[cfg(windows)]
+    pub fn windows_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+        use std::os::windows::io::AsRawHandle;
+        match &self.backend {
+            ChildBackend::Std(child) => Some(child.as_raw_handle()),
+        }
+    }
 }
 
 #[cfg(unix)]
