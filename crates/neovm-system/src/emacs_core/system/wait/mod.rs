@@ -2703,41 +2703,43 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     request,
                     scratch: &mut scratch,
                 };
-                let pass_event = Event::choose([
-                    Event::when(backend.scratch.after_block_status.is_some(), || {
-                        Event::base(EventPriority::UserInput, PassSrc::AfterBlockStatus)
-                    }),
-                    Event::when(!backend.scratch.post_block_requeued_checked, || {
-                        Event::base(EventPriority::UserInput, PassSrc::PostBlockRequeued)
-                    }),
-                    Event::when(!backend.scratch.special_serviced, || {
-                        Event::base(EventPriority::SystemNotification, PassSrc::SpecialInput)
-                    }),
-                    Event::when(
-                        backend.scratch.timers_pending && backend.request.runs_timers(),
-                        || Event::base(EventPriority::Timer, PassSrc::TimerDue),
-                    ),
-                    Event::base(EventPriority::Timer, PassSrc::CommandInputRequeued),
-                    Event::when(
-                        !backend.scratch.staged_input_checked
-                            && backend.request.keyboard.input_query().is_some(),
-                        || Event::base(EventPriority::Timer, PassSrc::CommandInputStaged),
-                    ),
-                    Event::when(backend.scratch.before_block_status.is_some(), || {
-                        Event::base(EventPriority::ProcessIo, PassSrc::BeforeBlockStatus)
-                    }),
-                    Event::when(backend.scratch.process_service.is_some(), || {
-                        Event::choose([
-                            Event::base(EventPriority::ProcessIo, PassSrc::TargetTerminated),
-                            Event::base(EventPriority::ProcessIo, PassSrc::ProcessIo).with_nack(
-                                |b: &mut NonblockingPassBackend<'_>, reason| {
-                                    b.invalidate_process_scratch(reason);
-                                },
-                            ),
-                        ])
-                    }),
-                    Event::always(EventPriority::Render, PassEvent::PassComplete),
-                ]);
+                let pass_event = Event::guard(|b: &mut NonblockingPassBackend<'_>| {
+                    Event::choose([
+                        Event::opt(b.scratch.after_block_status.is_some().then(|| {
+                            Event::base(EventPriority::UserInput, PassSrc::AfterBlockStatus)
+                        })),
+                        Event::opt((!b.scratch.post_block_requeued_checked).then(|| {
+                            Event::base(EventPriority::UserInput, PassSrc::PostBlockRequeued)
+                        })),
+                        Event::opt((!b.scratch.special_serviced).then(|| {
+                            Event::base(EventPriority::SystemNotification, PassSrc::SpecialInput)
+                        })),
+                        Event::opt((b.scratch.timers_pending && b.request.runs_timers()).then(
+                            || Event::base(EventPriority::Timer, PassSrc::TimerDue),
+                        )),
+                        Event::base(EventPriority::Timer, PassSrc::CommandInputRequeued),
+                        Event::opt(
+                            (!b.scratch.staged_input_checked
+                                && b.request.keyboard.input_query().is_some())
+                            .then(|| {
+                                Event::base(EventPriority::Timer, PassSrc::CommandInputStaged)
+                            }),
+                        ),
+                        Event::opt(b.scratch.before_block_status.is_some().then(|| {
+                            Event::base(EventPriority::ProcessIo, PassSrc::BeforeBlockStatus)
+                        })),
+                        Event::opt(b.scratch.process_service.is_some().then(|| {
+                            Event::choose([
+                                Event::base(EventPriority::ProcessIo, PassSrc::TargetTerminated),
+                                Event::base(EventPriority::ProcessIo, PassSrc::ProcessIo)
+                                    .with_nack(|b: &mut NonblockingPassBackend<'_>, reason| {
+                                        b.invalidate_process_scratch(reason);
+                                    }),
+                            ])
+                        })),
+                        Event::always(EventPriority::Render, PassEvent::PassComplete),
+                    ])
+                });
                 match pass_event.sync(&mut backend) {
                     Ok(ev) => ev,
                     Err(CmlSyncError::Backend(flow)) => return Err(flow),

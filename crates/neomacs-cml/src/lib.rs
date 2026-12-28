@@ -294,11 +294,6 @@ impl<'a, B: CmlBackend + 'a, T: 'a> Event<'a, B, T> {
         }
     }
 
-    /// 条件事件：`false` 等价于 [`Self::never`]（不执行内部构造闭包）。
-    pub fn when(cond: bool, make: impl FnOnce() -> Self) -> Self {
-        if cond { make() } else { Self::never() }
-    }
-
     /// 可选事件：`None` 等价于 [`Self::never`]。
     pub fn opt(event: Option<Self>) -> Self {
         event.unwrap_or_else(Self::never)
@@ -787,6 +782,7 @@ mod tests {
         let woke = Event::guard(|b: &mut MockBackend| {
             let now = b.now();
             Event::choose([
+                Event::opt((now > 100).then(|| Event::always(EventPriority::Critical, "skipped"))),
                 Event::deadline(EventPriority::Timer, now + 50, "late"),
                 Event::base(EventPriority::UserInput, MockSrc::Input),
             ])
