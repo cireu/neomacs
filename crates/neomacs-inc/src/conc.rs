@@ -1781,6 +1781,8 @@ impl<
     ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, V> {
         let mut progressed = false;
         let wake = interp.wake_notifier();
+        // attach-before-poll：确保任何上一帧/上一解释器派发的在途块完成后能准确唤醒当前解释器。
+        self.slot.attach_wake(Arc::clone(&wake));
 
         // 1. 收割最多 `quantum` 条已完成块（`CoalescedBg` 设 1 保证多窗公平推进）。
         let mut reaped = 0usize;
@@ -2597,6 +2599,9 @@ impl<
                         NackReason::Cancelled,
                     );
                 }
+
+                // attach-before-poll：跨解释器接管在途块前先挂载当前解释器的唤醒器，杜绝丢失唤醒死锁。
+                slot.attach_wake(interp.wake_notifier());
 
                 // 若后台已有提前完成的块，先零等待收割并入最新 Rope（如 C7 跨帧接管）。
                 while let Some(done) = slot.try_recv_chunk() {

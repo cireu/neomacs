@@ -807,8 +807,13 @@ fn c7_budgeted_park_then_immediate_takeover_zero_double_dispatch() {
     assert_eq!(park.in_flight_count(), 1);
     assert_eq!(park.total_dispatched(), 2);
 
-    // 2. 放行块 1 门栓，立刻切 ImmediateInterp 同步查询：必须直接接管已在途块 1（0 双发、块 0 不重算）！
-    gate_chunk1.open();
+    // 2. 延迟 20ms 后再放行块 1 门栓，强制 ImmediateInterp 实际进入 wait_blocking 后再由
+    //    上一拍 BudgetedFrameInterp 派发的在途块跨解释器唤醒接管（0 双发、0 死锁、块 0 不重算）！
+    let gate_delayed = Arc::clone(&gate_chunk1);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        gate_delayed.open();
+    });
     let mut immediate = ImmediateInterp::<AtomicDepToken, TestHostEffect, IncError>::new(
         StabilizeRev(2),
         exec,
@@ -820,6 +825,7 @@ fn c7_budgeted_park_then_immediate_takeover_zero_double_dispatch() {
     let exact_sig = immediate.eval(c_i.focus_parked(&mut park, demand, move || {
         RopeView::new_unmeasured(4, h2)
     }));
+    releaser.join().unwrap();
 
     match exact_sig {
         IncSignal::Ready(full) => {

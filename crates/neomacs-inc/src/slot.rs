@@ -139,12 +139,20 @@ impl<T, D: DepToken, K> IncSlot<T, D, K> {
                 .as_ref()
                 .is_none_or(|deps| !deps.iter().all(DepToken::is_valid))
         {
-            self.value = None;
-            self.deps = None;
-            self.verified_rev = StabilizeRev(0);
-            return true;
+            return self.drop_value_keep_cutoff();
         }
         false
+    }
+
+    /// 无条件丢弃当前缓存值与依赖，同时完整保留无 GC 根截断凭证 `cutoff_key` 与 `changed_epoch`。
+    /// 供内存泄压、并发写撕裂清理或跨堆切换时安全释放强根。
+    #[inline]
+    pub fn drop_value_keep_cutoff(&mut self) -> bool {
+        let had = self.value.is_some();
+        self.value = None;
+        self.deps = None;
+        self.verified_rev = StabilizeRev(0);
+        had
     }
 
     /// 进入重算保护区：若同 `rev` 已处于 `InProgress` 则判定循环依赖返回 `Err(CycleDetected)`。

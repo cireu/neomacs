@@ -4,7 +4,7 @@ use crate::contracts::{CancelCheck, CompositeCancelCheck, DepToken, IncAbort, Na
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
@@ -160,6 +160,13 @@ pub trait ParkSlot {
 
     /// 最近一次触发取消的原因（用于审计与测试断言）。
     fn last_cancel_reason(&self) -> Option<NackReason>;
+
+    /// 绑定/替换当前等待本停泊槽回执的活跃唤醒器（默认空操作）。
+    ///
+    /// 当新解释器（例如 `ImmediateInterp` 接管 `BudgetedFrameInterp` 遗留的在途块）进入等待前，
+    /// 必须先调用本方法再轮询 `try_recv_chunk()`，防止后台块只唤醒已退出的旧唤醒器导致永久死锁。
+    #[inline]
+    fn attach_wake(&self, _wake: Arc<dyn WakeNotifier>) {}
 }
 
 /// 辅助包装：将任意 `&Slot` 适配为只读 [`InFlightQuery`] 传给 `FocusView::plan_focus`。
@@ -185,8 +192,44 @@ struct TaggedCompletion<V: FocusView> {
     result: Result<V::ChunkOutput, IncAbort<V::HostEffect, V::Error>>,
 }
 
+struct ParkWakeRelay {
+    active: Mutex<Option<Arc<dyn WakeNotifier>>>,
+}
+
+impl core::fmt::Debug for ParkWakeRelay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ParkWakeRelay").finish()
+    }
+}
+
+impl ParkWakeRelay {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+
+    fn set(&self, wake: Arc<dyn WakeNotifier>) {
+        let mut g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(wake);
+    }
+}
+
+impl WakeNotifier for ParkWakeRelay {
+    fn wake(&self) {
+        let target = {
+            let g = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            g.clone()
+        };
+        if let Some(w) = target {
+            w.wake();
+        }
+    }
+}
+
 /// 开箱即用的标准外侧停泊槽实现：
 /// - 在持久化 `FocusView` 外侧维护在途 `HashMap` 与代际号（过期/被取消块的晚到回执自动丢弃）；
+/// - 经由动态 `ParkWakeRelay` 转发唤醒，支持跨解释器无竞态接管已在途块；
 /// - `Drop` 时自动置位全部在途取消标志，杜绝关窗或作用域退出后的后台孤儿计算。
 pub struct StandardParkSlot<V: FocusView, D: DepToken> {
     working: Option<V>,
@@ -194,6 +237,7 @@ pub struct StandardParkSlot<V: FocusView, D: DepToken> {
     next_gen: u64,
     tx: Sender<TaggedCompletion<V>>,
     rx: Receiver<TaggedCompletion<V>>,
+    wake_relay: Arc<ParkWakeRelay>,
     last_cancel_reason: Option<NackReason>,
     total_dispatched: usize,
     total_cancelled: usize,
@@ -215,6 +259,7 @@ impl<V: FocusView, D: DepToken> StandardParkSlot<V, D> {
             next_gen: 1,
             tx,
             rx,
+            wake_relay: Arc::new(ParkWakeRelay::new()),
             last_cancel_reason: None,
             total_dispatched: 0,
             total_cancelled: 0,
@@ -287,7 +332,10 @@ impl<V: FocusView, D: DepToken> ParkSlot for StandardParkSlot<V, D> {
         let dep_vec: SmallVec<[D; 4]> = deps.iter().cloned().collect();
         let cancel_check = CompositeCancelCheck::new(Arc::clone(&cancelled), dep_vec);
         let tx = self.tx.clone();
-        let wake_clone = wake.cloned();
+        if let Some(w) = wake {
+            self.wake_relay.set(Arc::clone(w));
+        }
+        let relay = Arc::clone(&self.wake_relay);
         let key_clone = key.clone();
 
         self.in_flight.insert(
@@ -306,9 +354,7 @@ impl<V: FocusView, D: DepToken> ParkSlot for StandardParkSlot<V, D> {
                 key: key_clone,
                 result,
             });
-            if let Some(w) = wake_clone {
-                w.wake();
-            }
+            relay.wake();
         }));
         true
     }
@@ -367,6 +413,11 @@ impl<V: FocusView, D: DepToken> ParkSlot for StandardParkSlot<V, D> {
     #[inline]
     fn last_cancel_reason(&self) -> Option<NackReason> {
         self.last_cancel_reason
+    }
+
+    #[inline]
+    fn attach_wake(&self, wake: Arc<dyn WakeNotifier>) {
+        self.wake_relay.set(wake);
     }
 }
 
