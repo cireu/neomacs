@@ -12,9 +12,16 @@
 use crate::buffer::position::{EmacsBytePos, EmacsByteRange};
 use crate::buffer::wal::{BufferChange, Lsn, OwnedWalSlice, RingWal, WalEntry, WalInterest};
 use crate::mv_pool::{BudgetedJob, CancelSource, CancelToken, Cancelled, MvComputePool, PendingJob};
+use neomacs_cml::WakeNotifier;
+use neomacs_inc::{
+    CancelCheck, ChunkCompletion, ChunkExecutor, FocusPlan, FocusView, IncAbort, IncError,
+    InFlightQuery, NackReason, ParkSlot, StandardParkSlot,
+};
 use neovm_value::sum_tree::{Bias, Dimension, SoaSummary, SumTree, TreeItem};
+use neovm_value::tagged::watch::{DepGuard, WatchGuard};
 use rayon::prelude::*;
 pub use smallvec::SmallVec;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -134,6 +141,8 @@ pub struct MvSlot<V: MaterializedView> {
     ctx: V::Context,
     committed: Arc<V>,
     cancel_source: CancelSource,
+    dep_guard: Option<WatchGuard>,
+    wake: Option<Arc<dyn WakeNotifier>>,
     in_flight: Option<PendingJob<ComputedView<V>>>,
     /// 后台作业曾被取消或正在重算，需要持续检查推进。
     dirty_needs_compute: bool,
@@ -147,8 +156,67 @@ impl<V: MaterializedView> MvSlot<V> {
             ctx,
             committed: Arc::new(initial),
             cancel_source: CancelSource::new(),
+            dep_guard: None,
+            wake: None,
             in_flight: None,
             dirty_needs_compute: false,
+        }
+    }
+
+    /// 绑定上游 Lisp/堆依赖守卫（上游粗域或精确信号变脏时自动令后台 Rayon 任务毫秒级早退）。
+    #[inline]
+    pub fn with_dep_guard(mut self, guard: WatchGuard) -> Self {
+        self.dep_guard = Some(guard);
+        self
+    }
+
+    /// 更新或清除上游依赖守卫。
+    #[inline]
+    pub fn set_dep_guard(&mut self, guard: Option<WatchGuard>) {
+        self.dep_guard = guard;
+    }
+
+    /// 只读访问已绑定的上游依赖守卫。
+    #[inline]
+    pub fn dep_guard(&self) -> Option<&WatchGuard> {
+        self.dep_guard.as_ref()
+    }
+
+    /// 检查已绑定的上游依赖是否仍有效（未绑定时恒返回 `true`）。
+    #[inline]
+    pub fn is_dep_valid(&self) -> bool {
+        self.dep_guard.as_ref().is_none_or(WatchGuard::is_valid)
+    }
+
+    /// 绑定跨线程唤醒器（后台作业算完后立即唤醒主循环，如 `MainLoopWakeNotifier`）。
+    #[inline]
+    pub fn with_wake_notifier(mut self, wake: Arc<dyn WakeNotifier>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    /// 更新或清除跨线程唤醒器。
+    #[inline]
+    pub fn set_wake_notifier(&mut self, wake: Option<Arc<dyn WakeNotifier>>) {
+        self.wake = wake;
+    }
+
+    /// 只读访问已绑定的跨线程唤醒器。
+    #[inline]
+    pub fn wake_notifier(&self) -> Option<&Arc<dyn WakeNotifier>> {
+        self.wake.as_ref()
+    }
+
+    #[inline]
+    fn mint_cancel_token(&self, bump: bool) -> CancelToken {
+        let base = if bump {
+            self.cancel_source.bump()
+        } else {
+            self.cancel_source.current()
+        };
+        match &self.dep_guard {
+            Some(guard) => base.with_upstream(guard.clone()),
+            None => base,
         }
     }
 
@@ -338,7 +406,7 @@ impl<V: MaterializedView> MvSlot<V> {
         pool: &MvComputePool,
         sync_budget: Duration,
     ) -> SyncStatus {
-        let token = self.cancel_source.bump();
+        let token = self.mint_cancel_token(true);
         let snap_owned = snap.clone();
         let ctx_owned = ctx.clone();
         let demand_owned = demand.clone();
@@ -356,9 +424,9 @@ impl<V: MaterializedView> MvSlot<V> {
             return self.apply_sync_outcome(snap_lsn, ctx_owned, outcome);
         }
 
-        // 在专用 Rayon 池中后台重建 + 填实，并按 `sync_budget` 试等。
+        // 在专用 Rayon 池中后台重建 + 填实，并按 `sync_budget` 试等；完成后唤醒绑定的 `WakeNotifier`。
         let bg_pool = pool.clone();
-        let budgeted = pool.spawn_with_budget(sync_budget, move || {
+        let job = pool.spawn_job_notifying(self.wake.clone(), move || {
             let outcome = match V::rebuild(&snap_owned, &ctx_owned, &bg_pool, &token) {
                 Err(Cancelled) => MvStep::Cancelled,
                 Ok(mut view) => {
@@ -375,6 +443,10 @@ impl<V: MaterializedView> MvSlot<V> {
                 outcome,
             }
         });
+        let budgeted = match job.wait_timeout(sync_budget) {
+            Ok(v) => BudgetedJob::Ready(v),
+            Err(pending) => BudgetedJob::Pending(pending),
+        };
 
         match budgeted {
             BudgetedJob::Ready(computed) => {
@@ -398,13 +470,13 @@ impl<V: MaterializedView> MvSlot<V> {
         sync_budget: Duration,
     ) -> SyncStatus {
         if !sync_budget.is_zero() && self.committed.should_materialize_async(demand) {
-            let token = self.cancel_source.bump();
+            let token = self.mint_cancel_token(true);
             let mut next_view = (*self.committed).clone();
             let snap_owned = snap.clone();
             let ctx_owned = ctx.clone();
             let demand_owned = demand.clone();
             let bg_pool = pool.clone();
-            let budgeted = pool.spawn_with_budget(sync_budget, move || {
+            let job = pool.spawn_job_notifying(self.wake.clone(), move || {
                 let outcome = match next_view.materialize(
                     &snap_owned,
                     &ctx_owned,
@@ -422,6 +494,10 @@ impl<V: MaterializedView> MvSlot<V> {
                     outcome,
                 }
             });
+            let budgeted = match job.wait_timeout(sync_budget) {
+                Ok(v) => BudgetedJob::Ready(v),
+                Err(pending) => BudgetedJob::Pending(pending),
+            };
             return match budgeted {
                 BudgetedJob::Ready(computed) => {
                     self.apply_sync_outcome(computed.target_lsn, computed.ctx, computed.outcome)
@@ -434,7 +510,7 @@ impl<V: MaterializedView> MvSlot<V> {
             };
         }
 
-        let token = self.cancel_source.current();
+        let token = self.mint_cancel_token(false);
         let mut next_view = (*self.committed).clone();
         match next_view.materialize(snap, ctx, demand, pool, &token) {
             MvStep::Ready(()) => {
@@ -523,11 +599,35 @@ pub trait TreeBlockModel: Clone + Send + Sync + 'static {
     /// 将 `usize` 字节偏移包装为寻址维度 `ByteDim`。
     fn byte_dim(bytes: usize) -> Self::ByteDim;
 
+    /// 从幺半群摘要中 O(1) 提取累计字节偏移（覆写后 `seek` 可完全跳过前缀线性求和）。
+    #[inline]
+    fn summary_bytes(_summary: &<Self::Leaf as TreeItem>::Summary) -> Option<usize> {
+        None
+    }
+
     /// 提取单个叶子覆盖的字节长度。
     fn leaf_byte_len(leaf: &Self::Leaf) -> usize;
 
     /// 判断叶子当前是否处于未填实/标脏占位态（`Unmeasured` / `Unscanned`）。
     fn is_dirty_leaf(leaf: &Self::Leaf) -> bool;
+
+    /// 块级语义等价判据（用于 Rope-Spine `merge_chunk` 块级 Early Cutoff）：
+    /// 返回 `true` 时保留旧块 `Arc`（原 `block_id` 不变）并回报 `changed = false`。
+    #[inline]
+    fn leaf_semantically_eq(_old: &Self::Leaf, _new: &Self::Leaf) -> bool {
+        false
+    }
+
+    /// 外层 `plan_focus` 的 $O(\log N)$ 前置宿主副作用秒检（例如 `BodyView` 检查 `all_fontified` 幺半群）；
+    /// 返回 `Some(req)` 时无需启动后台线程直接上浮 `NeedHostEffect`。
+    #[inline]
+    fn precheck_host_effect(
+        _snap: &Self::Snapshot,
+        _ctx: &Self::Context,
+        _range: EmacsByteRange,
+    ) -> Option<HostEffectReq> {
+        None
+    }
 
     /// 构造覆盖 `buf_bytes` 字节的 $O(1)$ 占位叶（`Unmeasured` / `Unscanned`）。
     fn dirty_placeholder(
@@ -585,6 +685,34 @@ impl<M: TreeBlockModel> SumTreeView<M> {
         Self::default()
     }
 
+    /// 返回当前持久化树覆盖的总字节长度（`summary_bytes` 已覆写时 $O(1)$ 直读）。
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        if let Some(bytes) = M::summary_bytes(&self.tree.summary()) {
+            bytes
+        } else {
+            self.tree.iter().map(M::leaf_byte_len).sum()
+        }
+    }
+
+    /// 按字节偏移 $O(\log N)$ 定位覆盖 `byte_off` 的叶子序号与该叶起始字节偏移。
+    #[inline]
+    pub fn seek_byte_offset(&self, byte_off: usize) -> Option<(usize, usize)> {
+        let (idx, prefix, _) = self.tree.seek(M::byte_dim(byte_off), Bias::Right)?;
+        let covered_start = if let Some(bytes) = M::summary_bytes(&prefix) {
+            bytes
+        } else {
+            let mut acc = 0usize;
+            for i in 0..idx {
+                if let Some(l) = self.tree.get(i) {
+                    acc += M::leaf_byte_len(l);
+                }
+            }
+            acc
+        };
+        Some((idx, covered_start))
+    }
+
     /// O(1) 构造全量单占位叶虚拟化视图。
     pub fn unmeasured_full(snap: &M::Snapshot, ctx: &M::Context) -> Self {
         let len = M::snapshot_byte_len(snap);
@@ -608,11 +736,7 @@ impl<M: TreeBlockModel> SumTreeView<M> {
         old_end: usize,
         new_len: usize,
     ) {
-        let total_old = self
-            .tree
-            .iter()
-            .map(M::leaf_byte_len)
-            .sum::<usize>();
+        let total_old = self.total_bytes();
         if total_old == 0 {
             if new_len > 0 {
                 self.tree = SumTree::from_vec_bulk(vec![M::dirty_placeholder(new_len, snap, ctx)]);
@@ -622,26 +746,15 @@ impl<M: TreeBlockModel> SumTreeView<M> {
         let lo = old_start.min(total_old);
         let hi = old_end.min(total_old);
 
-        // 定位与 `[lo, hi]` 相交的最小叶子索引区间 `[start_idx..end_idx)`
-        let (start_idx, covered_start) = match self.tree.seek(M::byte_dim(lo), Bias::Right) {
-            Some((idx, prefix, _)) => {
-                let mut acc = 0usize;
-                for i in 0..idx {
-                    if let Some(l) = self.tree.get(i) {
-                        acc += M::leaf_byte_len(l);
-                    }
-                }
-                let _ = prefix;
-                (idx, acc)
-            }
+        // 定位与 `[lo, hi]` 相交的最小叶子索引区间 `[start_idx..end_idx)`（O(log N) seek）。
+        let (start_idx, covered_start) = match self.seek_byte_offset(lo) {
+            Some(found) => found,
             None => {
                 // 在最末尾追加
-                let n = self.tree.len();
                 if new_len > 0 {
                     let tail = M::dirty_placeholder(new_len, snap, ctx);
                     self.tree.push(tail);
                 }
-                let _ = n;
                 return;
             }
         };
@@ -914,6 +1027,746 @@ where
 
         self.tree = self.tree.splice_index_patches(&tree_patches);
         MvStep::Ready(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 第 3 层：Rope-Spine `FocusView` 泛型适配（`TreeFocusView<M>`）与外侧停泊槽 `MvParkSlot<M>`
+// ---------------------------------------------------------------------------
+
+/// `SumTreeView<M>` 增量聚焦的块标识键（绑定快照 `lsn` 与逻辑字节区间，防旧 LSN 错位 splice）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TreeChunkKey {
+    pub lsn: Lsn,
+    pub range: EmacsByteRange,
+}
+
+/// 派发给后台 worker 计算单块所需的不可变纯值载荷（零 GC 句柄）。
+pub struct TreeChunkInput<M: TreeBlockModel> {
+    pub lsn: Lsn,
+    pub snap: M::Snapshot,
+    pub ctx: M::Context,
+    pub range: EmacsByteRange,
+}
+
+/// 后台 worker 产出的单块物化结果。
+pub struct TreeChunkOutput<M: TreeBlockModel> {
+    pub lsn: Lsn,
+    pub range: EmacsByteRange,
+    pub leaves: SmallVec<[M::Leaf; 4]>,
+}
+
+/// 向 `TreeFocusView` / `MvParkSlot` 应用 WAL 切片后的结构化分类结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalSyncOutcome {
+    /// 快照 LSN 与上下文均无变化。
+    Unchanged,
+    /// 全部 WAL 变更均不在本视图 `M::INTEREST` 订阅域内（0 计算快进 LSN，保留全部已测块）。
+    FastForwarded,
+    /// 已通过增量 `splice` 局部标脏受影响区间，未触碰子树 100% 沿用原 `Arc` 与 `block_id`。
+    IncrementalSpliced,
+    /// 上下文变化或 WAL 发生 `Reset` / 溢出，已 $O(1)$ 折叠回单占位叶虚拟化态。
+    ResetVirtualized,
+}
+
+/// 面向 [`neomacs_inc::FocusView`] 的纯不可变 Rope-Spine 持久化视图包装：
+/// 内部仅持不可变持久化 `SumTreeView<M>` 与只读快照/上下文，绝不混入任何可变调度或锁状态。
+pub struct TreeFocusView<M: TreeBlockModel> {
+    pub view: SumTreeView<M>,
+    pub snap: M::Snapshot,
+    pub ctx: M::Context,
+    pub lsn: Lsn,
+    version: u64,
+}
+
+impl<M: TreeBlockModel> Clone for TreeFocusView<M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            view: self.view.clone(),
+            snap: self.snap.clone(),
+            ctx: self.ctx.clone(),
+            lsn: self.lsn,
+            version: self.version,
+        }
+    }
+}
+
+impl<M: TreeBlockModel> fmt::Debug for TreeFocusView<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TreeFocusView")
+            .field("lsn", &self.lsn)
+            .field("version", &self.version)
+            .field("leaves", &self.view.tree.len())
+            .finish()
+    }
+}
+
+impl<M: TreeBlockModel> PartialEq for TreeFocusView<M> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.lsn == other.lsn
+            && self.version == other.version
+            && self.ctx == other.ctx
+            && self.view.tree.len() == other.view.tree.len()
+    }
+}
+
+impl<M: TreeBlockModel> Eq for TreeFocusView<M> {}
+
+impl<M: TreeBlockModel> TreeFocusView<M>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    /// 以 $O(1)$ 懒虚拟化单占位叶构造初始聚焦视图（50 万行大文件秒开）。
+    pub fn unmeasured_full(snap: M::Snapshot, lsn: Lsn, ctx: M::Context) -> Self {
+        let view = SumTreeView::<M>::unmeasured_full(&snap, &ctx);
+        Self {
+            view,
+            snap,
+            ctx,
+            lsn,
+            version: 1,
+        }
+    }
+
+    /// 由已有持久化 [`SumTreeView<M>`] 包装构造聚焦视图。
+    pub fn from_view(view: SumTreeView<M>, snap: M::Snapshot, lsn: Lsn, ctx: M::Context) -> Self {
+        Self {
+            view,
+            snap,
+            ctx,
+            lsn,
+            version: 1,
+        }
+    }
+
+    /// 当前单调语义版本号（命中块级 Early Cutoff 时保持不变）。
+    #[inline]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// 消费 WAL 并产出推进到 `(new_snap, new_lsn, new_ctx)` 的新不可变聚焦视图：
+    /// - 无关域 0 计算快进 LSN；
+    /// - 增量编辑局部 splice 标脏受影响块，未触碰块 100% 沿用原 `Arc`；
+    /// - 全局重置或上下文变更 $O(1)$ 折叠为单占位叶。
+    pub fn apply_wal_update(
+        &self,
+        new_snap: M::Snapshot,
+        new_lsn: Lsn,
+        wal: &RingWal,
+        new_ctx: M::Context,
+    ) -> (Self, WalSyncOutcome) {
+        if self.lsn == new_lsn && self.ctx == new_ctx {
+            return (self.clone(), WalSyncOutcome::Unchanged);
+        }
+        let slice = wal.slice_since(self.lsn).into_owned();
+        self.apply_wal_slice(new_snap, new_lsn, slice, new_ctx)
+    }
+
+    /// 消费已脱离 `Buffer` 借用的 [`OwnedWalSlice`] 推进不可变聚焦视图。
+    pub fn apply_wal_slice(
+        &self,
+        new_snap: M::Snapshot,
+        new_lsn: Lsn,
+        wal_slice: OwnedWalSlice,
+        new_ctx: M::Context,
+    ) -> (Self, WalSyncOutcome) {
+        if self.lsn == new_lsn && self.ctx == new_ctx {
+            return (self.clone(), WalSyncOutcome::Unchanged);
+        }
+
+        if self.ctx != new_ctx {
+            let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
+            next.version = self.version.wrapping_add(1).max(1);
+            return (next, WalSyncOutcome::ResetVirtualized);
+        }
+
+        match wal_slice {
+            OwnedWalSlice::UpToDate => {
+                let mut next = self.clone();
+                next.snap = new_snap;
+                next.lsn = new_lsn;
+                (next, WalSyncOutcome::FastForwarded)
+            }
+            OwnedWalSlice::ResetRequired => {
+                let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
+                next.version = self.version.wrapping_add(1).max(1);
+                (next, WalSyncOutcome::ResetVirtualized)
+            }
+            OwnedWalSlice::Incremental(entries) => {
+                let relevant = filter_entries(&entries, M::INTEREST);
+                if relevant.is_empty() {
+                    let mut next = self.clone();
+                    next.snap = new_snap;
+                    next.lsn = new_lsn;
+                    return (next, WalSyncOutcome::FastForwarded);
+                }
+
+                let mut next_view = self.view.clone();
+                match next_view.apply_wal(&new_snap, &new_ctx, &relevant) {
+                    WalApplyOutcome::Applied => (
+                        Self {
+                            view: next_view,
+                            snap: new_snap,
+                            ctx: new_ctx,
+                            lsn: new_lsn,
+                            version: self.version.wrapping_add(1).max(1),
+                        },
+                        WalSyncOutcome::IncrementalSpliced,
+                    ),
+                    WalApplyOutcome::NeedsRebuild => {
+                        let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
+                        next.version = self.version.wrapping_add(1).max(1);
+                        (next, WalSyncOutcome::ResetVirtualized)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<M: TreeBlockModel> FocusView for TreeFocusView<M>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    type Demand = TreeDemand;
+    type ChunkKey = TreeChunkKey;
+    type ChunkInput = TreeChunkInput<M>;
+    type ChunkOutput = TreeChunkOutput<M>;
+    type HostEffect = HostEffectReq;
+    type Error = IncError<()>;
+
+    fn plan_focus(
+        &self,
+        demand: &Self::Demand,
+        in_flight: &dyn InFlightQuery<Self::ChunkKey>,
+    ) -> FocusPlan<Self::ChunkKey, Self::ChunkInput, Self::HostEffect, Self::Error> {
+        let total = M::snapshot_byte_len(&self.snap);
+        if total == 0 {
+            return FocusPlan::Satisfied;
+        }
+        let (want_lo, want_hi) = match *demand {
+            TreeDemand::Full => (0usize, total),
+            TreeDemand::ByteRange(r) => (r.start().get().min(total), r.end().get().min(total)),
+        };
+        if want_lo >= want_hi {
+            return FocusPlan::Satisfied;
+        }
+
+        let Some((mut idx, mut pos)) = self.view.seek_byte_offset(want_lo) else {
+            return FocusPlan::Satisfied;
+        };
+
+        let chunk = M::CHUNK_BYTES.max(1);
+        let mut to_dispatch: SmallVec<[(TreeChunkKey, TreeChunkInput<M>); 4]> = SmallVec::new();
+        let mut any_in_flight = false;
+
+        while idx < self.view.tree.len() && pos < want_hi {
+            let Some(leaf) = self.view.tree.get(idx) else {
+                break;
+            };
+            let len = M::leaf_byte_len(leaf);
+            let leaf_end = pos + len;
+            if leaf_end > want_lo && M::is_dirty_leaf(leaf) {
+                let active_lo = pos.max(want_lo);
+                let active_hi = leaf_end.min(want_hi);
+                let mut cur = active_lo;
+                while cur < active_hi {
+                    let end = (cur + chunk).min(active_hi);
+                    let range = EmacsByteRange::new(EmacsBytePos::new(cur), EmacsBytePos::new(end));
+                    // 1. 外层 O(log N) 秒检宿主副作用（如 `all_fontified` 未着色），零后台线程开销。
+                    if let Some(req) = M::precheck_host_effect(&self.snap, &self.ctx, range) {
+                        return FocusPlan::Abort(IncAbort::NeedHostEffect(req));
+                    }
+                    let key = TreeChunkKey {
+                        lsn: self.lsn,
+                        range,
+                    };
+                    if in_flight.is_chunk_in_flight(&key) {
+                        any_in_flight = true;
+                    } else {
+                        to_dispatch.push((
+                            key,
+                            TreeChunkInput {
+                                lsn: self.lsn,
+                                snap: self.snap.clone(),
+                                ctx: self.ctx.clone(),
+                                range,
+                            },
+                        ));
+                    }
+                    cur = end;
+                }
+            }
+            pos = leaf_end;
+            idx += 1;
+        }
+
+        if !to_dispatch.is_empty() {
+            FocusPlan::Dispatch(to_dispatch)
+        } else if any_in_flight {
+            FocusPlan::AwaitInFlight
+        } else {
+            FocusPlan::Satisfied
+        }
+    }
+
+    fn compute_chunk(
+        input: Self::ChunkInput,
+        cancel: &dyn CancelCheck,
+    ) -> Result<Self::ChunkOutput, IncAbort<Self::HostEffect, Self::Error>> {
+        if cancel.is_cancelled() {
+            return Err(IncAbort::Preempted(NackReason::Cancelled));
+        }
+        let mut scratch = M::WorkerScratch::default();
+        match M::compute_chunk(&input.snap, &input.ctx, input.range, &mut scratch) {
+            MvStep::Ready(leaves) => {
+                if cancel.is_cancelled() {
+                    return Err(IncAbort::Preempted(NackReason::Cancelled));
+                }
+                Ok(TreeChunkOutput {
+                    lsn: input.lsn,
+                    range: input.range,
+                    leaves,
+                })
+            }
+            MvStep::Cancelled => Err(IncAbort::Preempted(NackReason::Cancelled)),
+            MvStep::NeedHostEffect(req) => Err(IncAbort::NeedHostEffect(req)),
+        }
+    }
+
+    fn merge_chunk(&self, output: Self::ChunkOutput) -> (Self, bool) {
+        if output.lsn != self.lsn {
+            return (self.clone(), false);
+        }
+        let lo = output.range.start().get();
+        let hi = output.range.end().get();
+        if lo >= hi {
+            return (self.clone(), false);
+        }
+        let expected_len = hi - lo;
+        let out_bytes: usize = output.leaves.iter().map(M::leaf_byte_len).sum();
+        if out_bytes != expected_len {
+            return (self.clone(), false);
+        }
+
+        let Some((start_idx, covered_start)) = self.view.seek_byte_offset(lo) else {
+            return (self.clone(), false);
+        };
+        let mut end_idx = start_idx;
+        let mut covered_end = covered_start;
+        let mut all_dirty = true;
+        while end_idx < self.view.tree.len() && covered_end < hi {
+            let Some(leaf) = self.view.tree.get(end_idx) else {
+                break;
+            };
+            if !M::is_dirty_leaf(leaf) {
+                all_dirty = false;
+            }
+            covered_end += M::leaf_byte_len(leaf);
+            end_idx += 1;
+        }
+        if covered_end < hi || start_idx >= end_idx {
+            return (self.clone(), false);
+        }
+
+        if all_dirty {
+            // 并发乱序归来主路径：将覆盖 `[lo, hi)` 的脏占位段精确拆分为 [prefix_dirty, output, suffix_dirty]。
+            let mut repl = Vec::with_capacity(output.leaves.len() + 2);
+            let prefix = lo - covered_start;
+            if prefix > 0 {
+                repl.push(M::dirty_placeholder(prefix, &self.snap, &self.ctx));
+            }
+            repl.extend(output.leaves);
+            let suffix = covered_end - hi;
+            if suffix > 0 {
+                repl.push(M::dirty_placeholder(suffix, &self.snap, &self.ctx));
+            }
+            let next_tree = self.view.tree.splice_index_range(start_idx, end_idx, repl);
+            return (
+                Self {
+                    view: SumTreeView {
+                        tree: next_tree,
+                        _marker: std::marker::PhantomData,
+                    },
+                    snap: self.snap.clone(),
+                    ctx: self.ctx.clone(),
+                    lsn: self.lsn,
+                    version: self.version.wrapping_add(1).max(1),
+                },
+                true,
+            );
+        }
+
+        // 精确覆盖已测块重算路径：执行块级 Early Cutoff，语义等价时保留旧 `Arc` 与原 `block_id`！
+        if covered_start == lo && covered_end == hi {
+            let existing_count = end_idx - start_idx;
+            if existing_count == output.leaves.len() {
+                let mut all_eq = true;
+                for (offset, new_leaf) in output.leaves.iter().enumerate() {
+                    let Some(old_leaf) = self.view.tree.get(start_idx + offset) else {
+                        all_eq = false;
+                        break;
+                    };
+                    if !M::leaf_semantically_eq(old_leaf, new_leaf) {
+                        all_eq = false;
+                        break;
+                    }
+                }
+                if all_eq {
+                    return (self.clone(), false);
+                }
+            }
+            let repl: Vec<M::Leaf> = output.leaves.into_iter().collect();
+            let next_tree = self.view.tree.splice_index_range(start_idx, end_idx, repl);
+            return (
+                Self {
+                    view: SumTreeView {
+                        tree: next_tree,
+                        _marker: std::marker::PhantomData,
+                    },
+                    snap: self.snap.clone(),
+                    ctx: self.ctx.clone(),
+                    lsn: self.lsn,
+                    version: self.version.wrapping_add(1).max(1),
+                },
+                true,
+            );
+        }
+
+        // 过期重复回执或已由早到块合并的非对齐段：安全忽略以严格维护总字节守恒。
+        (self.clone(), false)
+    }
+
+    fn retains_in_flight(&self, demand: &Self::Demand, key: &Self::ChunkKey) -> bool {
+        if key.lsn != self.lsn {
+            return false;
+        }
+        match *demand {
+            TreeDemand::Full => true,
+            TreeDemand::ByteRange(r) => key.range.start() < r.end() && key.range.end() > r.start(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FanoutWakeNotifier {
+    primary: Arc<dyn WakeNotifier>,
+    secondary: Arc<dyn WakeNotifier>,
+}
+
+impl WakeNotifier for FanoutWakeNotifier {
+    fn wake(&self) {
+        self.primary.wake();
+        self.secondary.wake();
+    }
+}
+
+/// 面向 Rope-Spine `SumTreeView<M>` 的新一代外侧区间停泊槽（实现 [`neomacs_inc::ParkSlot`]）：
+/// - 持久化基准视图 `committed: Arc<SumTreeView<M>>` 保持 100% 纯不可变；
+/// - 外侧维护 `StandardParkSlot`（区间在途表 + `ParkWakeRelay` 跨解释器接管防死锁）+ `dep_guard: Option<DepGuard>`
+///   + 外部 `wake: Option<Arc<dyn WakeNotifier>>`；
+/// - 可直接喂给 `ImmediateInterp` / `BudgetedFrameInterp` / `CoalescedBgInterp` / `PullDemandInterp`。
+pub struct MvParkSlot<M: TreeBlockModel>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    applied_lsn: Lsn,
+    ctx: M::Context,
+    committed: Arc<SumTreeView<M>>,
+    dep_guard: Option<DepGuard>,
+    wake: Option<Arc<dyn WakeNotifier>>,
+    park: StandardParkSlot<TreeFocusView<M>, DepGuard>,
+}
+
+impl<M: TreeBlockModel> MvParkSlot<M>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    /// 以 $O(1)$ 懒虚拟化单占位叶初始化停泊槽。
+    pub fn new(snap: M::Snapshot, initial_lsn: Lsn, ctx: M::Context) -> Self {
+        let initial_focus = TreeFocusView::<M>::unmeasured_full(snap, initial_lsn, ctx.clone());
+        let committed = Arc::new(initial_focus.view.clone());
+        let mut park = StandardParkSlot::new();
+        park.sync_working_view(initial_focus);
+        Self {
+            applied_lsn: initial_lsn,
+            ctx,
+            committed,
+            dep_guard: None,
+            wake: None,
+            park,
+        }
+    }
+
+    /// 由已有持久化 `SumTreeView<M>` 初始化停泊槽。
+    pub fn from_view(
+        view: SumTreeView<M>,
+        snap: M::Snapshot,
+        initial_lsn: Lsn,
+        ctx: M::Context,
+    ) -> Self {
+        let committed = Arc::new(view.clone());
+        let initial_focus = TreeFocusView::from_view(view, snap, initial_lsn, ctx.clone());
+        let mut park = StandardParkSlot::new();
+        park.sync_working_view(initial_focus);
+        Self {
+            applied_lsn: initial_lsn,
+            ctx,
+            committed,
+            dep_guard: None,
+            wake: None,
+            park,
+        }
+    }
+
+    /// 绑定上游跨边界依赖守卫（每次 `submit_chunk` 自动并入 worker `CancelCheck`）。
+    #[inline]
+    pub fn with_dep_guard(mut self, guard: DepGuard) -> Self {
+        self.dep_guard = Some(guard);
+        self
+    }
+
+    /// 更新或清除上游依赖守卫。
+    #[inline]
+    pub fn set_dep_guard(&mut self, guard: Option<DepGuard>) {
+        self.dep_guard = guard;
+    }
+
+    /// 访问当前上游依赖守卫。
+    #[inline]
+    pub fn dep_guard(&self) -> Option<&DepGuard> {
+        self.dep_guard.as_ref()
+    }
+
+    /// 校验上游依赖是否有效（主线程零原子写快路径）。
+    #[inline]
+    pub fn is_dep_valid(&self) -> bool {
+        self.dep_guard.as_ref().is_none_or(DepGuard::is_valid)
+    }
+
+    /// 绑定持久外部主循环唤醒器（例如 `MainLoopWakeNotifier`）：
+    /// 后台任一区间块完成时，同时唤醒当前等待的解释器与主事件循环。
+    #[inline]
+    pub fn with_wake_notifier(mut self, wake: Arc<dyn WakeNotifier>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
+    /// 更新或清除外部主循环唤醒器。
+    #[inline]
+    pub fn set_wake_notifier(&mut self, wake: Option<Arc<dyn WakeNotifier>>) {
+        self.wake = wake;
+    }
+
+    /// 访问绑定的外部主循环唤醒器。
+    #[inline]
+    pub fn wake_notifier(&self) -> Option<&Arc<dyn WakeNotifier>> {
+        self.wake.as_ref()
+    }
+
+    /// 零拷贝读取最新已提交的纯不可变 `SumTreeView<M>`。
+    #[inline]
+    pub fn committed(&self) -> &Arc<SumTreeView<M>> {
+        &self.committed
+    }
+
+    #[inline]
+    pub const fn applied_lsn(&self) -> Lsn {
+        self.applied_lsn
+    }
+
+    #[inline]
+    pub fn context(&self) -> &M::Context {
+        &self.ctx
+    }
+
+    /// 累计向执行器派发过的块总数（用于双发检测与观测）。
+    #[inline]
+    pub fn total_dispatched(&self) -> usize {
+        self.park.total_dispatched()
+    }
+
+    /// 累计取消过的在途块总数。
+    #[inline]
+    pub fn total_cancelled(&self) -> usize {
+        self.park.total_cancelled()
+    }
+
+    /// 将当前工作基准同步至 `(snap, snap_lsn, wal, ctx)`：
+    /// 过滤无关 WAL 域、对受影响区间执行局部 splice 标脏（保留未触碰块 `Arc` 与 `block_id`），
+    /// 并精准取消旧 `lsn` 的陈旧在途块。
+    pub fn sync_wal_snapshot(
+        &mut self,
+        snap: M::Snapshot,
+        snap_lsn: Lsn,
+        wal: &RingWal,
+        ctx: M::Context,
+    ) -> WalSyncOutcome {
+        let since = self.park.working_view().map_or(self.applied_lsn, |v| v.lsn);
+        let slice = wal.slice_since(since).into_owned();
+        self.sync_wal_slice(snap, snap_lsn, slice, ctx)
+    }
+
+    /// 消费脱离 `Buffer` 借用的 [`OwnedWalSlice`] 增量推进工作基准并取消旧 `lsn` 在途块。
+    pub fn sync_wal_slice(
+        &mut self,
+        snap: M::Snapshot,
+        snap_lsn: Lsn,
+        wal_slice: OwnedWalSlice,
+        ctx: M::Context,
+    ) -> WalSyncOutcome {
+        let base = match self.park.working_view() {
+            Some(cur) => cur.clone(),
+            None => TreeFocusView::from_view(
+                (*self.committed).clone(),
+                snap.clone(),
+                self.applied_lsn,
+                self.ctx.clone(),
+            ),
+        };
+        let (updated, outcome) = base.apply_wal_slice(snap, snap_lsn, wal_slice, ctx.clone());
+        if outcome != WalSyncOutcome::Unchanged {
+            let target_lsn = updated.lsn;
+            self.park
+                .cancel_unmatched_chunks(&|k| k.lsn == target_lsn, NackReason::Cancelled);
+            self.applied_lsn = target_lsn;
+            self.ctx = ctx;
+            self.park.sync_working_view(updated);
+        }
+        outcome
+    }
+
+    /// 将收敛或半物化（`Degraded`）的 [`TreeFocusView<M>`] 原子提交至 `committed`。
+    #[inline]
+    pub fn commit_focus_view(&mut self, focus: &TreeFocusView<M>) {
+        self.applied_lsn = focus.lsn;
+        self.ctx = focus.ctx.clone();
+        self.committed = Arc::new(focus.view.clone());
+    }
+
+    fn combine_wake(&self, incoming: Option<&Arc<dyn WakeNotifier>>) -> Option<Arc<dyn WakeNotifier>> {
+        match (incoming, &self.wake) {
+            (Some(p), Some(s)) => Some(Arc::new(FanoutWakeNotifier {
+                primary: Arc::clone(p),
+                secondary: Arc::clone(s),
+            })),
+            (Some(p), None) => Some(Arc::clone(p)),
+            (None, Some(s)) => Some(Arc::clone(s)),
+            (None, None) => None,
+        }
+    }
+}
+
+impl<M: TreeBlockModel> MvSlot<SumTreeView<M>>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    /// 将既有 [`MvSlot<SumTreeView<M>>`] 平滑演进为支持外侧区间停泊与 CML 解释器的 [`MvParkSlot<M>`]。
+    pub fn into_park_slot(mut self, snap: M::Snapshot) -> MvParkSlot<M> {
+        self.cancel_in_flight();
+        let mut slot = MvParkSlot::from_view(
+            (*self.committed).clone(),
+            snap,
+            self.applied_lsn,
+            self.ctx,
+        );
+        if let Some(guard) = self.dep_guard {
+            slot.set_dep_guard(Some(DepGuard::from_watch(guard)));
+        }
+        slot.set_wake_notifier(self.wake);
+        slot
+    }
+}
+
+impl<M: TreeBlockModel> ParkSlot for MvParkSlot<M>
+where
+    <M::Leaf as TreeItem>::Summary: Send + Sync,
+    <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
+{
+    type View = TreeFocusView<M>;
+    type Dep = DepGuard;
+
+    #[inline]
+    fn working_view(&self) -> Option<&Self::View> {
+        self.park.working_view()
+    }
+
+    #[inline]
+    fn sync_working_view(&mut self, view: Self::View) {
+        self.applied_lsn = view.lsn;
+        self.ctx = view.ctx.clone();
+        self.park.sync_working_view(view);
+    }
+
+    #[inline]
+    fn clear_working_view(&mut self) {
+        self.park.clear_working_view();
+    }
+
+    #[inline]
+    fn in_flight_count(&self) -> usize {
+        self.park.in_flight_count()
+    }
+
+    #[inline]
+    fn is_chunk_in_flight(&self, key: &TreeChunkKey) -> bool {
+        self.park.is_chunk_in_flight(key)
+    }
+
+    fn submit_chunk(
+        &mut self,
+        key: TreeChunkKey,
+        input: TreeChunkInput<M>,
+        deps: &[Self::Dep],
+        executor: &dyn ChunkExecutor,
+        wake: Option<&Arc<dyn WakeNotifier>>,
+    ) -> bool {
+        let mut merged_deps: SmallVec<[DepGuard; 4]> = deps.iter().cloned().collect();
+        if let Some(ref guard) = self.dep_guard {
+            merged_deps.push(guard.clone());
+        }
+        let combined = self.combine_wake(wake);
+        self.park
+            .submit_chunk(key, input, &merged_deps, executor, combined.as_ref())
+    }
+
+    #[inline]
+    fn try_recv_chunk(&mut self) -> Option<ChunkCompletion<Self::View>> {
+        self.park.try_recv_chunk()
+    }
+
+    #[inline]
+    fn cancel_in_flight(&mut self, reason: NackReason) {
+        self.park.cancel_in_flight(reason);
+    }
+
+    #[inline]
+    fn cancel_unmatched_chunks(
+        &mut self,
+        keep: &dyn Fn(&TreeChunkKey) -> bool,
+        reason: NackReason,
+    ) {
+        self.park.cancel_unmatched_chunks(keep, reason);
+    }
+
+    #[inline]
+    fn last_cancel_reason(&self) -> Option<NackReason> {
+        self.park.last_cancel_reason()
+    }
+
+    #[inline]
+    fn attach_wake(&self, wake: Arc<dyn WakeNotifier>) {
+        if let Some(combined) = self.combine_wake(Some(&wake)) {
+            self.park.attach_wake(combined);
+        }
     }
 }
 
@@ -1228,5 +2081,282 @@ mod tests {
             }
         }
         assert_eq!(kept_ids_after, kept_ids_before, "untouched blocks must be zero-recompute reused");
+    }
+
+    #[test]
+    fn mv_slot_wakes_notifier_and_cancels_on_upstream_watch_guard() {
+        use neovm_value::tagged::watch::{WatchGuard, WatchSignal};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct CountWake(AtomicUsize);
+        impl WakeNotifier for CountWake {
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::Release);
+            }
+        }
+
+        let pool = MvComputePool::with_threads(2);
+        let wal = RingWal::new();
+        let sig = WatchSignal::new();
+        let guard = WatchGuard::from_signal(sig.clone());
+        let wake = Arc::new(CountWake::default());
+
+        let mut slot = MvSlot::new(wal.current_lsn(), 1, DummyTextView::default())
+            .with_dep_guard(guard)
+            .with_wake_notifier(wake.clone());
+        assert!(slot.is_dep_valid());
+
+        // 切 ctx=100 触发后台耗时任务并立刻滑入后台，再推进上游 WatchSignal 促使后台早退并唤醒 wake。
+        let st = slot.sync(&64, wal.current_lsn(), &wal, &100, &(), &pool, Duration::from_millis(1));
+        assert_eq!(st, SyncStatus::ComputingInBackground);
+        sig.bump();
+        assert!(!slot.is_dep_valid());
+
+        for _ in 0..80 {
+            let _ = slot.poll_in_flight(&64, wal.current_lsn(), &wal, &100);
+            if !slot.has_in_flight() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!slot.has_in_flight());
+        assert!(
+            wake.0.load(Ordering::Acquire) >= 1,
+            "后台任务结束后必须触发绑定的 WakeNotifier"
+        );
+    }
+
+    #[test]
+    fn tree_focus_view_out_of_order_merge_block_cutoff_and_park_slot_cml_flow() {
+        use neomacs_inc::{
+            BudgetedFrameInterp, ImmediateInterp, Inc, IncSignal, NeverCancel, PullDemandInterp,
+            StabilizeRev, StepOps, SystemClock,
+        };
+        use neovm_value::define_soa_summary;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        define_soa_summary! {
+            struct FocusSummary / FocusSummarySoa {
+                bytes: usize,
+                checksum: u64,
+                dirty_count: usize,
+            }
+            zero = Self { bytes: 0, checksum: 0, dirty_count: 0 };
+            add(a, b) = Self {
+                bytes: a.bytes + b.bytes,
+                checksum: a.checksum.wrapping_add(b.checksum),
+                dirty_count: a.dirty_count + b.dirty_count,
+            };
+        }
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+        struct FocusByteDim(usize);
+        impl Dimension<FocusSummary> for FocusByteDim {
+            fn from_summary(s: &FocusSummary) -> Self {
+                Self(s.bytes)
+            }
+            fn add_summary(self, s: &FocusSummary) -> Self {
+                Self(self.0 + s.bytes)
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum FocusLeaf {
+            Dirty(usize),
+            Measured { bytes: usize, checksum: u64, id: usize },
+        }
+        impl TreeItem for FocusLeaf {
+            type Summary = FocusSummary;
+            fn summary(&self) -> Self::Summary {
+                match *self {
+                    Self::Dirty(b) => FocusSummary {
+                        bytes: b,
+                        checksum: 0,
+                        dirty_count: 1,
+                    },
+                    Self::Measured { bytes, checksum, .. } => FocusSummary {
+                        bytes,
+                        checksum,
+                        dirty_count: 0,
+                    },
+                }
+            }
+        }
+
+        static NEXT_FOCUS_ID: AtomicUsize = AtomicUsize::new(1);
+
+        #[derive(Clone)]
+        struct FocusModel;
+        impl TreeBlockModel for FocusModel {
+            type Snapshot = Arc<Vec<u8>>;
+            type Context = u32;
+            type Leaf = FocusLeaf;
+            type ByteDim = FocusByteDim;
+            type WorkerScratch = ();
+
+            const INTEREST: WalInterest = WalInterest::TEXT;
+            const LAZY_VIRTUALIZED: bool = true;
+            const CHUNK_BYTES: usize = 16;
+
+            fn snapshot_byte_len(snap: &Self::Snapshot) -> usize {
+                snap.len()
+            }
+            fn byte_dim(bytes: usize) -> Self::ByteDim {
+                FocusByteDim(bytes)
+            }
+            fn summary_bytes(summary: &FocusSummary) -> Option<usize> {
+                Some(summary.bytes)
+            }
+            fn leaf_byte_len(leaf: &Self::Leaf) -> usize {
+                match *leaf {
+                    FocusLeaf::Dirty(b) | FocusLeaf::Measured { bytes: b, .. } => b,
+                }
+            }
+            fn is_dirty_leaf(leaf: &Self::Leaf) -> bool {
+                matches!(leaf, FocusLeaf::Dirty(_))
+            }
+            fn leaf_semantically_eq(old: &Self::Leaf, new: &Self::Leaf) -> bool {
+                match (old, new) {
+                    (
+                        FocusLeaf::Measured {
+                            bytes: b1,
+                            checksum: c1,
+                            ..
+                        },
+                        FocusLeaf::Measured {
+                            bytes: b2,
+                            checksum: c2,
+                            ..
+                        },
+                    ) => b1 == b2 && c1 == c2,
+                    _ => false,
+                }
+            }
+            fn dirty_placeholder(
+                buf_bytes: usize,
+                _snap: &Self::Snapshot,
+                _ctx: &Self::Context,
+            ) -> Self::Leaf {
+                FocusLeaf::Dirty(buf_bytes)
+            }
+            fn compute_chunk(
+                snap: &Self::Snapshot,
+                _ctx: &Self::Context,
+                range: EmacsByteRange,
+                _scratch: &mut Self::WorkerScratch,
+            ) -> MvStep<SmallVec<[Self::Leaf; 4]>> {
+                let slice = &snap[range.start().get()..range.end().get()];
+                let checksum = slice.iter().map(|&b| b as u64).sum();
+                let mut out = SmallVec::new();
+                out.push(FocusLeaf::Measured {
+                    bytes: slice.len(),
+                    checksum,
+                    id: NEXT_FOCUS_ID.fetch_add(1, Ordering::Relaxed),
+                });
+                MvStep::Ready(out)
+            }
+        }
+
+        // 1. 乱序 merge_chunk 字节守恒 + 块级 Early Cutoff（保留原 id 且 changed=false）
+        let data: Arc<Vec<u8>> = Arc::new((0..64u8).collect());
+        let v0 = TreeFocusView::<FocusModel>::unmeasured_full(data.clone(), Lsn(1), 1);
+        let c2 = TreeFocusView::<FocusModel>::compute_chunk(
+            TreeChunkInput {
+                lsn: Lsn(1),
+                snap: data.clone(),
+                ctx: 1,
+                range: EmacsByteRange::new(EmacsBytePos::new(32), EmacsBytePos::new(48)),
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+        let (v1, changed1) = v0.merge_chunk(c2);
+        assert!(changed1);
+        assert_eq!(v1.view.total_bytes(), 64);
+        assert_eq!(v1.view.tree.len(), 3); // [Dirty(32), Measured(16), Dirty(16)]
+        let FocusLeaf::Measured { id: first_id, .. } = *v1.view.tree.get(1).unwrap() else {
+            panic!("middle leaf must be measured");
+        };
+
+        // 对同一已测块 [32..48) 再次合并语义等价块：必须命中块级 Early Cutoff，保留原 id！
+        let c2_again = TreeFocusView::<FocusModel>::compute_chunk(
+            TreeChunkInput {
+                lsn: Lsn(1),
+                snap: data.clone(),
+                ctx: 1,
+                range: EmacsByteRange::new(EmacsBytePos::new(32), EmacsBytePos::new(48)),
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+        let (v1_cutoff, changed_cutoff) = v1.merge_chunk(c2_again);
+        assert!(!changed_cutoff, "语义等价块必须命中块级 Early Cutoff");
+        assert_eq!(v1_cutoff.version(), v1.version());
+        let FocusLeaf::Measured { id: kept_id, .. } = *v1_cutoff.view.tree.get(1).unwrap() else {
+            panic!("middle leaf must remain measured");
+        };
+        assert_eq!(kept_id, first_id, "命中 Early Cutoff 时必须保留旧块 id");
+
+        // 2. 通过 MvParkSlot 分别驱动 PullDemandInterp / BudgetedFrameInterp / ImmediateInterp 达成汇流一致
+        let pool = Arc::new(MvComputePool::with_threads(2));
+        let clock = Arc::new(SystemClock);
+        let demand = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(48),
+        ));
+
+        let mut park_pull = MvParkSlot::<FocusModel>::new(data.clone(), Lsn(1), 1);
+        let mut pull = PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(StabilizeRev(1));
+        let c_p = Inc::<PullDemandInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let data_p = data.clone();
+        let r_pull = pull.eval(c_p.focus_parked(&mut park_pull, demand, move || {
+            TreeFocusView::unmeasured_full(data_p, Lsn(1), 1)
+        }));
+        let IncSignal::Ready(view_pull) = r_pull else {
+            panic!("pull must converge, got {r_pull:?}");
+        };
+
+        let mut park_imm = MvParkSlot::<FocusModel>::new(data.clone(), Lsn(1), 1);
+        let mut imm = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(1),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let c_i = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let data_i = data.clone();
+        let r_imm = imm.eval(c_i.focus_parked(&mut park_imm, demand, move || {
+            TreeFocusView::unmeasured_full(data_i, Lsn(1), 1)
+        }));
+        let IncSignal::Ready(view_imm) = r_imm else {
+            panic!("immediate must converge, got {r_imm:?}");
+        };
+
+        let mut park_bud = MvParkSlot::<FocusModel>::new(data.clone(), Lsn(1), 1);
+        let mut bud = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(1),
+            Instant::now() + Duration::from_secs(2),
+            pool,
+            clock,
+            None,
+        );
+        let c_b = Inc::<BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let data_b = data.clone();
+        let r_bud = bud.eval(c_b.focus_parked(&mut park_bud, demand, move || {
+            TreeFocusView::unmeasured_full(data_b, Lsn(1), 1)
+        }));
+        let IncSignal::Ready(view_bud) = r_bud else {
+            panic!("budgeted with 2s deadline must converge, got {r_bud:?}");
+        };
+
+        let expected_sum: u64 = data[..48].iter().map(|&b| b as u64).sum();
+        assert_eq!(view_pull.view.tree.summary().checksum, expected_sum);
+        assert_eq!(view_imm.view.tree.summary().checksum, expected_sum);
+        assert_eq!(view_bud.view.tree.summary().checksum, expected_sum);
+        assert_eq!(view_pull.view.tree.summary().dirty_count, 1); // 尾部 [48..64) 保持冷占位
+        assert_eq!(view_imm.view.tree.summary().dirty_count, 1);
+        assert_eq!(view_bud.view.tree.summary().dirty_count, 1);
     }
 }

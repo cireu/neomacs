@@ -3948,6 +3948,12 @@ impl Buffer {
         self.text.wal_slice_since(since)
     }
 
+    /// 零拷贝只读借用底层 [`RingWal`](super::wal::RingWal)，供 `MvSlot` / `MvParkSlot` 直接同步增量变更。
+    #[inline]
+    pub fn with_wal<R>(&self, f: impl FnOnce(&super::wal::RingWal) -> R) -> R {
+        self.text.with_wal(f)
+    }
+
     /// 构造覆盖 `range` 的零拷贝 `Read + BufRead` 流式字节读取器（脱离 `&Buffer` 借用）。
     #[inline]
     pub fn byte_reader(&self, range: EmacsByteRange) -> RopeByteReader {
