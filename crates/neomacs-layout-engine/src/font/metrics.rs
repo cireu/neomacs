@@ -6877,6 +6877,90 @@ pub fn realize_frame_fonts(
     realize_frame_char_fonts(state, svc);
 }
 
+/// 面向直出 Scene IR 引擎的 Face 主字体解析入口：
+/// 为 `faces` 中全部 Face 填充 `default_resolved_font_id` 与 `font_file_path`，并写入 `fonts`。
+pub fn realize_face_map_primary_fonts(
+    faces: &mut neomacs_display_protocol::face::FrameFaceMap,
+    fonts: &mut neomacs_display_protocol::font::ResolvedFontTable,
+    svc: &mut FontMetricsService,
+) {
+    let mut face_ids: Vec<FaceId> = faces.keys().copied().collect();
+    face_ids.sort_unstable();
+    for face_id in face_ids {
+        let Some(face) = faces.get_mut(&face_id) else {
+            continue;
+        };
+        let _ = svc.realize_face_primary_font_into_frame(face, fonts);
+    }
+}
+
+/// 读取当前字体服务捕获的桌面字体渲染配置（抗锯齿/Hinting/子像素选项）。
+#[inline]
+pub fn service_desktop_font_render_options(
+    svc: &FontMetricsService,
+) -> Option<neomacs_display_protocol::DesktopFontRenderOptions> {
+    svc.desktop_font_render_options
+}
+
+/// 面向直出 Scene IR 引擎的增量字符字体回退入口（ASCII 位掩码 + 非 ASCII CJK/Emoji 精确回退）。
+///
+/// 仅对尚未在 `target_char_fonts` 中登记的新 `(face_id, char)` 调用底层解析，稳态帧零额外开销。
+pub fn realize_scene_char_fonts(
+    faces: &neomacs_display_protocol::face::FrameFaceMap,
+    ascii_by_face: &[(FaceId, [u64; 2])],
+    non_ascii: &[(FaceId, char)],
+    target_fonts: &mut neomacs_display_protocol::font::ResolvedFontTable,
+    target_char_fonts: &mut neomacs_display_protocol::font::CharFontTable,
+    svc: &mut FontMetricsService,
+) {
+    for &(face_id, ascii_mask) in ascii_by_face {
+        let unresolved_mask = if let Some(existing) = target_char_fonts.get(&face_id) {
+            let mut remaining = [0u64; 2];
+            for word_idx in 0..2 {
+                let mut bits = ascii_mask[word_idx];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let ch = char::from((word_idx * 64 + tz) as u8);
+                    let already_bound = existing
+                        .get(&ch)
+                        .is_some_and(|glyph| target_fonts.contains_key(&glyph.resolved_font_id));
+                    if !already_bound {
+                        remaining[word_idx] |= 1u64 << tz;
+                    }
+                }
+            }
+            remaining
+        } else {
+            ascii_mask
+        };
+        if (unresolved_mask[0] | unresolved_mask[1]) == 0 {
+            continue;
+        }
+        let Some(face) = faces.get(&face_id) else {
+            continue;
+        };
+        let selection = protocol_face_font_selection(svc, face_id, face);
+        let by_char = target_char_fonts.entry(face_id).or_default();
+        svc.realize_face_ascii_char_glyphs(selection, unresolved_mask, by_char, target_fonts);
+    }
+
+    for &(face_id, repr) in non_ascii {
+        if target_char_fonts
+            .get(&face_id)
+            .is_some_and(|by_char| by_char.contains_key(&repr))
+        {
+            continue;
+        }
+        let Some(face) = faces.get(&face_id) else {
+            continue;
+        };
+        let selection = protocol_face_font_selection(svc, face_id, face);
+        let by_char = target_char_fonts.entry(face_id).or_default();
+        svc.realize_face_non_ascii_char_glyph(repr, selection, by_char, target_fonts, None);
+    }
+}
+
 /// Single seam deriving the concrete family recorded in `FontInstanceProperties`
 /// for every opened font (platform selection, bitmap face, and non-ASCII
 /// fontdb fallback). Always prefers the actually opened font's metadata family,

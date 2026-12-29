@@ -13,9 +13,17 @@
 //! 5. **$O(\log N)$ 像素/字节双维寻址**：`LayoutSummary` 采用整数毫像素（`height_milli_px: u64`）
 //!    确保严格幺半群结合律，支持 `seek_y_px` 毫秒级滚动条跳转。
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use neomacs_display_protocol::frame_glyphs::DisplaySlotId;
+use neomacs_display_protocol::scene_graph::SubScene;
+use neomacs_display_protocol::scene_ir::{
+    DecorationPrimitive, DecorationStyle, QuadKind, QuadPrimitive, RowPrimitives, SceneTextGlyph,
+};
+use neomacs_display_protocol::types::{Color, DisplayWindowId, FaceId, Rect};
 use neovm_core::buffer::{
     BufferSnapshot, EmacsBytePos, EmacsByteRange, OvlDomainMask, PropDomainMask, WalInterest,
 };
@@ -25,25 +33,273 @@ use neovm_core::mv::{
     TreeBlockModel, TreeFocusView,
 };
 use neovm_core::sum_tree::{Bias, Dimension, TreeItem};
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::iterator::LineWrapMode;
-use super::line_cache::{
-    CachedGlyphAdvance, CachedLineMetrics, GlyphWidthKind, LONG_LINE_SPLIT_THRESHOLD,
-    LineCacheKey, LineLayoutCache, RunCache,
-};
+use super::line_cache::{LineLayoutCache, RunCache};
+use super::text_source::{TextEncoding, decode_one_char, is_raw_byte_code};
 
 static NEXT_SCENE_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 单个已排版视觉行的轻量纯值布局结果（无 GC 句柄，可直接投影为 Scene IR）。
-#[derive(Clone, Debug, PartialEq)]
+/// 供后台 Rayon 排版线程无锁查表的纯值 Face 样式条目（零 GC 根）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyStyleEntry {
+    pub face_id: FaceId,
+    pub fg: Color,
+    pub bg: Color,
+    /// `true` 表示此 Face 显式覆盖前景色（叠加于默认/父 Face 之上）。
+    pub has_fg: bool,
+    /// `true` 表示此 Face 显式覆盖背景色。
+    pub has_bg: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike_through: bool,
+    pub overline: bool,
+    pub extend: bool,
+    pub box_color: Option<Color>,
+    pub box_width: f32,
+}
+
+impl Default for BodyStyleEntry {
+    fn default() -> Self {
+        Self {
+            face_id: FaceId::new(0),
+            fg: Color::BLACK,
+            bg: Color::WHITE,
+            has_fg: true,
+            has_bg: true,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike_through: false,
+            overline: false,
+            extend: false,
+            box_color: None,
+            box_width: 0.0,
+        }
+    }
+}
+
+/// 跨线程只读字体度量与 Face 调色板快照（按帧/主题变化构建一次，零 GC 根、`Send + Sync`）。
+#[derive(Clone, Debug)]
+pub struct BodyStylePalette {
+    /// 仅哈希渲染生效属性的语义摘要（用于 `BodyLayoutContext` 相等判断与 Early Cutoff）。
+    pub semantic_hash: u64,
+    pub default_style: BodyStyleEntry,
+    pub font_size: f32,
+    pub char_width: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_height: f32,
+    /// ASCII 0..128 真实字体字宽表（热路径 O(1) 数组直查）。
+    pub ascii_advances: [f32; 128],
+    /// 宽字符（CJK / 全角 / Emoji）默认参考字宽。
+    pub wide_char_advance: f32,
+    /// 预解析 `Value::bits() as u64 -> BodyStyleEntry`（直接命中 `SpanScan` 的 `face_bits` 与 Overlay `face_bits`）。
+    pub by_face_bits: FxHashMap<u64, BodyStyleEntry>,
+    /// 已测得的非 ASCII 字符精确字宽覆盖表。
+    pub char_advances: FxHashMap<char, f32>,
+}
+
+impl Default for BodyStylePalette {
+    fn default() -> Self {
+        Self {
+            semantic_hash: 0x9e37_79b9_7f4a_7c15,
+            default_style: BodyStyleEntry::default(),
+            font_size: 14.0,
+            char_width: 8.0,
+            ascent: 12.0,
+            descent: 4.0,
+            line_height: 16.0,
+            ascii_advances: [8.0; 128],
+            wide_char_advance: 16.0,
+            by_face_bits: FxHashMap::default(),
+            char_advances: FxHashMap::default(),
+        }
+    }
+}
+
+impl BodyStylePalette {
+    #[inline]
+    pub fn char_advance(&self, ch: char) -> f32 {
+        let code = ch as u32;
+        if code < 128 {
+            return self.ascii_advances[code as usize];
+        }
+        if let Some(&w) = self.char_advances.get(&ch) {
+            return w;
+        }
+        if is_wide_unicode(ch) {
+            self.wide_char_advance
+        } else {
+            self.char_width
+        }
+    }
+
+    #[inline]
+    pub fn resolve_span_style(
+        &self,
+        prop_face_bits: u64,
+        overlay_faces: &[u64],
+    ) -> BodyStyleEntry {
+        let mut style = self.default_style;
+        if prop_face_bits != 0
+            && let Some(s) = self.by_face_bits.get(&prop_face_bits)
+        {
+            style = merge_body_style(style, *s);
+        }
+        // `active_overlays` 已按优先级从高到低排序，反向叠加以令最高优先级胜出。
+        for &ov_bits in overlay_faces.iter().rev() {
+            if ov_bits != 0
+                && let Some(s) = self.by_face_bits.get(&ov_bits)
+            {
+                style = merge_body_style(style, *s);
+            }
+        }
+        style
+    }
+}
+
+#[inline]
+fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleEntry {
+    BodyStyleEntry {
+        face_id: if top.face_id.get() != 0 {
+            top.face_id
+        } else {
+            base.face_id
+        },
+        fg: if top.has_fg { top.fg } else { base.fg },
+        bg: if top.has_bg { top.bg } else { base.bg },
+        has_fg: base.has_fg || top.has_fg,
+        has_bg: base.has_bg || top.has_bg,
+        bold: base.bold || top.bold,
+        italic: base.italic || top.italic,
+        underline: base.underline || top.underline,
+        strike_through: base.strike_through || top.strike_through,
+        overline: base.overline || top.overline,
+        extend: base.extend || top.extend,
+        box_color: top.box_color.or(base.box_color),
+        box_width: if top.box_color.is_some() {
+            top.box_width
+        } else {
+            base.box_width
+        },
+    }
+}
+
+#[inline]
+fn is_wide_unicode(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// 单个已排版视觉行的纯值 Scene IR 布局结果（无 GC 句柄，内置局部坐标 `Arc<SubScene>` 直通 GPU）。
+#[derive(Clone, Debug)]
 pub struct BodyVisualLine {
     pub byte_start: usize,
     pub byte_end: usize,
+    pub char_start: usize,
+    pub char_end: usize,
     pub width_px: f32,
     pub height_px: f32,
+    pub ascent_px: f32,
     pub wrapped: bool,
     pub truncated: bool,
+    pub ends_at_newline: bool,
     pub style_fingerprint: u64,
+    pub content_hash: u64,
+    pub has_non_ascii: bool,
+    /// 行局部 `(0, 0)` 坐标系图元（包含已解析颜色、face_id、下划线与背景块）。
+    pub local_primitives: Arc<RowPrimitives>,
+    /// 在 Rayon worker 中预构建好的不可变局部 `Arc<SubScene>`（帧组装零重建直挂 `RowSceneNode`）。
+    pub sub_scene: Arc<SubScene>,
+    /// 逐字符相对定位锚点 `(char_offset_from_char_start, x_px, advance_px)`，供 O(log L) 精确光标与鼠标命中。
+    pub char_anchors: Arc<[(u32, f32, f32)]>,
+}
+
+impl BodyVisualLine {
+    /// 按块内已换算后的行相对字符偏移 `rel_char`（`0..=(char_end - char_start)`）定位 `(x_px, width_px)`。
+    #[inline]
+    pub fn locate_rel_char_x(&self, rel_char: usize, default_char_w: f32) -> Option<(f32, f32)> {
+        let row_chars = self.char_end.saturating_sub(self.char_start);
+        if rel_char > row_chars {
+            return None;
+        }
+        let target = rel_char as u32;
+        if let Ok(idx) = self.char_anchors.binary_search_by_key(&target, |&(off, _, _)| off) {
+            let (_, x, w) = self.char_anchors[idx];
+            return Some((x, w.max(default_char_w * 0.5)));
+        }
+        // 位于行尾换行符或 EOB 处
+        if rel_char == row_chars || (self.ends_at_newline && rel_char + 1 == row_chars) {
+            return Some((self.width_px, default_char_w));
+        }
+        // 落在锚点之间（如折叠/不可见/截断区域）：回退到前驱锚点右边界
+        let pos = self.char_anchors.partition_point(|&(off, _, _)| off < target);
+        if pos > 0 {
+            let (_, x, w) = self.char_anchors[pos - 1];
+            Some((x + w, default_char_w))
+        } else {
+            Some((0.0, default_char_w))
+        }
+    }
+
+    /// 定位给定 0-based `charpos` 在本视觉行内的 `(x_px, width_px)`。
+    #[inline]
+    pub fn locate_char_x(&self, charpos: usize, default_char_w: f32) -> Option<(f32, f32)> {
+        if charpos < self.char_start || charpos > self.char_end {
+            return None;
+        }
+        self.locate_rel_char_x(charpos - self.char_start, default_char_w)
+    }
+
+    /// 按行局部 X 像素坐标反查对应的 0-based `charpos`（供鼠标点击命中测试）。
+    #[inline]
+    pub fn charpos_at_x(&self, local_x: f32) -> usize {
+        if self.char_anchors.is_empty() || local_x <= 0.0 {
+            return self.char_start;
+        }
+        for &(off, x, w) in self.char_anchors.iter() {
+            if local_x < x + w {
+                return self.char_start + off as usize;
+            }
+        }
+        if self.ends_at_newline && self.char_end > self.char_start {
+            self.char_end - 1
+        } else {
+            self.char_end
+        }
+    }
+}
+
+impl PartialEq for BodyVisualLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.byte_start == other.byte_start
+            && self.byte_end == other.byte_end
+            && self.char_start == other.char_start
+            && self.char_end == other.char_end
+            && self.width_px.to_bits() == other.width_px.to_bits()
+            && self.height_px.to_bits() == other.height_px.to_bits()
+            && self.wrapped == other.wrapped
+            && self.truncated == other.truncated
+            && self.style_fingerprint == other.style_fingerprint
+            && self.content_hash == other.content_hash
+    }
 }
 
 /// 不可变已测量排版块（作为 `SumTree` 叶子，未脏子树直接零拷贝共享 `Arc<SceneBlock>`）。
@@ -51,6 +307,10 @@ pub struct BodyVisualLine {
 pub struct SceneBlock {
     /// 单调递增构建序号：未重算块的 `block_id` 跨编辑保持不变（可供测试断言零重排复用）。
     pub block_id: u64,
+    /// 构造本块时的快照基准字节偏移（中段编辑复用后续块时，用 `prefix_bytes + (line.byte_start - base_byte)` 换算实时坐标）。
+    pub base_byte: usize,
+    /// 构造本块时的快照基准字符偏移（配合 `block_abs_char` 实现零漂移复用）。
+    pub base_char: usize,
     pub buf_bytes: usize,
     pub buf_chars: usize,
     pub logical_lines: usize,
@@ -192,7 +452,7 @@ impl Dimension<LayoutSummary> for BodyHeightDim {
 }
 
 /// 决定 `BodyView` 语义有效性的窗口级排版上下文指纹。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BodyLayoutContext {
     pub window_id: u64,
     pub window_bits: Option<u64>,
@@ -205,7 +465,28 @@ pub struct BodyLayoutContext {
     pub display_vars_hash: u64,
     /// 为 `true` 时，遇到未着色区间立即通过 `HostEffectReq::NeedFontify` 交还主线程着色。
     pub require_fontified: bool,
+    /// 可选真实字体与 Face 调色板快照；`None` 时退化为轻量等宽默认调色板（兼容独立单测）。
+    pub palette: Option<Arc<BodyStylePalette>>,
 }
+
+impl PartialEq for BodyLayoutContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.window_id == other.window_id
+            && self.window_bits == other.window_bits
+            && self.text_area_width_px_bits == other.text_area_width_px_bits
+            && self.char_width_px_bits == other.char_width_px_bits
+            && self.line_height_px_bits == other.line_height_px_bits
+            && self.wrap_mode == other.wrap_mode
+            && self.tab_width == other.tab_width
+            && self.font_epoch == other.font_epoch
+            && self.display_vars_hash == other.display_vars_hash
+            && self.require_fontified == other.require_fontified
+            && self.palette.as_ref().map(|p| p.semantic_hash)
+                == other.palette.as_ref().map(|p| p.semantic_hash)
+    }
+}
+
+impl Eq for BodyLayoutContext {}
 
 impl Default for BodyLayoutContext {
     fn default() -> Self {
@@ -220,6 +501,7 @@ impl Default for BodyLayoutContext {
             font_epoch: 1,
             display_vars_hash: 0,
             require_fontified: false,
+            palette: None,
         }
     }
 }
@@ -250,12 +532,12 @@ impl BodyLayoutContext {
     }
 }
 
-/// Rayon worker 线程局部无锁暂存（每 worker 持有独立两级缓存与行组装缓冲，零锁争用）。
+/// Rayon worker 线程局部无锁暂存（每 worker 持有独立两级缓存与复用缓冲，零锁争用）。
 #[derive(Default)]
 pub struct BodyWorkerScratch {
     pub line_cache: LineLayoutCache,
     pub run_cache: RunCache,
-    line_buf: Vec<u8>,
+    overlay_faces_buf: Vec<u64>,
 }
 
 /// `BodyView` 的声明式块模型（接入泛型 `SumTreeView<BodyBlockModel>` 自动获得多核并行与子树复用）。
@@ -384,6 +666,22 @@ impl TreeBlockModel for BodyBlockModel {
         EmacsByteRange::new(EmacsBytePos::new(line_start), EmacsBytePos::new(line_end))
     }
 
+    /// 每线程（主线程与各 Rayon worker 线程）各自持有一份持久化 `BodyWorkerScratch`，
+    /// 让 `LineLayoutCache` 与 `RunCache` 真正跨块跨帧零锁复用，避免每次块排版新建哈希表。
+    #[inline]
+    fn with_worker_scratch<R>(f: impl FnOnce(&mut Self::WorkerScratch) -> R) -> R {
+        thread_local! {
+            static BODY_SCRATCH: RefCell<BodyWorkerScratch> = RefCell::new(BodyWorkerScratch::default());
+        }
+        BODY_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut guard) => f(&mut guard),
+            Err(_) => {
+                let mut fallback = BodyWorkerScratch::default();
+                f(&mut fallback)
+            }
+        })
+    }
+
     fn compute_chunk(
         snap: &Self::Snapshot,
         ctx: &Self::Context,
@@ -413,7 +711,43 @@ impl TreeBlockModel for BodyBlockModel {
             }
         }
 
-        // 2. 通过 3-Way Sort-Merge Join `SpanScan` 零拷贝流式消费文本 + 属性 + Overlay
+        // 2. 准备跨线程只读字体/Face 调色板（有真实调色板直用，单测缺省退回等宽默认值）
+        let default_palette_holder;
+        let palette: &BodyStylePalette = match ctx.palette.as_deref() {
+            Some(p) => p,
+            None => {
+                let cw = ctx.char_width_px();
+                let lh = ctx.line_height_px();
+                default_palette_holder = BodyStylePalette {
+                    semantic_hash: ctx.font_epoch,
+                    default_style: BodyStyleEntry::default(),
+                    font_size: (lh * 0.85).max(8.0),
+                    char_width: cw,
+                    ascent: lh * 0.78,
+                    descent: lh * 0.22,
+                    line_height: lh,
+                    ascii_advances: [cw; 128],
+                    wide_char_advance: cw * 2.0,
+                    by_face_bits: FxHashMap::default(),
+                    char_advances: FxHashMap::default(),
+                };
+                &default_palette_holder
+            }
+        };
+
+        let wrap_w = ctx.text_area_width_px();
+        let char_w = palette.char_width.max(1.0);
+        let line_h = palette.line_height.max(1.0);
+        let ascent = palette.ascent.max(1.0);
+        let font_size = palette.font_size.max(6.0);
+        let tab_w = (ctx.tab_width.max(1) as f32) * char_w;
+        let default_bg = palette.default_style.bg;
+        let encoding = if snap.is_multibyte() {
+            TextEncoding::Multibyte
+        } else {
+            TextEncoding::Unibyte
+        };
+
         let mut lines: Vec<BodyVisualLine> = Vec::new();
         let mut buf_chars = 0usize;
         let mut logical_lines = 0usize;
@@ -421,113 +755,271 @@ impl TreeBlockModel for BodyBlockModel {
         let mut total_height_px = 0.0f32;
         let mut max_width_px = 0.0f32;
 
-        let mut cur_line_start = start_b;
-        let mut cur_line_style_fp = 0u64;
-        scratch.line_buf.clear();
+        // 当前正在构建的视觉行状态
+        struct ActiveVisualRow {
+            byte_start: usize,
+            char_start: usize,
+            x: f32,
+            wrapped: bool,
+            truncated: bool,
+            has_non_ascii: bool,
+            style_fp: u64,
+            prims: RowPrimitives,
+            anchors: Vec<(u32, f32, f32)>,
+            bg_run: Option<(f32, f32, Color)>,
+            hasher: FxHasher,
+        }
 
-        let flush_line = |line_bytes: &[u8],
-                          line_start: usize,
-                          line_end: usize,
-                          style_fp: u64,
-                          scratch_line: &mut LineLayoutCache,
-                          scratch_run: &mut RunCache,
+        impl ActiveVisualRow {
+            fn new(byte_start: usize, char_start: usize, wrapped: bool, base_hash: u64) -> Self {
+                let mut hasher = FxHasher::default();
+                base_hash.hash(&mut hasher);
+                wrapped.hash(&mut hasher);
+                Self {
+                    byte_start,
+                    char_start,
+                    x: 0.0,
+                    wrapped,
+                    truncated: false,
+                    has_non_ascii: false,
+                    style_fp: 0,
+                    prims: RowPrimitives::default(),
+                    anchors: Vec::with_capacity(64),
+                    bg_run: None,
+                    hasher,
+                }
+            }
+
+            #[inline]
+            fn flush_bg_run(&mut self, line_h: f32) {
+                if let Some((x0, x1, color)) = self.bg_run.take()
+                    && x1 > x0
+                {
+                    self.prims.bg_quads.push(QuadPrimitive::solid(
+                        Rect::new(x0, 0.0, x1 - x0, line_h),
+                        None,
+                        color,
+                    ));
+                    x0.to_bits().hash(&mut self.hasher);
+                    x1.to_bits().hash(&mut self.hasher);
+                    color.r.to_bits().hash(&mut self.hasher);
+                    color.g.to_bits().hash(&mut self.hasher);
+                    color.b.to_bits().hash(&mut self.hasher);
+                    color.a.to_bits().hash(&mut self.hasher);
+                }
+            }
+
+            #[inline]
+            fn push_bg(&mut self, x0: f32, x1: f32, color: Color, default_bg: Color, line_h: f32) {
+                if color == default_bg || color.a <= 0.0 || x1 <= x0 {
+                    self.flush_bg_run(line_h);
+                    return;
+                }
+                match &mut self.bg_run {
+                    Some((rx0, rx1, rcol)) if *rcol == color && (*rx1 - x0).abs() <= 0.5 => {
+                        let _ = rx0;
+                        *rx1 = x1;
+                    }
+                    _ => {
+                        self.flush_bg_run(line_h);
+                        self.bg_run = Some((x0, x1, color));
+                    }
+                }
+            }
+
+            #[inline]
+            fn push_decorations(
+                &mut self,
+                x0: f32,
+                x1: f32,
+                style: &BodyStyleEntry,
+                ascent: f32,
+                line_h: f32,
+            ) {
+                if style.underline {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: (ascent + 2.0).min(line_h - 1.0),
+                        thickness: 1.0,
+                        color: style.fg,
+                        style: DecorationStyle::Line,
+                        clip_rect: None,
+                    });
+                    1u8.hash(&mut self.hasher);
+                }
+                if style.strike_through {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: ascent * 0.6,
+                        thickness: 1.0,
+                        color: style.fg,
+                        style: DecorationStyle::Line,
+                        clip_rect: None,
+                    });
+                    2u8.hash(&mut self.hasher);
+                }
+                if style.overline {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: 1.0,
+                        thickness: 1.0,
+                        color: style.fg,
+                        style: DecorationStyle::Line,
+                        clip_rect: None,
+                    });
+                    3u8.hash(&mut self.hasher);
+                }
+                if let Some(bc) = style.box_color {
+                    let bw = style.box_width.max(1.0);
+                    self.prims.border_quads.push(QuadPrimitive {
+                        bounds: Rect::new(x0, 0.0, (x1 - x0).max(1.0), line_h),
+                        clip_rect: None,
+                        fill_color: Color::TRANSPARENT,
+                        border_color: bc,
+                        border_widths: [bw, bw, bw, bw],
+                        corner_radii: [0.0; 4],
+                        kind: QuadKind::RoundedBox,
+                        wave_params: [0.0; 3],
+                    });
+                    4u8.hash(&mut self.hasher);
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn emit_glyph(
+                &mut self,
+                ch: char,
+                char_pos: usize,
+                adv: f32,
+                style: &BodyStyleEntry,
+                default_bg: Color,
+                font_size: f32,
+                ascent: f32,
+                line_h: f32,
+                record_anchor: bool,
+            ) {
+                let gx = self.x;
+                if record_anchor {
+                    let rel_c = char_pos.saturating_sub(self.char_start) as u32;
+                    self.anchors.push((rel_c, gx, adv));
+                }
+                self.push_bg(gx, gx + adv, style.bg, default_bg, line_h);
+                self.push_decorations(gx, gx + adv, style, ascent, line_h);
+                if ch != ' ' {
+                    if ch as u32 >= 128 {
+                        self.has_non_ascii = true;
+                    }
+                    let col = self.prims.text_glyphs.len().min(u16::MAX as usize) as u16;
+                    self.prims.text_glyphs.push(SceneTextGlyph {
+                        slot_id: DisplaySlotId {
+                            window_id: DisplayWindowId::new(0),
+                            row: 0,
+                            col,
+                        },
+                        ch,
+                        composed: None,
+                        x: gx,
+                        y: 0.0,
+                        baseline: ascent,
+                        width: adv,
+                        height: line_h,
+                        face_id: style.face_id,
+                        fg: style.fg,
+                        bg: style.bg,
+                        font_size,
+                        overstrike: style.bold,
+                        clip_rect: None,
+                    });
+                    (ch as u32).hash(&mut self.hasher);
+                    gx.to_bits().hash(&mut self.hasher);
+                    style.face_id.get().hash(&mut self.hasher);
+                    style.fg.r.to_bits().hash(&mut self.hasher);
+                    style.fg.g.to_bits().hash(&mut self.hasher);
+                    style.fg.b.to_bits().hash(&mut self.hasher);
+                }
+                self.x += adv;
+            }
+
+            fn finish(
+                mut self,
+                byte_end: usize,
+                char_end: usize,
+                ends_at_newline: bool,
+                wrap_w: f32,
+                line_h: f32,
+                ascent: f32,
+                extend_style: Option<&BodyStyleEntry>,
+                default_bg: Color,
+            ) -> BodyVisualLine {
+                if let Some(st) = extend_style
+                    && st.extend
+                    && st.bg != default_bg
+                    && st.bg.a > 0.0
+                    && self.x < wrap_w
+                {
+                    self.push_bg(self.x, wrap_w, st.bg, default_bg, line_h);
+                }
+                self.flush_bg_run(line_h);
+                self.truncated.hash(&mut self.hasher);
+                let content_hash = self.hasher.finish();
+                let local_bounds = Rect::new(0.0, 0.0, wrap_w.max(self.x).max(1.0), line_h);
+                let sub_scene = SubScene::from_row_primitives(local_bounds, &self.prims);
+                BodyVisualLine {
+                    byte_start: self.byte_start,
+                    byte_end,
+                    char_start: self.char_start,
+                    char_end,
+                    width_px: self.x,
+                    height_px: line_h,
+                    ascent_px: ascent,
+                    wrapped: self.wrapped,
+                    truncated: self.truncated,
+                    ends_at_newline,
+                    style_fingerprint: self.style_fp,
+                    content_hash,
+                    has_non_ascii: self.has_non_ascii,
+                    local_primitives: Arc::new(self.prims),
+                    sub_scene,
+                    char_anchors: Arc::from(self.anchors),
+                }
+            }
+        }
+
+        let base_row_hash = {
+            let mut h = FxHasher::default();
+            ctx.font_epoch.hash(&mut h);
+            palette.semantic_hash.hash(&mut h);
+            wrap_w.to_bits().hash(&mut h);
+            ctx.wrap_mode_code().hash(&mut h);
+            ctx.tab_width.hash(&mut h);
+            h.finish()
+        };
+
+        let start_char_0 = if snap.is_all_ascii() || !snap.is_multibyte() {
+            start_b
+        } else {
+            snap.text.byte_to_char(start_b)
+        };
+        let mut active = ActiveVisualRow::new(start_b, start_char_0, false, base_row_hash);
+        let mut skip_to_newline = false;
+        let mut last_byte = start_b;
+        let mut last_char = start_char_0;
+        let mut row_has_content = false;
+
+        let commit_row = |row: BodyVisualLine,
                           lines: &mut Vec<BodyVisualLine>,
                           total_visual_rows: &mut usize,
                           total_height_px: &mut f32,
                           max_width_px: &mut f32| {
-            let wrap_w = ctx.text_area_width_px();
-            let char_w = ctx.char_width_px();
-            let line_h = ctx.line_height_px();
-            let tab_w = ctx.tab_width.max(1) as f32 * char_w;
-
-            let measure_slice = |seg: &[u8]| -> CachedLineMetrics {
-                let mut w = 0.0f32;
-                let mut advances = Vec::with_capacity(seg.len());
-                for &b in seg {
-                    let adv = if b == b'\t' {
-                        let next_stop = ((w / tab_w).floor() + 1.0) * tab_w;
-                        (next_stop - w).max(char_w)
-                    } else if b < 0x80 {
-                        char_w
-                    } else {
-                        char_w
-                    };
-                    w += adv;
-                    advances.push(CachedGlyphAdvance {
-                        ch: b as char,
-                        byte_len: 1,
-                        width_px: adv,
-                        width_kind: GlyphWidthKind::OrdinaryChar,
-                    });
-                }
-                let rows = match ctx.wrap_mode {
-                    LineWrapMode::Truncate => 1u32,
-                    LineWrapMode::WindowWrap | LineWrapMode::WordWrap => {
-                        if w <= wrap_w {
-                            1
-                        } else {
-                            (w / wrap_w).ceil().max(1.0) as u32
-                        }
-                    }
-                };
-                CachedLineMetrics {
-                    total_width_px: w,
-                    height_px: (rows as f32) * line_h,
-                    ascent_px: line_h * 0.75,
-                    descent_px: line_h * 0.25,
-                    visual_row_count: rows,
-                    advances,
-                }
-            };
-
-            let (width_px, visual_rows, height_px) = if line_bytes.len() < LONG_LINE_SPLIT_THRESHOLD {
-                let key = LineCacheKey::compute(
-                    ctx.font_epoch,
-                    wrap_w,
-                    ctx.wrap_mode_code(),
-                    ctx.tab_width,
-                    style_fp,
-                    line_bytes,
-                );
-                let m = scratch_line.get_or_insert_with(key, line_bytes, || measure_slice(line_bytes));
-                (m.total_width_px, m.visual_row_count as usize, m.height_px)
-            } else {
-                // 超长行走 Safe-to-Break 分段 `RunCache`，单字符编辑仅重算 1 段
-                let mut sum_w = 0.0f32;
-                for seg in RunCache::split_safe_to_break(line_bytes) {
-                    let m = scratch_run.get_or_insert_segment(
-                        ctx.font_epoch,
-                        style_fp,
-                        seg,
-                        || measure_slice(seg),
-                    );
-                    sum_w += m.total_width_px;
-                }
-                let rows = match ctx.wrap_mode {
-                    LineWrapMode::Truncate => 1usize,
-                    LineWrapMode::WindowWrap | LineWrapMode::WordWrap => {
-                        (sum_w / wrap_w).ceil().max(1.0) as usize
-                    }
-                };
-                (sum_w, rows, (rows as f32) * line_h)
-            };
-
-            let truncated = ctx.wrap_mode == LineWrapMode::Truncate && width_px > wrap_w;
-            let wrapped = visual_rows > 1;
-            *total_visual_rows += visual_rows;
-            *total_height_px += height_px;
-            if width_px > *max_width_px {
-                *max_width_px = width_px;
+            *total_visual_rows += 1;
+            *total_height_px += row.height_px;
+            if row.width_px > *max_width_px {
+                *max_width_px = row.width_px;
             }
-            lines.push(BodyVisualLine {
-                byte_start: line_start,
-                byte_end: line_end,
-                width_px,
-                height_px,
-                wrapped,
-                truncated,
-                style_fingerprint: style_fp,
-            });
+            lines.push(row);
         };
 
         for span in snap.span_scan(
@@ -536,70 +1028,260 @@ impl TreeBlockModel for BodyBlockModel {
             PropDomainMask::DISPLAY_ALL.union(PropDomainMask::FONTIFIED),
             OvlDomainMask::RENDER_ALL,
         ) {
-            buf_chars += span.char_end - span.char_start;
+            let span_chars = span.char_end - span.char_start;
+            buf_chars += span_chars;
+            let span_start_b = span.byte_range.start().get();
+            let span_end_b = span.byte_range.end().get();
+            last_byte = span_end_b;
+            last_char = span.char_end;
+
             // 不可见文本直接折叠（0 宽不产生字形）
             let invisible =
                 span.prop_style.invisible || span.active_overlays.iter().any(|ov| ov.invisible);
             if invisible {
                 continue;
             }
+
+            scratch.overlay_faces_buf.clear();
+            for ov in &span.active_overlays {
+                if ov.face_bits != 0 {
+                    scratch.overlay_faces_buf.push(ov.face_bits);
+                }
+            }
+            let style =
+                palette.resolve_span_style(span.prop_style.face_bits, &scratch.overlay_faces_buf);
             let span_fp = span.prop_style.face_bits
                 ^ span.prop_style.display_bits.rotate_left(13)
-                ^ span
-                    .active_overlays
+                ^ scratch
+                    .overlay_faces_buf
                     .first()
-                    .map_or(0, |ov| ov.face_bits.rotate_left(29));
-            cur_line_style_fp ^= span_fp;
+                    .copied()
+                    .unwrap_or(0)
+                    .rotate_left(29);
+            active.style_fp ^= span_fp;
 
             let bytes = span.bytes;
-            let mut local = 0usize;
-            while local < bytes.len() {
-                if let Some(nl) = memchr::memchr(b'\n', &bytes[local..]) {
-                    scratch.line_buf.extend_from_slice(&bytes[local..local + nl]);
-                    let line_end = span.byte_range.start().get() + local + nl + 1;
+            let mut local_b = 0usize;
+            let mut cur_c = span.char_start;
+            while local_b < bytes.len() {
+                if skip_to_newline {
+                    if let Some(nl) = memchr::memchr(b'\n', &bytes[local_b..]) {
+                        let nl_b = span_start_b + local_b + nl + 1;
+                        let nl_c = if encoding == TextEncoding::Unibyte || bytes[local_b..local_b + nl + 1].is_ascii() {
+                            cur_c + nl + 1
+                        } else {
+                            let mut c_adv = 0usize;
+                            let mut p = local_b;
+                            let lim = local_b + nl + 1;
+                            while p < lim {
+                                let (_, clen) = decode_one_char(bytes, p, encoding).unwrap_or((0, 1));
+                                p += clen.max(1);
+                                c_adv += 1;
+                            }
+                            cur_c + c_adv
+                        };
+                        logical_lines += 1;
+                        let finished = std::mem::replace(
+                            &mut active,
+                            ActiveVisualRow::new(nl_b, nl_c, false, base_row_hash),
+                        )
+                        .finish(nl_b, nl_c, true, wrap_w, line_h, ascent, Some(&style), default_bg);
+                        commit_row(
+                            finished,
+                            &mut lines,
+                            &mut total_visual_rows,
+                            &mut total_height_px,
+                            &mut max_width_px,
+                        );
+                        skip_to_newline = false;
+                        row_has_content = false;
+                        local_b += nl + 1;
+                        cur_c = nl_c;
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+
+                let (code, clen) = match decode_one_char(bytes, local_b, encoding) {
+                    Some(pair) => pair,
+                    None => break,
+                };
+                let char_abs_b = span_start_b + local_b;
+                let next_b = char_abs_b + clen;
+                let next_c = cur_c + 1;
+
+                if code == b'\n' as u32 {
                     logical_lines += 1;
-                    flush_line(
-                        &scratch.line_buf,
-                        cur_line_start,
-                        line_end,
-                        cur_line_style_fp,
-                        &mut scratch.line_cache,
-                        &mut scratch.run_cache,
+                    let finished = std::mem::replace(
+                        &mut active,
+                        ActiveVisualRow::new(next_b, next_c, false, base_row_hash),
+                    )
+                    .finish(next_b, next_c, true, wrap_w, line_h, ascent, Some(&style), default_bg);
+                    commit_row(
+                        finished,
                         &mut lines,
                         &mut total_visual_rows,
                         &mut total_height_px,
                         &mut max_width_px,
                     );
-                    scratch.line_buf.clear();
-                    cur_line_start = line_end;
-                    cur_line_style_fp = 0;
-                    local += nl + 1;
-                } else {
-                    scratch.line_buf.extend_from_slice(&bytes[local..]);
-                    break;
+                    row_has_content = false;
+                    local_b += clen;
+                    cur_c = next_c;
+                    continue;
                 }
+
+                row_has_content = true;
+
+                // 计算该字符（或控制符/原始字节转义）的总前进宽度
+                if code == b'\t' as u32 {
+                    let next_stop = ((active.x / tab_w).floor() + 1.0) * tab_w;
+                    let adv = (next_stop - active.x).max(char_w);
+                    if active.x + adv > wrap_w && active.x > 0.0 {
+                        if ctx.wrap_mode == LineWrapMode::Truncate {
+                            active.truncated = true;
+                            skip_to_newline = true;
+                            local_b += clen;
+                            cur_c = next_c;
+                            continue;
+                        }
+                        let finished = std::mem::replace(
+                            &mut active,
+                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
+                        )
+                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
+                        commit_row(
+                            finished,
+                            &mut lines,
+                            &mut total_visual_rows,
+                            &mut total_height_px,
+                            &mut max_width_px,
+                        );
+                        active.style_fp ^= span_fp;
+                    }
+                    let next_stop2 = ((active.x / tab_w).floor() + 1.0) * tab_w;
+                    let adv2 = (next_stop2 - active.x).max(char_w);
+                    active.emit_glyph(' ', cur_c, adv2, &style, default_bg, font_size, ascent, line_h, true);
+                } else if let Some(raw_b) = is_raw_byte_code(code, encoding) {
+                    let esc = [
+                        '\\',
+                        (b'0' + ((raw_b >> 6) & 7)) as char,
+                        (b'0' + ((raw_b >> 3) & 7)) as char,
+                        (b'0' + (raw_b & 7)) as char,
+                    ];
+                    let total_adv: f32 = esc.iter().map(|&c| palette.char_advance(c)).sum();
+                    if active.x + total_adv > wrap_w && active.x > 0.0 {
+                        if ctx.wrap_mode == LineWrapMode::Truncate {
+                            active.truncated = true;
+                            skip_to_newline = true;
+                            local_b += clen;
+                            cur_c = next_c;
+                            continue;
+                        }
+                        let finished = std::mem::replace(
+                            &mut active,
+                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
+                        )
+                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
+                        commit_row(
+                            finished,
+                            &mut lines,
+                            &mut total_visual_rows,
+                            &mut total_height_px,
+                            &mut max_width_px,
+                        );
+                        active.style_fp ^= span_fp;
+                    }
+                    for (ei, &ech) in esc.iter().enumerate() {
+                        let a = palette.char_advance(ech);
+                        active.emit_glyph(ech, cur_c, a, &style, default_bg, font_size, ascent, line_h, ei == 0);
+                    }
+                } else if code < 0x20 || code == 0x7F {
+                    let second = if code == 0x7F { '?' } else { ((code as u8) + b'@') as char };
+                    let a0 = palette.char_advance('^');
+                    let a1 = palette.char_advance(second);
+                    if active.x + a0 + a1 > wrap_w && active.x > 0.0 {
+                        if ctx.wrap_mode == LineWrapMode::Truncate {
+                            active.truncated = true;
+                            skip_to_newline = true;
+                            local_b += clen;
+                            cur_c = next_c;
+                            continue;
+                        }
+                        let finished = std::mem::replace(
+                            &mut active,
+                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
+                        )
+                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
+                        commit_row(
+                            finished,
+                            &mut lines,
+                            &mut total_visual_rows,
+                            &mut total_height_px,
+                            &mut max_width_px,
+                        );
+                        active.style_fp ^= span_fp;
+                    }
+                    active.emit_glyph('^', cur_c, a0, &style, default_bg, font_size, ascent, line_h, true);
+                    active.emit_glyph(second, cur_c, a1, &style, default_bg, font_size, ascent, line_h, false);
+                } else {
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    let adv = palette.char_advance(ch);
+                    if active.x + adv > wrap_w && active.x > 0.0 {
+                        if ctx.wrap_mode == LineWrapMode::Truncate {
+                            active.truncated = true;
+                            skip_to_newline = true;
+                            local_b += clen;
+                            cur_c = next_c;
+                            continue;
+                        }
+                        let finished = std::mem::replace(
+                            &mut active,
+                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
+                        )
+                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
+                        commit_row(
+                            finished,
+                            &mut lines,
+                            &mut total_visual_rows,
+                            &mut total_height_px,
+                            &mut max_width_px,
+                        );
+                        active.style_fp ^= span_fp;
+                    }
+                    active.emit_glyph(ch, cur_c, adv, &style, default_bg, font_size, ascent, line_h, true);
+                }
+
+                local_b += clen;
+                cur_c = next_c;
             }
         }
 
-        if !scratch.line_buf.is_empty() || lines.is_empty() {
+        if row_has_content || lines.is_empty() {
             logical_lines += 1;
-            flush_line(
-                &scratch.line_buf,
-                cur_line_start,
-                end_b,
-                cur_line_style_fp,
-                &mut scratch.line_cache,
-                &mut scratch.run_cache,
+            let finished = active.finish(
+                last_byte.max(end_b),
+                last_char,
+                false,
+                wrap_w,
+                line_h,
+                ascent,
+                None,
+                default_bg,
+            );
+            commit_row(
+                finished,
                 &mut lines,
                 &mut total_visual_rows,
                 &mut total_height_px,
                 &mut max_width_px,
             );
-            scratch.line_buf.clear();
         }
 
         let block = Arc::new(SceneBlock {
             block_id: NEXT_SCENE_BLOCK_ID.fetch_add(1, Ordering::Relaxed),
+            base_byte: start_b,
+            base_char: start_char_0,
             buf_bytes: end_b - start_b,
             buf_chars,
             logical_lines,
