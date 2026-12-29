@@ -646,6 +646,13 @@ pub trait TreeBlockModel: Clone + Send + Sync + 'static {
         range
     }
 
+    /// 借用当前工作线程的持久化暂存（默认按次新建；具体模型可覆写为 `thread_local!` 跨块跨帧零锁复用）。
+    #[inline]
+    fn with_worker_scratch<R>(f: impl FnOnce(&mut Self::WorkerScratch) -> R) -> R {
+        let mut scratch = Self::WorkerScratch::default();
+        f(&mut scratch)
+    }
+
     /// 纯函数：计算连续字节区间 `range`，产出 1..N 个填实叶子（天然可进 Rayon 多核并跑）。
     fn compute_chunk(
         snap: &Self::Snapshot,
@@ -1322,8 +1329,10 @@ where
         if cancel.is_cancelled() {
             return Err(IncAbort::Preempted(NackReason::Cancelled));
         }
-        let mut scratch = M::WorkerScratch::default();
-        match M::compute_chunk(&input.snap, &input.ctx, input.range, &mut scratch) {
+        let step = M::with_worker_scratch(|scratch| {
+            M::compute_chunk(&input.snap, &input.ctx, input.range, scratch)
+        });
+        match step {
             MvStep::Ready(leaves) => {
                 if cancel.is_cancelled() {
                     return Err(IncAbort::Preempted(NackReason::Cancelled));

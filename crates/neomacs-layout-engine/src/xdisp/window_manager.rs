@@ -470,6 +470,24 @@ pub struct WindowIncStats {
     pub reaped_chunks: u64,
 }
 
+/// 受门控的后台完成唤醒适配器：
+/// - 交互帧同步试等期间（`armed == false`）屏蔽向主循环信箱的冗余投递，彻底消除 1ms 内已收敛 `Ready` 导致的额外重绘与双发唤醒；
+/// - 仅当交互帧超时返回 `Degraded { in_flight: true }` 时置 `armed = true`，确保真正滞留后台的 Rayon 块完成后精确唤醒主循环 `P5` 臂一次。
+#[derive(Debug)]
+struct ArmedWakeNotifier {
+    armed: Arc<AtomicBool>,
+    inner: Arc<dyn WakeNotifier>,
+}
+
+impl WakeNotifier for ArmedWakeNotifier {
+    #[inline]
+    fn wake(&self) {
+        if self.armed.load(Ordering::SeqCst) {
+            self.inner.wake();
+        }
+    }
+}
+
 /// 桶 3：窗口级私有增量状态（托管 `BodyView` + `BodyParkSlot` + `ChromeView` + 合帧元信息）。
 pub struct WindowIncState {
     pub window_id: WindowId,
@@ -480,6 +498,8 @@ pub struct WindowIncState {
     chrome_slot: IncSlot<WindowChromeSnapshot, DepGuard, u64>,
     body_input_watch: WatchSignal,
     chrome_input_watch: WatchSignal,
+    /// 是否允许后台 Rayon 块完成后向主循环信箱投递 `ViewReady`（仅 `Degraded` 留滞后台时置位）。
+    bg_wake_armed: Arc<AtomicBool>,
     /// 合帧间隔（如 `*agent-shell*` 设为 `Some(16ms)`，活跃编辑窗设为 `None`）。
     coalesce_interval: Option<Duration>,
     last_refreshed: Option<Instant>,
@@ -514,6 +534,7 @@ impl WindowIncState {
             chrome_slot: IncSlot::new(),
             body_input_watch: WatchSignal::new(),
             chrome_input_watch: WatchSignal::new(),
+            bg_wake_armed: Arc::new(AtomicBool::new(false)),
             coalesce_interval: None,
             last_refreshed: None,
             last_output: None,
@@ -991,8 +1012,11 @@ impl WindowManager {
             .collect();
         for (wid, bid) in win_ids {
             if let Some(w) = self.inner.window_mut(&wid) {
-                w.body_park
-                    .set_wake_notifier(Some(mailbox.view_ready_notifier(bid)));
+                let notifier: Arc<dyn WakeNotifier> = Arc::new(ArmedWakeNotifier {
+                    armed: Arc::clone(&w.bg_wake_armed),
+                    inner: mailbox.view_ready_notifier(bid),
+                });
+                w.body_park.set_wake_notifier(Some(notifier));
             }
         }
         self.mailbox = Some(mailbox);
@@ -1094,8 +1118,12 @@ impl WindowManager {
             .is_none_or(|w| w.buffer_id != buffer_id || w.frame_id != frame_id);
         if need_create {
             let mut state = WindowIncState::new(window_id, frame_id, buffer_id, snap, ctx, demand);
-            if let Some(w) = self.wake_for_buffer(buffer_id) {
-                state.body_park.set_wake_notifier(Some(w));
+            if let Some(inner) = self.wake_for_buffer(buffer_id) {
+                let notifier: Arc<dyn WakeNotifier> = Arc::new(ArmedWakeNotifier {
+                    armed: Arc::clone(&state.bg_wake_armed),
+                    inner,
+                });
+                state.body_park.set_wake_notifier(Some(notifier));
             }
             self.inner.insert_window(window_id, state);
         }
@@ -1279,7 +1307,10 @@ impl WindowManager {
         let exec = Arc::clone(&self.executor);
 
         // 3. 当场实例化短命 `BudgetedFrameInterp` 求值同一份 `window_pipeline`。
+        // 同步试等期先关闭外部主循环唤醒，仅当超时退化为 `Degraded { in_flight: true }` 时才武装，
+        // 彻底避免 1ms 内已收敛 `Ready` 的帧触发多余 `IncrementalViewReady` 重绘，也消除双发唤醒。
         let win = self.inner.window_mut(&window_id).expect("window exists");
+        win.bg_wake_armed.store(false, Ordering::SeqCst);
         win.stats.frame_evals += 1;
         let fast_candidate = win.prepare_for_eval(input, preempt_sig);
         let was_green = win.body_slot.try_green(rev).is_some();
@@ -1293,7 +1324,7 @@ impl WindowManager {
                 budget_deadline,
                 exec,
                 clock,
-                wake,
+                None,
             );
         let expr = window_pipeline(
             &mut win.body_slot,
@@ -1316,6 +1347,29 @@ impl WindowManager {
         );
         let sig = interp.eval(expr);
         win.record_eval_signal(&sig, was_green, Some(wall_now));
+        if matches!(sig, IncSignal::Degraded { in_flight: true, .. }) {
+            // 先武装再检查竞态窗口内刚完成的块：若已有块到达则立即并入并轻推一次主循环。
+            win.bg_wake_armed.store(true, Ordering::SeqCst);
+            let mut raced = 0usize;
+            while let Some(completion) = win.body_park.try_recv_chunk() {
+                if let Ok(chunk_out) = completion.result
+                    && let Some(cur) = win.body_park.working_view().cloned()
+                {
+                    let (next, changed) = cur.merge_chunk(chunk_out);
+                    if changed {
+                        win.body_park.sync_working_view(next.clone());
+                        win.body_park.commit_focus_view(&next);
+                        raced += 1;
+                    }
+                }
+            }
+            if raced > 0 {
+                win.stats.reaped_chunks += raced as u64;
+                if let Some(ext) = &wake {
+                    ext.wake();
+                }
+            }
+        }
         self.forward_host_effect_if_needed(input.buffer_id, &sig);
         sig
     }
@@ -1379,7 +1433,6 @@ impl WindowManager {
             .get(&input.frame_id)
             .expect("frame exists")
             .active_face_preempt_signal();
-        let wake = self.wake_for_buffer(input.buffer_id);
         let exec = Arc::clone(&self.executor);
 
         let win = self.inner.window_mut(&window_id).expect("window exists");
@@ -1394,7 +1447,7 @@ impl WindowManager {
             rev,
             exec,
             Arc::new(SystemClock),
-            wake,
+            None,
         );
         let expr = window_pipeline(
             &mut win.body_slot,
@@ -1619,6 +1672,21 @@ impl WindowManager {
         merged
     }
 
+    /// 非阻塞收割所有展示指定 `buffer_id` 的活体窗口中已完成的后台 Rayon 块（响应主循环 `P5 ViewReady(buffer_id)`）。
+    pub fn reap_ready_chunks_for_buffer(&mut self, buffer_id: BufferId) -> usize {
+        let target_wins: Vec<WindowId> = self
+            .inner
+            .windows()
+            .iter()
+            .filter_map(|(&wid, w)| (w.buffer_id == buffer_id).then_some(wid))
+            .collect();
+        let mut total = 0usize;
+        for wid in target_wins {
+            total += self.reap_ready_chunks(wid);
+        }
+        total
+    }
+
     /// 零副作用静态解释同一份 [`window_pipeline`]，导出 DAG 结构用于诊断与可视化。
     pub fn explain_window_static(
         &mut self,
@@ -1704,6 +1772,70 @@ impl WindowManager {
         let count = dead.len();
         for id in dead {
             self.inner.remove_window(&id);
+        }
+        count
+    }
+
+    /// 按指定 Frame 作用域收割已关闭窗口（多 Frame / Child-Frame 共存时绝不误删其他 Frame 的活体窗口！）。
+    pub fn retain_live_windows_for_frame(
+        &mut self,
+        frame_id: FrameId,
+        live_in_frame: &[WindowId],
+    ) -> usize {
+        let live_set: HashSet<WindowId> = live_in_frame.iter().copied().collect();
+        let dead: Vec<WindowId> = self
+            .inner
+            .windows()
+            .iter()
+            .filter_map(|(&wid, w)| {
+                (w.frame_id == frame_id && !live_set.contains(&wid)).then_some(wid)
+            })
+            .collect();
+        let count = dead.len();
+        for id in dead {
+            self.inner.remove_window(&id);
+        }
+        count
+    }
+
+    /// 收割已销毁的 Frame 及其名下残留窗口。
+    pub fn retain_live_frames(&mut self, live_frames: &[FrameId]) -> usize {
+        let live_set: HashSet<FrameId> = live_frames.iter().copied().collect();
+        let dead_frames: Vec<FrameId> = self
+            .inner
+            .frames()
+            .keys()
+            .copied()
+            .filter(|id| !live_set.contains(id))
+            .collect();
+        let dead_wins: Vec<WindowId> = self
+            .inner
+            .windows()
+            .iter()
+            .filter_map(|(&wid, w)| (!live_set.contains(&w.frame_id)).then_some(wid))
+            .collect();
+        for wid in dead_wins {
+            self.inner.remove_window(&wid);
+        }
+        let count = dead_frames.len();
+        for fid in dead_frames {
+            self.inner.remove_frame(&fid);
+        }
+        count
+    }
+
+    /// 收割已被 `kill-buffer` 销毁的 Buffer 桶，防止临时 Buffer 震荡导致哈希表无限增长。
+    pub fn retain_live_buffers(&mut self, is_alive: impl Fn(BufferId) -> bool) -> usize {
+        let dead: Vec<BufferId> = self
+            .inner
+            .buffers()
+            .keys()
+            .copied()
+            .filter(|&id| !is_alive(id))
+            .collect();
+        let count = dead.len();
+        for bid in dead {
+            self.inner.remove_buffer(&bid);
         }
         count
     }
