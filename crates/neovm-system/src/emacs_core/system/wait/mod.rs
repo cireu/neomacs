@@ -39,6 +39,9 @@ pub(crate) const MAX_MINIMUM_DRAIN_PASSES: usize = 4096;
 /// 避免高频突发回调（如 telega 同步 / compilation / LSP）1:1 驱动全帧重排。
 const PROCESS_REDISPLAY_COALESCE_INTERVAL: Duration = Duration::from_millis(16);
 
+/// 单轮非阻塞服务最多消费的后台增量通知数，防止回调重入自投递导致单轮自旋。
+const MAX_INCREMENTAL_NOTICES_PER_PASS: u8 = 32;
+
 /// GNU's `status_notify` call *inside* `wait_reading_process_output`
 /// (src/process.c:5554 and :5854), as a capability that only this module can
 /// hand out.
@@ -903,7 +906,8 @@ impl WaitRequest {
         self.redisplay
             && (special_input.redisplay_needed()
                 || outcome.has_timer_activity()
-                || outcome.ran_process_callbacks())
+                || outcome.ran_process_callbacks()
+                || outcome.needs_incremental_redisplay())
     }
 
     fn needs_redisplay_after_command_input(
@@ -929,7 +933,9 @@ impl WaitRequest {
         if matches!(
             (self.keyboard, self.deadline),
             (KeyboardWaitPolicy::ReadCommandInput, WaitDeadline::Forever)
-        ) && (outcome.has_timer_activity() || outcome.ran_process_callbacks())
+        ) && (outcome.has_timer_activity()
+            || outcome.ran_process_callbacks()
+            || outcome.has_incremental_activity())
         {
             return Some(WaitCompletion::DisplayActivity);
         }
@@ -1124,6 +1130,10 @@ struct WaitServiceOutcome {
     command_input: WaitCommandInput,
     /// 本次纯异步进程回调触发的 redisplay 落入 16ms 合并窗口而延后，需由外层 wait 循环在到期或退出前补刷。
     deferred_process_redisplay: bool,
+    /// 本轮在 Lisp 安全点服务了后台增量计算通知（`NeedHostEffect` / `ViewReady`）。
+    incremental_serviced: bool,
+    /// 后台增量计算通知要求在本轮结束时触发一次 `redisplay`。
+    incremental_redisplay: bool,
 }
 
 impl WaitServiceOutcome {
@@ -1203,6 +1213,22 @@ impl WaitServiceOutcome {
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     fn has_timer_activity(self) -> bool {
         self.timers_fired
+    }
+
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    fn record_incremental_activity(&mut self, request_redisplay: bool) {
+        self.incremental_serviced = true;
+        self.incremental_redisplay |= request_redisplay;
+    }
+
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    fn has_incremental_activity(self) -> bool {
+        self.incremental_serviced
+    }
+
+    #[cfg_attr(feature = "test-support", visibility::make(pub))]
+    fn needs_incremental_redisplay(self) -> bool {
+        self.incremental_redisplay
     }
 }
 
@@ -2230,6 +2256,7 @@ struct WaitWakeScratch {
     minimum_drain_enabled: bool,
     process_service: Option<WaitProcessService>,
     process_service_masked: bool,
+    incremental_budget: u8,
     special_input: SpecialInputServiceOutcome,
     outcome: WaitServiceOutcome,
 }
@@ -2240,6 +2267,7 @@ impl WaitWakeScratch {
             post_block_requeued_checked: true,
             timers_pending: true,
             process_service: Some(WaitProcessService::Poll),
+            incremental_budget: MAX_INCREMENTAL_NOTICES_PER_PASS,
             ..Self::default()
         }
     }
@@ -2277,6 +2305,7 @@ impl WaitWakeScratch {
             minimum_drain_enabled: true,
             process_service_masked: activity.is_masked(),
             process_service: Some(activity.into_process_service()),
+            incremental_budget: MAX_INCREMENTAL_NOTICES_PER_PASS,
             outcome,
             ..Self::default()
         }
@@ -2303,6 +2332,7 @@ impl WaitWakeScratch {
             redisplay_before_block_status: true,
             minimum_drain_enabled: true,
             process_service: Some(service),
+            incremental_budget: 0,
             ..Self::for_poll()
         })
     }
@@ -2410,6 +2440,37 @@ impl WaitWakeScratch {
         Ok(())
     }
 
+    fn dispatch_incremental_notice(
+        &mut self,
+        ctx: &mut neovm_eval::emacs_core::eval::Context,
+        notice: neovm_eval::host_effect::wake::IncrementalHostNotice,
+    ) -> Result<(), Flow> {
+        use neovm_eval::host_effect::wake::IncrementalHostNotice;
+        self.incremental_budget = self.incremental_budget.saturating_sub(1);
+        let need_redisplay = if let Some(handler) =
+            ctx.processes_mut().take_incremental_notice_handler()
+        {
+            let mut guard = neomacs_cml::NackGuard::new(
+                (&mut *ctx, Some(handler)),
+                |(ctx, mut slot), _| {
+                    if let Some(h) = slot.take() {
+                        ctx.processes_mut().restore_incremental_notice_handler(h);
+                    }
+                },
+            );
+            let (ctx_ref, slot) = guard.state_mut();
+            let h = slot.as_mut().expect("incremental notice handler present");
+            h(ctx_ref, notice)?
+        } else {
+            match notice {
+                IncrementalHostNotice::ViewReady { .. } => true,
+                IncrementalHostNotice::NeedHostEffect { .. } => false,
+            }
+        };
+        self.outcome.record_incremental_activity(need_redisplay);
+        Ok(())
+    }
+
     fn finalize_redisplay(
         &mut self,
         ctx: &mut neovm_eval::emacs_core::eval::Context,
@@ -2428,7 +2489,8 @@ impl WaitWakeScratch {
         if request.needs_redisplay_after_service(self.special_input, self.outcome) {
             let pure_process_activity = self.outcome.ran_process_callbacks()
                 && !self.special_input.redisplay_needed()
-                && !self.outcome.has_timer_activity();
+                && !self.outcome.has_timer_activity()
+                && !self.outcome.needs_incremental_redisplay();
             let coalescable_wait = !matches!(request.deadline, WaitDeadline::Poll)
                 && request.target_process().is_none();
             let within_coalesce_window = pure_process_activity
@@ -2477,6 +2539,8 @@ enum PassSrc {
     BeforeBlockStatus,
     TargetTerminated,
     ProcessIo,
+    IncrementalHostEffect,
+    IncrementalViewReady,
 }
 
 #[derive(Clone, Copy)]
@@ -2491,8 +2555,14 @@ enum PassEvent {
     TargetTerminated(ProcessId),
     /// 进程 I/O 服务载荷留在 `scratch.process_service`，保持 `PassEvent` 紧凑（24B）。
     ProcessIo,
+    /// 后台增量副作用请求载荷留在 `ProcessIdState::incremental_mailbox`，保持 `PassEvent` 紧凑且轮询无副作用。
+    IncrementalHostEffect,
+    /// 后台增量视图就绪通知载荷留在 `ProcessIdState::incremental_mailbox`，保持 `PassEvent` 紧凑且轮询无副作用。
+    IncrementalViewReady,
     PassComplete,
 }
+
+const _: () = assert!(std::mem::size_of::<PassEvent>() <= 24);
 
 struct NonblockingPassBackend<'a> {
     ctx: &'a mut neovm_eval::emacs_core::eval::Context,
@@ -2607,6 +2677,14 @@ impl neomacs_cml::CmlBackend for NonblockingPassBackend<'_> {
                 .process_service
                 .is_some()
                 .then_some(PassEvent::ProcessIo)),
+            PassSrc::IncrementalHostEffect => Ok((self.request.redisplay
+                && self.scratch.incremental_budget > 0
+                && self.ctx.processes().has_pending_incremental_host_effect())
+            .then_some(PassEvent::IncrementalHostEffect)),
+            PassSrc::IncrementalViewReady => Ok((self.request.redisplay
+                && self.scratch.incremental_budget > 0
+                && self.ctx.processes().has_pending_incremental_view_ready())
+            .then_some(PassEvent::IncrementalViewReady)),
         }
     }
 
@@ -2692,7 +2770,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
     /// 通过细粒度 Tagless Final CML（[`Cml`] + [`CmlInterpreter::sync`]）优先级仲裁驱动一轮非阻塞等待服务：
     /// `P1 AfterBlockStatus / PostBlockRequeued` > `P2 SpecialInput` >
     /// `P3 TimerDue / CommandInputRequeued / CommandInputStaged` >
-    /// `P4 BeforeBlockStatus / TargetTerminated / with_nack(ProcessIo)` > `P5 PassComplete`。
+    /// `P4 BeforeBlockStatus / TargetTerminated / with_nack(ProcessIo) / IncrementalHostEffect` >
+    /// `P5 IncrementalViewReady / PassComplete`。
     fn run_cml_nonblocking_pass(
         &mut self,
         request: &WaitRequest,
@@ -2745,6 +2824,22 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                                 ),
                             ])
                         })),
+                        c.opt(
+                            (b.request.redisplay
+                                && b.scratch.incremental_budget > 0
+                                && b.ctx.processes().has_pending_incremental_host_effect())
+                            .then(|| {
+                                c.base(EventPriority::ProcessIo, PassSrc::IncrementalHostEffect)
+                            }),
+                        ),
+                        c.opt(
+                            (b.request.redisplay
+                                && b.scratch.incremental_budget > 0
+                                && b.ctx.processes().has_pending_incremental_view_ready())
+                            .then(|| {
+                                c.base(EventPriority::Render, PassSrc::IncrementalViewReady)
+                            }),
+                        ),
                         c.always(EventPriority::Render, PassEvent::PassComplete),
                     ])
                 });
@@ -2828,6 +2923,29 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     if let Some(service) = scratch.process_service.take() {
                         scratch.ensure_quit_serviced(self, request)?;
                         scratch.dispatch_process_io(self, request, service)?;
+                    }
+                }
+                PassEvent::IncrementalHostEffect => {
+                    if let Some((buffer_id, req)) = self.processes().pop_incremental_host_effect() {
+                        scratch.ensure_quit_serviced(self, request)?;
+                        scratch.dispatch_incremental_notice(
+                            self,
+                            neovm_eval::host_effect::wake::IncrementalHostNotice::NeedHostEffect {
+                                buffer_id,
+                                req,
+                            },
+                        )?;
+                    }
+                }
+                PassEvent::IncrementalViewReady => {
+                    if let Some(buffer_id) = self.processes().pop_incremental_view_ready() {
+                        scratch.ensure_quit_serviced(self, request)?;
+                        scratch.dispatch_incremental_notice(
+                            self,
+                            neovm_eval::host_effect::wake::IncrementalHostNotice::ViewReady {
+                                buffer_id,
+                            },
+                        )?;
                     }
                 }
                 PassEvent::PassComplete => {
@@ -3021,7 +3139,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     } else if request.redisplay
                         && (outcome.ran_process_callbacks()
                             || outcome.has_timer_activity()
-                            || outcome.has_special_input_activity())
+                            || outcome.has_special_input_activity()
+                            || outcome.needs_incremental_redisplay())
                     {
                         deferred_process_redisplay = false;
                     }

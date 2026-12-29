@@ -9,7 +9,7 @@
 //! - [`BlockingWaitInterp`]：面向阻塞等待（`Time = Instant`），定长栈数组承载所有源与
 //!   `deadline` 臂并做安全支配剪枝，热路径同样严格 **0 次堆分配**。
 //!
-//! 当遇到超出内联容量（超过 10 臂、超过 1 层 `with_nack`、`choose` 含嵌套 `guard` 或
+//! 当遇到超出内联容量（超过 12 臂、超过 1 层 `with_nack`、`choose` 含嵌套 `guard` 或
 //! 任意 `.wrap()` / `try_guard`）的通用 Tagless Final 程序时，两者自动无缝退化至共享的
 //! 64 层 `with_nack` 慢路径引擎，保证与 [`neomacs_cml::EventSync`] 100% 语义等价且全程无 `unsafe`。
 
@@ -291,7 +291,7 @@ where
     }
 }
 
-/// 稳定插入排序（小数组 ≤ 10 元素零堆分配，严格保持同优先级注册顺序）。
+/// 稳定插入排序（小数组 ≤ 12 元素零堆分配，严格保持同优先级注册顺序）。
 #[inline]
 fn stable_sort_by_priority<A>(slice: &mut [Option<A>], priority_of: impl Fn(&A) -> EventPriority) {
     for i in 1..slice.len() {
@@ -313,8 +313,8 @@ fn stable_sort_by_priority<A>(slice: &mut [Option<A>], priority_of: impl Fn(&A) 
 // 特化解释器 1：非阻塞轮询（`run_cml_nonblocking_pass`，Time = ()）
 // ============================================================================
 
-/// 覆盖 `run_cml_nonblocking_pass` 全部 9 个 `PassSrc` + 1 个 `PassComplete` 臂。
-const PASS_INLINE_ARMS: usize = 10;
+/// 覆盖 `run_cml_nonblocking_pass` 全部 11 个 `PassSrc` + 1 个 `PassComplete` 臂。
+const PASS_INLINE_ARMS: usize = 12;
 
 /// 面向非阻塞事件轮询的零堆分配 Tagless Final 解释器。
 pub(super) struct NonblockingPassInterp<B>(pub B);
@@ -1382,7 +1382,7 @@ mod tests {
         (out, REQUESTS.with(Cell::get))
     }
 
-    // ---- 非阻塞轮询测试夹具（精确复刻 run_cml_nonblocking_pass 9 源 + 1 保底 + 1 nack 形态）----
+    // ---- 非阻塞轮询测试夹具（精确复刻 run_cml_nonblocking_pass 11 源 + 1 保底 + 1 nack 形态）----
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum MockPassSrc {
@@ -1395,6 +1395,8 @@ mod tests {
         BeforeBlockStatus,
         TargetTerminated,
         ProcessIo,
+        IncrementalHostEffect,
+        IncrementalViewReady,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1520,6 +1522,12 @@ mod tests {
                             .with_nack(|b, reason| b.on_process_nack(reason)),
                     ])
                 })),
+                c.opt(all.then(|| {
+                    c.base(EventPriority::ProcessIo, MockPassSrc::IncrementalHostEffect)
+                })),
+                c.opt(all.then(|| {
+                    c.base(EventPriority::Render, MockPassSrc::IncrementalViewReady)
+                })),
                 c.always(EventPriority::Render, MockPassEv::PassComplete),
             ])
         })
@@ -1536,6 +1544,8 @@ mod tests {
         let scenarios = [
             (Some(MockPassSrc::TimerDue), None),
             (Some(MockPassSrc::ProcessIo), None),
+            (Some(MockPassSrc::IncrementalHostEffect), None),
+            (Some(MockPassSrc::IncrementalViewReady), None),
             (None, None),
             (None, Some(MockPassSrc::SpecialInput)),
         ];
@@ -1546,7 +1556,7 @@ mod tests {
                 measured(|| default_interp.sync(build_nonblocking_pass_program()));
             assert!(
                 default_calls > 0,
-                "default Event interpreter should allocate on 9-arm choose"
+                "default Event interpreter should allocate on 12-arm choose"
             );
 
             let mut fast_interp = NonblockingPassInterp(MockPassState::new(ready, fail));

@@ -65,3 +65,7 @@ mod warn_delta_minibuffer_restore;
 // functions (simple.el:4826/:4838), not subrs.
 #[path = "warn_delta_identity.rs"]
 mod warn_delta_identity;
+
+// Phase C3 / Stage D3：后台增量物化视图跨线程唤醒主循环与 CML 优先级抢占端到端验证。
+#[path = "incremental_wait_loop.rs"]
+mod incremental_wait_loop;
