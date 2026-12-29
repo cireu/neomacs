@@ -22,6 +22,7 @@ libc.workspace = true
 getrandom.workspace = true
 malachite.workspace = true
 memchr.workspace = true
+neomacs-inc.workspace = true
 neomacs-logging.workspace = true
 neovm-display-identity.workspace = true
 neovm-valloc.workspace = true

@@ -27,10 +27,11 @@ pub use value::SymbolMode;
 pub mod watch {
     pub use super::cons_cell::sink::ConsSlot;
     pub use super::gc::{
-        CharTableSlot, DisplayEpochSnapshot, DisplayWatchSnapshot, DomainMask, DomainWatchEpochs,
-        HeapWatchTarget, StringSlot, SymbolSlot, WATCH_SHARDS, WatchGuard, WatchHandle, WatchKey,
-        WatchParkingLot, WatchResult, WatchScope, WatchSignal, WatchSlotId, range_mask_u64,
-        watch_domain, watch_domain_graph, watch_heap_graph, watch_heap_object,
+        CharTableSlot, DepGuard, DepRegistrar, DerivedOutcome, DerivedQuery, DerivedSlot,
+        DisplayEpochSnapshot, DisplayWatchSnapshot, DomainMask, DomainWatchEpochs, HeapWatchTarget,
+        StaticEpochDep, StringSlot, SymbolSlot, WATCH_SHARDS, WatchDepScope, WatchGuard,
+        WatchHandle, WatchKey, WatchParkingLot, WatchResult, WatchScope, WatchSignal, WatchSlotId,
+        range_mask_u64, watch_domain, watch_domain_graph, watch_heap_graph, watch_heap_object,
         watch_heap_object_domain, watch_heap_object_mask,
     };
 }

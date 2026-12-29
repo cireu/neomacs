@@ -63,6 +63,11 @@ mod publication;
 mod publication_owner_seam;
 mod publication_roots;
 mod string_props;
+pub mod derived;
+pub use derived::{
+    DepGuard, DepRegistrar, DerivedOutcome, DerivedQuery, DerivedSlot, StaticEpochDep,
+    WatchDepScope,
+};
 pub(crate) mod watch_lot;
 pub use watch_lot::{
     CharTableSlot, DisplayEpochSnapshot, DisplayWatchSnapshot, DomainMask, DomainWatchEpochs,

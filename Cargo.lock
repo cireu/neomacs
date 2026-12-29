@@ -4776,6 +4776,7 @@ dependencies = [
  "libc",
  "malachite",
  "memchr",
+ "neomacs-inc",
  "neomacs-logging",
  "neomacs-test-env",
  "neovm-display-identity",

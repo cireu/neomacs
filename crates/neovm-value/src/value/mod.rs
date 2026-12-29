@@ -115,13 +115,19 @@ static CHAR_TABLE_WRITE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::
 #[inline]
 #[doc(hidden)]
 pub fn char_table_write_tick() -> u64 {
-    CHAR_TABLE_WRITE_TICK.load(std::sync::atomic::Ordering::Relaxed)
+    CHAR_TABLE_WRITE_TICK.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn char_table_write_tick_atomic() -> &'static std::sync::atomic::AtomicU64 {
+    &CHAR_TABLE_WRITE_TICK
 }
 
 #[inline]
 #[doc(hidden)]
 pub fn bump_char_table_write_tick() {
-    CHAR_TABLE_WRITE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    CHAR_TABLE_WRITE_TICK.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 pub use crate::tagged::value::ValueKind;
 
