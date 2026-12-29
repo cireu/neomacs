@@ -45,6 +45,28 @@ impl FrameRowDamage {
         Self { windows }
     }
 
+    /// 直接从直出 [`FrameScene`] 构建按行内容哈希索引的损毁视图（无需回退构造 `GlyphMatrix`）。
+    pub fn from_scene(scene: &neomacs_display_protocol::scene_ir::FrameScene) -> Self {
+        let mut windows = HashMap::with_capacity(scene.windows.len());
+        for win in &scene.windows {
+            let mut rows = Vec::with_capacity(win.body_rows.len() + win.chrome_rows.len());
+            for row in &win.body_rows {
+                rows.push(RowDamageInfo {
+                    damage: RowDamage::Reused,
+                    row_hash: row.content_hash,
+                });
+            }
+            for row in &win.chrome_rows {
+                rows.push(RowDamageInfo {
+                    damage: RowDamage::Reused,
+                    row_hash: row.content_hash,
+                });
+            }
+            windows.insert(win.window_id.get(), WindowRowDamage { rows });
+        }
+        Self { windows }
+    }
+
     pub fn invalidate_pointer_rows(
         &mut self,
         rows: &[neomacs_display_protocol::PresentedPointerDamageRow],

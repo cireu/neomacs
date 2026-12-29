@@ -87,9 +87,18 @@ impl PreparedFrame {
         let received = neomacs_display_protocol::frame_time::observe_platform_now();
         let scroll = super::frame_compositor::continuity::scroll::anchors_by_window(&state);
         let reflow = super::frame_compositor::continuity::reflow::imprints_by_window(&state);
-        let damage = neomacs_renderer_wgpu::FrameRowDamage::from_display_state(&state);
         let build_t0 = measure_build.then(std::time::Instant::now);
-        let scene = state.state().to_scene(row_reuse);
+        let (scene, damage) = if let Some(prebuilt) = state.prebuilt_scene() {
+            // 新一代 Scene IR 引擎直出不可变 `Arc<FrameScene>`：零翻译、零重算哈希直通 GPU！
+            (
+                Arc::clone(prebuilt),
+                neomacs_renderer_wgpu::FrameRowDamage::from_scene(prebuilt),
+            )
+        } else {
+            let damage = neomacs_renderer_wgpu::FrameRowDamage::from_display_state(&state);
+            let scene = state.state().to_scene(row_reuse);
+            (scene, damage)
+        };
         let scene_build_us = build_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
         let frame = if materialize_for_dump {
             state.materialize()

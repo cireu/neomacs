@@ -501,8 +501,13 @@ fn drain_and_present_frames(
             continue;
         }
         let state = queued.state;
-        let damage = FrameRowDamage::from_display_state(&state);
-        let scene = state.state().to_scene(row_reuse);
+        let (scene, damage) = if let Some(prebuilt) = state.prebuilt_scene() {
+            (Arc::clone(prebuilt), FrameRowDamage::from_scene(prebuilt))
+        } else {
+            let damage = FrameRowDamage::from_display_state(&state);
+            let scene = state.state().to_scene(row_reuse);
+            (scene, damage)
+        };
         let meta_buf = state.state().materialize_metadata_only();
 
         let summary = backend

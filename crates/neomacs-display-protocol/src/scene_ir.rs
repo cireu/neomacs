@@ -160,6 +160,33 @@ impl RowSceneNode {
         }
     }
 
+    /// 复用在后台线程已按 `(0, 0)` 局部坐标预建的 `Arc<SubScene>`，零 `SubScene` 重建挂载至屏幕坐标 `bounds`。
+    #[inline]
+    pub fn from_local_subscene(
+        id: RowSceneId,
+        content_hash: u64,
+        bounds: Rect,
+        clip_rect: Option<Rect>,
+        local_primitives: &RowPrimitives,
+        sub_scene: Arc<crate::scene_graph::SubScene>,
+    ) -> Self {
+        let primitives = local_primitives.shifted_xy(
+            bounds.x,
+            bounds.y,
+            id.window_id,
+            id.row_slot,
+            clip_rect,
+        );
+        Self {
+            id,
+            content_hash,
+            bounds,
+            clip_rect,
+            primitives,
+            sub_scene,
+        }
+    }
+
     /// 复用既有局部坐标 `Arc<SubScene>`，仅将行槽位与纵向屏幕坐标平移至新位置（零图元重构建）。
     pub fn repositioned(&self, id: RowSceneId, bounds: Rect, clip_rect: Option<Rect>) -> Self {
         let dy = bounds.y - self.bounds.y;
@@ -248,6 +275,66 @@ impl RowPrimitives {
         }
         for q in &mut out.decoration_quads {
             q.bounds.y += dy;
+        }
+        out
+    }
+
+    /// 将 `(0, 0)` 局部坐标原语平移至屏幕坐标 `(dx, dy)` 并写入目标 `window_id`、`row_slot` 与 `clip_rect`。
+    pub fn shifted_xy(
+        &self,
+        dx: f32,
+        dy: f32,
+        window_id: DisplayWindowId,
+        row_slot: u32,
+        clip_rect: Option<Rect>,
+    ) -> Self {
+        let mut out = self.clone();
+        for q in &mut out.bg_quads {
+            q.bounds.x += dx;
+            q.bounds.y += dy;
+            q.clip_rect = clip_rect;
+        }
+        for q in &mut out.border_quads {
+            q.bounds.x += dx;
+            q.bounds.y += dy;
+            q.clip_rect = clip_rect;
+        }
+        for img in &mut out.images {
+            img.dst_rect.x += dx;
+            img.dst_rect.y += dy;
+            img.clip_rect = clip_rect;
+        }
+        for ext in &mut out.external_textures {
+            ext.dst_rect.x += dx;
+            ext.dst_rect.y += dy;
+            ext.clip_rect = clip_rect;
+        }
+        for (col_idx, g) in out.text_glyphs.iter_mut().enumerate() {
+            g.slot_id = DisplaySlotId {
+                window_id,
+                row: row_slot,
+                col: col_idx.min(u16::MAX as usize) as u16,
+            };
+            g.x += dx;
+            g.y += dy;
+            g.baseline += dy;
+            g.clip_rect = clip_rect;
+        }
+        for fr in &mut out.fringes {
+            fr.bounds.x += dx;
+            fr.bounds.y += dy;
+            fr.clip_rect = clip_rect;
+        }
+        for d in &mut out.decorations {
+            d.x0 += dx;
+            d.x1 += dx;
+            d.y += dy;
+            d.clip_rect = clip_rect;
+        }
+        for q in &mut out.decoration_quads {
+            q.bounds.x += dx;
+            q.bounds.y += dy;
+            q.clip_rect = clip_rect;
         }
         out
     }

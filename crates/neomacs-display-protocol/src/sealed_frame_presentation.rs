@@ -6,7 +6,9 @@
 //! and prevents downstream mutation after publication.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
+use crate::scene_ir::FrameScene;
 use crate::{
     DisplayFrameId, FrameDisplayState, FrameGlyphBuffer, PresentationId, PresentedHitError,
     RetainedImageSet,
@@ -16,6 +18,9 @@ use crate::{
 pub struct SealedFramePresentation {
     presentation: PresentationId,
     state: FrameDisplayState,
+    /// 新一代直出 Scene IR 引擎预构建的不可变 [`FrameScene`]；
+    /// 存在时渲染准备线程直接零拷贝透传给 GPU，彻底跳过 `GlyphMatrix` 与 `to_scene()` 翻译。
+    prebuilt_scene: Option<Arc<FrameScene>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +50,21 @@ impl From<PresentedHitError> for SealFramePresentationError {
 
 impl SealedFramePresentation {
     pub fn seal(state: FrameDisplayState) -> Result<Self, SealFramePresentationError> {
+        Self::seal_inner(state, None)
+    }
+
+    /// 封存由新一代 Scene IR 引擎直出的帧呈现（元数据壳 + 预构建不可变 `Arc<FrameScene>`）。
+    pub fn seal_with_scene(
+        state: FrameDisplayState,
+        scene: Arc<FrameScene>,
+    ) -> Result<Self, SealFramePresentationError> {
+        Self::seal_inner(state, Some(scene))
+    }
+
+    fn seal_inner(
+        state: FrameDisplayState,
+        prebuilt_scene: Option<Arc<FrameScene>>,
+    ) -> Result<Self, SealFramePresentationError> {
         let presentation = state.presentation_id;
         if presentation == PresentationId::default() {
             return Err(SealFramePresentationError::MissingRevision);
@@ -68,7 +88,14 @@ impl SealedFramePresentation {
         Ok(Self {
             presentation,
             state,
+            prebuilt_scene,
         })
+    }
+
+    /// 获取直出 Scene IR 引擎预构建的不可变 [`FrameScene`]（若存在）。
+    #[must_use]
+    pub fn prebuilt_scene(&self) -> Option<&Arc<FrameScene>> {
+        self.prebuilt_scene.as_ref()
     }
 
     #[must_use]
