@@ -1,0 +1,16 @@
+[package]
+name = "neomacs-inc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative Tagless Final incremental computation DSL, Rope-Spine FocusView, ParkSlot and CML strategy interpreters for Neomacs"
+
+[dependencies]
+neomacs-tagless.workspace = true
+neomacs-cml.workspace = true
+smallvec.workspace = true
+
+[lints]
+workspace = true

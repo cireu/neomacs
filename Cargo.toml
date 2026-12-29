@@ -4,6 +4,7 @@ members = [
     "crates/neomacs-terminfo",
     "crates/neomacs-allocator",
     "crates/neomacs-cml",
+    "crates/neomacs-inc",
     "crates/neomacs-tagless",
     "crates/neomacs-diagnostics",
     "crates/neomacs-logging",
@@ -105,6 +106,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 neomacs-terminfo = { path = "crates/neomacs-terminfo" }
 neomacs-allocator = { path = "crates/neomacs-allocator" }
 neomacs-cml = { path = "crates/neomacs-cml" }
+neomacs-inc = { path = "crates/neomacs-inc" }
 neomacs-tagless = { path = "crates/neomacs-tagless" }
 neovm-core = { path = "crates/neovm-core", default-features = false }
 neovm-display-identity = { path = "crates/neovm-display-identity", default-features = false }
