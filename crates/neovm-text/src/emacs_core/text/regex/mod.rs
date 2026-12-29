@@ -2897,33 +2897,9 @@ struct PreparedFoldPlan {
 const FOLD_LITERAL_PLAN_CACHE_CAP: usize = 4;
 const FOLD_LITERAL_PLAN_CACHE_MAX_BYTES: usize = 64;
 
-#[derive(Clone)]
-enum FoldPlanValidity {
-    /// `CaseTranslation::standard()`（无 Lisp 表，永不失效）。
-    Static,
-    /// 单张 `CharTable` 的 `WatchSignal` 凭据（写其它表 0 误杀，GC 回收自动唤醒防 ABA）。
-    Watched {
-        sig: neovm_value::tagged::gc::WatchSignal,
-        epoch: u64,
-    },
-    /// 无堆兜底（全局 `char_table_write_tick`）。
-    Tick(u64),
-}
-
-impl FoldPlanValidity {
-    #[inline]
-    fn is_valid(&self) -> bool {
-        match self {
-            Self::Static => true,
-            Self::Watched { sig, epoch } => sig.epoch() == *epoch,
-            Self::Tick(tick) => crate::emacs_core::chartable::char_table_write_tick() == *tick,
-        }
-    }
-}
-
 struct FoldLiteralPlanCacheEntry {
     table_bits: usize,
-    validity: FoldPlanValidity,
+    validity: neovm_value::tagged::watch::DepGuard,
     symbol_mode: SymbolMode,
     multibyte: bool,
     literal: smallvec::SmallVec<[u8; 64]>,
@@ -3046,13 +3022,17 @@ impl PreparedFoldPlan {
                 }
                 cache.remove(pos);
             }
-            // R2 -> R3：先捕获已重装的单表监听凭据，再构建计划。
+            // R2 -> R3：先捕获统一 `DepGuard`（无表空守卫 / 单表 WatchSignal / 无堆静态时钟），再构建计划。
             let validity = if table_bits == 0 {
-                FoldPlanValidity::Static
+                neovm_value::tagged::watch::DepGuard::empty()
             } else if let Some((sig, epoch)) = trt.whole_watch_snapshot() {
-                FoldPlanValidity::Watched { sig, epoch }
+                neovm_value::tagged::watch::DepGuard::from_signal_at(sig, epoch)
             } else {
-                FoldPlanValidity::Tick(crate::emacs_core::chartable::char_table_write_tick())
+                neovm_value::tagged::watch::DepGuard::from_static_epoch(
+                    neovm_value::tagged::watch::StaticEpochDep::capture(
+                        neovm_value::value::char_table_write_tick_atomic(),
+                    ),
+                )
             };
             let plan = Rc::new(Self::build(literal, multibyte, trt, total_span));
             if validity.is_valid() {

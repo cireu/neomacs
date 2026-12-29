@@ -1027,35 +1027,61 @@ pub(crate) const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 #[cfg(any(test, feature = "test-support"))]
 pub const CHAR_TABLE_WALK_MIN_SPAN: usize = 16 * 1024;
 
-#[derive(Clone)]
-enum CharTableFoldValidity {
-    Watched {
-        sig: neovm_value::tagged::gc::WatchSignal,
-        epoch: u64,
-    },
-    Tick(u64),
-}
-
-impl CharTableFoldValidity {
-    #[inline]
-    fn is_valid(&self) -> bool {
-        match self {
-            Self::Watched { sig, epoch } => sig.epoch() == *epoch,
-            Self::Tick(tick) => crate::emacs_core::chartable::char_table_write_tick() == *tick,
-        }
-    }
-}
-
-struct CharTableAsciiFoldMemo {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AsciiFoldCacheValue {
     bits: usize,
-    validity: CharTableFoldValidity,
     folds: bool,
+}
+
+struct AsciiFoldQueryInput<'a> {
+    table: &'a neovm_value::value::Value,
+    mode: SymbolMode,
+}
+
+struct CharTableAsciiFoldQuery;
+
+impl neovm_value::tagged::watch::DerivedQuery for CharTableAsciiFoldQuery {
+    type Input<'a> = AsciiFoldQueryInput<'a>;
+    type Output = AsciiFoldCacheValue;
+    type CutoffKey = AsciiFoldCacheValue;
+
+    fn cutoff_key(output: &Self::Output) -> Option<Self::CutoffKey> {
+        Some(*output)
+    }
+
+    fn compute(
+        input: Self::Input<'_>,
+        reg: &mut neovm_value::tagged::watch::DepRegistrar<'_>,
+    ) -> Option<Self::Output> {
+        // R2 -> R3：先向事务登记单表整表监视（无堆时回退全局静态时钟）再执行全表扫描。
+        if input.table.is_char_table() && neovm_value::tagged::gc::tagged_heap_is_installed() {
+            reg.watch_char_table_whole(*input.table, input.mode);
+        } else {
+            reg.watch_static_epoch(neovm_value::value::char_table_write_tick_atomic());
+        }
+        let folds = crate::emacs_core::chartable::char_table_may_hold_value_from(
+            input.table,
+            0x80,
+            &mut |value| {
+                matches!(
+                    value.kind(),
+                    neovm_value::value::ValueKind::Fixnum(code) if (0..0x80).contains(&code)
+                )
+            },
+        );
+        Some(AsciiFoldCacheValue {
+            bits: input.table.bits(),
+            folds,
+        })
+    }
 }
 
 thread_local! {
     /// 最近一次 `char_table_folds_into_ascii` 扫描结果：
-    /// 由单表 `WatchSignal`（含 STW 回收死亡唤醒防 ABA）保护，写其它表零误杀。
-    static CHAR_TABLE_ASCII_FOLD: std::cell::RefCell<Option<CharTableAsciiFoldMemo>> =
+    /// 由统一 `DerivedSlot`（底层 `IncSlot` + `DepGuard` + `WatchScope` 事务防撕裂）保护，
+    /// 写其它表零误杀，GC 回收自动唤醒防 ABA。
+    static CHAR_TABLE_ASCII_FOLD:
+        std::cell::RefCell<Option<neovm_value::tagged::watch::DerivedSlot<CharTableAsciiFoldQuery>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1065,8 +1091,9 @@ pub(crate) fn clear_char_table_ascii_fold_memo() {
 
 /// Whether `table` translates some character from 0x80 up into ASCII
 /// (`translate_char`: an entry that is a character code below 0x80).
-/// Memoized per table via `WatchSignal` (falling back to global write tick only
-/// when no heap is installed); `None` when not walked yet and `walk` disallows it.
+/// Memoized per table via `DerivedSlot` (`WatchScope` + `DepGuard`, falling back
+/// to `StaticEpochDep` over the global write tick when no heap is installed);
+/// `None` when not walked yet and `walk` disallows it.
 #[cold]
 #[inline(never)]
 fn char_table_folds_into_ascii(
@@ -1077,8 +1104,12 @@ fn char_table_folds_into_ascii(
     let bits = table.bits();
     let cached = CHAR_TABLE_ASCII_FOLD.with(|memo| {
         let memo = memo.borrow();
-        let entry = memo.as_ref()?;
-        (entry.bits == bits && entry.validity.is_valid()).then_some(entry.folds)
+        let slot = memo.as_ref()?;
+        if !slot.is_green() {
+            return None;
+        }
+        let entry = slot.peek_value()?;
+        (entry.bits == bits).then_some(entry.folds)
     });
     if let Some(folds) = cached {
         return Some(folds);
@@ -1086,32 +1117,15 @@ fn char_table_folds_into_ascii(
     if walk == CharTableWalk::OnlyIfWalked {
         return None;
     }
-    // R2 -> R3：先装监听再全表扫描，确保扫描期间若被并发修改则下轮失效。
-    let validity = if table.is_char_table() && neovm_value::tagged::gc::tagged_heap_is_installed() {
-        let sig = neovm_value::tagged::gc::WatchSignal::new();
-        let epoch = sig.epoch();
-        sig.watch_char_table_whole(*table, mode);
-        CharTableFoldValidity::Watched { sig, epoch }
-    } else {
-        CharTableFoldValidity::Tick(crate::emacs_core::chartable::char_table_write_tick())
-    };
-    let folds =
-        crate::emacs_core::chartable::char_table_may_hold_value_from(table, 0x80, &mut |value| {
-            matches!(
-                value.kind(),
-                neovm_value::value::ValueKind::Fixnum(code) if (0..0x80).contains(&code)
-            )
-        });
-    if validity.is_valid() {
-        CHAR_TABLE_ASCII_FOLD.with(|memo| {
-            *memo.borrow_mut() = Some(CharTableAsciiFoldMemo {
-                bits,
-                validity,
-                folds,
-            });
-        });
-    }
-    Some(folds)
+    CHAR_TABLE_ASCII_FOLD.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let slot = memo.get_or_insert_with(neovm_value::tagged::watch::DerivedSlot::new);
+        if slot.peek_value().is_some_and(|entry| entry.bits != bits) {
+            slot.clear();
+        }
+        slot.get_or_compute_owned(AsciiFoldQueryInput { table, mode })
+            .map(|outcome| outcome.value.folds)
+    })
 }
 
 impl CaseTranslation {
@@ -13323,7 +13337,11 @@ pub fn carrier_tls_fingerprint(h: &mut u64) {
     dfa::carrier_tls_fingerprint(h);
     neovm_value::tls_fingerprint::mix(
         h,
-        CHAR_TABLE_ASCII_FOLD.with(|slot| slot.borrow().is_some() as u64),
+        CHAR_TABLE_ASCII_FOLD.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|s| s.peek_value().is_some()) as u64
+        }),
     );
     neovm_value::tls_fingerprint::mix(h, MATCHER_OVERFLOW.with(|slot| slot.get() as u64));
     neovm_value::tls_fingerprint::mix(h, MATCH_SCRATCH.with(|slot| slot.borrow().is_some() as u64));
