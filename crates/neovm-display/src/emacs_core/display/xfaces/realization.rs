@@ -120,6 +120,14 @@ pub(crate) fn record_face_change_for(
     let previous = context.face_change_count();
     *context.face_change_count_mut() += 1;
     let current = context.face_change_count();
+    match scope {
+        FaceChangeScope::Frames(affected) | FaceChangeScope::DefinitionsOnly(affected)
+            if !affected.is_empty() =>
+        {
+            context.note_frame_scoped_face_change(affected);
+        }
+        _ => {}
+    }
     if !crate::face::realization::enabled() {
         return;
     }

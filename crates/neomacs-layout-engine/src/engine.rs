@@ -2376,6 +2376,36 @@ impl LayoutEngine {
         self.reset_frame_attempt_state();
     }
 
+    /// 仅作废单个逻辑帧由旧 face 定义派生出的保留状态（矩阵、arena、视觉历史与基础 face 键），
+    /// 保持其他无关帧（例如 child frame 改色/改字体时的父帧）的保留缓存完全完好。
+    fn invalidate_frame_for_face_definition_change(
+        &mut self,
+        frame_id: neovm_core::window::FrameId,
+    ) {
+        self.query_cache.clear();
+        self.frame_visual_histories.remove(frame_id);
+        self.frame_face_arenas.remove(&frame_id);
+        self.realized_basic_faces_key.remove(&frame_id);
+        self.face_composed_sources = None;
+        self.face_tty_realization = None;
+        if self.retained_frame == Some(frame_id) {
+            self.retained_window_matrices.clear();
+            self.retained_composition_advances.clear();
+            std::sync::Arc::make_mut(&mut self.retained_window_chrome_metrics).clear();
+            self.retained_frame_body_fonts = None;
+            self.scroll_preview_coverage.clear();
+            self.auxiliary_base = None;
+        } else {
+            self.retained_by_frame.remove(&frame_id);
+        }
+        self.prepared_viewports = PreparedViewports::default();
+        self.scroll_coverage.cancel();
+        self.last_frame_display_state = None;
+        self.cached_gui_menu_bar = None;
+        self.cached_gui_compact_bar = None;
+        self.reset_frame_attempt_state();
+    }
+
     /// Discard every value owned by one speculative frame-layout attempt.
     ///
     /// A retry must not inherit output or fast-path classifications from the
@@ -3157,7 +3187,8 @@ impl LayoutEngine {
     ) -> PreparedFrameFonts {
         // One read for this realization. Position queries and the layout loop
         // both enter here, and a later bump must not re-key this attempt.
-        let face_epoch = crate::frame_face_arena::FaceEpoch::new(evaluator.face_change_count());
+        let face_epoch =
+            crate::frame_face_arena::FaceEpoch::new(evaluator.frame_face_change_count(frame_id));
         if let Some(service) = self.font_metrics.as_mut() {
             service.set_realized_fontset_context(frame_id.0, face_epoch.get());
         }
@@ -3490,7 +3521,7 @@ impl LayoutEngine {
         // identity memo and generation are replaced, so retained rows minted
         // under the old definitions fail admission with a typed
         // `StaleGeneration` instead of colliding on a recycled basic id.
-        let mut frame_face_epoch = FaceEpoch::new(evaluator.face_change_count());
+        let mut frame_face_epoch = FaceEpoch::new(evaluator.frame_face_change_count(frame_id));
         if let Some(service) = self.font_metrics.as_mut() {
             // Bind the arena epoch once. Lisp inside the retry loop can bump
             // the live counter; re-reading it would key this arena's face ids
@@ -3505,11 +3536,11 @@ impl LayoutEngine {
                 // definitions, not only the realized face array: retained
                 // matrices and their chrome/scroll side tables carry face ids
                 // too (xfaces.c:3098-3105 -> redisplay_internal's full
-                // redisplay). Clearing them here means no stale row can reach
-                // a path that forgot an admission check; the arena lineage is
-                // re-inserted with a fresh generation so a retained handle
-                // that still exists elsewhere fails with `StaleGeneration`.
-                self.invalidate_for_font_selection_change();
+                // redisplay). Clearing only `frame_id` ensures no stale row can
+                // reach a path that forgot an admission check while preserving
+                // unrelated frames (such as a parent frame when a child frame
+                // updates its own colors/font).
+                self.invalidate_frame_for_face_definition_change(frame_id);
                 self.frame_face_arenas.insert(frame_id, invalidated.clone());
                 invalidated
             }
@@ -3591,7 +3622,7 @@ impl LayoutEngine {
                 // the callback-inhibited pass so the published snapshot seals
                 // against the latest live face definitions.
                 evaluator.sync_runtime_faces_for_frame(frame_id);
-                let live_face_epoch = FaceEpoch::new(evaluator.face_change_count());
+                let live_face_epoch = FaceEpoch::new(evaluator.frame_face_change_count(frame_id));
                 if live_face_epoch != frame_face_epoch
                     || resolver_face_change_count != live_face_epoch.get()
                     || matches!(resolver_refresh, FaceResolverRefresh::Required)
@@ -3615,7 +3646,7 @@ impl LayoutEngine {
                     default_metrics = fresh_metrics;
                     resolver_face_change_count = face_epoch.get();
                     resolver_refresh = FaceResolverRefresh::Current;
-                    frame_face_epoch = FaceEpoch::new(evaluator.face_change_count());
+                    frame_face_epoch = FaceEpoch::new(evaluator.frame_face_change_count(frame_id));
                     if let Some(service) = self.font_metrics.as_mut() {
                         service.set_realized_fontset_context(frame_id.0, frame_face_epoch.get());
                     }
@@ -3624,7 +3655,7 @@ impl LayoutEngine {
                         Some(arena) => {
                             let invalidated =
                                 arena.invalidate_for_face_definition_change(frame_face_epoch);
-                            self.invalidate_for_font_selection_change();
+                            self.invalidate_frame_for_face_definition_change(frame_id);
                             self.frame_face_arenas.insert(frame_id, invalidated.clone());
                             invalidated
                         }
@@ -3635,9 +3666,9 @@ impl LayoutEngine {
                 // A color callback may mutate face definitions while a prior
                 // leaf is being rendered. Recollect the immutable resolver at
                 // the transaction restart, before any cached row is admitted.
-                let before_sync = evaluator.face_change_count();
+                let before_sync = evaluator.frame_face_change_count(frame_id);
                 let refreshed = evaluator.sync_runtime_faces_for_frame(frame_id);
-                let after_sync = evaluator.face_change_count();
+                let after_sync = evaluator.frame_face_change_count(frame_id);
                 if matches!(resolver_refresh, FaceResolverRefresh::Required)
                     || refreshed
                     || resolver_face_change_count != after_sync
@@ -3704,7 +3735,7 @@ impl LayoutEngine {
                 default_metrics = fresh_metrics;
                 resolver_face_change_count = face_epoch.get();
                 resolver_refresh = FaceResolverRefresh::Current;
-                frame_face_epoch = FaceEpoch::new(evaluator.face_change_count());
+                frame_face_epoch = FaceEpoch::new(evaluator.frame_face_change_count(frame_id));
                 if let Some(service) = self.font_metrics.as_mut() {
                     service.set_realized_fontset_context(frame_id.0, frame_face_epoch.get());
                 }
@@ -3713,7 +3744,7 @@ impl LayoutEngine {
                     Some(arena) => {
                         let invalidated =
                             arena.invalidate_for_face_definition_change(frame_face_epoch);
-                        self.invalidate_for_font_selection_change();
+                        self.invalidate_frame_for_face_definition_change(frame_id);
                         self.frame_face_arenas.insert(frame_id, invalidated.clone());
                         invalidated
                     }
@@ -4116,7 +4147,12 @@ impl LayoutEngine {
                         .map(|(params, (_, layout_box))| {
                             (
                                 DisplayWindowId::new(params.window_id),
-                                RetainedWindowKey::from_params(params, *layout_box, evaluator),
+                                RetainedWindowKey::from_params(
+                                    frame_id,
+                                    params,
+                                    *layout_box,
+                                    evaluator,
+                                ),
                             )
                         })
                         .collect()
@@ -4779,6 +4815,7 @@ impl LayoutEngine {
                     #[cfg(debug_assertions)]
                     {
                         let fresh_key = RetainedWindowKey::from_params_uncounted(
+                            frame_id,
                             &live_inputs.window,
                             layout_box,
                             evaluator,
@@ -4795,6 +4832,7 @@ impl LayoutEngine {
                     Some(retained_keys[window_index].1.clone())
                 } else {
                     Some(RetainedWindowKey::from_params(
+                        frame_id,
                         &live_inputs.window,
                         layout_box,
                         evaluator,
@@ -5187,7 +5225,7 @@ impl LayoutEngine {
                     // A leaf hook/visibility continuation can re-enter this
                     // loop without visiting the outer transaction restart.
                     // Reject before rendering any stale logical face sources.
-                    let current_face_change_count = evaluator.face_change_count();
+                    let current_face_change_count = evaluator.frame_face_change_count(frame_id);
                     if attempt_mode == FrameAttemptMode::Converging
                         && face_resolver.has_tty_realization()
                         && current_face_change_count != resolver_face_change_count
@@ -5295,6 +5333,7 @@ impl LayoutEngine {
                             ) && retry.params.window_start != live_inputs.window.window_start
                                 && let Some(replay) = {
                                     let retry_key = RetainedWindowKey::from_params(
+                                        frame_id,
                                         &retry.params,
                                         layout_box,
                                         evaluator,
@@ -5701,6 +5740,7 @@ impl LayoutEngine {
                             );
                             if query_window.is_none() {
                                 let live_key = RetainedWindowKey::from_params(
+                                    frame_id,
                                     &live_inputs.window,
                                     layout_box,
                                     evaluator,
@@ -5854,7 +5894,12 @@ impl LayoutEngine {
                     retained_keys[window_index] = (
                         DisplayWindowId::new(params.window_id),
                         completed_row_key.unwrap_or_else(|| {
-                            RetainedWindowKey::from_params(params, accepted_layout_box, evaluator)
+                            RetainedWindowKey::from_params(
+                                frame_id,
+                                params,
+                                accepted_layout_box,
+                                evaluator,
+                            )
                         }),
                     );
                 }
@@ -6228,7 +6273,7 @@ impl LayoutEngine {
 
             if attempt_mode == FrameAttemptMode::Converging && face_resolver.has_tty_realization() {
                 let refreshed = evaluator.sync_runtime_faces_for_frame(frame_id);
-                let after = evaluator.face_change_count();
+                let after = evaluator.frame_face_change_count(frame_id);
                 if refreshed || after != resolver_face_change_count {
                     resolver_refresh = FaceResolverRefresh::Required;
                     let request = FrameRelayoutRequest::FaceRealizationInputsChanged {
@@ -6575,7 +6620,8 @@ impl LayoutEngine {
                 // `realization.rs:777`. If unexpected Lisp mutated face definitions
                 // or window topology during the snapshot pass, refuse to publish
                 // a half-mutated frame and settle NoSafe cleanly.
-                let face_epoch_moved = evaluator.face_change_count() != frame_face_epoch.get();
+                let face_epoch_moved =
+                    evaluator.frame_face_change_count(frame_id) != frame_face_epoch.get();
                 let topology_moved = evaluator.frame_manager().window_topology_generation()
                     != attempt_topology_generation;
                 if face_epoch_moved
@@ -7557,7 +7603,7 @@ impl LayoutEngine {
         .unwrap_or_else(|| Value::make_float(0.25));
         let max_lines = max_mini_window_lines_from_value(raw_maximum, frame_rows);
         let echo_walk_eligible = Self::echo_preparation_buffer_is_pure(evaluator, request);
-        let face_change_before = evaluator.face_change_count();
+        let face_change_before = evaluator.frame_face_change_count(request.frame);
         self.mini_preparation_height = None;
         self.query_body_cache_state = if echo_walk_eligible {
             QueryBodyCacheState::Produced
@@ -7677,7 +7723,7 @@ impl LayoutEngine {
             && cache_walk_pure
             && start == begv
             && height <= max_height
-            && evaluator.face_change_count() == face_change_before
+            && evaluator.frame_face_change_count(request.frame) == face_change_before
         {
             evaluator.gnu_note_pure_echo_preparation_walk();
         }
@@ -8531,7 +8577,19 @@ impl LayoutEngine {
             {
                 return None;
             }
-            let mut replay = prev.face_overlay_replay(curr_key)?;
+            let mut replay = if let Some(replay) = prev.face_overlay_replay(curr_key) {
+                replay
+            } else if edit_sync::sync_allowed(curr_key, params.scroll_margin, buffer)
+                && let Some((dirty_start, dirty_end)) = *self
+                    .pre_fontify_dirty_spans
+                    .get(&params.buffer_id)
+                    .unwrap_or(&None)
+            {
+                let char_delta = curr_key.buffer_size - prev.key.buffer_size;
+                prev.edit_and_face_overlay_replay(curr_key, dirty_start, dirty_end, char_delta)?
+            } else {
+                return None;
+            };
             // Keep evaluating mode-line Lisp. Reuse its glyphs only when the
             // existing chrome memo proves that its freshly evaluated output
             // and rendering inputs are identical.
@@ -9456,7 +9514,8 @@ impl LayoutEngine {
             && cursor_only_replay.is_none()
             && (retry_retained_faces.is_some() || retry_continuation_generation.is_some())
             && let Some(replay) = {
-                let curr_key = RetainedWindowKey::from_params(params, *layout_box, evaluator);
+                let curr_key =
+                    RetainedWindowKey::from_params(frame_id, params, *layout_box, evaluator);
                 self.build_scroll_replay(params, &curr_key, evaluator)
             }
             && Self::scroll_replay_faces_admitted(
@@ -9598,7 +9657,7 @@ impl LayoutEngine {
                 std::borrow::Cow::Owned(freshness_before_fontification),
             )
         } else {
-            let face_change_before_prepass = evaluator.face_change_count();
+            let face_change_before_prepass = evaluator.frame_face_change_count(frame_id);
             let incoming_recollect =
                 std::mem::replace(prepass_recollect, PrepassRecollectState::Fresh);
             let (
@@ -9642,7 +9701,7 @@ impl LayoutEngine {
                         && !evaluator.redisplay_hook_flow_pending()
                         && evaluator.frame_manager().window_topology_generation()
                             == topology_generation
-                        && evaluator.face_change_count() == face_change_before_prepass
+                        && evaluator.frame_face_change_count(frame_id) == face_change_before_prepass
                     {
                         lisp_ledger.prepass_freshness_rechecks += 1;
                         let after_prepass =
@@ -9829,7 +9888,7 @@ impl LayoutEngine {
                     if can_recollect_display_when
                         && !evaluator.has_mode_line_display_flow()
                         && !evaluator.redisplay_hook_flow_pending()
-                        && evaluator.face_change_count() == face_change_before_prepass
+                        && evaluator.frame_face_change_count(frame_id) == face_change_before_prepass
                     {
                         return LeafLayoutAttempt::PrepassInputsChanged(Box::new(
                             PrepassRecollectState::AfterDisplayWhen {
@@ -10005,7 +10064,7 @@ impl LayoutEngine {
                 .get(buf_id)
                 .map(|buffer| (buffer.modified_tick(), buffer.overlay_modified_tick()))
                 .unwrap_or((i64::MIN, i64::MIN));
-            let composition_face_change_count = evaluator.face_change_count();
+            let composition_face_change_count = evaluator.frame_face_change_count(frame_id);
             let composition_display_vars = evaluator.buffer_display_var_fingerprint(buf_id);
             let composition_window_display_table =
                 evaluator.window_display_table_fingerprint(frame_id, window_id);
@@ -10272,7 +10331,7 @@ impl LayoutEngine {
         {
             key
         } else {
-            RetainedWindowKey::from_params(params, *layout_box, evaluator)
+            RetainedWindowKey::from_params(frame_id, params, *layout_box, evaluator)
         };
         let produced_modiff = evaluator
             .buffer_manager()

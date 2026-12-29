@@ -4206,6 +4206,9 @@ pub struct Frame {
     pub face_hash_table: Value,
     /// Derived realization state, owned by this frame's exclusive mutator.
     pub face_realization: super::face::FrameFaceRealizationCache,
+    /// 仅针对本帧发生的局部 face 变更计数（配合 `FrameManager::frame_scoped_face_change_count`
+    /// 实现跨帧 face epoch 隔离，避免 child frame 改色/字体连坐作废父帧布局缓存）。
+    pub face_change_count: u64,
     /// Per-frame realized Lisp faces, mirroring GNU's `frame->face_hash_table`
     /// runtime surface for renderer-facing consumers.
     /// GNU `struct frame.z_order`: stacking order among sibling child frames.
@@ -4422,6 +4425,9 @@ pub struct FrameManager {
     /// are rare and pay the increment; redisplay can then reject a stale leaf
     /// plan in O(1) after arbitrary Lisp callbacks.
     pub window_topology_generation: u64,
+    /// 已归入各帧局部 `Frame::face_change_count` 的单帧作用域 face 变更次数，
+    /// 用于从全局 `Context::face_change_count` 中剥离非全局变更。
+    pub frame_scoped_face_change_count: u64,
     /// Platform logical color map populated once per graphical connection open
     /// (e.g. Win32 `Control Panel\Colors` `"System*"` entries).
     pub platform_colors: std::sync::Arc<neomacs_display_protocol::PlatformColorMap>,
@@ -5933,6 +5939,7 @@ impl Default for FrameManager {
             next_navigation_intent_generation: std::num::NonZeroU64::MIN,
             pending_content_transition_intents: PendingContentTransitionIntents::default(),
             window_topology_generation: 1,
+            frame_scoped_face_change_count: 0,
             platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
         }
     }
@@ -8438,6 +8445,7 @@ impl Frame {
             window_state_change: false,
             face_hash_table: Value::hash_table(HashTableTest::Eq),
             face_realization: Default::default(),
+            face_change_count: 0,
             z_order: 0,
             undecorated: false,
             no_accept_focus: false,
@@ -9470,7 +9478,23 @@ impl FrameManager {
             next_navigation_intent_generation: std::num::NonZeroU64::MIN,
             pending_content_transition_intents: PendingContentTransitionIntents::default(),
             window_topology_generation: 1,
+            frame_scoped_face_change_count: 0,
             platform_colors: neomacs_display_protocol::PlatformColorMap::empty_arc(),
+        }
+    }
+
+    /// 记录一次仅影响指定子集帧的局部 face 变更，推进这些帧自身的局部代数并记入
+    /// `frame_scoped_face_change_count`，使其他无关帧的有效 face epoch 保持不变。
+    pub fn note_frame_scoped_face_change(&mut self, affected: &[FrameId]) {
+        if affected.is_empty() {
+            return;
+        }
+        self.frame_scoped_face_change_count =
+            self.frame_scoped_face_change_count.wrapping_add(1);
+        for &frame_id in affected {
+            if let Some(frame) = self.frames.get_mut(&frame_id) {
+                frame.face_change_count = frame.face_change_count.wrapping_add(1);
+            }
         }
     }
 

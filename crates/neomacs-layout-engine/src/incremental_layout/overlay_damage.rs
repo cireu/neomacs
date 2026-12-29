@@ -386,6 +386,90 @@ impl FaceOverlayCoverage {
         }
         Some((start.max(viewport_start), end))
     }
+
+    /// 合并同一帧内的「文本编辑脏区间」与「纯 face overlay 变更脏区间」：
+    /// `self` 为旧缓冲区坐标，`current` 为新缓冲区坐标，`edit_start..edit_end_new`
+    /// 为本次文本编辑区间（净长度变化 `char_delta`）。
+    ///
+    /// 对编辑区间之外的未改动 overlay，按 `char_delta` 做坐标投影配对；任何新增、删除、
+    /// 属性变化或端点漂移的 overlay 均并入返回的 `(union_start, union_end_new)`，确保
+    /// 其外侧的所有行在文本、属性与 overlay 上均完全未变。
+    pub(crate) fn damage_with_edit(
+        self,
+        current: Self,
+        edit_start: i64,
+        edit_end_new: i64,
+        char_delta: i64,
+    ) -> Option<(i64, i64)> {
+        let Self::Entries {
+            count: previous_count,
+            entries: previous,
+        } = self
+        else {
+            return None;
+        };
+        let Self::Entries {
+            count: current_count,
+            entries: current,
+        } = current
+        else {
+            return None;
+        };
+        let edit_end_old = edit_end_new - char_delta;
+        let project_old_to_new = |pos_old: i64| -> Option<i64> {
+            if pos_old <= edit_start {
+                Some(pos_old)
+            } else if pos_old >= edit_end_old {
+                Some(pos_old + char_delta)
+            } else {
+                None
+            }
+        };
+
+        let mut union_start = edit_start;
+        let mut union_end_new = edit_end_new;
+        let mut matched = [false; MAX_FACE_OVERLAYS];
+
+        for index in 0..current_count as usize {
+            let entry = current[index];
+            let mut found = false;
+            for (slot, retained) in matched
+                .iter_mut()
+                .zip(previous.iter().take(previous_count as usize))
+            {
+                if !*slot
+                    && retained.serial == entry.serial
+                    && retained.fingerprint == entry.fingerprint
+                    && project_old_to_new(retained.start) == Some(entry.start)
+                    && project_old_to_new(retained.end) == Some(entry.end)
+                {
+                    *slot = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if entry.start < edit_start {
+                    union_start = union_start.min(entry.start);
+                }
+                union_end_new = union_end_new.max(entry.end);
+            }
+        }
+        for (index, retained) in previous.iter().enumerate().take(previous_count as usize) {
+            if !matched[index] {
+                if retained.start < edit_start {
+                    union_start = union_start.min(retained.start);
+                }
+                let old_end_in_new = if retained.end >= edit_end_old {
+                    retained.end + char_delta
+                } else {
+                    edit_end_new
+                };
+                union_end_new = union_end_new.max(old_end_in_new);
+            }
+        }
+        Some((union_start, union_end_new))
+    }
 }
 
 #[cfg(test)]
@@ -451,5 +535,43 @@ mod tests {
     fn identical_coverage_declines() {
         let coverage = coverage(&[(1, 1, 2, 0x11), (2, 50, 51, 0x22)]);
         assert_eq!(coverage.damage(coverage, 1), None);
+    }
+
+    #[test]
+    fn damage_with_edit_unions_pyim_preview_without_widening_to_shifted_overlays() {
+        // 模拟 pyim-preview--refresh：在 [205, 206) 处插入 +1 字符变为 [205, 207)，
+        // 同时将 preview overlay 扩到 (205, 207)；下方未改动的 overlay 自动随文本平移 +1。
+        let previous = coverage(&[(1, 20, 30, 0x11), (7, 205, 206, 0x22), (9, 300, 310, 0x33)]);
+        let current = coverage(&[(1, 20, 30, 0x11), (7, 205, 207, 0x22), (9, 301, 311, 0x33)]);
+        assert_eq!(
+            previous.damage_with_edit(current, 205, 207, 1),
+            Some((205, 207)),
+            "仅编辑点处的 preview overlay 变化不应扩大到上下未改动 overlay"
+        );
+    }
+
+    #[test]
+    fn damage_with_edit_unions_concurrent_unrelated_overlay_motion() {
+        // 编辑发生于 205..207（+1 字符），同时括号高亮 overlay 从 (50, 51) 移至 (190, 191)。
+        let previous = coverage(&[(2, 50, 51, 0xAA), (7, 205, 206, 0x22)]);
+        let current = coverage(&[(2, 190, 191, 0xAA), (7, 205, 207, 0x22)]);
+        assert_eq!(
+            previous.damage_with_edit(current, 205, 207, 1),
+            Some((50, 207)),
+            "同帧伴随其他 face overlay 移动时，脏区间必须覆盖两者的完整并集"
+        );
+    }
+
+    #[test]
+    fn damage_with_edit_declines_unsupported_coverage() {
+        let entries = coverage(&[(7, 205, 207, 0x22)]);
+        assert_eq!(
+            FaceOverlayCoverage::Unsupported.damage_with_edit(entries, 205, 207, 1),
+            None
+        );
+        assert_eq!(
+            entries.damage_with_edit(FaceOverlayCoverage::Unsupported, 205, 207, 1),
+            None
+        );
     }
 }

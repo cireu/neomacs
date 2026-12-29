@@ -485,18 +485,20 @@ impl RetainedWindowKey {
     /// evaluator. A missing buffer falls back to zero ticks (it will not match a
     /// real retained key, so it harmlessly forces a full rebuild).
     pub(crate) fn from_params(
+        frame_id: neovm_core::window::FrameId,
         p: &WindowParams,
         layout_box: WindowLayoutBox,
         evaluator: &neovm_core::emacs_core::Context,
     ) -> Self {
         #[cfg(test)]
         RETAINED_WINDOW_KEY_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self::from_params_uncounted(p, layout_box, evaluator)
+        Self::from_params_uncounted(frame_id, p, layout_box, evaluator)
     }
 
     /// Same as [`Self::from_params`] without incrementing the test-only
     /// `RETAINED_WINDOW_KEY_BUILDS` probe (used by debug assertions).
     pub(crate) fn from_params_uncounted(
+        frame_id: neovm_core::window::FrameId,
         p: &WindowParams,
         layout_box: WindowLayoutBox,
         evaluator: &neovm_core::emacs_core::Context,
@@ -614,7 +616,7 @@ impl RetainedWindowKey {
                 p.window_system,
                 p.left_fringe_width,
             ),
-            face_change_count: evaluator.face_change_count(),
+            face_change_count: evaluator.frame_face_change_count(frame_id),
             display_vars: evaluator
                 .buffer_display_var_fingerprint(neovm_core::buffer::BufferId(p.buffer_id)),
             window_display_table: evaluator.window_display_table_fingerprint_by_window(
@@ -2591,6 +2593,57 @@ impl RetainedWindowMatrix {
         )
     }
 
+    /// 同帧同时发生文本/属性编辑与纯 face overlay 变化时（如 `pyim-preview--refresh`
+    /// 增删预览串并同步 `move-overlay`），取两类脏区间的并集走 `Sync` 局部重排，
+    /// 不再因 `edit` 与 `face_overlay` 互相排斥而退化为整窗全量重排。
+    pub(crate) fn edit_and_face_overlay_replay(
+        &self,
+        curr: &RetainedWindowKey,
+        edit_start: i64,
+        edit_end_new: i64,
+        char_delta: i64,
+    ) -> Option<ScrollReplay> {
+        if curr.show_trailing_whitespace {
+            return None;
+        }
+        let delta = WindowDelta::between(&self.key, curr);
+        if !delta.overlays_changed
+            || !(delta.text_changed || delta.properties_changed)
+            || delta.window_start_moved
+            || delta.structural_or_media_changed(self.has_media_content())
+        {
+            return None;
+        }
+        let (mut union_start, union_end_new) = self.key.face_overlay_coverage.damage_with_edit(
+            curr.face_overlay_coverage,
+            edit_start,
+            edit_end_new,
+            char_delta,
+        )?;
+        let union_end_old = union_end_new - char_delta;
+        if union_end_old < curr.window_start {
+            return None;
+        }
+        // 含长度变化的脏区间跨越 `window_start` 时保守回退全量重排（与 GNU GIVE_UP 15 一致）。
+        if char_delta != 0 && union_start < curr.window_start && curr.window_start < union_end_old {
+            return None;
+        }
+        if union_start < curr.window_start {
+            if char_delta != 0 && edit_start < curr.window_start {
+                return None;
+            }
+            union_start = curr.window_start;
+        }
+        self.localized_replay_with_source_proof(
+            curr,
+            EditReplayPositions::new(union_start, union_end_new, char_delta),
+            edit_sync::BelowReuse::Sync {
+                prove_fallback: false,
+            },
+            || EditReplaySourceProof::Rejected,
+        )
+    }
+
     fn localized_replay_with_source_proof(
         &self,
         curr: &RetainedWindowKey,
@@ -3253,4 +3306,46 @@ impl LayoutStats {
 #[cfg(test)]
 #[path = "incremental_layout/tests/edit_sync_lazy_proof_support.rs"]
 pub(crate) mod lazy_proof_test_support;
+
+#[cfg(test)]
+mod frame_face_isolation_tests {
+    #[test]
+    fn frame_scoped_face_change_does_not_invalidate_unrelated_parent_frame() {
+        use neovm_core::window::DisplayFrameManagerExt;
+
+        let mut eval = neovm_core::emacs_core::Context::new(
+            neovm_core::emacs_core::eval_hook_installers::install_eval_hooks(),
+        );
+        let buf_id = eval.buffer_manager_mut().create_buffer("*frame-iso*");
+        let parent_id = eval
+            .frame_manager_mut()
+            .create_frame("parent", 800, 600, buf_id);
+        let child_id = eval
+            .frame_manager_mut()
+            .create_frame("child", 300, 120, buf_id);
+
+        let parent_before = eval.frame_face_change_count(parent_id);
+        let child_before = eval.frame_face_change_count(child_id);
+
+        // 模拟 posframe 给 child frame 局部改背景色/边框色/字体：仅影响 child_id。
+        *eval.face_change_count_mut() += 1;
+        eval.note_frame_scoped_face_change(&[child_id]);
+
+        assert_eq!(
+            eval.frame_face_change_count(parent_id),
+            parent_before,
+            "child frame 的单帧 face 变更不得推进父帧的 frame_face_change_count"
+        );
+        assert_eq!(
+            eval.frame_face_change_count(child_id),
+            child_before + 1,
+            "受影响的 child frame 自身必须推进 frame_face_change_count"
+        );
+
+        // 模拟全局 load-theme / AllFrames face 变更：父帧与子帧都必须同步推进。
+        *eval.face_change_count_mut() += 1;
+        assert_eq!(eval.frame_face_change_count(parent_id), parent_before + 1);
+        assert_eq!(eval.frame_face_change_count(child_id), child_before + 2);
+    }
+}
 

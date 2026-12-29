@@ -582,6 +582,26 @@ impl Context {
         self.face_change_count
     }
 
+    /// 返回仅针对 `frame_id` 生效的 face 变更代数：
+    /// 全局 face 变更（`AllFrames` / `clear-face-cache`）对所有帧生效，
+    /// 而单帧作用域变更（如 child frame 局部改色/改字体）仅推进目标帧自身，不连坐父帧。
+    #[inline]
+    pub fn frame_face_change_count(&self, frame_id: FrameId) -> u64 {
+        let frames = self.frame_manager();
+        let global_only = self
+            .face_change_count
+            .wrapping_sub(frames.frame_scoped_face_change_count);
+        let local = frames.get(frame_id).map_or(0, |f| f.face_change_count);
+        global_only.wrapping_add(local)
+    }
+
+    /// 记录一次仅影响 `affected` 帧的局部 face 变更（配合全局 `face_change_count += 1` 使用）。
+    #[inline]
+    pub fn note_frame_scoped_face_change(&mut self, affected: &[FrameId]) {
+        self.frame_manager_mut()
+            .note_frame_scoped_face_change(affected);
+    }
+
     /// Bumped when a display-affecting variable changes.
     #[inline]
     pub fn display_var_change_count(&self) -> u64 {

@@ -102,6 +102,11 @@ impl FrameVisualHistories {
         self.by_frame.retain(|frame, _| live(*frame));
     }
 
+    /// 仅移除单个逻辑帧的视觉历史，不影响其他独立帧（如父帧与子帧互不连坐）。
+    pub(crate) fn remove(&mut self, frame_id: FrameId) {
+        self.by_frame.remove(&frame_id);
+    }
+
     /// Commit history only after the matching frame presentation has sealed.
     pub(crate) fn commit(&mut self, frame_id: FrameId, history: FrameVisualHistory) {
         self.by_frame.insert(frame_id, history);
