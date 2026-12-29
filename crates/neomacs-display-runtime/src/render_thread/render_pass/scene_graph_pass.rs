@@ -387,6 +387,8 @@ pub(super) fn render_unified_scene_graph(
         if pruned_dying || pruned_drifts || pruned_crossfades {
             render.compositor.current_scene_generation =
                 crate::render_thread::frame_state::next_scene_generation();
+            // 子帧动画收尾不代表父帧重排，同步清空父帧旧行脏区，防止调试屏假阳性重放。
+            render.compositor.current_row_damage = None;
         }
         render.mark_dirty();
     }

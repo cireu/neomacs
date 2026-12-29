@@ -62,6 +62,8 @@ impl GuiFrameRenderState {
             // after the fade rewrites it.
             self.compositor.current_scene_generation =
                 crate::render_thread::frame_state::next_scene_generation();
+            // 同步清空父帧上一轮残留行脏区，避免子帧隐藏后调试屏按新代数重复闪红。
+            self.compositor.current_row_damage = None;
             self.compositor
                 .pending_child_frame_removals_to_present
                 .push(frame_id);

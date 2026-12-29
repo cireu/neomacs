@@ -159,6 +159,24 @@ impl RowSceneNode {
             sub_scene,
         }
     }
+
+    /// 复用既有局部坐标 `Arc<SubScene>`，仅将行槽位与纵向屏幕坐标平移至新位置（零图元重构建）。
+    pub fn repositioned(&self, id: RowSceneId, bounds: Rect, clip_rect: Option<Rect>) -> Self {
+        let dy = bounds.y - self.bounds.y;
+        let primitives = if dy == 0.0 {
+            self.primitives.clone()
+        } else {
+            self.primitives.shifted_y(dy)
+        };
+        Self {
+            id,
+            content_hash: self.content_hash,
+            bounds,
+            clip_rect,
+            primitives,
+            sub_scene: Arc::clone(&self.sub_scene),
+        }
+    }
 }
 
 /// 文本线装饰样式（覆盖 GNU Emacs 全部 5 种下划线样式以及上划线/删除线）。
@@ -200,6 +218,39 @@ pub struct RowPrimitives {
     pub decorations: Vec<DecorationPrimitive>,
     /// 兼容保留的旧装饰矩形列表
     pub decoration_quads: Vec<QuadPrimitive>,
+}
+
+impl RowPrimitives {
+    /// 将行内原语的绝对 Y 坐标平移 `dy`（保留窗口级 `clip_rect` 不变），供平移行复用 `Arc<SubScene>` 时保持光标反色检索坐标一致。
+    pub fn shifted_y(&self, dy: f32) -> Self {
+        let mut out = self.clone();
+        for q in &mut out.bg_quads {
+            q.bounds.y += dy;
+        }
+        for q in &mut out.border_quads {
+            q.bounds.y += dy;
+        }
+        for img in &mut out.images {
+            img.dst_rect.y += dy;
+        }
+        for ext in &mut out.external_textures {
+            ext.dst_rect.y += dy;
+        }
+        for g in &mut out.text_glyphs {
+            g.y += dy;
+            g.baseline += dy;
+        }
+        for fr in &mut out.fringes {
+            fr.bounds.y += dy;
+        }
+        for d in &mut out.decorations {
+            d.y += dy;
+        }
+        for q in &mut out.decoration_quads {
+            q.bounds.y += dy;
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +463,9 @@ struct CachedRowSceneEntry {
 #[derive(Default)]
 pub struct RowSceneReuseCache {
     entries: FxHashMap<RowSceneId, CachedRowSceneEntry>,
+    /// 按 `(window_id, role, content_hash)` 建立的内容寻址二级索引：
+    /// 滚动或插删行导致行槽位与 `pixel_y` 变化时，可直接复用 `Arc<SubScene>`。
+    by_content: FxHashMap<(DisplayWindowId, GlyphRowRole, u64), Arc<RowSceneNode>>,
     last_font_gen: Option<FontCatalogGeneration>,
     last_faces_sig: u64,
 }
@@ -423,6 +477,7 @@ impl RowSceneReuseCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.by_content.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -555,6 +610,26 @@ fn hash_glyph(h: &mut FxHasher, row: &GlyphRow, g: &Glyph) {
 
 /// 在不执行整行 `FrameGlyph` 展开的情况下，直接对 `GlyphRow` 原数据计算结构内容哈希。
 /// 命中后整行直接 `Arc::clone` 复用，跳过整行物化与下游 GPU Instance 重编。
+/// 判断行内是否存在依赖绝对 `row.pixel_y` 换算局部 `clip_rect` 的纹理/Fringe 图元。
+///
+/// 普通正文行（字符、背景块、边框、装饰线）均由外层 `SceneNode::Clip(row.clip_rect)` 裁切，
+/// 其局部 `SubScene` 完全平移不变；仅含 Fringe 位图或媒体纹理的行保留对 `pixel_y` 的哈希依赖。
+#[inline]
+fn row_has_y_dependent_inner_clip(row: &GlyphRow) -> bool {
+    row.left_fringe_bitmap.is_some()
+        || row.right_fringe_bitmap.is_some()
+        || row.overlay_arrow_bitmap.is_some()
+        || row.glyphs.iter().flatten().any(|g| {
+            matches!(
+                g.glyph_type,
+                crate::GlyphType::Image { .. }
+                    | crate::GlyphType::Video { .. }
+                    | crate::GlyphType::Xwidget { .. }
+                    | crate::GlyphType::Surface { .. }
+            )
+        })
+}
+
 pub fn compute_glyph_row_hash(
     row: &GlyphRow,
     row_bounds: Rect,
@@ -569,7 +644,9 @@ pub fn compute_glyph_row_hash(
     row.reversed_p.hash(&mut h);
     row.start_col.hash(&mut h);
     hash_f32(&mut h, row.pixel_x);
-    hash_f32(&mut h, row.pixel_y);
+    if row_has_y_dependent_inner_clip(row) {
+        hash_f32(&mut h, row.pixel_y);
+    }
     hash_f32(&mut h, row.height_px);
     hash_f32(&mut h, row.line_spacing_px);
     hash_f32(&mut h, row.ascent_px);
@@ -971,6 +1048,8 @@ impl FrameDisplayState {
         let mut active_dynamic = ActiveDynamicSurfaces::default();
         let mut next_cache: FxHashMap<RowSceneId, CachedRowSceneEntry> =
             FxHashMap::with_capacity_and_hasher(reuse.entries.len().max(64), Default::default());
+        let mut next_by_content: FxHashMap<(DisplayWindowId, GlyphRowRole, u64), Arc<RowSceneNode>> =
+            FxHashMap::with_capacity_and_hasher(reuse.by_content.len().max(64), Default::default());
 
         // 1. 帧级背景块
         let mut background_quads = Vec::with_capacity(
@@ -1012,6 +1091,7 @@ impl FrameDisplayState {
             build_stats.total_rows += 1;
             if let Some(prev) = reuse.entries.get(&row_id)
                 && prev.node.content_hash == hash
+                && prev.row_bounds == bounds
             {
                 build_stats.reused_rows += 1;
                 frame_chrome.push(Arc::clone(&prev.node));
@@ -1154,9 +1234,22 @@ impl FrameDisplayState {
                         && prev.char_h_bits == char_h_bits
                 });
 
+                let row_y = if glyph_row.height_px > 0.0 {
+                    row_bounds.y + glyph_row.pixel_y
+                } else {
+                    row_bounds.y + row_idx as f32 * self.char_height
+                };
+                let row_h = if glyph_row.height_px > 0.0 {
+                    glyph_row.height_px
+                } else {
+                    self.char_height
+                };
+                let new_node_bounds = Rect::new(row_bounds.x, row_y, row_bounds.width, row_h);
+                let y_dependent_clip = row_has_y_dependent_inner_clip(glyph_row);
+
                 let mut computed_hash: Option<u64> = None;
-                let reused_node = if fast_ptr_hit {
-                    prev_entry.map(|p| &p.node)
+                let reused_node: Option<Arc<RowSceneNode>> = if fast_ptr_hit {
+                    prev_entry.map(|p| Arc::clone(&p.node))
                 } else {
                     let hash =
                         compute_glyph_row_hash(glyph_row, row_bounds, row_clip, char_w, self.char_height)
@@ -1164,8 +1257,25 @@ impl FrameDisplayState {
                     computed_hash = Some(hash);
                     if let Some(prev) = prev_entry
                         && prev.node.content_hash == hash
+                        && prev.row_pixel_y_bits == cur_pixel_y_bits
+                        && prev.row_bounds == row_bounds
+                        && prev.row_clip == row_clip
+                        && prev.node.bounds == new_node_bounds
                     {
-                        Some(&prev.node)
+                        Some(Arc::clone(&prev.node))
+                    } else if !y_dependent_clip
+                        && let Some(prev_node) =
+                            reuse.by_content.get(&(entry.window_id, glyph_row.role, hash))
+                        && prev_node.bounds.x.to_bits() == new_node_bounds.x.to_bits()
+                        && prev_node.bounds.width.to_bits() == new_node_bounds.width.to_bits()
+                        && prev_node.bounds.height.to_bits() == new_node_bounds.height.to_bits()
+                    {
+                        // 跨槽位/平移行内容寻址命中：复用局部 `Arc<SubScene>`，仅更新行槽位与纵向位置。
+                        Some(Arc::new(prev_node.repositioned(
+                            row_id,
+                            new_node_bounds,
+                            row_clip,
+                        )))
                     } else {
                         None
                     }
@@ -1193,7 +1303,7 @@ impl FrameDisplayState {
                         }
                     }
                     build_stats.reused_rows += 1;
-                    Arc::clone(prev_node)
+                    prev_node
                 } else {
                     let hash = computed_hash.unwrap_or_else(|| {
                         compute_glyph_row_hash(
@@ -1217,25 +1327,22 @@ impl FrameDisplayState {
                             &mut last_face,
                         );
                     });
-                    let row_y = if glyph_row.height_px > 0.0 {
-                        row_bounds.y + glyph_row.pixel_y
-                    } else {
-                        row_bounds.y + row_idx as f32 * self.char_height
-                    };
-                    let row_h = if glyph_row.height_px > 0.0 {
-                        glyph_row.height_px
-                    } else {
-                        self.char_height
-                    };
                     build_stats.rebuilt_rows += 1;
                     Arc::new(RowSceneNode::new(
                         row_id,
                         hash,
-                        Rect::new(row_bounds.x, row_y, row_bounds.width, row_h),
+                        new_node_bounds,
                         row_clip,
                         prims,
                     ))
                 };
+
+                if !y_dependent_clip {
+                    next_by_content.insert(
+                        (entry.window_id, glyph_row.role, node.content_hash),
+                        Arc::clone(&node),
+                    );
+                }
 
                 next_cache.insert(
                     row_id,
@@ -1277,6 +1384,7 @@ impl FrameDisplayState {
         }
 
         reuse.entries = next_cache;
+        reuse.by_content = next_by_content;
 
         // 4. 分割线、滚动条与光标
         let frame_borders = self
@@ -1773,7 +1881,85 @@ mod tests {
             scene2.windows[0].body_rows[1].bounds.y, 28.0,
             "行 pixel_y 位移后指针快路径必须失效并更新行几何"
         );
+        assert_eq!(scene2.windows[0].body_rows[1].primitives.text_glyphs[0].y, 28.0);
+        assert!(
+            Arc::ptr_eq(
+                &scene1.windows[0].body_rows[1].sub_scene,
+                &scene2.windows[0].body_rows[1].sub_scene
+            ),
+            "纯文本行仅发生 pixel_y 位移时应更新几何坐标并复用局部 Arc<SubScene>"
+        );
+        assert_eq!(scene2.build_stats.rebuilt_rows, 0);
+        assert_eq!(scene2.build_stats.reused_rows, 2);
+    }
+
+    #[test]
+    fn scene_ir_shifted_row_across_slots_keeps_content_hash_and_reuses_sub_scene() {
+        use crate::face::Face;
+        use crate::glyph_matrix::RowDamage;
+        use crate::types::Px;
+
+        let make_state = |rows_spec: &[(char, f32, RowDamage)]| {
+            let mut state = FrameDisplayState::new(80, 10, 8.0, 16.0);
+            state.faces.insert(FaceId::new(0), Face::new(FaceId::new(0)));
+            let mut matrix = GlyphMatrix::new(rows_spec.len(), 80);
+            for (r, &(ch, py, dmg)) in rows_spec.iter().enumerate() {
+                let row = MatrixRow::make_mut(&mut matrix.rows[r]);
+                row.enabled = true;
+                row.role = GlyphRowRole::Text;
+                row.pixel_y = py;
+                row.height_px = 16.0;
+                row.ascent_px = 12.0;
+                let mut g = Glyph::char(ch, FaceId::new(0), 0);
+                g.pixel_width = 8.0;
+                row.glyphs[1].push(g);
+                matrix.set_row_damage(r, dmg);
+            }
+            let bounds = Rect::new(0.0, 0.0, 640.0, 160.0);
+            state.window_matrices.push(WindowMatrixEntry {
+                window_id: DisplayWindowId::new(1),
+                matrix,
+                pixel_bounds: bounds,
+                text_pixel_bounds: bounds,
+                text_clip_bounds: Some(bounds),
+                selected: true,
+            });
+            state
+        };
+
+        let mut reuse = RowSceneReuseCache::new();
+        let scene1 = make_state(&[
+            ('A', 0.0, RowDamage::New),
+            ('B', 16.0, RowDamage::New),
+            ('C', 32.0, RowDamage::New),
+        ])
+        .to_scene(&mut reuse);
+
+        // 模拟向下滚 1 行：旧槽位 1('B')/2('C') 平移至新槽位 0/1，仅底部槽位 2('D') 新建。
+        let scene2 = make_state(&[
+            ('B', 0.0, RowDamage::ReusedShifted { dvpos: Px(-16.0) }),
+            ('C', 16.0, RowDamage::ReusedShifted { dvpos: Px(-16.0) }),
+            ('D', 32.0, RowDamage::New),
+        ])
+        .to_scene(&mut reuse);
+
+        assert_eq!(scene2.build_stats.reused_rows, 2);
         assert_eq!(scene2.build_stats.rebuilt_rows, 1);
-        assert_eq!(scene2.build_stats.reused_rows, 1);
+        assert_eq!(
+            scene1.windows[0].body_rows[1].content_hash,
+            scene2.windows[0].body_rows[0].content_hash
+        );
+        assert_eq!(
+            scene1.windows[0].body_rows[2].content_hash,
+            scene2.windows[0].body_rows[1].content_hash
+        );
+        assert!(Arc::ptr_eq(
+            &scene1.windows[0].body_rows[1].sub_scene,
+            &scene2.windows[0].body_rows[0].sub_scene
+        ));
+        assert_eq!(scene2.windows[0].body_rows[0].bounds.y, 0.0);
+        assert_eq!(scene2.windows[0].body_rows[0].primitives.text_glyphs[0].y, 0.0);
+        assert_eq!(scene2.windows[0].body_rows[1].bounds.y, 16.0);
+        assert_eq!(scene2.windows[0].body_rows[1].primitives.text_glyphs[0].y, 16.0);
     }
 }

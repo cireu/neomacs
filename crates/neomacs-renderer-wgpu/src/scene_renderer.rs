@@ -499,6 +499,16 @@ pub(crate) struct CachedCompiledRow {
     pub(crate) last_used_frame: u64,
 }
 
+/// Scene Graph v3 `CacheNode` 内容寻址查找键（与屏幕槽位 `slot` 解耦，平移行可零重编译命中）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CompiledNodeCacheKey {
+    pub(crate) resource_scope: u32,
+    pub(crate) scope_id: u64,
+    pub(crate) role: u8,
+    pub(crate) content_hash: u64,
+    pub(crate) subpixel: bool,
+}
+
 /// Scene Graph v3 `CacheNode` 零克隆缓存条目（内部持有 `Arc<CompiledRowChunk>`）。
 pub(crate) struct CachedCompiledNodeChunk {
     pub(crate) key: CompiledRowKey,
@@ -954,8 +964,7 @@ pub(crate) struct CachedStaticFramePlan {
 pub struct SceneRendererState {
     pub(crate) pipelines: ScenePipelines,
     pub row_cache: CompiledRowCache,
-    pub(crate) node_cache:
-        FxHashMap<neomacs_display_protocol::scene_graph::CacheKey, CachedCompiledNodeChunk>,
+    pub(crate) node_cache: FxHashMap<CompiledNodeCacheKey, CachedCompiledNodeChunk>,
     pub(crate) canvas_cache: CanvasTextureCache,
     pub(crate) offscreen_pool: LocalOffscreenPool,
     pub(crate) transform_buf: GrowableTransformStorageBuffer,

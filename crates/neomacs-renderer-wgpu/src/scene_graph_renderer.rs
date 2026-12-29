@@ -24,9 +24,10 @@ use crate::scene_helpers::{
     clipped_media_rect, inline_image_rect, textured_quad_vertices_tinted,
 };
 use crate::scene_renderer::{
-    BlurParamsUniform, CachedCompiledNodeChunk, CachedStaticFramePlan, CompiledRowChunk,
-    CompiledRowKey, GlyphInstance, QuadInstance, RowGlyphBucket, SceneRenderStats,
-    SceneRendererState, StaticFramePlanKey, compile_glyph_slice_into_buckets, rect_to_scissor,
+    BlurParamsUniform, CachedCompiledNodeChunk, CachedStaticFramePlan, CompiledNodeCacheKey,
+    CompiledRowChunk, CompiledRowKey, GlyphInstance, QuadInstance, RowGlyphBucket,
+    SceneRenderStats, SceneRendererState, StaticFramePlanKey, compile_glyph_slice_into_buckets,
+    rect_to_scissor,
 };
 use crate::vertex::GlyphVertex;
 use neomacs_display_protocol::frame_glyphs::{FringeBitmapKind, FringeSide, GlyphRowRole};
@@ -799,7 +800,14 @@ impl<'a> GraphCompileCtx<'a> {
                     scale_bits: self.scale_bits,
                     subpixel: subpx_ok,
                 };
-                let cached_arc = if let Some(entry) = self.sr.node_cache.get_mut(&c.key)
+                let lookup_key = CompiledNodeCacheKey {
+                    resource_scope: self.active_resource_scope.0,
+                    scope_id: c.key.scope_id,
+                    role: c.key.role,
+                    content_hash: c.content_hash,
+                    subpixel: subpx_ok,
+                };
+                let cached_arc = if let Some(entry) = self.sr.node_cache.get_mut(&lookup_key)
                     && entry.key == expected
                 {
                     entry.last_used_frame = self.current_frame;
@@ -827,7 +835,7 @@ impl<'a> GraphCompileCtx<'a> {
                     );
                     let final_gen = self.glyph_atlas.eviction_generation();
                     self.sr.node_cache.insert(
-                        c.key,
+                        lookup_key,
                         CachedCompiledNodeChunk {
                             key: CompiledRowKey {
                                 atlas_eviction_gen: final_gen,
@@ -2798,6 +2806,28 @@ mod tests {
         assert_eq!(s2.compiled_rows, 0);
         assert!(s2.uploaded_transform_bytes > 0);
         assert_eq!(s2.transform_only_frames_total, 1);
+
+        // 1.5 验证内容寻址平移行缓存命中：相同局部内容从 row_slot=0 (y=10) 平移至 row_slot=1 (y=26)，
+        // 新代数下跳过 transform_only 但 node_cache 仍零重编译命中（compiled_rows == 0, cached_rows == 1）。
+        let shifted_row = Arc::new(row.repositioned(
+            RowSceneId {
+                window_id: DisplayWindowId::new(1),
+                role: GlyphRowRole::Text,
+                row_slot: 1,
+            },
+            Rect::new(0.0, 26.0, 64.0, 16.0),
+            None,
+        ));
+        let mut b2_shift = SceneGraphBuilder::with_allocator(&mut alloc);
+        let r2_shift = b2_shift.emit_row_node(&shifted_row, 0.0);
+        let g2_shift = b2_shift.finish(&base, r2_shift, 44);
+        let s2_shift =
+            renderer.render_scene_graph(&target_view, &g2_shift, &mut atlas, mapping, true, None);
+        assert_eq!(
+            s2_shift.compiled_rows, 0,
+            "跨 row_slot 平移的同内容行必须命中 GPU node_cache，不得触发重编译"
+        );
+        assert_eq!(s2_shift.cached_rows, 1);
 
         // 2. 验证 A3：真实 BackdropNode 模糊 Pass 在单 CommandEncoder 下无验证错误完成提交
         let mut b3 = SceneGraphBuilder::new();
