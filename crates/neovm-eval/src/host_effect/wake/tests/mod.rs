@@ -318,5 +318,91 @@ fn negative_blind_no_receiver_sleep_reenters_wait_with_durable_service_ready() {
     );
 }
 
+#[test]
+fn main_loop_wake_notifier_wakes_control_wait_and_poller_latch() {
+    use neomacs_cml::WakeNotifier;
+
+    // 1. ControlWake 模式：后台线程调用 WakeNotifier::wake() 应以 MainMailboxReady 唤醒阻塞主线程。
+    let (wake, _) = ControlWake::paired();
+    let stage = stages(&wake);
+    let registration = wake.arm(ControlDestination::NativeMain).unwrap();
+    let owner = thread::spawn(move || registration.wait(ReadDeadline::Unbounded));
+    registered(&stage);
+
+    let notifier = MainLoopWakeNotifier::from_control(Arc::clone(&wake));
+    let worker = thread::spawn(move || notifier.wake());
+    worker.join().unwrap();
+    assert_eq!(
+        owner.join().unwrap(),
+        ControlWakeOutcome::ControlReady(ControlNudge::MainMailboxReady)
+    );
+
+    // 2. Backend 模式（NotificationLatch + polling::Poller）：应置位 latch 并唤醒 poller.wait。
+    let poller = Arc::new(polling::Poller::new().expect("test poller"));
+    let latch = Arc::new(NotificationLatch::new());
+    let notifier = MainLoopWakeNotifier::from_backend(Arc::clone(&latch), Some(Arc::clone(&poller)));
+    let poller_wait = Arc::clone(&poller);
+    let waiter = thread::spawn(move || {
+        let mut events = polling::Events::new();
+        poller_wait
+            .wait(&mut events, Some(Duration::from_secs(5)))
+            .expect("poller wait");
+    });
+    thread::sleep(Duration::from_millis(15));
+    notifier.wake();
+    waiter.join().unwrap();
+    assert!(latch.swap(false, Ordering::AcqRel));
+}
+
+#[test]
+fn incremental_wait_mailbox_dedups_and_wakes_via_view_ready_notifier() {
+    use neovm_edit::buffer::position::{EmacsBytePos, EmacsByteRange};
+    use neovm_edit::mv::HostEffectReq;
+    use neovm_value::value::buffer_vocab::BufferId;
+
+    let (wake, _) = ControlWake::paired();
+    let stage = stages(&wake);
+    let registration = wake.arm(ControlDestination::NativeMain).unwrap();
+    let owner = thread::spawn(move || registration.wait(ReadDeadline::Unbounded));
+    registered(&stage);
+
+    let main_wake: Arc<dyn neomacs_cml::WakeNotifier> =
+        Arc::new(MainLoopWakeNotifier::from_control(Arc::clone(&wake)));
+    let mailbox = Arc::new(IncrementalWaitMailbox::new(Some(main_wake)));
+    assert!(!mailbox.has_pending_host_effect());
+    assert!(!mailbox.has_pending_view_ready());
+
+    let buf_a = BufferId(101);
+    let buf_b = BufferId(202);
+    let req = HostEffectReq::NeedFontify(EmacsByteRange::new(
+        EmacsBytePos::new(0),
+        EmacsBytePos::new(128),
+    ));
+
+    // 去重验证：重复 push 相同 HostEffect 只保留一条。
+    mailbox.push_host_effect(buf_a, req);
+    mailbox.push_host_effect(buf_a, req);
+    assert!(mailbox.has_pending_host_effect());
+    assert_eq!(
+        owner.join().unwrap(),
+        ControlWakeOutcome::ControlReady(ControlNudge::MainMailboxReady)
+    );
+    assert_eq!(mailbox.pop_host_effect(), Some((buf_a, req)));
+    assert_eq!(mailbox.pop_host_effect(), None);
+    assert!(!mailbox.has_pending_host_effect());
+
+    // 通过 view_ready_notifier 适配器跨线程触发 ViewReady + 去重 + 弹出清零。
+    let view_wake = mailbox.view_ready_notifier(buf_b);
+    let worker = thread::spawn(move || {
+        view_wake.wake();
+        view_wake.wake();
+    });
+    worker.join().unwrap();
+    assert!(mailbox.has_pending_view_ready());
+    assert_eq!(mailbox.pop_view_ready(), Some(buf_b));
+    assert_eq!(mailbox.pop_view_ready(), None);
+    assert!(!mailbox.has_pending_view_ready());
+}
+
 #[path = "native.rs"]
 mod native;

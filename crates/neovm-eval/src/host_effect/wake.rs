@@ -1242,6 +1242,291 @@ impl Drop for NativeEndpoint {
     }
 }
 
+/// 将 `neomacs_cml::WakeNotifier` 桥接到主循环底层的 `NotificationLatch` /
+/// `polling::Poller` / `ControlWake` 唤醒通道。
+///
+/// 后台增量算子（`MvSlot` / `MvParkSlot` / `StandardParkSlot`）发布新结果或
+/// `HostEffectReq` 后调用 `wake()`，即可无锁置位锁存并立即唤醒阻塞在原生 OS
+/// `Poller` 或 `ControlWake` 上的主循环。
+#[derive(Clone, Debug)]
+pub struct MainLoopWakeNotifier {
+    target: MainLoopWakeTarget,
+}
+
+#[derive(Clone, Debug)]
+enum MainLoopWakeTarget {
+    Backend {
+        notification_pending: Arc<NotificationLatch>,
+        poller: Option<Arc<polling::Poller>>,
+    },
+    Control(Arc<ControlWake>),
+}
+
+impl MainLoopWakeNotifier {
+    /// 绑定到 `ProcessWaitBackend` 持有的 `NotificationLatch` 与可选原生 `Poller`。
+    #[inline]
+    pub fn from_backend(
+        notification_pending: Arc<NotificationLatch>,
+        poller: Option<Arc<polling::Poller>>,
+    ) -> Self {
+        Self {
+            target: MainLoopWakeTarget::Backend {
+                notification_pending,
+                poller,
+            },
+        }
+    }
+
+    /// 仅绑定到 `NotificationLatch`（无原生 `Poller` 时仍可置位并触发已挂载的 `ControlWake`）。
+    #[inline]
+    pub fn from_latch(notification_pending: Arc<NotificationLatch>) -> Self {
+        Self::from_backend(notification_pending, None)
+    }
+
+    /// 直接绑定到独立的 `ControlWake` 实例。
+    #[inline]
+    pub fn from_control(wake: Arc<ControlWake>) -> Self {
+        Self {
+            target: MainLoopWakeTarget::Control(wake),
+        }
+    }
+}
+
+impl neomacs_cml::WakeNotifier for MainLoopWakeNotifier {
+    fn wake(&self) {
+        match &self.target {
+            MainLoopWakeTarget::Backend {
+                notification_pending,
+                poller,
+            } => {
+                // `Release` 与 `ProcessWaitBackend` 中的 `swap(false, AcqRel)` 配对，
+                // 确保早于阻塞入口的唤醒也被持久记住而不会丢失。
+                notification_pending.store(true, Ordering::Release);
+                if notification_pending.control().is_some() {
+                    let _ = notification_pending.nudge(
+                        ControlDestination::NativeMain,
+                        ControlNudge::MainMailboxReady,
+                    );
+                    let _ = notification_pending.nudge(
+                        ControlDestination::IdleScheduler,
+                        ControlNudge::MainMailboxReady,
+                    );
+                }
+                if let Some(poller) = poller {
+                    let _ = poller.notify();
+                }
+            }
+            MainLoopWakeTarget::Control(wake) => {
+                let handle = wake.handle();
+                let _ = handle.nudge(
+                    ControlDestination::NativeMain,
+                    ControlNudge::MainMailboxReady,
+                );
+                let _ = handle.nudge(
+                    ControlDestination::IdleScheduler,
+                    ControlNudge::MainMailboxReady,
+                );
+            }
+        }
+    }
+}
+
+static_assertions::assert_impl_all!(MainLoopWakeNotifier: Send, Sync, Clone, std::fmt::Debug);
+
+/// 后台增量物化视图投递到主循环 Lisp 安全点的结构化通知。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncrementalHostNotice {
+    /// 后台纯只读计算遇到需要主线程 Elisp 介入的副作用请求（如 `jit-lock` / `:eval`）。
+    NeedHostEffect {
+        buffer_id: neovm_value::value::buffer_vocab::BufferId,
+        req: neovm_edit::mv::HostEffectReq,
+    },
+    /// 后台增量视口切片/视图块已就绪，提示主循环在 P5 渲染槽位触发重绘。
+    ViewReady {
+        buffer_id: neovm_value::value::buffer_vocab::BufferId,
+    },
+}
+
+#[derive(Default)]
+struct IncrementalMailboxQueues {
+    host_effects: std::collections::VecDeque<(
+        neovm_value::value::buffer_vocab::BufferId,
+        neovm_edit::mv::HostEffectReq,
+    )>,
+    view_ready: std::collections::VecDeque<neovm_value::value::buffer_vocab::BufferId>,
+    wake: Option<Arc<dyn neomacs_cml::WakeNotifier>>,
+}
+
+impl std::fmt::Debug for IncrementalMailboxQueues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncrementalMailboxQueues")
+            .field("host_effects_len", &self.host_effects.len())
+            .field("view_ready_len", &self.view_ready.len())
+            .field("has_wake", &self.wake.is_some())
+            .finish()
+    }
+}
+
+/// 线程安全的增量计算主循环信箱。
+///
+/// - 快路径判空完全无锁（两次 `AtomicBool::load(Acquire)`），供 `NonblockingPassInterp`
+///   零堆分配武装 P4 `IncrementalHostEffect` / P5 `IncrementalViewReady`；
+/// - 队列自动对重复条目去重，防止后台突发完成造成唤醒风暴；
+/// - 新条目入队时自动触发绑定的 [`neomacs_cml::WakeNotifier`] 唤醒睡眠中的主循环。
+#[derive(Debug)]
+pub struct IncrementalWaitMailbox {
+    host_effect_pending: AtomicBool,
+    view_ready_pending: AtomicBool,
+    queues: Mutex<IncrementalMailboxQueues>,
+}
+
+impl IncrementalWaitMailbox {
+    pub fn new(wake: Option<Arc<dyn neomacs_cml::WakeNotifier>>) -> Self {
+        Self {
+            host_effect_pending: AtomicBool::new(false),
+            view_ready_pending: AtomicBool::new(false),
+            queues: Mutex::new(IncrementalMailboxQueues {
+                host_effects: std::collections::VecDeque::new(),
+                view_ready: std::collections::VecDeque::new(),
+                wake,
+            }),
+        }
+    }
+
+    /// 重绑底层唤醒器（例如 zygote `fork()` 后延迟物化 `ProcessWaitBackend` 时调用）。
+    pub fn set_wake(&self, wake: Option<Arc<dyn neomacs_cml::WakeNotifier>>) {
+        let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        q.wake = wake;
+        let has_pending = !q.host_effects.is_empty() || !q.view_ready.is_empty();
+        let wake_now = if has_pending { q.wake.clone() } else { None };
+        drop(q);
+        if let Some(w) = wake_now {
+            w.wake();
+        }
+    }
+
+    /// 无锁快路径：是否存在待主线程安全点执行的 `HostEffectReq`（P4）。
+    #[inline(always)]
+    pub fn has_pending_host_effect(&self) -> bool {
+        self.host_effect_pending.load(Ordering::Acquire)
+    }
+
+    /// 无锁快路径：是否存在待主线程渲染刷新的 `ViewReady` 通知（P5）。
+    #[inline(always)]
+    pub fn has_pending_view_ready(&self) -> bool {
+        self.view_ready_pending.load(Ordering::Acquire)
+    }
+
+    /// 投递一条 `NeedHostEffect` 请求；若为新条目则自动唤醒主循环。
+    pub fn push_host_effect(
+        &self,
+        buffer_id: neovm_value::value::buffer_vocab::BufferId,
+        req: neovm_edit::mv::HostEffectReq,
+    ) {
+        let wake = {
+            let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            let inserted = if q.host_effects.contains(&(buffer_id, req)) {
+                false
+            } else {
+                q.host_effects.push_back((buffer_id, req));
+                true
+            };
+            self.host_effect_pending.store(true, Ordering::Release);
+            inserted.then(|| q.wake.clone()).flatten()
+        };
+        if let Some(w) = wake {
+            w.wake();
+        }
+    }
+
+    /// 投递一条 `ViewReady` 通知；若为新条目则自动唤醒主循环。
+    pub fn push_view_ready(&self, buffer_id: neovm_value::value::buffer_vocab::BufferId) {
+        let wake = {
+            let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            let inserted = if q.view_ready.contains(&buffer_id) {
+                false
+            } else {
+                q.view_ready.push_back(buffer_id);
+                true
+            };
+            self.view_ready_pending.store(true, Ordering::Release);
+            inserted.then(|| q.wake.clone()).flatten()
+        };
+        if let Some(w) = wake {
+            w.wake();
+        }
+    }
+
+    /// 弹出最早一条 `NeedHostEffect` 请求；队列清空时同步清零无锁标志。
+    pub fn pop_host_effect(
+        &self,
+    ) -> Option<(
+        neovm_value::value::buffer_vocab::BufferId,
+        neovm_edit::mv::HostEffectReq,
+    )> {
+        if !self.host_effect_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let item = q.host_effects.pop_front();
+        if q.host_effects.is_empty() {
+            self.host_effect_pending.store(false, Ordering::Release);
+        }
+        item
+    }
+
+    /// 弹出最早一条 `ViewReady` 通知；队列清空时同步清零无锁标志。
+    pub fn pop_view_ready(&self) -> Option<neovm_value::value::buffer_vocab::BufferId> {
+        if !self.view_ready_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let item = q.view_ready.pop_front();
+        if q.view_ready.is_empty() {
+            self.view_ready_pending.store(false, Ordering::Release);
+        }
+        item
+    }
+
+    /// 清空全部待处理增量通知。
+    pub fn clear(&self) {
+        let mut q = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        q.host_effects.clear();
+        q.view_ready.clear();
+        self.host_effect_pending.store(false, Ordering::Release);
+        self.view_ready_pending.store(false, Ordering::Release);
+    }
+
+    /// 生成绑定到指定 `buffer_id` 的 `WakeNotifier` 适配器。
+    ///
+    /// 可直接挂载至 `MvSlot::set_wake` / `MvParkSlot::attach_wake`：当后台 Rayon 切片完成时
+    /// 自动向信箱压入 `ViewReady { buffer_id }` 并经 `MainLoopWakeNotifier` 唤醒主循环。
+    pub fn view_ready_notifier(
+        self: &Arc<Self>,
+        buffer_id: neovm_value::value::buffer_vocab::BufferId,
+    ) -> Arc<dyn neomacs_cml::WakeNotifier> {
+        Arc::new(IncrementalViewWakeNotifier {
+            mailbox: Arc::clone(self),
+            buffer_id,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct IncrementalViewWakeNotifier {
+    mailbox: Arc<IncrementalWaitMailbox>,
+    buffer_id: neovm_value::value::buffer_vocab::BufferId,
+}
+
+impl neomacs_cml::WakeNotifier for IncrementalViewWakeNotifier {
+    fn wake(&self) {
+        self.mailbox.push_view_ready(self.buffer_id);
+    }
+}
+
+static_assertions::assert_impl_all!(IncrementalHostNotice: Copy, Send, Sync, std::fmt::Debug);
+static_assertions::assert_impl_all!(IncrementalWaitMailbox: Send, Sync, std::fmt::Debug);
+
 #[cfg(test)]
 #[path = "wake/tests/mod.rs"]
 mod tests;

@@ -42,7 +42,8 @@ use strum::{EnumString, IntoStaticStr};
 use crate::emacs_core::eval::data::process_spawn::SpawnedChild;
 use crate::emacs_core::eval::data::process_tls::TlsStream;
 use crate::host_effect::wake::{
-    ControlDestination, ControlNudge, ControlNudgeOutcome, NotificationLatch,
+    ControlDestination, ControlNudge, ControlNudgeOutcome, IncrementalHostNotice,
+    IncrementalWaitMailbox, MainLoopWakeNotifier, NotificationLatch,
 };
 use neovm_value::error::{EvalResult, Flow, LispCondition, signal};
 use neovm_value::gc_trace::GcTrace;
@@ -2085,7 +2086,18 @@ pub struct ProcessIdState {
     /// `RegisterWaitForSingleObject` 回调置位，供 `record_child_status_changes` O(1) 短路）。
     #[cfg(windows)]
     pub windows_child_exit_latch: Arc<AtomicBool>,
+    /// 后台增量物化视图与主循环等待循环之间的跨线程信箱（盒装在 `ProcessIdState` 内，
+    /// 对 `ProcessManager` / `Context` 内联布局保持严格 0 字节偏移）。
+    pub incremental_mailbox: Arc<IncrementalWaitMailbox>,
+    /// 可选的主循环 Lisp 安全点增量通知处理回调（由上层 `WindowManager` 或测试安装）。
+    pub incremental_notice_handler: Option<IncrementalNoticeHandler>,
 }
+
+/// 主循环在 Lisp 安全点处理后台增量通知（`NeedHostEffect` / `ViewReady`）的钩子。
+/// 返回 `Ok(true)` 表示需要触发一次 `redisplay`。
+pub type IncrementalNoticeHandler = Box<
+    dyn FnMut(&mut super::super::Context, IncrementalHostNotice) -> Result<bool, Flow> + Send,
+>;
 
 /// GNU `fd_callback_info[fd].thread`: the one Lisp thread whose waits may
 /// read a process's output, or none.  GNU sets it in exactly three places:
@@ -5163,6 +5175,13 @@ impl ProcessManager {
     }
 
     fn with_wait_backend(wait_backend: ProcessWaitBackend) -> Self {
+        let main_wake: Arc<dyn neomacs_cml::WakeNotifier> = Arc::new(
+            MainLoopWakeNotifier::from_backend(
+                Arc::clone(&wait_backend.notification_pending),
+                wait_backend.poller_arc(),
+            ),
+        );
+        let incremental_mailbox = Arc::new(IncrementalWaitMailbox::new(Some(main_wake)));
         Self {
             processes: FxHashMap::default(),
             deleted_processes: FxHashMap::default(),
@@ -5181,6 +5200,8 @@ impl ProcessManager {
                 last_process_redisplay: None,
                 #[cfg(windows)]
                 windows_child_exit_latch: Arc::new(AtomicBool::new(false)),
+                incremental_mailbox,
+                incremental_notice_handler: None,
             }),
             process_tick: 0,
             default_read_config: ProcessReadConfig::default(),
@@ -5200,6 +5221,76 @@ impl ProcessManager {
     pub(crate) fn ensure_wait_backend(&mut self) {
         if self.wait_backend.poller.is_none() {
             self.wait_backend = ProcessWaitBackend::new();
+            let main_wake: Arc<dyn neomacs_cml::WakeNotifier> = Arc::new(
+                MainLoopWakeNotifier::from_backend(
+                    Arc::clone(&self.wait_backend.notification_pending),
+                    self.wait_backend.poller_arc(),
+                ),
+            );
+            self.ids.incremental_mailbox.set_wake(Some(main_wake));
+        }
+    }
+
+    /// 获取与当前 `ProcessManager` 绑定的跨线程增量通知信箱。
+    #[inline]
+    pub fn incremental_mailbox(&self) -> &Arc<IncrementalWaitMailbox> {
+        &self.ids.incremental_mailbox
+    }
+
+    /// 构造指向当前主循环唤醒通道的 [`MainLoopWakeNotifier`]。
+    #[inline]
+    pub fn main_loop_wake_notifier(&self) -> MainLoopWakeNotifier {
+        MainLoopWakeNotifier::from_backend(
+            Arc::clone(&self.wait_backend.notification_pending),
+            self.wait_backend.poller_arc(),
+        )
+    }
+
+    /// 无锁快路径：是否有待主线程安全点执行的 `HostEffectReq`（P4）。
+    #[inline(always)]
+    pub fn has_pending_incremental_host_effect(&self) -> bool {
+        self.ids.incremental_mailbox.has_pending_host_effect()
+    }
+
+    /// 无锁快路径：是否有待主线程渲染刷新的 `ViewReady` 通知（P5）。
+    #[inline(always)]
+    pub fn has_pending_incremental_view_ready(&self) -> bool {
+        self.ids.incremental_mailbox.has_pending_view_ready()
+    }
+
+    /// 弹出最早一条待执行的 `HostEffectReq`。
+    #[inline]
+    pub fn pop_incremental_host_effect(
+        &self,
+    ) -> Option<(BufferId, neovm_edit::mv::HostEffectReq)> {
+        self.ids.incremental_mailbox.pop_host_effect()
+    }
+
+    /// 弹出最早一条待刷新的 `ViewReady` 通知。
+    #[inline]
+    pub fn pop_incremental_view_ready(&self) -> Option<BufferId> {
+        self.ids.incremental_mailbox.pop_view_ready()
+    }
+
+    /// 安装或替换主循环增量通知处理钩子，返回先前安装的钩子。
+    pub fn set_incremental_notice_handler(
+        &mut self,
+        handler: Option<IncrementalNoticeHandler>,
+    ) -> Option<IncrementalNoticeHandler> {
+        std::mem::replace(&mut self.ids.incremental_notice_handler, handler)
+    }
+
+    /// 临时取出增量通知处理钩子以在 `&mut Context` 安全点调用（配合 `restore_incremental_notice_handler`）。
+    #[inline]
+    pub fn take_incremental_notice_handler(&mut self) -> Option<IncrementalNoticeHandler> {
+        self.ids.incremental_notice_handler.take()
+    }
+
+    /// 归还临时取出的增量通知处理钩子；若回调期间已安装新钩子则保留新钩子。
+    #[inline]
+    pub fn restore_incremental_notice_handler(&mut self, handler: IncrementalNoticeHandler) {
+        if self.ids.incremental_notice_handler.is_none() {
+            self.ids.incremental_notice_handler = Some(handler);
         }
     }
 
