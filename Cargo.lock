@@ -4075,6 +4075,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "neomacs-inc"
+version = "0.0.22"
+dependencies = [
+ "neomacs-cml",
+ "neomacs-tagless",
+ "smallvec",
+]
+
+[[package]]
 name = "neomacs-infra"
 version = "0.0.22"
 dependencies = [
@@ -4552,6 +4561,8 @@ dependencies = [
  "libc",
  "malachite",
  "memchr",
+ "neomacs-cml",
+ "neomacs-inc",
  "neomacs-test-env",
  "neovm-value",
  "num_enum",

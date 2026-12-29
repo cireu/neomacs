@@ -1105,8 +1105,9 @@ pub struct TaggedHeap {
     /// 并发标记期（`concurrent_mark_running`）打开的多段黑分配 cons 区间快照
     /// `(start_addr, end_addr)`，用于关闭 region 时精确记录 `BlackBornRegion`（平时为空）。
     open_black_cons_intervals: Vec<(usize, usize)>,
-    /// 第一层粗域 One-Shot 分片原子版本号表（以 `Box` 托管，既保 64B 对齐又保持 `align_of::<TaggedHeap>() == 8`）。
-    pub(crate) watch_epochs: Box<watch_lot::DomainWatchEpochs>,
+    /// 第一层粗域 One-Shot 分片原子版本号表（以 `Arc` 托管，既保 64B 对齐与 `align_of::<TaggedHeap>() == 8`，
+    /// 又支持后台 Rayon worker 持 `Weak<DomainWatchEpochs>` 无锁无 TLS 跨线程判脏）。
+    pub(crate) watch_epochs: std::sync::Arc<watch_lot::DomainWatchEpochs>,
     /// 第二层 256 桶 ParkingLot 风格统一精确监听侧表（同时承载堆对象与 Symbol 三槽）。
     pub(crate) watch_lot: watch_lot::WatchParkingLot,
     /// JIT 内联分配新生 `ConsCell` 时单条 64-bit 写入的 `header + aux` 模板字（空闲期白，并发期黑）。
@@ -1353,7 +1354,7 @@ impl TaggedHeap {
             string_props: string_props::StringPropSideTable::new(),
             cons_next_interval: Cell::new(0),
             open_black_cons_intervals: Vec::new(),
-            watch_epochs: Box::new(watch_lot::DomainWatchEpochs::new()),
+            watch_epochs: std::sync::Arc::new(watch_lot::DomainWatchEpochs::new()),
             watch_lot: watch_lot::WatchParkingLot::new(),
             newborn_cons_header_word: Cell::new(ConsCell::CONS_WHITE_HEADER_WORD),
         };

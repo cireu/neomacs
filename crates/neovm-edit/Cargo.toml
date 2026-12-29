@@ -20,6 +20,8 @@ jit = ["neovm-value/jit"]
 redisplay-test-policy = []
 
 [dependencies]
+neomacs-cml.workspace = true
+neomacs-inc.workspace = true
 neovm-value = { path = "../neovm-value", default-features = false }
 crossbeam-channel.workspace = true
 libc.workspace = true

@@ -284,8 +284,9 @@ pub struct DisplayEpochSnapshot {
 
 /// 归属于单个 `TaggedHeap` 的第一层粗域 One-Shot 原子版本号表。
 ///
-/// 使用 `#[repr(align(64))]` 独占缓存行；在 `TaggedHeap` 内通过 `Box<DomainWatchEpochs>`
-/// 持有，以保持 `align_of::<TaggedHeap>() == 8` 的冻结布局契约。
+/// 使用 `#[repr(align(64))]` 独占缓存行；在 `TaggedHeap` 内通过 `Arc<DomainWatchEpochs>`
+/// 持有，既保持 `align_of::<TaggedHeap>() == 8` 的冻结布局契约，又允许后台线程持
+/// `Weak<DomainWatchEpochs>` 无锁、无 TLS 跨线程判脏。
 #[repr(align(64))]
 pub struct DomainWatchEpochs {
     /// Face 域分片版本号（供未来按地址分片精细校验）。
@@ -300,6 +301,8 @@ pub struct DomainWatchEpochs {
     pub category: AtomicU64,
     /// Invisibility 域全局版本号（`buffer-invisibility-spec`）。
     pub invisibility: AtomicU64,
+    /// 有界图打标溢出计数器（与 `DisplayWatchSnapshot::overflow_epoch` 同步，支持跨线程无 TLS 校验）。
+    pub overflow: AtomicU64,
 }
 
 impl Default for DomainWatchEpochs {
@@ -319,6 +322,7 @@ impl DomainWatchEpochs {
             display_global: AtomicU64::new(0),
             category: AtomicU64::new(0),
             invisibility: AtomicU64::new(0),
+            overflow: AtomicU64::new(0),
         }
     }
 
@@ -350,6 +354,43 @@ impl DomainWatchEpochs {
     #[inline(always)]
     pub fn invisibility_epoch(&self) -> u64 {
         self.invisibility.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn overflow_epoch(&self) -> u64 {
+        self.overflow.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn bump_overflow(&self) -> u64 {
+        self.overflow.fetch_add(1, Ordering::Release).wrapping_add(1)
+    }
+
+    /// 无锁、无 TLS 校验给定 `domains` 粗域与图打标溢出计数相对快照是否未变化。
+    #[inline]
+    pub fn unchanged_for(&self, domains: DomainMask, snap: &DisplayWatchSnapshot) -> bool {
+        if self.overflow_epoch() != snap.overflow_epoch {
+            return false;
+        }
+        if domains.contains(DomainMask::FACE) && self.face_global_epoch() != snap.epochs.face {
+            return false;
+        }
+        if domains.contains(DomainMask::DISPLAY)
+            && self.display_global_epoch() != snap.epochs.display
+        {
+            return false;
+        }
+        if domains.contains(DomainMask::CATEGORY)
+            && self.category_epoch() != snap.epochs.category
+        {
+            return false;
+        }
+        if domains.contains(DomainMask::INVISIBILITY)
+            && self.invisibility_epoch() != snap.epochs.invisibility
+        {
+            return false;
+        }
+        true
     }
 
     #[inline(always)]
@@ -1145,27 +1186,36 @@ impl DisplayWatchSnapshot {
 
 /// 粗细统一的 O(1) 依赖凭证与协作取消令牌：
 /// 同时涵括 Layer 1 零侧表静态粗域（`DomainMask`）与 Layer 2 动态精确 [`WatchSignal`]，
-/// 为复杂缓存（如 `QueryCache` / `BodyBlockModel`）与未来结构化并发 `WatchScope` 提供统一判脏接口。
+/// 为复杂缓存（如 `QueryCache` / `BodyBlockModel`）与结构化并发 `WatchScope` 提供统一判脏接口；
+/// 携带 `Weak<DomainWatchEpochs>` 支持在未安装 Lisp 堆 TLS 的后台线程（如 Rayon `MvComputePool`）
+/// 中通过 [`Self::is_valid_cross_thread`] 零锁安全判脏，且堆销毁后自动 fail-closed 判失效。
 #[derive(Clone, Debug)]
 pub struct WatchGuard {
     domains: DomainMask,
     domain_snap: DisplayWatchSnapshot,
+    epochs_ref: Option<std::sync::Weak<DomainWatchEpochs>>,
     signal: Option<(WatchSignal, u64)>,
 }
 
 impl WatchGuard {
-    /// 仅盯粗域（零堆分配）。
+    /// 仅盯粗域（未设粗域时不持有 `Weak`，零额外分配）。
     #[inline]
     pub fn domains_only(domains: DomainMask) -> Option<Self> {
         let domain_snap = DisplayWatchSnapshot::capture()?;
+        let epochs_ref = if domains.is_empty() {
+            None
+        } else {
+            super::gc_thread::current_watch_epochs_weak()
+        };
         Some(Self {
             domains,
             domain_snap,
+            epochs_ref,
             signal: None,
         })
     }
 
-    /// 仅盯精确 [`WatchSignal`]（抓取当前 `epoch` 作为基线）。
+    /// 仅盯精确 [`WatchSignal`]（抓取当前 `epoch` 作为基线，零粗域开销）。
     #[inline]
     pub fn from_signal(signal: WatchSignal) -> Self {
         let base_epoch = signal.epoch();
@@ -1176,18 +1226,25 @@ impl WatchGuard {
                 epochs: DisplayEpochSnapshot::default(),
                 overflow_epoch: 0,
             },
+            epochs_ref: None,
             signal: Some((signal, base_epoch)),
         }
     }
 
-    /// 粗细混合：抓取粗域快照并绑定精确信号基线。
+    /// 粗细混合：抓取粗域快照与跨线程弱引用，并绑定精确信号基线。
     #[inline]
     pub fn combined(domains: DomainMask, signal: WatchSignal) -> Option<Self> {
         let domain_snap = DisplayWatchSnapshot::capture()?;
+        let epochs_ref = if domains.is_empty() {
+            None
+        } else {
+            super::gc_thread::current_watch_epochs_weak()
+        };
         let base_epoch = signal.epoch();
         Some(Self {
             domains,
             domain_snap,
+            epochs_ref,
             signal: Some((signal, base_epoch)),
         })
     }
@@ -1198,7 +1255,7 @@ impl WatchGuard {
         self.signal.as_ref().map(|(sig, _)| sig)
     }
 
-    /// O(1) 统一判脏检查（同时覆盖精确信号与粗域掩码）。
+    /// 主线程 O(1) 统一判脏检查（同时覆盖精确信号与粗域掩码；未安装堆 TLS 时回退跨线程路径）。
     #[inline]
     pub fn is_valid(&self) -> bool {
         if let Some((sig, e0)) = &self.signal
@@ -1212,10 +1269,37 @@ impl WatchGuard {
         true
     }
 
-    /// 结构化并发协作取消语义别名（等价于 `!self.is_valid()`）。
+    /// 跨线程无锁、无 TLS 判脏检查（供 Rayon 等未安装 Lisp 堆 TLS 的工作线程调用）：
+    /// - 精确 [`WatchSignal`] 直接原子比对代际号；
+    /// - 粗域通过 `Weak<DomainWatchEpochs>::upgrade()` 无锁校验原子版本号；若所属堆已销毁则 fail-closed 返回 `false`。
+    #[inline]
+    pub fn is_valid_cross_thread(&self) -> bool {
+        if let Some((sig, e0)) = &self.signal
+            && sig.epoch() != *e0
+        {
+            return false;
+        }
+        if !self.domains.is_empty() {
+            let Some(epochs) = self.epochs_ref.as_ref().and_then(std::sync::Weak::upgrade) else {
+                return false;
+            };
+            if !epochs.unchanged_for(self.domains, &self.domain_snap) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 结构化并发协作取消语义别名（主线程等价于 `!self.is_valid()`）。
     #[inline(always)]
     pub fn is_cancelled(&self) -> bool {
         !self.is_valid()
+    }
+
+    /// 跨线程协作取消语义别名（等价于 `!self.is_valid_cross_thread()`）。
+    #[inline(always)]
+    pub fn is_cancelled_cross_thread(&self) -> bool {
+        !self.is_valid_cross_thread()
     }
 }
 

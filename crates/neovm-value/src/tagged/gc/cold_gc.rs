@@ -286,7 +286,7 @@ const _: () = {
                 + size_of::<super::string_props::StringPropSideTable>()
                 + size_of::<std::cell::Cell<usize>>()
                 + size_of::<Vec<(usize, usize)>>()
-                + size_of::<Box<super::watch_lot::DomainWatchEpochs>>()
+                + size_of::<std::sync::Arc<super::watch_lot::DomainWatchEpochs>>()
                 + size_of::<super::watch_lot::WatchParkingLot>()
                 + size_of::<std::cell::Cell<u64>>()
     );

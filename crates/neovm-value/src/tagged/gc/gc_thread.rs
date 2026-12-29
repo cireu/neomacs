@@ -2676,8 +2676,20 @@ pub fn current_watch_epochs() -> Option<*const super::watch_lot::DomainWatchEpoc
     if heap.is_null() {
         None
     } else {
-        // SAFETY: 堆安装期间 `watch_epochs` Box 堆指针稳定，所有字段均为原子 `AtomicU64`。
+        // SAFETY: 堆安装期间 `watch_epochs` Arc 堆指针稳定，所有字段均为原子 `AtomicU64`。
         Some(unsafe { &**std::ptr::addr_of!((*heap).watch_epochs) as *const _ })
+    }
+}
+
+/// 返回当前线程已安装 `TaggedHeap` 的粗域分片版本号表弱引用（供跨线程 `WatchGuard` 无 TLS 判脏）。
+#[inline]
+pub fn current_watch_epochs_weak() -> Option<std::sync::Weak<super::watch_lot::DomainWatchEpochs>> {
+    let heap = TAGGED_HEAP.with(Cell::get);
+    if heap.is_null() {
+        None
+    } else {
+        // SAFETY: 堆安装期间 `(*heap).watch_epochs` 有效，`Arc::downgrade` 仅执行原子计数递增。
+        Some(unsafe { std::sync::Arc::downgrade(&(*heap).watch_epochs) })
     }
 }
 
@@ -2705,11 +2717,15 @@ pub fn current_watch_overflow_epoch() -> u64 {
     WATCH_OVERFLOW_EPOCH.with(Cell::get)
 }
 
-/// 标记当前线程发生了一次有界图打标溢出（fail-closed 令外层显示快照拒绝缓存）。
+/// 标记当前线程发生了一次有界图打标溢出（fail-closed 令外层显示快照与跨线程守卫同时拒绝缓存）。
 #[cold]
 #[inline(never)]
 pub fn note_watch_graph_overflow() {
     WATCH_OVERFLOW_EPOCH.with(|c| c.set(c.get().wrapping_add(1)));
+    if let Some(epochs) = current_watch_epochs() {
+        // SAFETY: `epochs` 指向当前活跃堆的稳定 `DomainWatchEpochs`。
+        unsafe { (*epochs).bump_overflow() };
+    }
 }
 
 /// 快照当前堆的四域显示版本号（未安装堆时返回全 0）。
@@ -2727,11 +2743,11 @@ pub fn current_display_watch_snapshot() -> Option<super::watch_lot::DisplayWatch
     let heap_identity = current_tagged_heap_identity()?;
     let epochs = current_watch_epochs()?;
     // SAFETY: `epochs` 指向当前活跃堆的稳定 `DomainWatchEpochs`。
-    let snap = unsafe { (*epochs).snapshot() };
+    let (snap, overflow_epoch) = unsafe { ((*epochs).snapshot(), (*epochs).overflow_epoch()) };
     Some(super::watch_lot::DisplayWatchSnapshot {
         heap_identity,
         epochs: snap,
-        overflow_epoch: current_watch_overflow_epoch(),
+        overflow_epoch,
     })
 }
 
