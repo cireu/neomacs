@@ -75,6 +75,26 @@ fn with_display_runtime<R>(
     display_runtime(evaluator).map(|runtime| use_runtime(&runtime))
 }
 
+/// 为主循环安装生产级后台增量通知处理器（闭环 P4 `NeedHostEffect` 与 P5 `ViewReady`）。
+///
+/// 幂等：仅当尚未安装处理器时注册，不会覆盖测试注入的自定义处理器。
+fn ensure_incremental_notice_handler(evaluator: &mut Context) {
+    if let Some(existing) = evaluator.processes_mut().take_incremental_notice_handler() {
+        evaluator
+            .processes_mut()
+            .restore_incremental_notice_handler(existing);
+        return;
+    }
+    evaluator
+        .processes_mut()
+        .set_incremental_notice_handler(Some(Box::new(|eval, notice| {
+            let Some(runtime) = display_runtime(eval) else {
+                return Ok(false);
+            };
+            runtime.handle_incremental_notice(eval, notice)
+        })));
+}
+
 /// Run an out-of-pass GNU `update_menu_bar`/`update_tool_bar` collection (the
 /// GUI publish path) against the World's retained bar items, the same caches
 /// the layout pass uses, so neither side re-runs item Lisp the other already
@@ -139,6 +159,8 @@ pub(super) fn install_gui_display_idle_maintenance(
     ) -> neomacs_display_runtime::redisplay::AuxiliaryCoverageDelivery
     + 'static,
 ) {
+    ensure_display_runtime(evaluator);
+    ensure_incremental_notice_handler(evaluator);
     evaluator.display_idle_maintenance_fn = Some(Box::new(move |eval| {
         with_display_runtime(eval, |runtime| {
             runtime.maintain_scroll_coverage_with_delivery(eval, &deliver)
@@ -187,6 +209,7 @@ pub fn layout_frame_display_state(
         0,
     );
     ensure_display_runtime(evaluator);
+    ensure_incremental_notice_handler(evaluator);
     let runtime = display_runtime(evaluator)?;
     runtime.prepare_frame(evaluator, frame_id, purpose)
 }

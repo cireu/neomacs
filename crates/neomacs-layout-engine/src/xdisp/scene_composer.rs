@@ -1,0 +1,2114 @@
+//! 新一代直出 Scene IR 帧组装器（[`XdispSceneComposer`]）。
+//!
+//! 彻底绕过 16 万行旧 `LayoutEngine`、`GlyphMatrix` 双矩阵与 `FrameDisplayState::to_scene()`，
+//! 直接由 [`WindowManager`]（CML 三桶增量状态 + `BodyView` 并行 Rayon `Arc<SubScene>`）
+//! 组装不可变 [`Arc<FrameScene>`] 并通过 [`SealedFramePresentation::seal_with_scene`] 直通 GPU。
+
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use neomacs_display_protocol::cursor::CursorStyle;
+use neomacs_display_protocol::face::{BasicFaceId, Face, FrameFaceMap};
+use neomacs_display_protocol::font::{
+    CharFontTable, FontCatalogGeneration, ResolvedFontTable, ShapedClusterTable,
+};
+use neomacs_display_protocol::frame_chrome::PresentationId;
+use neomacs_display_protocol::frame_glyphs::{
+    DisplaySlotId, GlyphRowRole, PhysCursor, PresentedCellOrigin, PresentedWindowGeometry,
+    PresentedWindowRegions, WindowCursor, WindowInfo,
+};
+use neomacs_display_protocol::FrameRect;
+use neomacs_display_protocol::glyph_matrix::{
+    CursorItem, CursorItemRole, FrameDisplayState, FringeBitmapTable,
+};
+use neomacs_display_protocol::posn_object_extent::PosnPointRole;
+use neomacs_display_protocol::presentation_origin::BufferModiff;
+use neomacs_display_protocol::presented_frame::{ParentFrameRect, PresentedFramePlacement};
+use neomacs_display_protocol::presented_pointer::{
+    PresentedHitIndex, PresentedHitRegion, PresentedRegionKind,
+};
+use neomacs_display_protocol::scene_ir::{
+    ActiveDynamicSurfaces, FrameScene, FrameSceneResources, QuadPrimitive, RowPrimitives,
+    RowSceneId, RowSceneNode, SceneBuildStats, SceneTextGlyph, WindowSceneNode,
+};
+use neomacs_display_protocol::types::{Color, DisplayFrameId, DisplayWindowId, FaceId, Point, Rect, Size};
+use neomacs_display_protocol::SealedFramePresentation;
+use neomacs_inc::IncSignal;
+use neovm_core::buffer::position::{CharPos0, LispCharPos1};
+use neovm_core::buffer::{BufferId, BufferSnapshot, EmacsBytePos, EmacsByteRange, Lsn};
+use neovm_core::emacs_core::eval::Context;
+use neovm_core::emacs_core::intern::intern;
+use neovm_core::emacs_core::Value;
+use neovm_core::mv::TreeDemand;
+use neovm_core::sum_tree::Bias;
+use neovm_core::window::display::WindowDisplayContextExt;
+use neovm_core::window::{
+    DisplayFrameExt, DisplayFrameManagerExt, DisplayPointSnapshot, DisplayRowSnapshot, FrameId,
+    LogicalCursorDimensions, PresentedBodyRowSnapshot, WindowCursorKind, WindowCursorPos,
+    WindowCursorSnapshot, WindowDisplaySnapshot, WindowId, WindowPresentationSnapshot,
+};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+
+use crate::display_row::face_state::resolved_display_row_face;
+use crate::font::metrics::{
+    FontMetricsService, realize_face_map_primary_fonts, realize_scene_char_fonts,
+    service_desktop_font_render_options,
+};
+use crate::font::sizing::FontSizing;
+use crate::incremental_layout::LayoutStats;
+use crate::neovm_bridge::{
+    FaceResolver, ResolvedFace, frame_params_from_neovm, visible_display_value,
+};
+
+use super::body_view::{
+    BlockSlot, BodyByteDim, BodyLayoutContext, BodyStyleEntry, BodyStylePalette,
+};
+use super::iterator::LineWrapMode;
+use super::window_manager::{
+    FrameSharedInput, WindowEvalInput, WindowEvalOutput, WindowManager,
+};
+
+/// 单帧直出 Scene IR 制备结果（供 [`RedisplayRuntime::prepare_frame`] 包装为 `PreparedFrameDisplay`）。
+pub struct PreparedSceneFrame {
+    pub sealed: SealedFramePresentation,
+    pub selected_window_chrome_generated: bool,
+    pub stats: LayoutStats,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PaletteCacheKey {
+    face_change_count: u64,
+    font_catalog_gen: FontCatalogGeneration,
+    font_pixel_size_bits: u32,
+    char_width_bits: u32,
+    char_height_bits: u32,
+    default_bg: u32,
+    default_fg: u32,
+}
+
+/// 每 Frame 跨帧共享的字体、Face 映射与只读调色板缓存（仅在主题/字号/字体目录变更时重建）。
+struct CachedFramePalette {
+    key: PaletteCacheKey,
+    palette: Arc<BodyStylePalette>,
+    faces: FrameFaceMap,
+    fonts: ResolvedFontTable,
+    char_fonts: CharFontTable,
+    default_bg: Color,
+    default_fg: Color,
+    fringe_bg: Color,
+    cursor_bg: Color,
+    cursor_fg: Color,
+    mode_line_active_style: BodyStyleEntry,
+    mode_line_inactive_style: BodyStyleEntry,
+    border_color: Color,
+    /// 记录已全部登记过 ASCII 字符位掩码的 Face，稳态帧直接跳过重复查表。
+    known_ascii_masks: FxHashMap<FaceId, [u64; 2]>,
+    known_non_ascii: FxHashSet<(FaceId, char)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ChromeCacheKey {
+    window_id: DisplayWindowId,
+    text_hash: u64,
+    is_selected: bool,
+    width_bits: u32,
+    y_bits: u32,
+    palette_hash: u64,
+}
+
+/// 直出 Scene IR 帧组装器（由 `RedisplayRuntime` 独占持有，跨帧复用调色板、字体表与 Chrome 缓存）。
+pub struct XdispSceneComposer {
+    palette_cache: FxHashMap<FrameId, CachedFramePalette>,
+    chrome_row_cache: FxHashMap<ChromeCacheKey, Arc<RowSceneNode>>,
+    last_layout_stats: LayoutStats,
+    frame_seq: u64,
+}
+
+impl Default for XdispSceneComposer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XdispSceneComposer {
+    pub fn new() -> Self {
+        Self {
+            palette_cache: FxHashMap::default(),
+            chrome_row_cache: FxHashMap::default(),
+            last_layout_stats: LayoutStats::default(),
+            frame_seq: 0,
+        }
+    }
+
+    #[inline]
+    pub fn last_layout_stats(&self) -> &LayoutStats {
+        &self.last_layout_stats
+    }
+
+    /// 清理已关闭 Frame 的调色板与 Chrome 行缓存。
+    pub fn retain_live_frames(&mut self, live_frames: &[FrameId]) {
+        self.palette_cache.retain(|fid, _| live_frames.contains(fid));
+        if self.chrome_row_cache.len() > 256 {
+            self.chrome_row_cache.clear();
+        }
+    }
+
+    /// 执行一次完整 GUI 帧制备：
+    /// 1. 同步帧 Face / 字体调色板（稳态 O(1) 缓存命中）；
+    /// 2. 经 `WindowManager::eval_frame`（1ms 预算 + Rayon 多核）并行产出所有叶窗口 `BodyView`；
+    /// 3. 直接零拷贝挂载 Rayon 预构建的 `Arc<SubScene>` 组装 [`FrameScene`]；
+    /// 4. 格式化并缓存 mode-line，回写 `window-start`/`window-end` 并登记 `presentation_id`；
+    /// 5. 通过 [`SealedFramePresentation::seal_with_scene`] 封装直通 GPU。
+    pub fn prepare_frame_scene(
+        &mut self,
+        evaluator: &mut Context,
+        wm: &mut WindowManager,
+        font_metrics: &mut FontMetricsService,
+        font_sizing: FontSizing,
+        frame_id: FrameId,
+    ) -> Option<PreparedSceneFrame> {
+        let t_start = Instant::now();
+        let mut stats = LayoutStats::default();
+
+        // 1. 同步运行时 Face 表，检查帧存活性并读取帧基础几何
+        evaluator.sync_runtime_faces_for_frame(frame_id);
+        let frame_snapshot = {
+            let frame = evaluator.frame_manager().get(frame_id)?;
+            if frame.effective_window_system().is_none() {
+                return None;
+            }
+            let vars = evaluator.variables();
+            let params = frame_params_from_neovm(frame, evaluator.face_table(), vars);
+            FrameMetaSnapshot {
+                width_px: (frame.width as f32).max(1.0),
+                height_px: (frame.height as f32).max(1.0),
+                char_width: frame.char_width.max(1.0),
+                char_height: frame.char_height.max(1.0),
+                font_pixel_size: frame.font_pixel_size.max(6.0),
+                selected_window: frame.selected_window,
+                window_system: frame
+                    .effective_window_system()
+                    .and_then(|v| v.as_bare_symbol_name().map(str::to_owned)),
+                parent_frame: frame.parent_frame.as_frame_id().map(DisplayFrameId::new),
+                left_pos: frame.left_pos as f32,
+                top_pos: frame.top_pos as f32,
+                z_order: frame.z_order,
+                default_bg_pixel: params.background,
+                default_fg_pixel: evaluator
+                    .face_table()
+                    .get_fixed(&crate::fixed_symbols::DEFAULT_FACE)
+                    .and_then(|f| f.foreground)
+                    .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))
+                    .unwrap_or(0x0000_0000),
+                vertical_border_fg: params.vertical_border_fg,
+                near_same_threshold: params.face_near_same_color_threshold,
+            }
+        };
+
+        // 2. 构建或复用该 Frame 的字体度量与只读 Face 调色板
+        let face_change_count = evaluator.face_change_count();
+        let font_catalog_gen = font_metrics.font_catalog_generation();
+        let palette_key = PaletteCacheKey {
+            face_change_count,
+            font_catalog_gen,
+            font_pixel_size_bits: frame_snapshot.font_pixel_size.to_bits(),
+            char_width_bits: frame_snapshot.char_width.to_bits(),
+            char_height_bits: frame_snapshot.char_height.to_bits(),
+            default_bg: frame_snapshot.default_bg_pixel,
+            default_fg: frame_snapshot.default_fg_pixel,
+        };
+        let need_rebuild_palette = self
+            .palette_cache
+            .get(&frame_id)
+            .is_none_or(|c| c.key != palette_key);
+        if need_rebuild_palette {
+            let built = build_frame_palette(
+                evaluator,
+                font_metrics,
+                font_sizing,
+                &frame_snapshot,
+                palette_key,
+            );
+            self.palette_cache.insert(frame_id, built);
+        }
+
+        let (
+            palette_arc,
+            palette_hash,
+            default_bg,
+            default_fg,
+            fringe_bg,
+            cursor_bg,
+            cursor_fg,
+            mode_line_active_style,
+            mode_line_inactive_style,
+            border_color,
+            line_h,
+            char_w,
+            ascent,
+        ) = {
+            let cached = self.palette_cache.get(&frame_id)?;
+            (
+                Arc::clone(&cached.palette),
+                cached.palette.semantic_hash,
+                cached.default_bg,
+                cached.default_fg,
+                cached.fringe_bg,
+                cached.cursor_bg,
+                cached.cursor_fg,
+                cached.mode_line_active_style,
+                cached.mode_line_inactive_style,
+                cached.border_color,
+                cached.palette.line_height.max(1.0),
+                cached.palette.char_width.max(1.0),
+                cached.palette.ascent.max(1.0),
+            )
+        };
+
+        // 3. 收集全部活体叶窗口，并收割死帧/死窗/死缓冲防止后台 Rayon 泄漏
+        let live_frame_ids: Vec<FrameId> = evaluator.frame_manager().frame_list();
+        self.retain_live_frames(&live_frame_ids);
+        wm.retain_live_frames(&live_frame_ids);
+        wm.retain_live_buffers(|bid| evaluator.edit.buffers.get(bid).is_some());
+
+        let leaf_ids: Vec<WindowId> = evaluator
+            .frame_manager()
+            .leaf_window_paths(frame_id)
+            .map(|paths| paths.into_iter().map(|(wid, _)| wid).collect())
+            .unwrap_or_else(|| vec![frame_snapshot.selected_window]);
+        wm.retain_live_windows_for_frame(frame_id, &leaf_ids);
+
+        // 若有待展示的 echo message，确保 echo 缓冲区已准备就绪
+        let has_current_message = evaluator.has_current_message();
+        if has_current_message {
+            evaluator.ensure_echo_area_buffers();
+        }
+        let echo_display_buf = if has_current_message {
+            evaluator.echo_area_display_buffer()
+        } else {
+            None
+        };
+
+        // 收集各叶窗口元数据并构造 `WindowEvalInput`
+        let mode_line_format_sym = intern("mode-line-format");
+        let truncate_lines_sym = intern("truncate-lines");
+        let word_wrap_sym = intern("word-wrap");
+        let tab_width_sym = intern("tab-width");
+
+        let mut win_specs: Vec<WindowSpec> = Vec::with_capacity(leaf_ids.len());
+        let mut eval_inputs: Vec<(WindowId, WindowEvalInput)> = Vec::with_capacity(leaf_ids.len());
+
+        let t_snap0 = Instant::now();
+        for &wid in &leaf_ids {
+            let (
+                is_minibuffer,
+                is_selected,
+                win_bounds,
+                raw_buf_id,
+                raw_start_char,
+                raw_win_point,
+                left_fringe_px,
+                right_fringe_px,
+            ) = {
+                let Some(frame) = evaluator.frame_manager().get(frame_id) else {
+                    return None;
+                };
+                let is_mini = frame.minibuffer_window == Some(wid);
+                let is_sel = frame.selected_window == wid;
+                let Some(win) = frame.find_window(wid) else {
+                    continue;
+                };
+                let Some(bid) = win.buffer_id() else {
+                    continue;
+                };
+                let b = win.bounds();
+                let start_c = win
+                    .window_start()
+                    .map(|p| p.to_one_based_usize().saturating_sub(1))
+                    .unwrap_or(0);
+                let wpt = match win {
+                    neovm_core::window::Window::Leaf { point, .. } => {
+                        point.to_one_based_usize().saturating_sub(1)
+                    }
+                    _ => 0,
+                };
+                let (lf, rf) = if is_mini {
+                    (0.0f32, 0.0f32)
+                } else {
+                    let disp = win.display();
+                    let raw_l = disp.map_or(-1, |d| d.left_fringe_width);
+                    let raw_r = disp.map_or(-1, |d| d.right_fringe_width);
+                    let def_l = frame
+                        .known_parameter(neovm_core::window::FrameParam::LeftFringe)
+                        .and_then(|v| v.as_fixnum())
+                        .map_or(8, |n| n.max(0) as i32);
+                    let def_r = frame
+                        .known_parameter(neovm_core::window::FrameParam::RightFringe)
+                        .and_then(|v| v.as_fixnum())
+                        .map_or(8, |n| n.max(0) as i32);
+                    let l = if raw_l < 0 { def_l } else { raw_l } as f32;
+                    let r = if raw_r < 0 { def_r } else { raw_r } as f32;
+                    (l, r)
+                };
+                (
+                    is_mini,
+                    is_sel,
+                    Rect::new(
+                        b.x.max(0.0),
+                        b.y.max(0.0),
+                        b.width.max(0.0),
+                        b.height.max(0.0),
+                    ),
+                    bid,
+                    start_c,
+                    wpt,
+                    lf,
+                    rf,
+                )
+            };
+
+            let mini_active = is_minibuffer && evaluator.minibuffer_window_is_active(wid);
+            let is_echo_display = is_minibuffer && !mini_active && echo_display_buf.is_some();
+            let buf_id = if is_echo_display {
+                echo_display_buf.unwrap_or(raw_buf_id)
+            } else {
+                raw_buf_id
+            };
+
+            // 判断是否显示 mode-line（普通窗且 mode-line-format 非 nil 且高度足够）
+            let has_mode_line = if is_minibuffer {
+                false
+            } else {
+                let fmt = evaluator
+                    .buffer_manager()
+                    .get(buf_id)
+                    .and_then(|b| b.buffer_local_value_id(mode_line_format_sym))
+                    .or_else(|| visible_display_value(evaluator, buf_id, mode_line_format_sym))
+                    .unwrap_or(Value::NIL);
+                !fmt.is_nil() && win_bounds.height >= line_h * 1.5
+            };
+            let mode_line_h = if has_mode_line {
+                line_h.min(win_bounds.height)
+            } else {
+                0.0
+            };
+            let body_h = (win_bounds.height - mode_line_h).max(0.0);
+            let (lf_w, rf_w) = if !is_minibuffer && win_bounds.width > left_fringe_px + right_fringe_px + char_w * 2.0 {
+                (left_fringe_px, right_fringe_px)
+            } else {
+                (0.0, 0.0)
+            };
+            let left_fringe_rect = (lf_w > 0.0 && body_h > 0.0)
+                .then(|| Rect::new(win_bounds.x, win_bounds.y, lf_w, body_h));
+            let text_body = Rect::new(
+                win_bounds.x + lf_w,
+                win_bounds.y,
+                (win_bounds.width - lf_w - rf_w).max(0.0),
+                body_h,
+            );
+            let right_fringe_rect = (rf_w > 0.0 && body_h > 0.0)
+                .then(|| Rect::new(text_body.right(), win_bounds.y, rf_w, body_h));
+            let mode_line_rect = if mode_line_h > 0.0 {
+                Some(Rect::new(
+                    win_bounds.x,
+                    win_bounds.y + body_h,
+                    win_bounds.width,
+                    mode_line_h,
+                ))
+            } else {
+                None
+            };
+
+            // 读取折行与 Tab 宽度设置
+            let truncate_lines = visible_display_value(evaluator, buf_id, truncate_lines_sym)
+                .is_some_and(|v| !v.is_nil());
+            let word_wrap = visible_display_value(evaluator, buf_id, word_wrap_sym)
+                .is_some_and(|v| !v.is_nil());
+            let wrap_mode = if truncate_lines {
+                LineWrapMode::Truncate
+            } else if word_wrap {
+                LineWrapMode::WordWrap
+            } else {
+                LineWrapMode::WindowWrap
+            };
+            let tab_width = visible_display_value(evaluator, buf_id, tab_width_sym)
+                .and_then(|v| v.as_fixnum())
+                .map(|n| n.clamp(1, 64) as u16)
+                .unwrap_or(8);
+
+            let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
+                continue;
+            };
+            let total_bytes = buf.total_emacs_byte_end_pos().get();
+            let total_chars = buf.total_char_end_pos().get();
+            let buf_modiff = buf.modified_tick() as u64;
+            let buf_name = buf.name_runtime_string_owned();
+            let buf_file_name = buf
+                .file_name_runtime_string_owned()
+                .unwrap_or_default();
+            let buf_modified = buf.modified_tick() > 0;
+
+            // 选中窗使用 buffer 的 live point，非选中窗使用窗口记录的 point（echo 区无光标）
+            let point_char = if is_echo_display {
+                0
+            } else if is_selected {
+                buf.point_char_pos().get().min(total_chars)
+            } else {
+                raw_win_point.min(total_chars)
+            };
+            let point_byte = if is_echo_display {
+                0
+            } else {
+                buf.char_pos_to_emacs_byte_pos_clamped_no_alloc(CharPos0::new(point_char))
+                    .get()
+                    .min(total_bytes)
+            };
+
+            let mut start_char = if is_echo_display {
+                0
+            } else {
+                raw_start_char.min(total_chars)
+            };
+            let mut start_byte = buf
+                .char_pos_to_emacs_byte_pos_clamped_no_alloc(CharPos0::new(start_char))
+                .get()
+                .min(total_bytes);
+
+            // 若 point 跑到 window_start 之前，立即按行首回拉（避免光标滚出视口上方）
+            let mut start_adjusted = false;
+            if !is_echo_display && point_byte < start_byte {
+                let snap_tmp = buf.capture_snapshot();
+                start_byte = snap_tmp
+                    .text
+                    .prev_newline(point_byte, 0)
+                    .map_or(0, |nl| nl + 1);
+                start_char = if snap_tmp.is_all_ascii() || !snap_tmp.is_multibyte() {
+                    start_byte
+                } else {
+                    snap_tmp.text.byte_to_char(start_byte)
+                };
+                start_adjusted = true;
+            }
+
+            let visible_rows_est = ((text_body.height / line_h).ceil() as usize).max(1) + 4;
+            let snap_preview = buf.capture_snapshot();
+            let demand = compute_viewport_demand(&snap_preview, start_byte, visible_rows_est);
+
+            // 若当前 buffer 开启了 fontification-functions（如 jit-lock / font-lock-mode），
+            // 利用 TextPropsSnapshot 的 O(log N) all_fontified 幺半群秒检视口内是否存在未着色文本；
+            // 已着色区间 0 开销直接跳过，仅首次未着色区按需在安全点触发一次着色。
+            let has_fontify_hooks = visible_display_value(
+                evaluator,
+                buf_id,
+                crate::fixed_symbols::FONTIFICATION_FUNCTIONS.id(),
+            )
+            .is_some_and(|v| !v.is_nil());
+            let mut did_fontify = false;
+            if has_fontify_hooks {
+                if let TreeDemand::ByteRange(rng) = demand {
+                    let s_b = rng.start().get().min(snap_preview.total_bytes());
+                    let e_b = rng.end().get().min(snap_preview.total_bytes());
+                    let s_c = if snap_preview.is_all_ascii() || !snap_preview.is_multibyte() {
+                        s_b
+                    } else {
+                        snap_preview.text.byte_to_char(s_b)
+                    };
+                    let e_c = if snap_preview.is_all_ascii() || !snap_preview.is_multibyte() {
+                        e_b
+                    } else {
+                        snap_preview.text.byte_to_char(e_b)
+                    };
+                    if s_c < e_c && snap_preview.first_unfontified_char_pos(s_c, e_c).is_some() {
+                        let _ = neovm_core::emacs_core::xdisp::ensure_fontified_for_redisplay(
+                            evaluator,
+                            buf_id,
+                            s_c as i64,
+                            e_c as i64,
+                        );
+                        if evaluator.has_mode_line_display_flow()
+                            || evaluator.redisplay_hook_flow_pending()
+                        {
+                            return None;
+                        }
+                        did_fontify = true;
+                    }
+                }
+            }
+
+            let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
+                continue;
+            };
+            let demand = if did_fontify {
+                let refreshed_snap = buf.capture_snapshot();
+                compute_viewport_demand(
+                    &refreshed_snap,
+                    start_byte.min(refreshed_snap.total_bytes()),
+                    visible_rows_est,
+                )
+            } else {
+                demand
+            };
+
+            let ctx = BodyLayoutContext {
+                window_id: wid.0,
+                window_bits: Some(Value::make_window(wid.0).bits() as u64),
+                text_area_width_px_bits: text_body.width.max(16.0).to_bits(),
+                char_width_px_bits: char_w.to_bits(),
+                line_height_px_bits: line_h.to_bits(),
+                wrap_mode,
+                tab_width,
+                font_epoch: face_change_count,
+                display_vars_hash: palette_hash,
+                require_fontified: false,
+                palette: Some(Arc::clone(&palette_arc)),
+            };
+
+            let since_lsn = wm
+                .window(wid)
+                .map_or(Lsn::default(), |w| w.body_park().applied_lsn());
+
+            // 选中窗零节流实时出帧；非选中窗若有活跃进程输出则启用 16ms 合帧防刷屏抢核
+            if is_selected {
+                wm.set_window_coalesce_interval(wid, None);
+            } else {
+                let has_live_proc = evaluator.processes().find_by_buffer_id(buf_id).is_some();
+                wm.set_window_coalesce_interval(
+                    wid,
+                    if has_live_proc {
+                        Some(Duration::from_millis(16))
+                    } else {
+                        None
+                    },
+                );
+            }
+
+            let eval_in =
+                WindowEvalInput::capture_from_buffer(frame_id, buf, since_lsn, ctx.clone(), demand);
+            let snap = eval_in.snap.clone();
+            eval_inputs.push((wid, eval_in));
+            stats.buffer_snapshots_built += 1;
+
+            win_specs.push(WindowSpec {
+                window_id: wid,
+                display_window_id: DisplayWindowId::new(wid.0 as i64),
+                buffer_id: buf_id,
+                is_minibuffer,
+                is_selected,
+                is_echo_display,
+                outer_bounds: win_bounds,
+                left_fringe_rect,
+                text_body,
+                right_fringe_rect,
+                mode_line_rect,
+                start_char,
+                start_byte,
+                start_adjusted,
+                point_char,
+                point_byte,
+                total_chars,
+                total_bytes,
+                buf_modiff,
+                buf_name,
+                buf_file_name,
+                buf_modified,
+                visible_rows_est,
+                snap,
+                ctx,
+            });
+        }
+        let snap_us = t_snap0.elapsed().as_micros() as u64;
+
+        // 4. 由 WindowManager 批量求值全部活体窗口（1ms 预算 + Rayon 多核）
+        let frame_input = FrameSharedInput {
+            active_faces_hash: palette_hash ^ face_change_count,
+            active_face_count: self
+                .palette_cache
+                .get(&frame_id)
+                .map_or(1, |c| c.faces.len()),
+            total_face_entries: self
+                .palette_cache
+                .get(&frame_id)
+                .map_or(1, |c| c.faces.len()),
+            display_vars_hash: palette_hash,
+        };
+
+        let t_eval0 = Instant::now();
+        let now = Instant::now();
+        let eval_results = wm.eval_frame(
+            &frame_input,
+            &eval_inputs,
+            now,
+            Duration::from_millis(1),
+        );
+        let eval_us = t_eval0.elapsed().as_micros() as u64;
+
+        // 将求值结果映射到窗口索引，缺失时安全回退上次快照（永不闪屏）
+        let mut window_outputs: Vec<Option<WindowEvalOutput>> = Vec::with_capacity(win_specs.len());
+        for (idx, (_, sig)) in eval_results.into_iter().enumerate() {
+            let wid = win_specs[idx].window_id;
+            let out = match sig {
+                IncSignal::Ready(o) => {
+                    if o.body.value.used_fast_path {
+                        stats.edit_windows += 1;
+                    } else {
+                        stats.full_windows += 1;
+                    }
+                    Some(o)
+                }
+                IncSignal::Degraded { value: Some(o), .. } => {
+                    stats.full_windows += 1;
+                    Some(o)
+                }
+                IncSignal::Degraded { value: None, .. } | IncSignal::Abort(_) => {
+                    wm.window(wid).and_then(|w| w.peek_last_output().cloned())
+                }
+            };
+            window_outputs.push(out);
+        }
+
+        // 5. 若某选中窗的 point 滚出了视口底部，自动重定位 window_start 并单窗复算一次
+        for idx in 0..win_specs.len() {
+            if win_specs[idx].is_echo_display || win_specs[idx].text_body.height < line_h {
+                continue;
+            }
+            let Some(out) = window_outputs[idx].as_ref() else {
+                continue;
+            };
+            let spec = &win_specs[idx];
+            if !point_is_below_viewport(spec, out, line_h) {
+                continue;
+            }
+            let target_lines_above = (spec.visible_rows_est / 2).max(1);
+            let new_start_byte =
+                rewind_lines_from_byte(&spec.snap, spec.point_byte, target_lines_above);
+            if new_start_byte == spec.start_byte {
+                continue;
+            }
+            let new_start_char = if spec.snap.is_all_ascii() || !spec.snap.is_multibyte() {
+                new_start_byte
+            } else {
+                spec.snap.text.byte_to_char(new_start_byte)
+            };
+            let new_demand =
+                compute_viewport_demand(&spec.snap, new_start_byte, spec.visible_rows_est);
+            if let Some(buf) = evaluator.edit.buffers.get(spec.buffer_id) {
+                let since_lsn = wm
+                    .window(spec.window_id)
+                    .map_or(Lsn::default(), |w| w.body_park().applied_lsn());
+                let retry_in = WindowEvalInput::capture_from_buffer(
+                    frame_id,
+                    buf,
+                    since_lsn,
+                    spec.ctx.clone(),
+                    new_demand,
+                );
+                let retry_sig = wm.eval_window_budgeted(
+                    spec.window_id,
+                    &frame_input,
+                    &retry_in,
+                    Instant::now(),
+                    Duration::from_millis(2),
+                );
+                if let IncSignal::Ready(o) | IncSignal::Degraded { value: Some(o), .. } = retry_sig {
+                    window_outputs[idx] = Some(o);
+                    win_specs[idx].start_byte = new_start_byte;
+                    win_specs[idx].start_char = new_start_char;
+                    win_specs[idx].start_adjusted = true;
+                    win_specs[idx].snap = retry_in.snap;
+                }
+            }
+        }
+
+        // 6. 直接零拷贝组装 `FrameScene` 窗口节点、光标、分隔线、并收集新增字符字体
+        let presentation_raw = evaluator.begin_interaction_presentation();
+        let presentation_id = PresentationId::new(presentation_raw);
+
+        let mut background_quads: Vec<QuadPrimitive> = Vec::with_capacity(win_specs.len() + 1);
+        let mut scene_windows: Vec<WindowSceneNode> = Vec::with_capacity(win_specs.len());
+        let mut frame_borders: Vec<QuadPrimitive> = Vec::new();
+        let mut scene_cursors: Vec<WindowCursor> = Vec::with_capacity(win_specs.len());
+        let mut state_cursors: Vec<CursorItem> = Vec::with_capacity(win_specs.len());
+        let mut phys_cursor: Option<PhysCursor> = None;
+        let mut window_infos: Vec<WindowInfo> = Vec::with_capacity(win_specs.len());
+        let mut hit_regions: Vec<PresentedHitRegion> = Vec::with_capacity(win_specs.len() * 2);
+        let mut window_snapshots: Vec<WindowPresentationSnapshot> =
+            Vec::with_capacity(win_specs.len());
+        let mut accepted_window_ids: Vec<WindowId> = Vec::with_capacity(win_specs.len());
+        let mut window_end_updates: Vec<(WindowId, usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(win_specs.len());
+
+        let mut new_ascii_by_face: Vec<(FaceId, [u64; 2])> = Vec::new();
+        let mut new_non_ascii: Vec<(FaceId, char)> = Vec::new();
+        let mut seen_new_non_ascii: FxHashSet<(FaceId, char)> = FxHashSet::default();
+        let mut total_rows_scene = 0u32;
+        let mut reused_rows_scene = 0u32;
+        let mut selected_window_chrome_generated = false;
+
+        let t_walk0 = Instant::now();
+        for (idx, spec) in win_specs.iter().enumerate() {
+            // 窗口背景填充与左右 Fringe 边栏底色
+            background_quads.push(QuadPrimitive::solid(
+                spec.outer_bounds,
+                Some(spec.outer_bounds),
+                default_bg,
+            ));
+            if let Some(lf) = spec.left_fringe_rect {
+                background_quads.push(QuadPrimitive::solid(lf, Some(spec.outer_bounds), fringe_bg));
+            }
+            if let Some(rf) = spec.right_fringe_rect {
+                background_quads.push(QuadPrimitive::solid(rf, Some(spec.outer_bounds), fringe_bg));
+            }
+
+            // 窗口之间右侧分割线
+            if !spec.is_minibuffer && spec.outer_bounds.right() + 0.5 < frame_snapshot.width_px {
+                let divider_x = (spec.outer_bounds.right() - 1.0).max(spec.outer_bounds.x);
+                frame_borders.push(QuadPrimitive::solid(
+                    Rect::new(divider_x, spec.outer_bounds.y, 1.0, spec.outer_bounds.height),
+                    None,
+                    border_color,
+                ));
+            }
+
+            // 挂载 BodyView 行（零 SubScene 重建！）并同步记录轻量语义快照供 posn-at-point / window-cursor-info
+            let mut body_rows: Vec<Arc<RowSceneNode>> = Vec::new();
+            let mut snap_rows: Vec<DisplayRowSnapshot> = Vec::new();
+            let mut snap_body_rows: Vec<PresentedBodyRowSnapshot> = Vec::new();
+            let mut snap_points: Vec<DisplayPointSnapshot> = Vec::new();
+            let mut cur_y = spec.text_body.y;
+            let body_bottom = spec.text_body.y + spec.text_body.height;
+            let mut last_visible_char = spec.start_char;
+            let mut last_visible_byte = spec.start_byte;
+            let mut found_cursor: Option<(f32, f32, f32, f32, u32, u16)> = None; // (x, y, w, h, row_slot, col)
+            let mut last_row_ended_with_nl = false;
+            let mut last_row_char_end = spec.start_char;
+
+            if let Some(out) = window_outputs[idx].as_ref() {
+                let tree = &out.body.value.focus.view.tree;
+                if let Some((start_leaf_idx, prefix, _)) = seek_start_leaf(tree, spec.start_byte) {
+                    let mut block_abs_byte = prefix.buf_bytes;
+                    let mut block_abs_char = if spec.snap.is_all_ascii() || !spec.snap.is_multibyte()
+                    {
+                        block_abs_byte
+                    } else {
+                        spec.snap.text.byte_to_char(block_abs_byte)
+                    };
+
+                    'walk_blocks: for leaf_idx in start_leaf_idx..tree.len() {
+                        let Some(leaf) = tree.get(leaf_idx) else {
+                            break 'walk_blocks;
+                        };
+                        match leaf {
+                            BlockSlot::Measured(block) => {
+                                for line in &block.lines {
+                                    let rel_b0 = line.byte_start.saturating_sub(block.base_byte);
+                                    let rel_b1 = line.byte_end.saturating_sub(block.base_byte);
+                                    let line_abs_b0 = block_abs_byte + rel_b0;
+                                    let line_abs_b1 = block_abs_byte + rel_b1;
+                                    let rel_c0 = line.char_start.saturating_sub(block.base_char);
+                                    let rel_c1 = line.char_end.saturating_sub(block.base_char);
+                                    let line_abs_c0 = block_abs_char + rel_c0;
+                                    let line_abs_c1 = block_abs_char + rel_c1;
+
+                                    // 跳过 start_byte 之前已经结束的行
+                                    if line_abs_b1 <= spec.start_byte
+                                        && !(line_abs_b0 == spec.start_byte
+                                            && line_abs_b1 == spec.start_byte)
+                                    {
+                                        continue;
+                                    }
+
+                                    let row_h = line.height_px.max(1.0);
+                                    if cur_y >= body_bottom {
+                                        break 'walk_blocks;
+                                    }
+
+                                    let row_slot = body_rows.len() as u32;
+                                    let row_bounds = Rect::new(
+                                        spec.text_body.x,
+                                        cur_y,
+                                        spec.text_body.width,
+                                        row_h,
+                                    );
+                                    let row_node = RowSceneNode::from_local_subscene(
+                                        RowSceneId {
+                                            window_id: spec.display_window_id,
+                                            role: GlyphRowRole::Text,
+                                            row_slot,
+                                        },
+                                        line.content_hash,
+                                        row_bounds,
+                                        Some(spec.text_body),
+                                        &line.local_primitives,
+                                        Arc::clone(&line.sub_scene),
+                                    );
+
+                                    // 仅收集尚未登记过的新字符（稳态几乎 0 工作量）
+                                    if let Some(cached) = self.palette_cache.get(&frame_id) {
+                                        collect_missing_row_chars(
+                                            &line.local_primitives.text_glyphs,
+                                            line.has_non_ascii,
+                                            cached,
+                                            &mut new_ascii_by_face,
+                                            &mut new_non_ascii,
+                                            &mut seen_new_non_ascii,
+                                        );
+                                    }
+
+                                    let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
+                                    let row_h_i64 = row_h.round() as i64;
+                                    let end_x_i64 = line.width_px.round() as i64;
+                                    let end_col_i64 = (line.width_px / char_w).round() as i64;
+                                    let start_lisp = LispCharPos1::from_one_based_usize(line_abs_c0 + 1);
+                                    let end_lisp = LispCharPos1::from_one_based_usize(
+                                        line_abs_c1.min(spec.total_chars) + 1,
+                                    );
+                                    snap_body_rows.push(PresentedBodyRowSnapshot {
+                                        output_row: row_slot as i64,
+                                        body_row: row_slot as i64,
+                                        body_y: rel_y_px,
+                                    });
+                                    snap_rows.push(DisplayRowSnapshot {
+                                        row: row_slot as i64,
+                                        y: (cur_y - spec.outer_bounds.y).round() as i64,
+                                        height: row_h_i64,
+                                        extra_line_spacing: 0,
+                                        start_x: 0,
+                                        start_col: 0,
+                                        end_x: end_x_i64,
+                                        end_col: end_col_i64,
+                                        start_buffer_pos: Some(start_lisp),
+                                        end_buffer_pos: Some(end_lisp),
+                                        truncated_end_buffer_pos: line.truncated.then_some(end_lisp),
+                                        ..DisplayRowSnapshot::default()
+                                    });
+
+                                    // 检查光标是否落在本视觉行内，并记录精确 DisplayPointSnapshot
+                                    let mut cursor_on_this_row = false;
+                                    if !spec.is_echo_display
+                                        && found_cursor.is_none()
+                                        && spec.point_char >= line_abs_c0
+                                    {
+                                        let fits_this_row = if line.ends_at_newline {
+                                            spec.point_char < line_abs_c1
+                                        } else {
+                                            spec.point_char <= line_abs_c1
+                                        };
+                                        if fits_this_row {
+                                            let rel = spec.point_char - line_abs_c0;
+                                            let (cx, cw) = line
+                                                .locate_rel_char_x(rel, char_w)
+                                                .unwrap_or((0.0, char_w));
+                                            let col = ((cx / char_w).round().max(0.0) as u16)
+                                                .min(u16::MAX);
+                                            let cw_clamped = cw.max(char_w * 0.5);
+                                            found_cursor = Some((
+                                                spec.text_body.x + cx,
+                                                cur_y,
+                                                cw_clamped,
+                                                row_h,
+                                                row_slot,
+                                                col,
+                                            ));
+                                            cursor_on_this_row = true;
+                                        }
+                                    }
+
+                                    // 仅对光标行记录完整锚点，或为普通行记录首点，保持零额外分配同时支持 posn-at-point
+                                    if cursor_on_this_row {
+                                        let pt_lisp = LispCharPos1::from_one_based_usize(
+                                            spec.point_char + 1,
+                                        );
+                                        if let Some((cx, _, cw, _, _, col)) = found_cursor {
+                                            snap_points.push(DisplayPointSnapshot {
+                                                buffer_pos: pt_lisp,
+                                                role: PosnPointRole::Glyph,
+                                                x: (cx - spec.text_body.x).round() as i64,
+                                                y: rel_y_px,
+                                                width: cw.round().max(1.0) as i64,
+                                                height: row_h_i64,
+                                                row: row_slot as i64,
+                                                col: col as i64,
+                                            });
+                                        }
+                                    } else if snap_points
+                                        .last()
+                                        .is_none_or(|p| p.buffer_pos < start_lisp)
+                                    {
+                                        snap_points.push(DisplayPointSnapshot {
+                                            buffer_pos: start_lisp,
+                                            role: PosnPointRole::Glyph,
+                                            x: 0,
+                                            y: rel_y_px,
+                                            width: char_w.round().max(1.0) as i64,
+                                            height: row_h_i64,
+                                            row: row_slot as i64,
+                                            col: 0,
+                                        });
+                                    }
+
+                                    body_rows.push(Arc::new(row_node));
+                                    total_rows_scene += 1;
+                                    reused_rows_scene += 1;
+                                    cur_y += row_h;
+                                    last_visible_char = line_abs_c1;
+                                    last_visible_byte = line_abs_b1;
+                                    last_row_ended_with_nl = line.ends_at_newline;
+                                    last_row_char_end = line_abs_c1;
+                                }
+                                block_abs_byte += block.buf_bytes;
+                                block_abs_char += block.buf_chars;
+                            }
+                            BlockSlot::Unmeasured { .. } => {
+                                // 视口外未测冷块（或后台仍在算的块），立刻止步
+                                break 'walk_blocks;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 空缓冲或末尾换行后 EOB 处的光标放置
+            if !spec.is_echo_display
+                && found_cursor.is_none()
+                && spec.text_body.height >= 1.0
+                && (body_rows.is_empty()
+                    || (last_row_ended_with_nl && spec.point_char >= last_row_char_end))
+                && cur_y < body_bottom
+            {
+                let row_slot = body_rows.len() as u32;
+                let ch = line_h.min((body_bottom - cur_y).max(1.0));
+                let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
+                let ch_i64 = ch.round().max(1.0) as i64;
+                let pt_lisp = LispCharPos1::from_one_based_usize(spec.point_char + 1);
+                found_cursor = Some((spec.text_body.x, cur_y, char_w, ch, row_slot, 0));
+                snap_body_rows.push(PresentedBodyRowSnapshot {
+                    output_row: row_slot as i64,
+                    body_row: row_slot as i64,
+                    body_y: rel_y_px,
+                });
+                snap_rows.push(DisplayRowSnapshot {
+                    row: row_slot as i64,
+                    y: (cur_y - spec.outer_bounds.y).round() as i64,
+                    height: ch_i64,
+                    extra_line_spacing: 0,
+                    start_x: 0,
+                    start_col: 0,
+                    end_x: 0,
+                    end_col: 0,
+                    start_buffer_pos: Some(pt_lisp),
+                    end_buffer_pos: Some(pt_lisp),
+                    truncated_end_buffer_pos: None,
+                    ..DisplayRowSnapshot::default()
+                });
+                if snap_points.last().is_none_or(|p| p.buffer_pos < pt_lisp) {
+                    snap_points.push(DisplayPointSnapshot {
+                        buffer_pos: pt_lisp,
+                        role: PosnPointRole::InsertionBoundary,
+                        x: 0,
+                        y: rel_y_px,
+                        width: char_w.round().max(1.0) as i64,
+                        height: ch_i64,
+                        row: row_slot as i64,
+                        col: 0,
+                    });
+                }
+            }
+
+            // 发射光标（选中窗实心盒 + 反白前景色，非选中窗空心盒）并同步填写入 WindowDisplaySnapshot
+            let mut snap_phys_cursor: Option<WindowCursorSnapshot> = None;
+            let mut snap_logical_cursor: Option<WindowCursorPos> = None;
+            let mut snap_logical_dims: Option<LogicalCursorDimensions> = None;
+            if let Some((cx, cy, cw, ch, row_slot, col)) = found_cursor {
+                let slot_id = DisplaySlotId {
+                    window_id: spec.display_window_id,
+                    row: row_slot,
+                    col,
+                };
+                let style = if spec.is_selected {
+                    CursorStyle::FilledBox
+                } else {
+                    CursorStyle::Hollow
+                };
+                let cursor_kind = if spec.is_selected {
+                    WindowCursorKind::FilledBox
+                } else {
+                    WindowCursorKind::HollowBox
+                };
+                let cur_snap = WindowCursorSnapshot {
+                    kind: cursor_kind,
+                    x: (cx - spec.text_body.x).round() as i64,
+                    y: (cy - spec.text_body.y).round() as i64,
+                    width: cw.round().max(1.0) as i64,
+                    height: ch.round().max(1.0) as i64,
+                    ascent: ascent.round() as i64,
+                    row: row_slot as i64,
+                    col: col as i64,
+                };
+                snap_logical_cursor = Some(WindowCursorPos::from_snapshot(&cur_snap));
+                snap_logical_dims = Some(LogicalCursorDimensions {
+                    width: cw.round().max(1.0) as u32,
+                    height: ch.round().max(1.0) as u32,
+                });
+                snap_phys_cursor = Some(cur_snap);
+
+                let active_cursor = WindowCursor {
+                    window_id: spec.display_window_id,
+                    slot_id,
+                    x: cx,
+                    y: cy,
+                    width: cw,
+                    height: ch,
+                    style,
+                    color: cursor_bg,
+                    cursor_fg,
+                    ascent,
+                    active: spec.is_selected,
+                    clip_window_id: Some(spec.display_window_id),
+                };
+                scene_cursors.push(active_cursor);
+                if spec.is_selected {
+                    phys_cursor = Some(PhysCursor {
+                        window_id: spec.display_window_id,
+                        charpos: spec.point_char,
+                        row: row_slot as usize,
+                        col,
+                        slot_id,
+                        x: cx,
+                        y: cy,
+                        width: cw,
+                        height: ch,
+                        ascent,
+                        style,
+                        color: cursor_bg,
+                        cursor_fg,
+                    });
+                } else {
+                    state_cursors.push(CursorItem {
+                        window_id: spec.display_window_id,
+                        role: CursorItemRole::WindowCaret {
+                            charpos: spec.point_char,
+                        },
+                        slot_id,
+                        x: cx,
+                        y: cy,
+                        width: cw,
+                        height: ch,
+                        style,
+                        color: cursor_bg,
+                        cursor_fg,
+                        ascent,
+                        clip_window_id: Some(spec.display_window_id),
+                    });
+                }
+            }
+
+            // 若有更新的 window_start，在 mode-line 展开前写回以让 %p/%l 精确反映最新视口
+            if spec.start_adjusted {
+                let _ = evaluator.publish_redisplay_window_start(
+                    frame_id,
+                    spec.window_id,
+                    LispCharPos1::from_one_based_usize(spec.start_char + 1),
+                );
+            }
+            window_end_updates.push((
+                spec.window_id,
+                spec.total_chars,
+                spec.total_bytes,
+                last_visible_char.min(spec.total_chars),
+                last_visible_byte.min(spec.total_bytes),
+                body_rows.len(),
+            ));
+
+            // 渲染 mode-line（命中 chrome_row_cache 时零重建！）
+            let mut chrome_rows: Vec<Arc<RowSceneNode>> = Vec::new();
+            if let Some(ml_rect) = spec.mode_line_rect {
+                let target_cols = (ml_rect.width / char_w).floor().max(1.0) as usize;
+                let format_val = evaluator
+                    .buffer_manager()
+                    .get(spec.buffer_id)
+                    .and_then(|b| b.buffer_local_value_id(mode_line_format_sym))
+                    .or_else(|| {
+                        visible_display_value(evaluator, spec.buffer_id, mode_line_format_sym)
+                    })
+                    .unwrap_or(Value::NIL);
+                if !format_val.is_nil() {
+                    let rendered =
+                        neovm_core::emacs_core::xdisp::format_mode_line_for_display_with_sources(
+                            evaluator,
+                            format_val,
+                            Value::make_window(spec.window_id.0),
+                            Value::make_buffer(spec.buffer_id),
+                            target_cols,
+                        );
+                    // 严守 GNU 非局部退出契约：若 mode-line 求值触发 Flow，立刻安全中止本帧
+                    if evaluator.has_mode_line_display_flow()
+                        || evaluator.redisplay_hook_flow_pending()
+                    {
+                        evaluator.retire_interaction_presentation(presentation_raw);
+                        return None;
+                    }
+                    let ml_text = rendered
+                        .value()
+                        .as_runtime_string_owned()
+                        .unwrap_or_default();
+                    if spec.is_selected {
+                        selected_window_chrome_generated = true;
+                    }
+                    let ml_style = if spec.is_selected {
+                        mode_line_active_style
+                    } else {
+                        mode_line_inactive_style
+                    };
+                    let text_hash = {
+                        let mut h = FxHasher::default();
+                        ml_text.hash(&mut h);
+                        h.finish()
+                    };
+                    let cache_key = ChromeCacheKey {
+                        window_id: spec.display_window_id,
+                        text_hash,
+                        is_selected: spec.is_selected,
+                        width_bits: ml_rect.width.to_bits(),
+                        y_bits: ml_rect.y.to_bits(),
+                        palette_hash,
+                    };
+                    let ml_node = if let Some(hit) = self.chrome_row_cache.get(&cache_key) {
+                        stats.reused_chrome_rows += 1;
+                        stats.chrome_memo_hits += 1;
+                        Arc::clone(hit)
+                    } else {
+                        stats.relaid_chrome_rows += 1;
+                        let built = build_mode_line_row_node(
+                            spec.display_window_id,
+                            ml_rect,
+                            &ml_text,
+                            &ml_style,
+                            &palette_arc,
+                            border_color,
+                            text_hash,
+                        );
+                        if let Some(cached) = self.palette_cache.get(&frame_id) {
+                            let has_non_ascii = !ml_text.is_ascii();
+                            collect_missing_row_chars(
+                                &built.primitives.text_glyphs,
+                                has_non_ascii,
+                                cached,
+                                &mut new_ascii_by_face,
+                                &mut new_non_ascii,
+                                &mut seen_new_non_ascii,
+                            );
+                        }
+                        let arc_node = Arc::new(built);
+                        self.chrome_row_cache.insert(cache_key, Arc::clone(&arc_node));
+                        arc_node
+                    };
+                    chrome_rows.push(ml_node);
+                    total_rows_scene += 1;
+                }
+            }
+
+            let regions = PresentedWindowRegions {
+                outer: spec.outer_bounds,
+                text_body: spec.text_body,
+                left_margin_columns: 0,
+                right_margin_columns: 0,
+                left_margin: None,
+                right_margin: None,
+                left_fringe: spec.left_fringe_rect,
+                right_fringe: spec.right_fringe_rect,
+                left_scroll_bar: None,
+                right_scroll_bar: None,
+                horizontal_scroll_bar: None,
+                tab_line: None,
+                header_line: None,
+                mode_line: spec.mode_line_rect,
+                right_divider: None,
+                bottom_divider: None,
+            };
+
+            let cell_origin = PresentedCellOrigin {
+                column: (spec.outer_bounds.x / char_w).round() as i64,
+                line: (spec.outer_bounds.y / line_h).round() as i64,
+            };
+
+            if let Some(lf) = regions.left_fringe {
+                if lf.width > 0.0 && lf.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(lf.x, lf.y, lf.width, lf.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::LeftFringe,
+                            fr,
+                            0,
+                        ));
+                    }
+                }
+            }
+            if regions.text_body.width > 0.0 && regions.text_body.height > 0.0 {
+                if let Ok(fr) = FrameRect::new(
+                    regions.text_body.x,
+                    regions.text_body.y,
+                    regions.text_body.width,
+                    regions.text_body.height,
+                ) {
+                    hit_regions.push(PresentedHitRegion::new(
+                        Some(spec.display_window_id),
+                        PresentedRegionKind::TextBody,
+                        fr,
+                        0,
+                    ));
+                }
+            }
+            if let Some(rf) = regions.right_fringe {
+                if rf.width > 0.0 && rf.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(rf.x, rf.y, rf.width, rf.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::RightFringe,
+                            fr,
+                            0,
+                        ));
+                    }
+                }
+            }
+            if let Some(ml) = regions.mode_line {
+                if ml.width > 0.0 && ml.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(ml.x, ml.y, ml.width, ml.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::ModeLine,
+                            fr,
+                            1,
+                        ));
+                    }
+                }
+            }
+
+            window_infos.push(WindowInfo {
+                window_id: spec.display_window_id,
+                buffer_id: spec.buffer_id.0,
+                window_start: (spec.start_char + 1) as i64,
+                window_end: (last_visible_char.min(spec.total_chars) + 1) as i64,
+                buffer_size: spec.total_chars as i64,
+                buffer_modiff: BufferModiff::new(spec.buf_modiff),
+                bounds: spec.outer_bounds,
+                geometry: PresentedWindowGeometry::Complete {
+                    cell_origin,
+                    regions,
+                },
+                line_number_field: None,
+                mode_line_height: spec.mode_line_rect.map_or(0.0, |r| r.height),
+                header_line_height: 0.0,
+                tab_line_height: 0.0,
+                selected: spec.is_selected,
+                is_minibuffer: spec.is_minibuffer,
+                char_height: line_h,
+                buffer_name: spec.buf_name.clone(),
+                buffer_file_name: spec.buf_file_name.clone(),
+                modified: spec.buf_modified,
+            });
+
+            window_snapshots.push(WindowPresentationSnapshot::live(WindowDisplaySnapshot {
+                window_id: spec.window_id,
+                cell_origin: neovm_core::window::geometry::CellOrigin::new(
+                    cell_origin.column,
+                    cell_origin.line,
+                ),
+                regions,
+                regions_materialized: true,
+                body_rows: snap_body_rows,
+                text_area_left_offset: (spec.text_body.x - spec.outer_bounds.x).round() as i64,
+                mode_line_height: spec.mode_line_rect.map_or(0, |r| r.height.round() as i64),
+                logical_cursor: snap_logical_cursor,
+                logical_cursor_dimensions: snap_logical_dims,
+                phys_cursor: snap_phys_cursor,
+                points: snap_points,
+                rows: snap_rows,
+                ..WindowDisplaySnapshot::default()
+            }));
+            accepted_window_ids.push(spec.window_id);
+
+            scene_windows.push(WindowSceneNode {
+                window_id: spec.display_window_id,
+                outer_bounds: spec.outer_bounds,
+                body_clip: spec.text_body,
+                scroll_offset_px: Point::ZERO,
+                is_selected: spec.is_selected,
+                body_rows,
+                chrome_rows,
+                native_views: Vec::new(),
+                layer_effect: None,
+            });
+
+            stats.prepared_windows += 1;
+        }
+        let walk_us = t_walk0.elapsed().as_micros() as u64;
+        stats.reused_rows = reused_rows_scene as usize;
+
+        // 7. 增量补齐本帧新出现的 ASCII / CJK / Emoji 精确字体表项（稳态帧 0 开销）
+        let (resources, faces_clone, fonts_clone, char_fonts_clone) = {
+            let cached = self.palette_cache.get_mut(&frame_id)?;
+            if !new_ascii_by_face.is_empty() || !new_non_ascii.is_empty() {
+                realize_scene_char_fonts(
+                    &cached.faces,
+                    &new_ascii_by_face,
+                    &new_non_ascii,
+                    &mut cached.fonts,
+                    &mut cached.char_fonts,
+                    font_metrics,
+                );
+                for &(fid, mask) in &new_ascii_by_face {
+                    let entry = cached.known_ascii_masks.entry(fid).or_insert([0u64; 2]);
+                    entry[0] |= mask[0];
+                    entry[1] |= mask[1];
+                }
+                for pair in &new_non_ascii {
+                    cached.known_non_ascii.insert(*pair);
+                }
+            }
+            let faces_c = cached.faces.clone();
+            let fonts_c = cached.fonts.clone();
+            let char_fonts_c = cached.char_fonts.clone();
+            let res = Arc::new(FrameSceneResources {
+                faces: faces_c.clone(),
+                fonts: fonts_c.clone(),
+                char_fonts: char_fonts_c.clone(),
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            });
+            (res, faces_c, fonts_c, char_fonts_c)
+        };
+
+        // 8. 构造最终不可变 `FrameScene` 与极简元数据 `FrameDisplayState`
+        let display_frame_id = DisplayFrameId::new(frame_id.0);
+        let (px, py) = if frame_snapshot.parent_frame.is_some() {
+            (frame_snapshot.left_pos, frame_snapshot.top_pos)
+        } else {
+            (0.0, 0.0)
+        };
+        let frame_placement = PresentedFramePlacement::new(
+            display_frame_id,
+            presentation_id,
+            frame_snapshot.parent_frame,
+            ParentFrameRect::new(
+                px,
+                py,
+                frame_snapshot.width_px,
+                frame_snapshot.height_px,
+            )
+            .expect("xdisp frame placement rect is valid"),
+            frame_snapshot.z_order,
+        );
+
+        let frame_scene = FrameScene {
+            presentation_id,
+            frame_id: display_frame_id,
+            size_px: Size::new(frame_snapshot.width_px, frame_snapshot.height_px),
+            char_width: char_w,
+            char_height: line_h,
+            font_pixel_size: frame_snapshot.font_pixel_size,
+            background: default_bg,
+            background_alpha: 1.0,
+            font_catalog_generation: font_catalog_gen,
+            desktop_font_render_options: service_desktop_font_render_options(font_metrics),
+            resources,
+            background_quads,
+            frame_chrome: Vec::new(),
+            windows: scene_windows,
+            frame_borders,
+            scroll_bars: Vec::new(),
+            cursors: scene_cursors,
+            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            build_stats: SceneBuildStats {
+                total_rows: total_rows_scene,
+                reused_rows: reused_rows_scene,
+                rebuilt_rows: total_rows_scene.saturating_sub(reused_rows_scene),
+            },
+            input_checkpoint: Vec::new(),
+        };
+
+        let frame_cols = (frame_snapshot.width_px / char_w).floor().max(1.0) as usize;
+        let frame_rows = (frame_snapshot.height_px / line_h).floor().max(1.0) as usize;
+        let mut meta_state = FrameDisplayState::new(frame_cols, frame_rows, char_w, line_h);
+        meta_state.presentation_id = presentation_id;
+        meta_state.frame_placement = frame_placement;
+        meta_state.presented_hit_index =
+            PresentedHitIndex::from_parts(presentation_id, hit_regions, Vec::new())
+                .unwrap_or_else(|_| PresentedHitIndex::empty(presentation_id));
+        meta_state.frame_pixel_width = frame_snapshot.width_px;
+        meta_state.frame_pixel_height = frame_snapshot.height_px;
+        meta_state.font_pixel_size = frame_snapshot.font_pixel_size;
+        meta_state.background = default_bg;
+        meta_state.background_alpha = 1.0;
+        meta_state.font_catalog_generation = font_catalog_gen;
+        meta_state.desktop_font_render_options = service_desktop_font_render_options(font_metrics);
+        meta_state.faces = faces_clone;
+        meta_state.fonts = fonts_clone;
+        meta_state.char_fonts = char_fonts_clone;
+        meta_state.window_infos = window_infos;
+        meta_state.cursors = state_cursors;
+        meta_state.phys_cursor = phys_cursor;
+
+        // 9. 回写 window-end、登记本帧 presentation 与 GNU redisplay accuracy（消除 sit-for 冗余空闲重绘）
+        let accepted_accuracy: Vec<_> = win_specs
+            .iter()
+            .filter_map(|spec| {
+                Some((
+                    spec.window_id,
+                    evaluator.gnu_window_accuracy(frame_id, spec.window_id, spec.buffer_id)?,
+                ))
+            })
+            .collect();
+
+        if let Some(frame) = evaluator.frame_manager_mut().get_mut(frame_id) {
+            for (wid, total_c, total_b, end_c, end_b, row_cnt) in window_end_updates {
+                if let Some(win) = frame.find_window_mut(wid) {
+                    win.set_window_end_from_positions(
+                        LispCharPos1::from_one_based_usize(total_c + 1),
+                        EmacsBytePos::new(total_b),
+                        LispCharPos1::from_one_based_usize(end_c + 1),
+                        EmacsBytePos::new(end_b),
+                        row_cnt,
+                    );
+                }
+            }
+            if let Err(err) = frame.prepare_display_presentation(
+                neovm_core::window::geometry::PresentationId::new(presentation_raw),
+                window_snapshots,
+            ) {
+                tracing::warn!(?err, "xdisp prepare_display_presentation failed");
+                evaluator.retire_interaction_presentation(presentation_raw);
+                return None;
+            }
+            evaluator.note_gnu_frame_display_accepted(frame_id, accepted_window_ids);
+        }
+        for (wid, accuracy) in accepted_accuracy {
+            let stamped = evaluator
+                .frame_manager_mut()
+                .get_mut(frame_id)
+                .and_then(|frame| frame.find_window_mut(wid))
+                .is_some_and(|win| {
+                    win.set_gnu_redisplay_accuracy(
+                        neovm_core::window::geometry::PresentationId::new(presentation_raw),
+                        accuracy,
+                    )
+                });
+            if stamped
+                && let Some(buf) = evaluator.buffer_manager().get(accuracy.buffer_id)
+            {
+                buf.acknowledge_mode_line_clip();
+            }
+        }
+
+        // 10. 封装直通 Scene IR 帧并输出可选基准遥测日志
+        let sealed = match SealedFramePresentation::seal_with_scene(meta_state, Arc::new(frame_scene))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(?err, "xdisp direct scene seal failed");
+                evaluator.retire_interaction_presentation(presentation_raw);
+                return None;
+            }
+        };
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.last_layout_stats = stats.clone();
+
+        append_scene_layout_stats(
+            &stats,
+            snap_us,
+            eval_us,
+            walk_us,
+            t_start.elapsed().as_micros() as u64,
+        );
+
+        let _ = default_fg;
+        Some(PreparedSceneFrame {
+            sealed,
+            selected_window_chrome_generated,
+            stats,
+        })
+    }
+}
+
+struct FrameMetaSnapshot {
+    width_px: f32,
+    height_px: f32,
+    char_width: f32,
+    char_height: f32,
+    font_pixel_size: f32,
+    selected_window: WindowId,
+    window_system: Option<String>,
+    parent_frame: Option<DisplayFrameId>,
+    left_pos: f32,
+    top_pos: f32,
+    z_order: i32,
+    default_bg_pixel: u32,
+    default_fg_pixel: u32,
+    vertical_border_fg: u32,
+    near_same_threshold: i64,
+}
+
+struct WindowSpec {
+    window_id: WindowId,
+    display_window_id: DisplayWindowId,
+    buffer_id: BufferId,
+    is_minibuffer: bool,
+    is_selected: bool,
+    is_echo_display: bool,
+    outer_bounds: Rect,
+    left_fringe_rect: Option<Rect>,
+    text_body: Rect,
+    right_fringe_rect: Option<Rect>,
+    mode_line_rect: Option<Rect>,
+    start_char: usize,
+    start_byte: usize,
+    start_adjusted: bool,
+    point_char: usize,
+    point_byte: usize,
+    total_chars: usize,
+    total_bytes: usize,
+    buf_modiff: u64,
+    buf_name: String,
+    buf_file_name: String,
+    buf_modified: bool,
+    visible_rows_est: usize,
+    snap: BufferSnapshot,
+    ctx: BodyLayoutContext,
+}
+
+/// 将 Emacs sRGB 像素值 (`0x00RRGGBB`) 经官方 `SRGB_U8_TO_LINEAR` 查表转换为线性协议 [`Color`]。
+#[inline]
+fn pixel_to_color(pixel: u32) -> Color {
+    Color::from_pixel(pixel)
+}
+
+#[inline]
+fn resolved_to_body_style(
+    face_id: FaceId,
+    resolved: &ResolvedFace,
+    default_face: &ResolvedFace,
+    explicit_fg: bool,
+    explicit_bg: bool,
+) -> BodyStyleEntry {
+    let fg = pixel_to_color(resolved.fg);
+    let bg = pixel_to_color(resolved.bg);
+    let has_fg = explicit_fg || resolved.fg != default_face.fg;
+    let has_bg = explicit_bg || resolved.bg != default_face.bg;
+    let box_color = if resolved.box_type != 0 {
+        Some(pixel_to_color(resolved.box_color))
+    } else {
+        None
+    };
+    let box_width = if resolved.box_type != 0 {
+        resolved.box_line_width.gnu_value().unsigned_abs().max(1) as f32
+    } else {
+        0.0
+    };
+    BodyStyleEntry {
+        face_id,
+        fg,
+        bg,
+        has_fg,
+        has_bg,
+        bold: resolved.font_weight >= 700,
+        italic: resolved.font_slant.is_italic(),
+        underline: resolved.underline_style != 0,
+        strike_through: resolved.strike_through,
+        overline: resolved.overline,
+        extend: resolved.extend,
+        box_color,
+        box_width,
+    }
+}
+
+/// 一次性解析当前帧的全部命名 Face 与基础字体度量，构造零 GC 根、跨线程共享的 [`CachedFramePalette`]。
+fn build_frame_palette(
+    evaluator: &Context,
+    font_metrics: &mut FontMetricsService,
+    font_sizing: FontSizing,
+    frame: &FrameMetaSnapshot,
+    key: PaletteCacheKey,
+) -> CachedFramePalette {
+    let face_table = evaluator.face_table();
+    let resolver = FaceResolver::new_with_font_sizing_and_threshold(
+        face_table,
+        frame.default_fg_pixel,
+        frame.default_bg_pixel,
+        frame.font_pixel_size,
+        frame.window_system.clone(),
+        font_sizing,
+        frame.near_same_threshold,
+    );
+    let default_resolved = resolver.default_face().clone();
+    let primary_family = if default_resolved.font_family.is_empty() {
+        "monospace"
+    } else {
+        default_resolved.font_family.as_ref()
+    };
+    let font_size = default_resolved.font_size.max(frame.font_pixel_size).max(6.0);
+    let default_metrics = font_metrics.font_metrics(
+        primary_family,
+        default_resolved.font_weight,
+        default_resolved.font_slant.is_italic(),
+        font_size,
+    );
+    let mut ascii_advances = font_metrics.fill_ascii_widths(
+        primary_family,
+        default_resolved.font_weight,
+        default_resolved.font_slant.is_italic(),
+        font_size,
+    );
+    let char_width = default_metrics.char_width.max(frame.char_width).max(1.0);
+    for w in &mut ascii_advances {
+        if !w.is_finite() || *w <= 0.0 {
+            *w = char_width;
+        }
+    }
+    let wide_raw = font_metrics.char_width(
+        '中',
+        primary_family,
+        default_resolved.font_weight,
+        default_resolved.font_slant.is_italic(),
+        font_size,
+    );
+    let wide_char_advance = if wide_raw.is_finite() && wide_raw > char_width * 0.8 {
+        wide_raw
+    } else {
+        char_width * 2.0
+    };
+    let line_height = frame.char_height.max(default_metrics.line_height).max(1.0);
+    let ascent = if default_metrics.ascent > 1.0 && default_metrics.ascent < line_height {
+        default_metrics.ascent
+    } else {
+        (line_height * 0.78).max(1.0)
+    };
+    let descent = (line_height - ascent).max(1.0);
+
+    let mut faces = FrameFaceMap::default();
+    let mut by_face_bits: FxHashMap<u64, BodyStyleEntry> = FxHashMap::default();
+    let mut semantic_hasher = FxHasher::default();
+    key.face_change_count.hash(&mut semantic_hasher);
+    font_size.to_bits().hash(&mut semantic_hasher);
+    char_width.to_bits().hash(&mut semantic_hasher);
+    line_height.to_bits().hash(&mut semantic_hasher);
+    default_resolved.fg.hash(&mut semantic_hasher);
+    default_resolved.bg.hash(&mut semantic_hasher);
+
+    // 1. 注册基础固定槽位（BasicFaceId 0..20）
+    let default_proto_face = resolved_display_row_face(
+        FaceId::from(BasicFaceId::Default),
+        &default_resolved,
+        Some(default_metrics),
+    )
+    .render_face();
+    faces.insert(FaceId::from(BasicFaceId::Default), default_proto_face);
+
+    let default_style = BodyStyleEntry {
+        face_id: FaceId::from(BasicFaceId::Default),
+        fg: pixel_to_color(default_resolved.fg),
+        bg: pixel_to_color(default_resolved.bg),
+        has_fg: true,
+        has_bg: true,
+        bold: default_resolved.font_weight >= 700,
+        italic: default_resolved.font_slant.is_italic(),
+        underline: default_resolved.underline_style != 0,
+        strike_through: default_resolved.strike_through,
+        overline: default_resolved.overline,
+        extend: default_resolved.extend,
+        box_color: None,
+        box_width: 0.0,
+    };
+
+    let mut register_basic = |basic: BasicFaceId, name: &'static str| -> BodyStyleEntry {
+        let sym = Value::symbol(name);
+        let fid = FaceId::from(basic);
+        let resolved = resolver
+            .resolve_face_from_value(&sym)
+            .unwrap_or_else(|| default_resolved.clone());
+        let proto = resolved_display_row_face(fid, &resolved, Some(default_metrics)).render_face();
+        faces.insert(fid, proto);
+        let entry = resolved_to_body_style(fid, &resolved, &default_resolved, true, true);
+        by_face_bits.insert(sym.bits() as u64, entry);
+        entry
+    };
+
+    let mode_line_active_style = register_basic(BasicFaceId::ModeLineActive, "mode-line-active");
+    let mode_line_inactive_style =
+        register_basic(BasicFaceId::ModeLineInactive, "mode-line-inactive");
+    let fringe_style = register_basic(BasicFaceId::Fringe, "fringe");
+    let _ = register_basic(BasicFaceId::HeaderLineActive, "header-line-active");
+    let _ = register_basic(BasicFaceId::HeaderLineInactive, "header-line-inactive");
+    let cursor_style = register_basic(BasicFaceId::Cursor, "cursor");
+    let _ = register_basic(BasicFaceId::VerticalBorder, "vertical-border");
+    let _ = register_basic(BasicFaceId::WindowDivider, "window-divider");
+
+    // 2. 遍历 FaceTable 中所有命名 Face，稳定排序后分配动态 FaceId（从 SENTINEL 起）
+    let mut named_entries: Vec<(u64, Value, bool, bool)> = face_table
+        .faces
+        .map
+        .iter()
+        .map(|(&sym_val, neo_face)| {
+            (
+                sym_val.bits() as u64,
+                sym_val,
+                neo_face.foreground.is_some(),
+                neo_face.background.is_some(),
+            )
+        })
+        .collect();
+    named_entries.sort_unstable_by_key(|(bits, _, _, _)| *bits);
+
+    let mut next_dynamic_id = BasicFaceId::SENTINEL;
+    for (bits, sym_val, explicit_fg, explicit_bg) in named_entries {
+        if by_face_bits.contains_key(&bits) {
+            continue;
+        }
+        let Some(resolved) = resolver.resolve_face_from_value(&sym_val) else {
+            continue;
+        };
+        let fid = FaceId::new(next_dynamic_id);
+        next_dynamic_id = next_dynamic_id.saturating_add(1);
+        let proto: Face =
+            resolved_display_row_face(fid, &resolved, Some(default_metrics)).render_face();
+        faces.insert(fid, proto);
+        let entry =
+            resolved_to_body_style(fid, &resolved, &default_resolved, explicit_fg, explicit_bg);
+        by_face_bits.insert(bits, entry);
+        bits.hash(&mut semantic_hasher);
+        resolved.fg.hash(&mut semantic_hasher);
+        resolved.bg.hash(&mut semantic_hasher);
+    }
+
+    // 3. 一次性解析所有已登记 Face 的主字体到 ResolvedFontTable
+    let mut fonts = ResolvedFontTable::default();
+    realize_face_map_primary_fonts(&mut faces, &mut fonts, font_metrics);
+
+    let default_bg = pixel_to_color(default_resolved.bg);
+    let default_fg = pixel_to_color(default_resolved.fg);
+    // cursor face 的背景色就是光标填充色；若与默认背景完全相同则自动回落至默认前景色，确保可见
+    let cursor_bg = if cursor_style.bg != default_bg {
+        cursor_style.bg
+    } else {
+        default_fg
+    };
+    let cursor_fg = default_bg;
+    let border_color = pixel_to_color(frame.vertical_border_fg);
+
+    let palette = Arc::new(BodyStylePalette {
+        semantic_hash: semantic_hasher.finish(),
+        default_style,
+        font_size,
+        char_width,
+        ascent,
+        descent,
+        line_height,
+        ascii_advances,
+        wide_char_advance,
+        by_face_bits,
+        char_advances: FxHashMap::default(),
+    });
+
+    CachedFramePalette {
+        key,
+        palette,
+        faces,
+        fonts,
+        char_fonts: CharFontTable::default(),
+        default_bg,
+        default_fg,
+        fringe_bg: fringe_style.bg,
+        cursor_bg,
+        cursor_fg,
+        mode_line_active_style,
+        mode_line_inactive_style,
+        border_color,
+        known_ascii_masks: FxHashMap::default(),
+        known_non_ascii: FxHashSet::default(),
+    }
+}
+
+/// 从 `start_byte` 起按逻辑行数快速估算紧致视口字节需求（避免对 50 万行文件一次拉满过多字节）。
+fn compute_viewport_demand(
+    snap: &BufferSnapshot,
+    start_byte: usize,
+    target_lines: usize,
+) -> TreeDemand {
+    let total = snap.total_bytes();
+    let start = start_byte.min(total);
+    if start >= total {
+        return TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(total),
+            EmacsBytePos::new(total),
+        ));
+    }
+    let max_scan_bytes = (target_lines.saturating_mul(512)).clamp(8192, 65536);
+    let scan_limit = (start + max_scan_bytes).min(total);
+    let mut cur = start;
+    let mut lines_seen = 0usize;
+    while lines_seen < target_lines && cur < scan_limit {
+        match snap.text.next_newline(cur, scan_limit) {
+            Some(nl) => {
+                cur = nl + 1;
+                lines_seen += 1;
+            }
+            None => {
+                cur = scan_limit;
+                break;
+            }
+        }
+    }
+    let end = cur.max((start + 2048).min(total)).min(total);
+    TreeDemand::ByteRange(EmacsByteRange::new(
+        EmacsBytePos::new(start),
+        EmacsBytePos::new(end),
+    ))
+}
+
+/// 从 `byte_pos` 向前倒退至多 `lines_back` 个逻辑行首。
+fn rewind_lines_from_byte(snap: &BufferSnapshot, byte_pos: usize, lines_back: usize) -> usize {
+    let mut cur = snap
+        .text
+        .prev_newline(byte_pos.min(snap.total_bytes()), 0)
+        .map_or(0, |nl| nl + 1);
+    for _ in 0..lines_back {
+        if cur == 0 {
+            break;
+        }
+        cur = snap.text.prev_newline(cur - 1, 0).map_or(0, |nl| nl + 1);
+    }
+    cur
+}
+
+/// 精确按 `start_byte` 定位首个包含该字节的叶子槽位：
+/// 优先使用 `Bias::Right` 避免落在前驱 `Unmeasured` 块的右边界上导致早退，
+/// 当 `start_byte == total_bytes` 时安全回退 `Bias::Left`。
+#[inline]
+fn seek_start_leaf(
+    tree: &neovm_core::sum_tree::SumTree<BlockSlot>,
+    start_byte: usize,
+) -> Option<(usize, super::body_view::LayoutSummary, &BlockSlot)> {
+    tree.seek(BodyByteDim(start_byte), Bias::Right)
+        .or_else(|| tree.seek(BodyByteDim(start_byte), Bias::Left))
+}
+
+/// 判定光标是否落在了当前已排可视行之后（需要下滚视口跟随）。
+fn point_is_below_viewport(spec: &WindowSpec, out: &WindowEvalOutput, line_h: f32) -> bool {
+    let tree = &out.body.value.focus.view.tree;
+    let Some((start_leaf_idx, prefix, _)) = seek_start_leaf(tree, spec.start_byte) else {
+        return false;
+    };
+    let mut block_abs_byte = prefix.buf_bytes;
+    let mut block_abs_char = if spec.snap.is_all_ascii() || !spec.snap.is_multibyte() {
+        block_abs_byte
+    } else {
+        spec.snap.text.byte_to_char(block_abs_byte)
+    };
+    let mut cur_y = spec.text_body.y;
+    let body_bottom = spec.text_body.y + spec.text_body.height;
+    let mut last_end_char = spec.start_char;
+    let mut last_ended_nl = false;
+
+    'outer: for leaf_idx in start_leaf_idx..tree.len() {
+        let Some(leaf) = tree.get(leaf_idx) else {
+            break 'outer;
+        };
+        let BlockSlot::Measured(block) = leaf else {
+            return spec.point_char > last_end_char;
+        };
+        for line in &block.lines {
+            let line_abs_b0 = block_abs_byte + line.byte_start.saturating_sub(block.base_byte);
+            let line_abs_b1 = block_abs_byte + line.byte_end.saturating_sub(block.base_byte);
+            if line_abs_b1 <= spec.start_byte
+                && !(line_abs_b0 == spec.start_byte && line_abs_b1 == spec.start_byte)
+            {
+                continue;
+            }
+            let row_h = line.height_px.max(1.0);
+            if cur_y >= body_bottom {
+                break 'outer;
+            }
+            cur_y += row_h;
+            last_end_char = block_abs_char + line.char_end.saturating_sub(block.base_char);
+            last_ended_nl = line.ends_at_newline;
+        }
+        block_abs_byte += block.buf_bytes;
+        block_abs_char += block.buf_chars;
+    }
+
+    if spec.point_char > last_end_char {
+        return true;
+    }
+    if last_ended_nl && spec.point_char == last_end_char && cur_y + line_h > body_bottom {
+        return true;
+    }
+    false
+}
+
+/// 收集尚未登记在 `cached` 中的新字符（ASCII 走 128-bit 掩码，非 ASCII 仅当 `has_non_ascii` 时扫描）。
+fn collect_missing_row_chars(
+    glyphs: &[SceneTextGlyph],
+    has_non_ascii: bool,
+    cached: &CachedFramePalette,
+    out_ascii: &mut Vec<(FaceId, [u64; 2])>,
+    out_non_ascii: &mut Vec<(FaceId, char)>,
+    seen_non_ascii: &mut FxHashSet<(FaceId, char)>,
+) {
+    let mut last_face: Option<(FaceId, [u64; 2])> = None;
+    for g in glyphs {
+        let cp = g.ch as u32;
+        if cp < 128 {
+            let known_mask = match last_face {
+                Some((fid, m)) if fid == g.face_id => m,
+                _ => {
+                    let m = cached
+                        .known_ascii_masks
+                        .get(&g.face_id)
+                        .copied()
+                        .unwrap_or([0u64; 2]);
+                    last_face = Some((g.face_id, m));
+                    m
+                }
+            };
+            let word = (cp as usize) >> 6;
+            let bit = 1u64 << (cp & 63);
+            if (known_mask[word] & bit) == 0 {
+                if let Some((_, m)) = out_ascii.iter_mut().find(|(fid, _)| *fid == g.face_id) {
+                    m[word] |= bit;
+                } else {
+                    let mut m = [0u64; 2];
+                    m[word] |= bit;
+                    out_ascii.push((g.face_id, m));
+                }
+            }
+        } else if has_non_ascii {
+            let pair = (g.face_id, g.ch);
+            if !cached.known_non_ascii.contains(&pair) && seen_non_ascii.insert(pair) {
+                out_non_ascii.push(pair);
+            }
+        }
+    }
+}
+
+/// 将格式化后的 mode-line 字符串直接构造为单行 [`RowSceneNode`]。
+fn build_mode_line_row_node(
+    window_id: DisplayWindowId,
+    bounds: Rect,
+    text: &str,
+    style: &BodyStyleEntry,
+    palette: &BodyStylePalette,
+    border_color: Color,
+    text_hash: u64,
+) -> RowSceneNode {
+    let mut prims = RowPrimitives::default();
+    prims
+        .bg_quads
+        .push(QuadPrimitive::solid(bounds, Some(bounds), style.bg));
+    // 顶部 1px 细分隔线提升视觉层次
+    prims.border_quads.push(QuadPrimitive::solid(
+        Rect::new(bounds.x, bounds.y, bounds.width, 1.0),
+        Some(bounds),
+        border_color,
+    ));
+
+    let mut x = bounds.x;
+    let max_x = bounds.right();
+    let baseline = bounds.y + palette.ascent.min(bounds.height - 1.0).max(1.0);
+    let mut col = 0u16;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        let adv = palette.char_advance(ch);
+        if x + adv > max_x && x > bounds.x {
+            break;
+        }
+        if ch != ' ' {
+            prims.text_glyphs.push(SceneTextGlyph {
+                slot_id: DisplaySlotId {
+                    window_id,
+                    row: 0,
+                    col,
+                },
+                ch,
+                composed: None,
+                x,
+                y: bounds.y,
+                baseline,
+                width: adv,
+                height: bounds.height,
+                face_id: style.face_id,
+                fg: style.fg,
+                bg: style.bg,
+                font_size: palette.font_size,
+                overstrike: style.bold,
+                clip_rect: Some(bounds),
+            });
+            col = col.saturating_add(1);
+        }
+        x += adv;
+    }
+
+    let mut h = FxHasher::default();
+    text_hash.hash(&mut h);
+    style.face_id.get().hash(&mut h);
+    bounds.width.to_bits().hash(&mut h);
+    RowSceneNode::new(
+        RowSceneId {
+            window_id,
+            role: GlyphRowRole::ModeLine,
+            row_slot: 0,
+        },
+        h.finish(),
+        bounds,
+        Some(bounds),
+        prims,
+    )
+}
+
+/// 当配置 `NEOMACS_LAYOUT_STATS_FILE` 时，追加与旧引擎同口径的一行帧统计，兼容全套 A/B 基准脚本。
+fn append_scene_layout_stats(
+    s: &LayoutStats,
+    snap_us: u64,
+    eval_us: u64,
+    walk_us: u64,
+    total_us: u64,
+) {
+    static STATS_PATH: OnceLock<Option<String>> = OnceLock::new();
+    let Some(path) = STATS_PATH
+        .get_or_init(|| std::env::var("NEOMACS_LAYOUT_STATS_FILE").ok())
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(
+            f,
+            "full={} cursor_only={} scroll={} edit={} relaid_body={} relaid_chrome={} reused={} reused_shifted={} reused_chrome={} snapshots={} compose_bytes={} text_cow_copies={} mini_still={} chrome_memo={} prepared={} ov_fast=0 ov_full=0 prof_snap_us={} prof_comp_us={} prof_walk_us={} prof_total_us={} r_meas=0 r_pt=0 r_mis=0 r_other=0",
+            s.full_windows,
+            s.cursor_only_windows,
+            s.scroll_windows,
+            s.edit_windows,
+            s.relaid_body_rows,
+            s.relaid_chrome_rows,
+            s.reused_rows,
+            s.reused_shifted_rows,
+            s.reused_chrome_rows,
+            s.buffer_snapshots_built,
+            s.composition_bytes_scanned,
+            s.buffer_text_cow_copies,
+            s.mini_window_still,
+            s.chrome_memo_hits,
+            s.prepared_windows,
+            snap_us,
+            eval_us,
+            walk_us,
+            total_us,
+        );
+    }
+}

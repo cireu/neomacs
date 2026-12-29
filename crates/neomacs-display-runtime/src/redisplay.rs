@@ -201,6 +201,8 @@ pub struct RedisplayRuntime {
     /// 新一代 Tagless Final `IncDSL` + CML 三桶增量窗口状态宿主（由 `NEOMACS_INC_WINDOW_MANAGER=1` 激活），
     /// 绑定 `Context::processes().incremental_mailbox()` 并按帧收割已关闭窗口防止在途作业泄漏。
     inc_window_manager: RefCell<Option<neomacs_layout_engine::xdisp::WindowManager>>,
+    /// 新一代直出 Scene IR 帧组装器（跨帧复用字体/Face 调色板与 mode-line 缓存，零 `GlyphMatrix` 中转）。
+    inc_scene_composer: RefCell<Option<neomacs_layout_engine::xdisp::XdispSceneComposer>>,
     inc_window_manager_frames: Cell<u64>,
 }
 
@@ -552,6 +554,7 @@ impl RedisplayRuntime {
         if let Some(query_engine) = reentrant.as_mut() {
             query_engine.release_observation_certificates();
         }
+        let _ = self.inc_window_manager_drop_stale_gc_roots();
         Ok(())
     }
 
@@ -574,6 +577,7 @@ impl RedisplayRuntime {
             async_xdisp: RefCell::new(None),
             async_xdisp_frames: Cell::new(0),
             inc_window_manager: RefCell::new(None),
+            inc_scene_composer: RefCell::new(None),
             inc_window_manager_frames: Cell::new(0),
         }
     }
@@ -595,99 +599,159 @@ impl RedisplayRuntime {
 
     /// GC 标记前清理 `WindowManager` 三桶中已过期槽的强引用，保留无 GC 根 `cutoff_key` 维持 Early Cutoff。
     pub fn inc_window_manager_drop_stale_gc_roots(&self) -> usize {
-        let mut slot = self.inc_window_manager.borrow_mut();
+        let Ok(mut slot) = self.inc_window_manager.try_borrow_mut() else {
+            return 0;
+        };
         slot.as_mut()
             .map_or(0, |wm| wm.drop_stale_gc_roots())
     }
 
-    /// 当设置 `NEOMACS_INC_WINDOW_MANAGER=1` 时，由新一代 [`WindowManager`] 以 `BudgetedFrameInterp(1ms)`
-    /// 评估当前帧全部活体叶窗口，绑定主循环 `IncrementalWaitMailbox` 并在帧边界清理已关闭窗口。
-    fn maybe_drive_inc_window_manager(&self, evaluator: &Context, frame_id: FrameId) {
+    /// 生产级主循环安全点增量通知处理器（闭环 P4 `NeedHostEffect` 与 P5 `ViewReady`）。
+    ///
+    /// 返回 `Ok(true)` 时提示主循环触发一次增量重绘。
+    pub fn handle_incremental_notice(
+        &self,
+        evaluator: &mut Context,
+        notice: neovm_core::host_effect::wake::IncrementalHostNotice,
+    ) -> Result<bool, neovm_core::emacs_core::error::Flow> {
+        use neovm_core::host_effect::wake::IncrementalHostNotice;
+        match notice {
+            IncrementalHostNotice::ViewReady { buffer_id } => {
+                let Ok(mut slot) = self.inc_window_manager.try_borrow_mut() else {
+                    return Ok(false);
+                };
+                let reaped = slot
+                    .as_mut()
+                    .map_or(0, |wm| wm.reap_ready_chunks_for_buffer(buffer_id));
+                Ok(reaped > 0)
+            }
+            IncrementalHostNotice::NeedHostEffect { buffer_id, req } => match req {
+                neovm_core::mv::HostEffectReq::NeedFontify(byte_range) => {
+                    let Some((from_c, to_c)) = evaluator.edit.buffers.get(buffer_id).map(|buf| {
+                        let snap = buf.capture_snapshot();
+                        let s_b = byte_range.start().get().min(snap.total_bytes());
+                        let e_b = byte_range.end().get().min(snap.total_bytes());
+                        let s_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+                            s_b
+                        } else {
+                            snap.text.byte_to_char(s_b)
+                        };
+                        let e_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+                            e_b
+                        } else {
+                            snap.text.byte_to_char(e_b)
+                        };
+                        (s_c as i64, e_c as i64)
+                    }) else {
+                        return Ok(false);
+                    };
+                    if from_c >= to_c {
+                        return Ok(false);
+                    }
+                    let outcome = neovm_core::emacs_core::xdisp::ensure_fontified_for_redisplay(
+                        evaluator, buffer_id, from_c, to_c,
+                    )?;
+                    Ok(outcome.requires_layout_retry())
+                }
+                _ => Ok(true),
+            },
+        }
+    }
+
+    #[inline]
+    fn inc_window_manager_enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *ENABLED.get_or_init(|| {
+        *ENABLED.get_or_init(|| {
             std::env::var("NEOMACS_INC_WINDOW_MANAGER")
                 .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
                 .unwrap_or(false)
-        });
-        if !enabled {
-            return;
+        })
+    }
+
+    /// 新一代直出 Scene IR 主渲染路径（彻底绕过旧 `LayoutEngine::redisplay_frame_attempt` 与 `GlyphMatrix`）。
+    ///
+    /// 通过 `take_engine()` 自动获得 `EngineSlot::InPass`（保留 `redisplaying_p()` 与 `BusyWatch` 契约）
+    /// 并零额外内存复用其已初始化的 `FontMetricsService`；同时将 `WindowManager` 与 `XdispSceneComposer`
+    /// 经 RAII Lease 移至栈上，保证 mode-line / fontify Lisp 回调期间绝无跨回调 `RefCell` 借用冲突。
+    fn prepare_frame_inc_scene_ir(
+        &self,
+        evaluator: &mut Context,
+        frame_id: FrameId,
+    ) -> Option<PreparedFrameDisplay> {
+        let mut engine_lease = self.take_engine()?;
+        let engine = engine_lease
+            .engine
+            .as_mut()
+            .expect("the lease owns the taken engine");
+        // 若未启用图形字体服务（例如无头纯单元测试环境），确保至少有一个可用的 FontMetricsService。
+        if engine.font_metrics.is_none() {
+            engine.enable_cosmic_metrics();
         }
-        let Some(frame) = evaluator.frame_manager().get(frame_id) else {
-            return;
-        };
-        let leaf_ids: Vec<WindowId> = evaluator
-            .frame_manager()
-            .leaf_window_paths(frame_id)
-            .map(|paths| paths.into_iter().map(|(wid, _)| wid).collect())
-            .unwrap_or_else(|| vec![frame.selected_window]);
+        let font_metrics = engine.font_metrics.as_mut()?;
 
-        let frame_input = neomacs_layout_engine::xdisp::FrameSharedInput {
-            active_faces_hash: evaluator.face_change_count(),
-            active_face_count: 1,
-            total_face_entries: 1,
-            display_vars_hash: 0,
-        };
-
-        self.with_inc_window_manager_mut(evaluator, |wm| {
-            // 先收割已关闭窗口，RAII 立刻取消其残留后台 Rayon 作业。
-            let _ = wm.retain_live_windows(&leaf_ids);
-
-            let mut inputs = Vec::with_capacity(leaf_ids.len());
-            for &wid in &leaf_ids {
-                let Some(win) = frame.find_window(wid) else {
-                    continue;
-                };
-                let Some(buf_id) = win.buffer_id() else {
-                    continue;
-                };
-                let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
-                    continue;
-                };
-                let bounds = win.bounds();
-                let total_bytes = buf.total_emacs_byte_end_pos().get();
-                let start_byte = win
-                    .window_start()
-                    .map(|p| {
-                        let char_idx = p.to_one_based_usize().saturating_sub(1);
-                        buf.char_pos_to_emacs_byte_pos_clamped_no_alloc(
-                            neovm_core::buffer::position::CharPos0::new(char_idx),
-                        )
-                        .get()
-                        .min(total_bytes)
-                    })
-                    .unwrap_or(0);
-                let end_byte = (start_byte + 8192).min(total_bytes);
-                let demand = neovm_core::mv::TreeDemand::ByteRange(
-                    neovm_core::buffer::EmacsByteRange::new(
-                        neovm_core::buffer::EmacsBytePos::new(start_byte),
-                        neovm_core::buffer::EmacsBytePos::new(end_byte),
-                    ),
-                );
-                let ctx = neomacs_layout_engine::xdisp::BodyLayoutContext {
-                    window_id: wid.0,
-                    text_area_width_px_bits: bounds.width.max(64.0).to_bits(),
-                    font_epoch: evaluator.face_change_count(),
-                    ..Default::default()
-                };
-                let since_lsn = wm
-                    .window(wid)
-                    .map_or(neovm_core::buffer::Lsn::default(), |w| w.body_park().applied_lsn());
-                let eval_in = neomacs_layout_engine::xdisp::WindowEvalInput::capture_from_buffer(
-                    frame_id, buf, since_lsn, ctx, demand,
-                );
-                inputs.push((wid, eval_in));
+        struct IncHostsLease<'a> {
+            runtime: &'a RedisplayRuntime,
+            wm: Option<neomacs_layout_engine::xdisp::WindowManager>,
+            composer: Option<neomacs_layout_engine::xdisp::XdispSceneComposer>,
+        }
+        impl Drop for IncHostsLease<'_> {
+            fn drop(&mut self) {
+                if let Some(wm) = self.wm.take() {
+                    *self.runtime.inc_window_manager.borrow_mut() = Some(wm);
+                }
+                if let Some(composer) = self.composer.take() {
+                    *self.runtime.inc_scene_composer.borrow_mut() = Some(composer);
+                }
             }
-            if !inputs.is_empty() {
-                let _ = wm.eval_frame(
-                    &frame_input,
-                    &inputs,
-                    std::time::Instant::now(),
-                    std::time::Duration::from_millis(1),
-                );
-                let seq = self.inc_window_manager_frames.get().wrapping_add(1);
-                self.inc_window_manager_frames.set(seq);
+        }
+
+        let wm = self
+            .inc_window_manager
+            .try_borrow_mut()
+            .ok()?
+            .take()
+            .unwrap_or_else(|| {
+                neomacs_layout_engine::xdisp::WindowManager::with_global_pool_and_mailbox(
+                    std::sync::Arc::clone(evaluator.processes().incremental_mailbox()),
+                )
+            });
+        let composer = self
+            .inc_scene_composer
+            .try_borrow_mut()
+            .ok()?
+            .take()
+            .unwrap_or_default();
+        let mut hosts = IncHostsLease {
+            runtime: self,
+            wm: Some(wm),
+            composer: Some(composer),
+        };
+
+        let prepared = hosts.composer.as_mut().unwrap().prepare_frame_scene(
+            evaluator,
+            hosts.wm.as_mut().unwrap(),
+            font_metrics,
+            self.font_sizing.get(),
+            frame_id,
+        );
+
+        let result = prepared.map(|scene_frame| {
+            let seq = self.inc_window_manager_frames.get().wrapping_add(1);
+            self.inc_window_manager_frames.set(seq);
+            *self.last_layout_stats.borrow_mut() = Some(scene_frame.stats);
+            PreparedFrameDisplay {
+                ticket: PreparedPresentationTicket {
+                    frame_id,
+                    presentation: PresentationId::new(scene_frame.sealed.presentation_id.get()),
+                },
+                state: scene_frame.sealed,
+                selected_window_chrome_generated: scene_frame.selected_window_chrome_generated,
             }
         });
+
+        drop(hosts);
+        drop(engine_lease);
+        result
     }
 
     /// 当设置 `NEOMACS_ASYNC_XDISP=1` 时，对当前帧选中窗口执行 `O(1)` Chunked Rope CoW 快照
@@ -959,7 +1023,19 @@ impl RedisplayRuntime {
         // only the completed seed/statistics. A second attempt while InPass
         // returns None (GNU's redisplaying_p no-op).
         self.maybe_mirror_async_xdisp(evaluator, frame_id);
-        self.maybe_drive_inc_window_manager(evaluator, frame_id);
+
+        // 当启用新一代 `WindowManager` 且为 GUI 交互渲染帧时，直接走纯 Scene IR 路径，
+        // 完全绕过旧 `LayoutEngine::redisplay_frame_attempt` 与 `GlyphMatrix` 转换。
+        if purpose == FrameLayoutPurpose::Redisplay
+            && Self::inc_window_manager_enabled()
+            && evaluator
+                .frame_manager()
+                .get(frame_id)
+                .is_some_and(|f| f.effective_window_system().is_some())
+        {
+            return self.prepare_frame_inc_scene_ir(evaluator, frame_id);
+        }
+
         let (attempt, selected_window_chrome_generated) = self.with_engine(|engine| {
             let attempt = match purpose {
                 FrameLayoutPurpose::Redisplay => {
