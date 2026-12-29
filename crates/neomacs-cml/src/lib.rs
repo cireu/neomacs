@@ -143,6 +143,21 @@ pub enum CmlSyncError<E> {
     TooManyNackScopes,
 }
 
+/// 跨线程无锁唤醒句柄：后台工作线程产出增量结果或 HostEffect 请求时，
+/// 用于唤醒正在 OS 休眠的主事件循环（`ControlWake`）或同步试等阻塞点（`Condvar`）。
+///
+/// 契约：实现必须幂等、非阻塞、绝不触发任何 Lisp 或重锁。
+pub trait WakeNotifier: Send + Sync + std::fmt::Debug {
+    fn wake(&self);
+}
+
+impl<W: WakeNotifier + ?Sized> WakeNotifier for std::sync::Arc<W> {
+    #[inline]
+    fn wake(&self) {
+        (**self).wake();
+    }
+}
+
 /// CML 同步等待后端：仅绑定时钟、事件源轮询与阻塞原语；负确认逻辑由调用方在 `with_nack` 就地闭包声明。
 pub trait CmlBackend {
     type Time: Copy + Ord + std::fmt::Debug;
