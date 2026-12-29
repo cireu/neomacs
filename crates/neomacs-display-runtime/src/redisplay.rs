@@ -198,6 +198,10 @@ pub struct RedisplayRuntime {
     /// 在 `prepare_frame` 时以 `O(1)` Chunked Rope CoW 快照投递选中窗口并收集异步排版/合帧/复用遥测。
     async_xdisp: RefCell<Option<neomacs_layout_engine::xdisp::AsyncRedisplayScheduler>>,
     async_xdisp_frames: Cell<u64>,
+    /// 新一代 Tagless Final `IncDSL` + CML 三桶增量窗口状态宿主（由 `NEOMACS_INC_WINDOW_MANAGER=1` 激活），
+    /// 绑定 `Context::processes().incremental_mailbox()` 并按帧收割已关闭窗口防止在途作业泄漏。
+    inc_window_manager: RefCell<Option<neomacs_layout_engine::xdisp::WindowManager>>,
+    inc_window_manager_frames: Cell<u64>,
 }
 
 /// One frontend redisplay call's watch over busy refusals on its thread.
@@ -569,7 +573,121 @@ impl RedisplayRuntime {
             last_layout_stats: RefCell::new(None),
             async_xdisp: RefCell::new(None),
             async_xdisp_frames: Cell::new(0),
+            inc_window_manager: RefCell::new(None),
+            inc_window_manager_frames: Cell::new(0),
         }
+    }
+
+    /// 访问或按需初始化绑定到当前 `Context` 主循环信箱的 [`WindowManager`]（供测试或未来主线接管调用）。
+    pub fn with_inc_window_manager_mut<R>(
+        &self,
+        evaluator: &Context,
+        f: impl FnOnce(&mut neomacs_layout_engine::xdisp::WindowManager) -> R,
+    ) -> R {
+        let mut slot = self.inc_window_manager.borrow_mut();
+        let wm = slot.get_or_insert_with(|| {
+            neomacs_layout_engine::xdisp::WindowManager::with_global_pool_and_mailbox(
+                std::sync::Arc::clone(evaluator.processes().incremental_mailbox()),
+            )
+        });
+        f(wm)
+    }
+
+    /// GC 标记前清理 `WindowManager` 三桶中已过期槽的强引用，保留无 GC 根 `cutoff_key` 维持 Early Cutoff。
+    pub fn inc_window_manager_drop_stale_gc_roots(&self) -> usize {
+        let mut slot = self.inc_window_manager.borrow_mut();
+        slot.as_mut()
+            .map_or(0, |wm| wm.drop_stale_gc_roots())
+    }
+
+    /// 当设置 `NEOMACS_INC_WINDOW_MANAGER=1` 时，由新一代 [`WindowManager`] 以 `BudgetedFrameInterp(1ms)`
+    /// 评估当前帧全部活体叶窗口，绑定主循环 `IncrementalWaitMailbox` 并在帧边界清理已关闭窗口。
+    fn maybe_drive_inc_window_manager(&self, evaluator: &Context, frame_id: FrameId) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("NEOMACS_INC_WINDOW_MANAGER")
+                .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+                .unwrap_or(false)
+        });
+        if !enabled {
+            return;
+        }
+        let Some(frame) = evaluator.frame_manager().get(frame_id) else {
+            return;
+        };
+        let leaf_ids: Vec<WindowId> = evaluator
+            .frame_manager()
+            .leaf_window_paths(frame_id)
+            .map(|paths| paths.into_iter().map(|(wid, _)| wid).collect())
+            .unwrap_or_else(|| vec![frame.selected_window]);
+
+        let frame_input = neomacs_layout_engine::xdisp::FrameSharedInput {
+            active_faces_hash: evaluator.face_change_count(),
+            active_face_count: 1,
+            total_face_entries: 1,
+            display_vars_hash: 0,
+        };
+
+        self.with_inc_window_manager_mut(evaluator, |wm| {
+            // 先收割已关闭窗口，RAII 立刻取消其残留后台 Rayon 作业。
+            let _ = wm.retain_live_windows(&leaf_ids);
+
+            let mut inputs = Vec::with_capacity(leaf_ids.len());
+            for &wid in &leaf_ids {
+                let Some(win) = frame.find_window(wid) else {
+                    continue;
+                };
+                let Some(buf_id) = win.buffer_id() else {
+                    continue;
+                };
+                let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
+                    continue;
+                };
+                let bounds = win.bounds();
+                let total_bytes = buf.total_emacs_byte_end_pos().get();
+                let start_byte = win
+                    .window_start()
+                    .map(|p| {
+                        let char_idx = p.to_one_based_usize().saturating_sub(1);
+                        buf.char_pos_to_emacs_byte_pos_clamped_no_alloc(
+                            neovm_core::buffer::position::CharPos0::new(char_idx),
+                        )
+                        .get()
+                        .min(total_bytes)
+                    })
+                    .unwrap_or(0);
+                let end_byte = (start_byte + 8192).min(total_bytes);
+                let demand = neovm_core::mv::TreeDemand::ByteRange(
+                    neovm_core::buffer::EmacsByteRange::new(
+                        neovm_core::buffer::EmacsBytePos::new(start_byte),
+                        neovm_core::buffer::EmacsBytePos::new(end_byte),
+                    ),
+                );
+                let ctx = neomacs_layout_engine::xdisp::BodyLayoutContext {
+                    window_id: wid.0,
+                    text_area_width_px_bits: bounds.width.max(64.0).to_bits(),
+                    font_epoch: evaluator.face_change_count(),
+                    ..Default::default()
+                };
+                let since_lsn = wm
+                    .window(wid)
+                    .map_or(neovm_core::buffer::Lsn::default(), |w| w.body_park().applied_lsn());
+                let eval_in = neomacs_layout_engine::xdisp::WindowEvalInput::capture_from_buffer(
+                    frame_id, buf, since_lsn, ctx, demand,
+                );
+                inputs.push((wid, eval_in));
+            }
+            if !inputs.is_empty() {
+                let _ = wm.eval_frame(
+                    &frame_input,
+                    &inputs,
+                    std::time::Instant::now(),
+                    std::time::Duration::from_millis(1),
+                );
+                let seq = self.inc_window_manager_frames.get().wrapping_add(1);
+                self.inc_window_manager_frames.set(seq);
+            }
+        });
     }
 
     /// 当设置 `NEOMACS_ASYNC_XDISP=1` 时，对当前帧选中窗口执行 `O(1)` Chunked Rope CoW 快照
@@ -841,6 +959,7 @@ impl RedisplayRuntime {
         // only the completed seed/statistics. A second attempt while InPass
         // returns None (GNU's redisplaying_p no-op).
         self.maybe_mirror_async_xdisp(evaluator, frame_id);
+        self.maybe_drive_inc_window_manager(evaluator, frame_id);
         let (attempt, selected_window_chrome_generated) = self.with_engine(|engine| {
             let attempt = match purpose {
                 FrameLayoutPurpose::Redisplay => {
