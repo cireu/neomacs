@@ -1291,6 +1291,91 @@ pub fn variable_affects_display_by_sym_id(sym_id: SymId) -> bool {
         .unwrap_or(false)
 }
 
+/// 将已知显示相关变量名映射为细粒度 [`super::wal::DisplayVarMask`]（供 `RingWal` `VarsChanged` 发射）。
+pub(crate) fn display_var_mask_for_name(name: &str) -> super::wal::DisplayVarMask {
+    use super::wal::DisplayVarMask;
+    match name {
+        "tab-width" => DisplayVarMask::TAB_WIDTH,
+        "truncate-lines" | "truncate-partial-width-windows" => DisplayVarMask::TRUNCATE_LINES,
+        "word-wrap" | "word-wrap-by-category" => DisplayVarMask::WORD_WRAP,
+        "line-spacing" => DisplayVarMask::LINE_SPACING,
+        "buffer-invisibility-spec" => DisplayVarMask::INVISIBILITY_SPEC,
+        "face-remapping-alist" => DisplayVarMask::FACE_REMAP,
+        "bidi-display-reordering"
+        | "bidi-paragraph-direction"
+        | "bidi-paragraph-separate-re"
+        | "bidi-paragraph-start-re" => DisplayVarMask::BIDI,
+        "buffer-display-table" => DisplayVarMask::DISPLAY_TABLE,
+        "selective-display" | "selective-display-ellipses" => DisplayVarMask::SELECTIVE_DISPLAY,
+        _ => DisplayVarMask::ALL,
+    }
+}
+
+/// 查表获取 `SymId` 对应的细粒度 [`super::wal::DisplayVarMask`]。
+#[inline]
+pub(crate) fn display_var_mask_for_sym_id(sym_id: SymId) -> super::wal::DisplayVarMask {
+    if !variable_affects_display_by_sym_id(sym_id) {
+        return super::wal::DisplayVarMask::EMPTY;
+    }
+    display_var_mask_for_name(neovm_value::intern::resolve_sym(sym_id))
+}
+
+/// O(1) 查表获取 `BufferSlot` 对应的细粒度 [`super::wal::DisplayVarMask`]。
+#[inline]
+pub(crate) fn display_var_mask_for_slot(slot: BufferSlot) -> super::wal::DisplayVarMask {
+    use super::wal::DisplayVarMask;
+    static SLOT_MASKS: OnceLock<[DisplayVarMask; BUFFER_SLOT_COUNT]> = OnceLock::new();
+    let table = SLOT_MASKS.get_or_init(|| {
+        let mut arr = [DisplayVarMask::EMPTY; BUFFER_SLOT_COUNT];
+        for info in BUFFER_SLOT_INFO {
+            if variable_affects_display_by_sym_id(intern(info.name)) {
+                arr[info.offset.index()] = display_var_mask_for_name(info.name);
+            }
+        }
+        arr
+    });
+    table[slot.index()]
+}
+
+/// 将 Overlay 属性名映射为细粒度 [`super::wal::OvlDomainMask`]。
+#[inline]
+pub(crate) fn ovl_domain_mask_for_prop(name: Value) -> super::wal::OvlDomainMask {
+    use super::wal::OvlDomainMask;
+    if let Some(sym) = name.as_bare_symbol_name() {
+        match sym {
+            "face" => OvlDomainMask::FACE,
+            "display" => OvlDomainMask::DISPLAY,
+            "invisible" => OvlDomainMask::INVISIBLE,
+            "before-string" | "after-string" => OvlDomainMask::BEFORE_AFTER_STR,
+            "priority" => OvlDomainMask::PRIORITY,
+            "window" => OvlDomainMask::WINDOW,
+            _ => OvlDomainMask::OTHER,
+        }
+    } else {
+        OvlDomainMask::OTHER
+    }
+}
+
+/// 提取 Overlay 的 `window` 限定属性（若存在且为有效窗口值则用于 `OverlayChange::window_only`）。
+#[inline]
+pub(crate) fn overlay_window_bits(overlay: Value) -> Option<u64> {
+    let obj = overlay.as_overlay_data()?;
+    let mut cur = obj.plist;
+    while cur.is_cons() {
+        let key = cur.cons_car();
+        let rest = cur.cons_cdr();
+        if !rest.is_cons() {
+            break;
+        }
+        let val = rest.cons_car();
+        if key.is_bare_symbol_named("window") {
+            return val.as_window_id();
+        }
+        cur = rest.cons_cdr();
+    }
+    None
+}
+
 /// Whether `slot` backs a display-affecting buffer variable.
 ///
 /// Computed once as a 64-bit mask from [`BUFFER_SLOT_INFO`] and
@@ -3064,14 +3149,18 @@ impl Buffer {
             &mut self.slots[slot.index()],
             &mut other.slots[slot.index()],
         );
-        if buffer_slot_affects_display(slot) {
-            self.bump_display_var_write_epoch();
-            other.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_slot(slot);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
+            other.bump_display_var_write_epoch_with_mask(mask);
         }
     }
 
     fn swap_owned_text_state_with(&mut self, other: &mut Self) {
         mem::swap(&mut self.text, &mut other.text);
+        // 文本主体互换后，两侧缓冲区对下游 MV 均触发全局 Reset WAL 事件。
+        self.text.record_wal_reset();
+        other.text.record_wal_reset();
         // GNU buffer-swap-text marks both buffers clip_changed. The witness
         // is keyed by buffer identity inside each newly owned text allocation.
         self.text.acknowledge_mode_line_clip(other.id);
@@ -3113,6 +3202,7 @@ impl Buffer {
         self.text.note_mode_line_clipped(self.id);
         self.slots[BUFFER_SLOT_POINT_BEFORE_SCROLL.index()] = Value::NIL;
         self.text.record_char_modification(2);
+        self.text.record_wal_reset();
         self.increment_overlay_modified_tick();
         self.increment_overlay_modified_tick();
     }
@@ -3338,8 +3428,9 @@ impl Buffer {
     #[doc(hidden)]
     pub fn replace_local_var_alist(&mut self, resolved_sym: SymId, alist: SetInternalAlist) {
         self.local_var_alist.replace_alist(alist.into_value());
-        if variable_affects_display_by_sym_id(resolved_sym) {
-            self.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_sym_id(resolved_sym);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
         }
     }
 
@@ -3350,14 +3441,26 @@ impl Buffer {
 
     #[inline]
     pub fn bump_display_var_write_epoch(&mut self) {
+        self.bump_display_var_write_epoch_with_mask(super::wal::DisplayVarMask::ALL);
+    }
+
+    #[inline]
+    pub(crate) fn bump_display_var_write_epoch_with_mask(
+        &mut self,
+        mask: super::wal::DisplayVarMask,
+    ) {
         self.display_var_write_epoch = self.display_var_write_epoch.wrapping_add(1);
+        if !mask.is_empty() {
+            self.text.record_vars_changed_wal(mask);
+        }
     }
 
     #[inline]
     pub fn set_slot(&mut self, slot: BufferSlot, value: Value) {
         self.slots[slot.index()] = value;
-        if buffer_slot_affects_display(slot) {
-            self.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_slot(slot);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
         }
     }
 
@@ -3658,12 +3761,16 @@ impl Buffer {
     /// `Value::T`, `false` stores `Value::NIL`.
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn set_multibyte_value(&mut self, v: bool) {
+        let changed = self.get_multibyte() != v;
         self.raw_unibyte_probe_depth = 0;
         self.text.set_multibyte(v);
         self.set_slot(
             BUFFER_SLOT_ENABLE_MULTIBYTE_CHARACTERS,
             if v { Value::T } else { Value::NIL },
         );
+        if changed {
+            self.text.record_wal_reset();
+        }
     }
 
     // -- Point queries -------------------------------------------------------
@@ -3842,6 +3949,12 @@ impl Buffer {
         {
             return false;
         }
+        // O(1) Rope 幺半群快拒：每个 Emacs 字符 >= 1 字节，且任意 narrowed 子区间的最长行
+        // 必然不超过全文 `Rope::max_line_bytes()`；<= threshold 时直接证伪，免去 O(N) 整篇扫描。
+        if (self.text.max_line_bytes() as i64) <= threshold {
+            self.long_line_scan_tick = chars_tick;
+            return false;
+        }
         self.long_line_scan_tick = chars_tick;
         #[cfg(test)]
         LONG_LINE_FULL_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3952,6 +4065,18 @@ impl Buffer {
     #[inline]
     pub fn with_wal<R>(&self, f: impl FnOnce(&super::wal::RingWal) -> R) -> R {
         self.text.with_wal(f)
+    }
+
+    /// 向底层 `RingWal` 记录一条 Overlay 变更事件（供 `editing::buffer` 原语写入路径调用）。
+    #[inline]
+    pub(crate) fn record_overlay_change_wal(
+        &mut self,
+        range: EmacsByteRange,
+        domains: super::wal::OvlDomainMask,
+        window_only: Option<u64>,
+    ) {
+        self.text
+            .record_overlay_change_wal(range, domains, window_only);
     }
 
     /// 构造覆盖 `range` 的零拷贝 `Read + BufRead` 流式字节读取器（脱离 `&Buffer` 借用）。
@@ -5222,6 +5347,8 @@ impl Buffer {
 
     /// Restrict the accessible portion to the Emacs-byte range.
     pub fn narrow_to_emacs_byte_range(&mut self, range: EmacsByteRange) {
+        let prev_start = self.point_min_emacs_byte_pos();
+        let prev_end = self.point_max_emacs_byte_pos();
         let total = self.total_emacs_byte_end_pos();
         let start_byte = range.start().min(total);
         let end_byte = range.end().clamp(start_byte, total);
@@ -5229,6 +5356,10 @@ impl Buffer {
         let end = self.text_anchor_for_emacs_byte_pos(end_byte);
         self.note_mode_line_restriction_change(start, end);
         self.set_accessible_region_anchors_unchecked(start, end);
+        if start_byte != prev_start || end_byte != prev_end {
+            self.text
+                .record_restriction_changed_wal(EmacsByteRange::new(start_byte, end_byte));
+        }
         // Clamp point into the new accessible region.
         self.goto_emacs_byte_pos(self.point_emacs_byte_pos());
         crate::emacs_core::indent::invalidate_current_column();
@@ -5267,11 +5398,19 @@ impl Buffer {
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn restore_accessible_region(&mut self, snapshot: AccessibleBufferRegionSnapshot) {
+        let prev_start = self.point_min_emacs_byte_pos();
+        let prev_end = self.point_max_emacs_byte_pos();
         self.note_mode_line_restriction_change(snapshot.start_anchor(), snapshot.end_anchor());
         self.set_accessible_region_anchors_unchecked(
             snapshot.start_anchor(),
             snapshot.end_anchor(),
         );
+        if snapshot.start_emacs_byte != prev_start || snapshot.end_emacs_byte != prev_end {
+            self.text.record_restriction_changed_wal(EmacsByteRange::new(
+                snapshot.start_emacs_byte,
+                snapshot.end_emacs_byte,
+            ));
+        }
         self.goto_emacs_byte_pos(self.point_emacs_byte_pos());
         crate::emacs_core::indent::invalidate_current_column();
     }
@@ -5281,14 +5420,18 @@ impl Buffer {
         &mut self,
         snapshot: AccessibleBufferRegionSnapshot,
     ) {
-        self.note_mode_line_restriction_change(
-            snapshot.start_anchor(),
-            self.text_anchor_for_emacs_byte_pos(self.total_emacs_byte_end_pos()),
-        );
-        self.set_accessible_region_anchors_unchecked(
-            snapshot.start_anchor(),
-            self.text_anchor_for_emacs_byte_pos(self.total_emacs_byte_end_pos()),
-        );
+        let prev_start = self.point_min_emacs_byte_pos();
+        let prev_end = self.point_max_emacs_byte_pos();
+        let full_end_byte = self.total_emacs_byte_end_pos();
+        let full_end = self.text_anchor_for_emacs_byte_pos(full_end_byte);
+        self.note_mode_line_restriction_change(snapshot.start_anchor(), full_end);
+        self.set_accessible_region_anchors_unchecked(snapshot.start_anchor(), full_end);
+        if snapshot.start_emacs_byte != prev_start || full_end_byte != prev_end {
+            self.text.record_restriction_changed_wal(EmacsByteRange::new(
+                snapshot.start_emacs_byte,
+                full_end_byte,
+            ));
+        }
         self.goto_emacs_byte_pos(self.point_emacs_byte_pos());
         crate::emacs_core::indent::invalidate_current_column();
     }
@@ -6081,8 +6224,11 @@ impl Buffer {
             self.slots[info.offset.index()] = value;
             if info.local_flags_idx >= 0 {
                 self.set_slot_local_flag(info.offset, true);
-            } else if buffer_slot_affects_display(info.offset) {
-                self.bump_display_var_write_epoch();
+            } else {
+                let mask = display_var_mask_for_slot(info.offset);
+                if !mask.is_empty() {
+                    self.bump_display_var_write_epoch_with_mask(mask);
+                }
             }
             return;
         }
@@ -6094,8 +6240,9 @@ impl Buffer {
             return;
         }
         self.local_var_alist.set(sym_id, value);
-        if variable_affects_display_by_sym_id(sym_id) {
-            self.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_sym_id(sym_id);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
         }
     }
 
@@ -6111,8 +6258,9 @@ impl Buffer {
             return;
         }
         self.local_var_alist.remove(sym_id);
-        if variable_affects_display_by_sym_id(sym_id) {
-            self.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_sym_id(sym_id);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
         }
     }
 
@@ -6130,8 +6278,9 @@ impl Buffer {
         }
         let existing = self.local_var_alist.value(sym_id)?;
         self.local_var_alist.remove(sym_id);
-        if variable_affects_display_by_sym_id(sym_id) {
-            self.bump_display_var_write_epoch();
+        let mask = display_var_mask_for_sym_id(sym_id);
+        if !mask.is_empty() {
+            self.bump_display_var_write_epoch_with_mask(mask);
         }
         Some(RuntimeBindingValue::Bound(existing))
     }
@@ -8988,7 +9137,13 @@ impl BufferManager {
             if buf.overlays.is_empty() {
                 false
             } else {
+                let full_range = buf.full_emacs_byte_range();
                 buf.overlays.delete_all_overlays();
+                buf.text.record_overlay_change_wal(
+                    full_range,
+                    super::wal::OvlDomainMask::ALL,
+                    None,
+                );
                 true
             }
         };
@@ -9000,12 +9155,25 @@ impl BufferManager {
 
     #[cfg_attr(feature = "test-support", visibility::make(pub))]
     pub(crate) fn delete_buffer_overlay(&mut self, id: BufferId, overlay_id: Value) -> Option<()> {
-        let changed = self
-            .storage_mut()
-            .buffers
-            .get_mut(&id)?
-            .overlays
-            .delete_overlay(overlay_id);
+        let changed = {
+            let buf = self.storage_mut().buffers.get_mut(&id)?;
+            let old_range = buf
+                .overlays
+                .overlay_start_emacs_byte_pos(overlay_id)
+                .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay_id))
+                .map(|(s, e)| EmacsByteRange::new(s, e));
+            let win_only = overlay_window_bits(overlay_id);
+            let removed = buf.overlays.delete_overlay(overlay_id);
+            if removed {
+                let range = old_range.unwrap_or_else(|| buf.full_emacs_byte_range());
+                buf.text.record_overlay_change_wal(
+                    range,
+                    super::wal::OvlDomainMask::ALL,
+                    win_only,
+                );
+            }
+            removed
+        };
         if changed {
             self.note_overlay_modification(id)?;
         }
@@ -9021,13 +9189,24 @@ impl BufferManager {
         name: Value,
         value: Value,
     ) -> Option<()> {
-        let changed = self
-            .storage_mut()
-            .buffers
-            .get_mut(&id)?
-            .overlays
-            .overlay_put(overlay_id, name, value)
-            .ok()?;
+        let changed = {
+            let buf = self.storage_mut().buffers.get_mut(&id)?;
+            let changed = buf.overlays.overlay_put(overlay_id, name, value).ok()?;
+            if changed {
+                let range = buf
+                    .overlays
+                    .overlay_start_emacs_byte_pos(overlay_id)
+                    .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay_id))
+                    .map(|(s, e)| EmacsByteRange::new(s, e))
+                    .unwrap_or_else(|| buf.full_emacs_byte_range());
+                buf.text.record_overlay_change_wal(
+                    range,
+                    ovl_domain_mask_for_prop(name),
+                    overlay_window_bits(overlay_id),
+                );
+            }
+            changed
+        };
         // Actual face/display/before-string/invisible changes affect GNU's
         // shared overlay modiff without modifying buffer text. Keep this API's
         // older owner-only no-op invalidation without extending it to siblings.
@@ -9469,9 +9648,29 @@ impl BufferManager {
     ) -> Option<()> {
         let present = {
             let buf = self.storage_mut().buffers.get_mut(&id)?;
+            let old_range = buf
+                .overlays
+                .overlay_start_emacs_byte_pos(overlay_id)
+                .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay_id))
+                .map(|(s, e)| EmacsByteRange::new(s, e));
             let present = buf.overlays.get(overlay_id).is_some();
             buf.overlays
                 .move_overlay_to_emacs_byte_range(overlay_id, range);
+            if present {
+                let win_only = overlay_window_bits(overlay_id);
+                let dirty = match old_range {
+                    Some(old) => EmacsByteRange::new(
+                        old.start().min(range.start()),
+                        old.end().max(range.end()),
+                    ),
+                    None => range,
+                };
+                buf.text.record_overlay_change_wal(
+                    dirty,
+                    super::wal::OvlDomainMask::ALL,
+                    win_only,
+                );
+            }
             present
         };
         // GNU modifies the overlay even when endpoints are unchanged. An absent

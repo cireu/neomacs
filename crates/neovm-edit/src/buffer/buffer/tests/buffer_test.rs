@@ -277,9 +277,109 @@ fn composition_delimiter_scan_offsets_chunks_across_the_gap() {
 }
 
 #[test]
+fn long_line_refresh_uses_rope_max_line_bytes_fast_reject() {
+    crate::test_utils::init_test_tracing();
+    // 10,000 行短行（每行 18 字节 << 1000）：Rope 根节点 `max_line_bytes()` O(1) 证伪，
+    // 全量线性扫描次数必须严格为 0！
+    let mut buf = buf_with_text(&"short commit line\n".repeat(10_000));
+    let before = super::LONG_LINE_FULL_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(!buf.refresh_long_line_optimizations(1_000));
+    let after = super::LONG_LINE_FULL_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        after - before,
+        0,
+        "Rope::max_line_bytes() <= threshold must fast-reject with 0 linear full-buffer scans"
+    );
+    assert!(!buf.long_line_optimizations_p());
+}
+
+#[test]
+fn ring_wal_emits_overlay_vars_restriction_and_reset_events() {
+    use crate::buffer::wal::{BufferChange, DisplayVarMask, OwnedWalSlice, OvlDomainMask};
+
+    crate::test_utils::init_test_tracing();
+    let mut mgr = BufferManager::new();
+    let id = mgr.create_buffer("*wal-emit-test*");
+    mgr.set_current(id);
+    mgr.get_mut(id).unwrap().insert("0123456789abcdefghij\n");
+
+    // 1. RestrictionChanged（narrow + widen）
+    let l0 = mgr.get(id).unwrap().wal_lsn();
+    mgr.get_mut(id).unwrap().narrow_to_emacs_byte_range(EmacsByteRange::new(
+        EmacsBytePos::new(2),
+        EmacsBytePos::new(10),
+    ));
+    let slice_r = mgr.get(id).unwrap().wal_slice_since(l0);
+    assert!(matches!(
+        slice_r,
+        OwnedWalSlice::Incremental(ref v)
+            if v.iter().any(|e| matches!(
+                e.change,
+                BufferChange::RestrictionChanged { accessible }
+                    if accessible == EmacsByteRange::new(EmacsBytePos::new(2), EmacsBytePos::new(10))
+            ))
+    ));
+    mgr.get_mut(id).unwrap().widen();
+
+    // 2. VarsChanged（tab-width 细粒度掩码）
+    let l1 = mgr.get(id).unwrap().wal_lsn();
+    mgr.get_mut(id)
+        .unwrap()
+        .set_buffer_local("tab-width", Value::fixnum(4));
+    let slice_v = mgr.get(id).unwrap().wal_slice_since(l1);
+    assert!(matches!(
+        slice_v,
+        OwnedWalSlice::Incremental(ref v)
+            if v.iter().any(|e| matches!(
+                e.change,
+                BufferChange::VarsChanged { mask } if mask.intersects(DisplayVarMask::TAB_WIDTH)
+            ))
+    ));
+
+    // 3. OverlayChange（make-overlay / overlay-put / move-overlay / delete-overlay）
+    let l2 = mgr.get(id).unwrap().wal_lsn();
+    let ov = crate::emacs_core::buffer::builtin_make_overlay(
+        &mut mgr,
+        vec![Value::fixnum(2), Value::fixnum(8)],
+    )
+    .unwrap();
+    let _ = crate::emacs_core::buffer::builtin_overlay_put_in_buffers(
+        &mut mgr,
+        vec![ov, Value::symbol("face"), Value::symbol("bold")],
+    )
+    .unwrap();
+    let _ = crate::emacs_core::buffer::builtin_move_overlay_in_buffers(
+        &mut mgr,
+        vec![ov, Value::fixnum(4), Value::fixnum(12)],
+    )
+    .unwrap();
+    let _ = mgr.delete_buffer_overlay(id, ov);
+    let slice_o = mgr.get(id).unwrap().wal_slice_since(l2);
+    assert!(matches!(
+        slice_o,
+        OwnedWalSlice::Incremental(ref v)
+            if v.len() >= 4
+                && v.iter().any(|e| matches!(
+                    e.change,
+                    BufferChange::OverlayChange { domains, .. } if domains.intersects(OvlDomainMask::FACE)
+                ))
+    ));
+
+    // 4. Reset（set-buffer-multibyte 翻转）
+    let l3 = mgr.get(id).unwrap().wal_lsn();
+    mgr.set_buffer_multibyte_flag(id, false).unwrap();
+    let slice_reset = mgr.get(id).unwrap().wal_slice_since(l3);
+    assert!(matches!(slice_reset, OwnedWalSlice::ResetRequired));
+}
+
+#[test]
 fn long_line_refresh_ignores_text_property_only_writes() {
     crate::test_utils::init_test_tracing();
-    let mut buf = buf_with_text(&"short commit line\n".repeat(100));
+    // 首行含 600 个 2 字节多字节字符（1200 bytes > 1000 但 600 chars <= 1000），
+    // 越过 Rope::max_line_bytes() 快拒后首次必然进入精确字符扫描，再验证 20 次属性写不会触发重扫。
+    let mut text = format!("{}\n", "é".repeat(600));
+    text.push_str(&"short commit line\n".repeat(100));
+    let mut buf = buf_with_text(&text);
     let before = super::LONG_LINE_FULL_SCANS.load(std::sync::atomic::Ordering::Relaxed);
     assert!(!buf.refresh_long_line_optimizations(1_000));
     let after_initial = super::LONG_LINE_FULL_SCANS.load(std::sync::atomic::Ordering::Relaxed);

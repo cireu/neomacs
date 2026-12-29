@@ -5021,6 +5021,11 @@ pub(crate) fn builtin_make_overlay_in_buffers(
         rear_advance,
     });
     buf.overlays.insert_overlay(overlay);
+    buf.record_overlay_change_wal(
+        byte_range,
+        crate::buffer::wal::OvlDomainMask::ALL,
+        None,
+    );
     // Creating an overlay changes what redisplay must consider (it can carry a
     // face/display/before-string the moment a property is attached), so bump
     // the modification tick here — matching move/put/delete, which already do.
@@ -5098,11 +5103,24 @@ pub(crate) fn builtin_overlay_put_in_buffers(
     let overlay = expect_overlay(&args[0])?;
     let val = args[2];
     let changed = if let Some(buf_id) = resolve_overlay_buffer_id(overlay) {
-        buffers
+        let buf = buffers
             .get_mut(buf_id)
-            .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?
-            .overlays
-            .overlay_put(overlay, args[1], val)?
+            .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?;
+        let changed = buf.overlays.overlay_put(overlay, args[1], val)?;
+        if changed {
+            let range = buf
+                .overlays
+                .overlay_start_emacs_byte_pos(overlay)
+                .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay))
+                .map(|(s, e)| EmacsByteRange::new(s, e))
+                .unwrap_or_else(|| buf.full_emacs_byte_range());
+            buf.record_overlay_change_wal(
+                range,
+                crate::buffer::buffer::ovl_domain_mask_for_prop(args[1]),
+                crate::buffer::buffer::overlay_window_bits(overlay),
+            );
+        }
+        changed
     } else {
         overlay
             .with_overlay_data_mut(|object| {
@@ -5349,17 +5367,49 @@ pub(crate) fn builtin_move_overlay_in_buffers(
             let buf = buffers
                 .get_mut(new_buf_id)
                 .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?;
+            let old_range = buf
+                .overlays
+                .overlay_start_emacs_byte_pos(overlay)
+                .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay))
+                .map(|(s, e)| EmacsByteRange::new(s, e));
             let byte_range = elisp_range_to_byte_clipped_full(buf, beg, end);
             buf.overlays
                 .move_overlay_to_emacs_byte_range(overlay, byte_range);
+            let dirty = match old_range {
+                Some(old) => EmacsByteRange::new(
+                    old.start().min(byte_range.start()),
+                    old.end().max(byte_range.end()),
+                ),
+                None => byte_range,
+            };
+            buf.record_overlay_change_wal(
+                dirty,
+                crate::buffer::wal::OvlDomainMask::ALL,
+                crate::buffer::buffer::overlay_window_bits(overlay),
+            );
         }
         let _ = buffers.note_overlay_modification(new_buf_id);
         Ok(args[0])
     } else {
+        let win_only = crate::buffer::buffer::overlay_window_bits(overlay);
         if let Some(old_buf_id) = old_buf_id {
-            let detached = buffers
-                .get_mut(old_buf_id)
-                .is_some_and(|buf| buf.overlays.detach_overlay(overlay));
+            let detached = buffers.get_mut(old_buf_id).is_some_and(|buf| {
+                let old_range = buf
+                    .overlays
+                    .overlay_start_emacs_byte_pos(overlay)
+                    .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay))
+                    .map(|(s, e)| EmacsByteRange::new(s, e))
+                    .unwrap_or_else(|| buf.full_emacs_byte_range());
+                let ok = buf.overlays.detach_overlay(overlay);
+                if ok {
+                    buf.record_overlay_change_wal(
+                        old_range,
+                        crate::buffer::wal::OvlDomainMask::ALL,
+                        win_only,
+                    );
+                }
+                ok
+            });
             if detached {
                 let _ = buffers.note_overlay_modification(old_buf_id);
             }
@@ -5376,6 +5426,11 @@ pub(crate) fn builtin_move_overlay_in_buffers(
                 object.end = byte_range.end().get();
             });
             new_buf.overlays.insert_overlay(overlay);
+            new_buf.record_overlay_change_wal(
+                byte_range,
+                crate::buffer::wal::OvlDomainMask::ALL,
+                win_only,
+            );
             byte_range.is_empty()
                 && new_buf
                     .overlays
