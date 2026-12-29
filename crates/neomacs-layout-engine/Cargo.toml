@@ -34,8 +34,10 @@ enum-map.workspace = true
 memchr.workspace = true
 rustc-hash.workspace = true
 quick_cache.workspace = true
+neomacs-cml.workspace = true
 neomacs-display-protocol = { workspace = true }
 neomacs-font-materializer.workspace = true
+neomacs-inc.workspace = true
 neovm-core.workspace = true
 cosmic-text.workspace = true
 fontdb.workspace = true

@@ -21,7 +21,8 @@ use neovm_core::buffer::{
 };
 use neovm_core::define_soa_summary;
 use neovm_core::mv::{
-    ComputePriority, HostEffectReq, MvSlot, MvStep, SmallVec, SumTreeView, TreeBlockModel,
+    ComputePriority, HostEffectReq, MvParkSlot, MvSlot, MvStep, SmallVec, SumTreeView,
+    TreeBlockModel, TreeFocusView,
 };
 use neovm_core::sum_tree::{Bias, Dimension, TreeItem};
 
@@ -291,6 +292,11 @@ impl TreeBlockModel for BodyBlockModel {
     }
 
     #[inline]
+    fn summary_bytes(summary: &LayoutSummary) -> Option<usize> {
+        Some(summary.buf_bytes)
+    }
+
+    #[inline]
     fn leaf_byte_len(leaf: &Self::Leaf) -> usize {
         leaf.buf_bytes()
     }
@@ -298,6 +304,57 @@ impl TreeBlockModel for BodyBlockModel {
     #[inline]
     fn is_dirty_leaf(leaf: &Self::Leaf) -> bool {
         matches!(leaf, BlockSlot::Unmeasured { .. })
+    }
+
+    fn leaf_semantically_eq(old: &Self::Leaf, new: &Self::Leaf) -> bool {
+        match (old, new) {
+            (BlockSlot::Measured(a), BlockSlot::Measured(b)) => {
+                a.buf_bytes == b.buf_bytes
+                    && a.buf_chars == b.buf_chars
+                    && a.logical_lines == b.logical_lines
+                    && a.visual_rows == b.visual_rows
+                    && a.height_px.to_bits() == b.height_px.to_bits()
+                    && a.max_width_px.to_bits() == b.max_width_px.to_bits()
+                    && a.lines.len() == b.lines.len()
+                    && a.lines.iter().zip(b.lines.iter()).all(|(la, lb)| {
+                        (la.byte_end.saturating_sub(la.byte_start))
+                            == (lb.byte_end.saturating_sub(lb.byte_start))
+                            && la.width_px.to_bits() == lb.width_px.to_bits()
+                            && la.height_px.to_bits() == lb.height_px.to_bits()
+                            && la.wrapped == lb.wrapped
+                            && la.truncated == lb.truncated
+                            && la.style_fingerprint == lb.style_fingerprint
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn precheck_host_effect(
+        snap: &Self::Snapshot,
+        ctx: &Self::Context,
+        range: EmacsByteRange,
+    ) -> Option<HostEffectReq> {
+        if !ctx.require_fontified {
+            return None;
+        }
+        let start_b = range.start().get();
+        let end_b = range.end().get().min(snap.total_bytes());
+        if start_b >= end_b {
+            return None;
+        }
+        let start_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+            start_b
+        } else {
+            snap.text.byte_to_char(start_b)
+        };
+        let end_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+            end_b
+        } else {
+            snap.text.byte_to_char(end_b)
+        };
+        snap.first_unfontified_char_pos(start_c, end_c)
+            .map(|_| HostEffectReq::NeedFontify(range))
     }
 
     fn dirty_placeholder(
@@ -559,8 +616,12 @@ impl TreeBlockModel for BodyBlockModel {
 
 /// 窗口主文本区持久化增量物化视图类型。
 pub type BodyView = SumTreeView<BodyBlockModel>;
-/// 托管 [`BodyView`] 的统一增量驱动槽。
+/// 托管 [`BodyView`] 的传统单作业驱动槽。
 pub type BodyViewSlot = MvSlot<BodyView>;
+/// 面向 [`neomacs_inc::FocusView`] 的不可变 Rope-Spine 聚焦视图（保持持久化 `SumTree<BlockSlot>` 纯不可变）。
+pub type BodyFocusView = TreeFocusView<BodyBlockModel>;
+/// 托管 [`BodyFocusView`] 的新一代外侧区间停泊槽（实现 `ParkSlot`，直连 CML 三大策略解释器）。
+pub type BodyParkSlot = MvParkSlot<BodyBlockModel>;
 
 /// [`BodyView`] 专用几何查询扩展方法。
 pub trait BodyViewExt {
@@ -734,5 +795,715 @@ mod tests {
         assert_eq!(st, SyncStatus::UpToDate);
         assert_eq!(slot.committed().unmeasured_block_count(), 0);
         assert!(slot.committed().measured_block_count() >= 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase C2 / Stage D2：真实 BodyView × ParkSlot × CML 三策略端到端验收（C7–C11）
+    // -----------------------------------------------------------------------
+
+    /// 确定性门栓（用于真实 `MvComputePool` Rayon 线程中精准复现预算超时停泊与接管）。
+    #[derive(Default)]
+    struct TestGate {
+        state: std::sync::Mutex<bool>,
+        cvar: std::sync::Condvar,
+    }
+
+    impl TestGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn open(&self) {
+            let mut g = self.state.lock().unwrap();
+            *g = true;
+            self.cvar.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut g = self.state.lock().unwrap();
+            while !*g {
+                g = self.cvar.wait(g).unwrap();
+            }
+        }
+    }
+
+    /// 包装真实 `MvComputePool` 的门控执行器：对指定派发序号挂门栓，其余全速在 Rayon 池中并发运行。
+    struct GatedMvExecutor {
+        pool: MvComputePool,
+        counter: std::sync::atomic::AtomicUsize,
+        gated_indices: std::sync::Mutex<std::collections::HashMap<usize, Arc<TestGate>>>,
+    }
+
+    impl GatedMvExecutor {
+        fn new(pool: MvComputePool) -> Self {
+            Self {
+                pool,
+                counter: std::sync::atomic::AtomicUsize::new(0),
+                gated_indices: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn gate_dispatch(&self, dispatch_idx: usize, gate: Arc<TestGate>) {
+            self.gated_indices.lock().unwrap().insert(dispatch_idx, gate);
+        }
+    }
+
+    impl neomacs_inc::ChunkExecutor for GatedMvExecutor {
+        fn spawn_chunk(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+            let idx = self.counter.fetch_add(1, Ordering::AcqRel);
+            let maybe_gate = self.gated_indices.lock().unwrap().get(&idx).cloned();
+            self.pool.spawn_chunk(Box::new(move || {
+                if let Some(gate) = maybe_gate {
+                    gate.wait();
+                }
+                task();
+            }));
+        }
+    }
+
+    /// 暂停执行器：把任务暂存在队列中不运行，确保 `BudgetedFrameInterp` 确定性进入 CML 仲裁。
+    #[derive(Default)]
+    struct DeferredExecutor {
+        tasks: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send + 'static>>>,
+    }
+
+    impl neomacs_inc::ChunkExecutor for DeferredExecutor {
+        fn spawn_chunk(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+            self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    #[test]
+    fn body_view_c7_budgeted_park_then_immediate_takeover_zero_double_dispatch() {
+        use neomacs_inc::{
+            BudgetedFrameInterp, ImmediateInterp, Inc, IncError, IncSignal, ParkSlot, StabilizeRev,
+            StepOps, SystemClock,
+        };
+        use neovm_core::tagged::watch::DepGuard;
+        use std::time::Instant;
+
+        let text = "fn c7_body_view_line(x: usize) -> usize { x + 1 }\n".repeat(160); // ~8 KiB
+        let (eval, buf_id) = make_context_with_buffer(&text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let ctx = BodyLayoutContext::default();
+        let demand = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(4096), // 精确 2 个 2048B 块
+        ));
+
+        let gate_block1 = TestGate::new();
+        let exec = Arc::new(GatedMvExecutor::new(MvComputePool::with_threads(2)));
+        exec.gate_dispatch(1, Arc::clone(&gate_block1));
+        let clock = Arc::new(SystemClock);
+
+        let mut park = BodyParkSlot::new(snap.clone(), snap.lsn, ctx.clone());
+
+        // 1. BudgetedFrameInterp（15ms 预算）：块 0 在 Rayon 池算完入树，块 1 卡门栓超时停泊于 ParkSlot。
+        let mut budgeted =
+            BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+                StabilizeRev(1),
+                Instant::now() + Duration::from_millis(15),
+                exec.clone(),
+                clock.clone(),
+                None,
+            );
+        let c_b = Inc::<BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let snap_b = snap.clone();
+        let ctx_b = ctx.clone();
+        let frame_sig = budgeted.eval(c_b.focus_parked(&mut park, demand, move || {
+            BodyFocusView::unmeasured_full(snap_b, snap.lsn, ctx_b)
+        }));
+
+        let block0_arc = match frame_sig {
+            IncSignal::Degraded {
+                value: Some(half),
+                in_flight: true,
+            } => {
+                assert_eq!(half.view.measured_block_count(), 1, "块 0 应已合入半物化 BodyView");
+                assert_eq!(half.view.unmeasured_block_count(), 1, "块 1 与尾部应仍未测");
+                Arc::clone(half.view.tree.get(0).unwrap().measured_block().unwrap())
+            }
+            other => panic!("期望 Degraded(Some(half), in_flight=true)，实际: {other:?}"),
+        };
+        assert_eq!(park.in_flight_count(), 1);
+        assert_eq!(park.total_dispatched(), 2);
+
+        // 2. 延迟 20ms 放行块 1，立刻切 ImmediateInterp 接管在途块（验证跨解释器 ParkWakeRelay 无死锁 + 0 双发）。
+        let gate_delayed = Arc::clone(&gate_block1);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            gate_delayed.open();
+        });
+        let mut immediate = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(2),
+            exec,
+            clock,
+            None,
+        );
+        let c_i = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let snap_i = snap.clone();
+        let ctx_i = ctx.clone();
+        let exact_sig = immediate.eval(c_i.focus_parked(&mut park, demand, move || {
+            BodyFocusView::unmeasured_full(snap_i, snap.lsn, ctx_i)
+        }));
+        releaser.join().unwrap();
+
+        match exact_sig {
+            IncSignal::Ready(full) => {
+                assert_eq!(full.view.measured_block_count(), 2);
+                let kept_block0 = full.view.tree.get(0).unwrap().measured_block().unwrap();
+                assert!(
+                    Arc::ptr_eq(&block0_arc, kept_block0),
+                    "已测块 0 必须零重排直接复用原 Arc<SceneBlock>"
+                );
+                assert_eq!(kept_block0.block_id, block0_arc.block_id);
+                park.commit_focus_view(&full);
+            }
+            other => panic!("期望 Ready(full)，实际: {other:?}"),
+        }
+        assert_eq!(park.total_dispatched(), 2, "块 1 绝不得二次派发");
+        assert_eq!(park.in_flight_count(), 0);
+        assert_eq!(park.committed().measured_block_count(), 2);
+    }
+
+    #[test]
+    fn body_view_c8_p0_upstream_watch_guard_dirty_beats_p3_budget_same_tick() {
+        use neomacs_cml::WaitStatus;
+        use neomacs_inc::{
+            BudgetedFrameInterp, ConcClock, CondvarWakeNotifier, CoreExprExt, Inc, IncAbort,
+            IncError, IncOps, IncSignal, NackReason, ParkSlot, StabilizeRev, StepOps,
+        };
+        use neovm_core::tagged::watch::{DepGuard, WatchSignal};
+        use std::sync::atomic::AtomicU64;
+
+        /// 确定性同拍竞争时钟：首次 `wait_until` 同时令时钟到达预算 deadline 且推脏上游 `WatchSignal`，
+        /// 令 `P0 Critical` 与 `P3 Timer` 在 `neomacs_cml::EventSync` 同一拍同时就绪。
+        struct SameTickWatchClock {
+            now: AtomicU64,
+            upstream_sig: WatchSignal,
+        }
+        impl ConcClock for SameTickWatchClock {
+            type Time = u64;
+            fn now(&self) -> u64 {
+                self.now.load(Ordering::Acquire)
+            }
+            fn wait_until(
+                &self,
+                min_deadline: Option<u64>,
+                _wake: &CondvarWakeNotifier,
+            ) -> WaitStatus {
+                if let Some(dl) = min_deadline {
+                    self.now.store(dl, Ordering::Release);
+                }
+                self.upstream_sig.bump();
+                WaitStatus::DeadlineElapsed
+            }
+        }
+
+        let text = "fn c8_same_tick_contention(v: i32) -> i32 { v * 2 }\n".repeat(160);
+        let (eval, buf_id) = make_context_with_buffer(&text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let ctx = BodyLayoutContext::default();
+        let demand = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(4096),
+        ));
+
+        let upstream_sig = WatchSignal::new();
+        let dep_guard = DepGuard::from_signal(upstream_sig.clone());
+        let clock = Arc::new(SameTickWatchClock {
+            now: AtomicU64::new(0),
+            upstream_sig,
+        });
+        let exec = Arc::new(DeferredExecutor::default());
+
+        let mut park = BodyParkSlot::new(snap.clone(), snap.lsn, ctx.clone())
+            .with_dep_guard(dep_guard.clone());
+        let mut budgeted = BudgetedFrameInterp::<
+            DepGuard,
+            HostEffectReq,
+            IncError<()>,
+            SameTickWatchClock,
+        >::new(StabilizeRev(1), 10, exec, clock, None);
+        let c = Inc::<
+            BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>, SameTickWatchClock>,
+        >::NEW;
+
+        let snap_lsn = snap.lsn;
+        let park_ref = &mut park;
+        let out = budgeted.eval(c.depend(dep_guard).bind(move |()| {
+            c.focus_parked(park_ref, demand, move || {
+                BodyFocusView::unmeasured_full(snap, snap_lsn, ctx)
+            })
+        }));
+
+        assert_eq!(
+            out,
+            IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+            "P0 UpstreamDirty 与 P3 SyncBudget 同拍就绪时，P0 必须绝对击败 P3 取消后台"
+        );
+        assert_eq!(park.in_flight_count(), 0);
+        assert_eq!(park.last_cancel_reason(), Some(NackReason::Cancelled));
+        assert_eq!(
+            budgeted.last_cml_chunk_nack(),
+            Some(NackReason::LostChoice),
+            "neomacs-cml 必须对落败的 ChunkReady 臂执行 with_nack(LostChoice)"
+        );
+    }
+
+    #[test]
+    fn body_view_c9_multi_round_need_fontify_retry_preserves_measured_chunks() {
+        use neomacs_inc::{
+            ImmediateInterp, Inc, IncAbort, IncError, IncSignal, ParkSlot, StabilizeRev, StepOps,
+            SystemClock,
+        };
+        use neovm_core::tagged::watch::DepGuard;
+
+        // 构造精确 4 KiB 文本（每行 64B，2048B 精确落在行首边界，覆盖 2 个 2048B 逻辑块）。
+        let line = "(defun c9-fontify-round-line-0123456789abcdef0123456789abcdef0)\n";
+        assert_eq!(line.len(), 64);
+        let text = line.repeat(64); // 4096 bytes = 2 * 2048 bytes
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let snap1 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let total = snap1.total_bytes();
+        assert!(total > 2048);
+
+        let ctx = BodyLayoutContext {
+            require_fontified: true,
+            ..BodyLayoutContext::default()
+        };
+        let demand = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(total),
+        ));
+        let pool = Arc::new(MvComputePool::with_threads(2));
+        let clock = Arc::new(SystemClock);
+        let mut park = BodyParkSlot::new(snap1.clone(), snap1.lsn, ctx.clone());
+
+        // Round 1：两块均未着色，外层 plan_focus 立即秒检 NeedFontify([0..2048))（零后台派发）。
+        let mut imm1 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(1),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let c1 = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s1 = snap1.clone();
+        let ctx1 = ctx.clone();
+        let r1 = imm1.eval(c1.focus_parked(&mut park, demand, move || {
+            BodyFocusView::unmeasured_full(s1, snap1.lsn, ctx1)
+        }));
+        let range0 = match r1 {
+            IncSignal::Abort(IncAbort::NeedHostEffect(HostEffectReq::NeedFontify(r))) => r,
+            other => panic!("Round 1 期望 NeedFontify，实际: {other:?}"),
+        };
+        assert_eq!(range0.start().get(), 0);
+        assert_eq!(park.total_dispatched(), 0, "外层 precheck 秒检不应启动后台线程");
+
+        // 主线程仅给块 0 写入 fontified=t，并通过真实 WAL 增量推进停泊槽。
+        let fontified = Value::symbol("fontified");
+        let snap2 = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(range0, fontified, Value::T);
+            let snap2 = buf.capture_snapshot();
+            let _ = buf
+                .with_wal(|wal| park.sync_wal_snapshot(snap2.clone(), snap2.lsn, wal, ctx.clone()));
+            snap2
+        };
+
+        // Round 2：先仅聚焦块 0 使其物化，再聚焦全视口触发块 1 的 NeedFontify（验证块 0 已保留不丢）。
+        let demand0 = TreeDemand::ByteRange(range0);
+        let mut imm2a = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(2),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let c2a = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s2a = snap2.clone();
+        let ctx2a = ctx.clone();
+        let r2a = imm2a.eval(c2a.focus_parked(&mut park, demand0, move || {
+            BodyFocusView::unmeasured_full(s2a, snap2.lsn, ctx2a)
+        }));
+        assert!(matches!(r2a, IncSignal::Ready(_)));
+        let block0_id = park
+            .working_view()
+            .unwrap()
+            .view
+            .tree
+            .get(0)
+            .unwrap()
+            .measured_block()
+            .unwrap()
+            .block_id;
+
+        let mut imm2b = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(3),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let c2b = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s2b = snap2.clone();
+        let ctx2b = ctx.clone();
+        let r2b = imm2b.eval(c2b.focus_parked(&mut park, demand, move || {
+            BodyFocusView::unmeasured_full(s2b, snap2.lsn, ctx2b)
+        }));
+        let range1 = match r2b {
+            IncSignal::Abort(IncAbort::NeedHostEffect(HostEffectReq::NeedFontify(r))) => r,
+            other => panic!("Round 2b 期望块 1 触发 NeedFontify，实际: {other:?}"),
+        };
+        assert_eq!(range1.start().get(), range0.end().get());
+
+        // 主线程给剩余未着色段（[range1.start..total)）补齐 fontified=t，同步 WAL（仅标脏块 1）。
+        let snap3 = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            let rest = EmacsByteRange::new(range1.start(), EmacsBytePos::new(total));
+            buf.text_props_put_property_in_emacs_byte_range(rest, fontified, Value::T);
+            let snap3 = buf.capture_snapshot();
+            let _ = buf
+                .with_wal(|wal| park.sync_wal_snapshot(snap3.clone(), snap3.lsn, wal, ctx.clone()));
+            snap3
+        };
+
+        // Round 3：一次性 Ready，且块 0 保持原 block_id 零重排！
+        let mut imm3 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(4),
+            pool,
+            clock,
+            None,
+        );
+        let c3 = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s3 = snap3.clone();
+        let ctx3 = ctx.clone();
+        let r3 = imm3.eval(c3.focus_parked(&mut park, demand, move || {
+            BodyFocusView::unmeasured_full(s3, snap3.lsn, ctx3)
+        }));
+        match r3 {
+            IncSignal::Ready(full) => {
+                assert_eq!(full.view.unmeasured_block_count(), 0);
+                assert_eq!(full.view.measured_block_count(), 2);
+                assert_eq!(
+                    full.view.tree.get(0).unwrap().measured_block().unwrap().block_id,
+                    block0_id,
+                    "多轮 NeedFontify 重试期间，已合并的块 0 必须保留原 block_id 不重算"
+                );
+            }
+            other => panic!("Round 3 期望 Ready，实际: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn body_view_c10_join_launches_both_windows_concurrently_and_degrades_half_materialized() {
+        use neomacs_inc::{
+            BudgetedFrameInterp, CoreOps, ImmediateInterp, Inc, IncError, IncSignal, ParkSlot,
+            StabilizeRev, StepOps, SystemClock,
+        };
+        use neovm_core::tagged::watch::DepGuard;
+        use std::time::Instant;
+
+        let text_a = "window_a_code_line(alpha, beta, gamma) -> usize;\n".repeat(160);
+        let text_b = "window_b_agent_shell_output: streaming chunk ok\n".repeat(160);
+        let (mut eval, buf_a) = make_context_with_buffer(&text_a);
+        let buf_b = eval.edit.buffers.create_buffer("*body-view-c10-b*");
+        eval.edit.buffers.get_mut(buf_b).unwrap().insert(&text_b);
+
+        let snap_a = eval.edit.buffers.get(buf_a).unwrap().capture_snapshot();
+        let snap_b = eval.edit.buffers.get(buf_b).unwrap().capture_snapshot();
+        let ctx_a = BodyLayoutContext {
+            window_id: 1,
+            ..BodyLayoutContext::default()
+        };
+        let ctx_b = BodyLayoutContext {
+            window_id: 2,
+            ..BodyLayoutContext::default()
+        };
+        let demand = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(4096), // 每窗 2 块，共 4 块
+        ));
+
+        // 派发序号 0/2（窗 A 块 0、窗 B 块 0）立即放行；1/3（两窗各自的块 1）卡住门栓。
+        let gate_a1 = TestGate::new();
+        let gate_b1 = TestGate::new();
+        let exec = Arc::new(GatedMvExecutor::new(MvComputePool::with_threads(2)));
+        exec.gate_dispatch(1, Arc::clone(&gate_a1));
+        exec.gate_dispatch(3, Arc::clone(&gate_b1));
+        let clock = Arc::new(SystemClock);
+
+        let mut park_a = BodyParkSlot::new(snap_a.clone(), snap_a.lsn, ctx_a.clone());
+        let mut park_b = BodyParkSlot::new(snap_b.clone(), snap_b.lsn, ctx_b.clone());
+
+        // 1. BudgetedFrameInterp 20ms 预算：join 先令两窗独立块并发起飞，超时返回双半物化 Degraded！
+        let mut budgeted =
+            BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+                StabilizeRev(1),
+                Instant::now() + Duration::from_millis(20),
+                exec.clone(),
+                clock.clone(),
+                None,
+            );
+        let c_b = Inc::<BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let (sa1, sb1, ca1, cb1) = (snap_a.clone(), snap_b.clone(), ctx_a.clone(), ctx_b.clone());
+        let sig = budgeted.eval(c_b.join(
+            c_b.focus_parked(&mut park_a, demand, move || {
+                BodyFocusView::unmeasured_full(sa1, snap_a.lsn, ca1)
+            }),
+            c_b.focus_parked(&mut park_b, demand, move || {
+                BodyFocusView::unmeasured_full(sb1, snap_b.lsn, cb1)
+            }),
+        ));
+
+        match sig {
+            IncSignal::Degraded {
+                value: Some((half_a, half_b)),
+                in_flight: true,
+            } => {
+                assert_eq!(half_a.view.measured_block_count(), 1, "窗 A 块 0 应已合入");
+                assert_eq!(half_b.view.measured_block_count(), 1, "窗 B 块 0 应已合入");
+            }
+            other => panic!("期望双窗半物化 Degraded，实际: {other:?}"),
+        }
+        assert_eq!(park_a.in_flight_count(), 1, "超时后窗 A 在途块不得被取消");
+        assert_eq!(park_b.in_flight_count(), 1, "超时后窗 B 在途块不得被取消");
+        assert_eq!(park_a.total_dispatched(), 2);
+        assert_eq!(park_b.total_dispatched(), 2);
+
+        // 2. 放行两窗门栓，ImmediateInterp 接管双窗零双发收敛。
+        gate_a1.open();
+        gate_b1.open();
+        let mut imm = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(2),
+            exec,
+            clock,
+            None,
+        );
+        let c_i = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let snap_a_lsn = snap_a.lsn;
+        let snap_b_lsn = snap_b.lsn;
+        let sig2 = imm.eval(c_i.join(
+            c_i.focus_parked(&mut park_a, demand, move || {
+                BodyFocusView::unmeasured_full(snap_a, snap_a_lsn, ctx_a)
+            }),
+            c_i.focus_parked(&mut park_b, demand, move || {
+                BodyFocusView::unmeasured_full(snap_b, snap_b_lsn, ctx_b)
+            }),
+        ));
+        match sig2 {
+            IncSignal::Ready((full_a, full_b)) => {
+                assert_eq!(full_a.view.measured_block_count(), 2);
+                assert_eq!(full_b.view.measured_block_count(), 2);
+            }
+            other => panic!("期望双窗 Ready，实际: {other:?}"),
+        }
+        assert_eq!(park_a.total_dispatched(), 2, "窗 A 绝不得双发");
+        assert_eq!(park_b.total_dispatched(), 2, "窗 B 绝不得双发");
+    }
+
+    #[test]
+    fn body_view_c11_viewport_switch_wal_splice_block_id_and_early_cutoff() {
+        use neomacs_inc::{
+            BudgetedFrameInterp, CoalescedBgInterp, FocusView, ImmediateInterp, Inc, IncAbort,
+            IncError, IncSignal, NackReason, NeverCancel, ParkSlot, StabilizeRev, StepOps,
+            SystemClock,
+        };
+        use neovm_core::mv::TreeChunkInput;
+        use neovm_core::tagged::watch::DepGuard;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        // 构造 ~24 KiB 多行 Buffer（覆盖 12 个 2048B 块）。
+        let line = "fn c11_rope_spine_block(idx: usize) -> usize { idx + 7 }\n"; // 57 bytes
+        let text = line.repeat(430); // ~24,510 bytes
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let snap1 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let ctx = BodyLayoutContext::default();
+
+        // --- 子场景 A：中途视口热切换（离屏块取消，重合块保留不双发，新增块派发） ---
+        let gate_all = TestGate::new();
+        let exec = Arc::new(GatedMvExecutor::new(MvComputePool::with_threads(2)));
+        for idx in 0..4 {
+            exec.gate_dispatch(idx, Arc::clone(&gate_all));
+        }
+        let clock = Arc::new(SystemClock);
+        let mut park = BodyParkSlot::new(snap1.clone(), snap1.lsn, ctx.clone());
+
+        let vp1 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(8192), // 4 块: [0..2K), [2K..4K), [4K..6K), [6K..8K)
+        ));
+        let mut bud1 = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(1),
+            Instant::now() + Duration::from_millis(12),
+            exec.clone(),
+            clock.clone(),
+            None,
+        );
+        let cb1 = Inc::<BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s_a = snap1.clone();
+        let c_a = ctx.clone();
+        let r_vp1 = bud1.eval(cb1.focus_parked(&mut park, vp1, move || {
+            BodyFocusView::unmeasured_full(s_a, snap1.lsn, c_a)
+        }));
+        assert!(matches!(r_vp1, IncSignal::Degraded { in_flight: true, .. }));
+        assert_eq!(park.total_dispatched(), 4);
+        assert_eq!(park.in_flight_count(), 4);
+
+        // 热切换到新视口 [4096..12288)：[0..4096) 2 块必须精准取消，[4096..8192) 2 块保留不双发，新增 [8192..12288) 2 块！
+        let vp2 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(4096),
+            EmacsBytePos::new(12288),
+        ));
+        gate_all.open();
+        let mut imm_vp2 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(2),
+            exec.clone(),
+            clock.clone(),
+            None,
+        );
+        let ci2 = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s_b = snap1.clone();
+        let c_b = ctx.clone();
+        let r_vp2 = imm_vp2.eval(ci2.focus_parked(&mut park, vp2, move || {
+            BodyFocusView::unmeasured_full(s_b, snap1.lsn, c_b)
+        }));
+        assert!(matches!(r_vp2, IncSignal::Ready(_)));
+        assert_eq!(park.total_cancelled(), 2, "离屏旧块 [0..4096) 必须被精准取消 2 块");
+        assert_eq!(
+            park.total_dispatched(),
+            6,
+            "重合块 [4096..8192) 不得双发，总派发应为 4 + 2 = 6"
+        );
+
+        // --- 子场景 B：中段 WAL splice 保留未触碰块原 block_id + 块级 Early Cutoff ---
+        let pool = Arc::new(MvComputePool::with_threads(2));
+        let vp_head = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(16384),
+        ));
+        let mut imm_head = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(3),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let cih = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s_h = snap1.clone();
+        let c_h = ctx.clone();
+        let full_head = match imm_head.eval(cih.focus_parked(&mut park, vp_head, move || {
+            BodyFocusView::unmeasured_full(s_h, snap1.lsn, c_h)
+        })) {
+            IncSignal::Ready(v) => v,
+            other => panic!("期望 Ready，实际: {other:?}"),
+        };
+        assert_eq!(full_head.view.measured_block_count(), 8);
+
+        let untouched_before: Vec<(u64, Arc<SceneBlock>)> = (2..8)
+            .map(|i| {
+                let b = Arc::clone(full_head.view.tree.get(i).unwrap().measured_block().unwrap());
+                (b.block_id, b)
+            })
+            .collect();
+
+        // 在第 0 块（字节 10）插入 12 字节并经 WAL 增量同步，验证第 2..8 块保留原 Arc 与 block_id！
+        let snap2 = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.goto_emacs_byte_pos(EmacsBytePos::new(10));
+            buf.insert("EDIT_HEAD12!");
+            let snap2 = buf.capture_snapshot();
+            let outcome = buf
+                .with_wal(|wal| park.sync_wal_snapshot(snap2.clone(), snap2.lsn, wal, ctx.clone()));
+            assert_eq!(outcome, neovm_core::mv::WalSyncOutcome::IncrementalSpliced);
+            snap2
+        };
+        let mut imm_after_edit = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(4),
+            pool.clone(),
+            clock.clone(),
+            None,
+        );
+        let cie = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let s_e = snap2.clone();
+        let c_e = ctx.clone();
+        let edited_focus = match imm_after_edit.eval(cie.focus_parked(&mut park, vp_head, move || {
+            BodyFocusView::unmeasured_full(s_e, snap2.lsn, c_e)
+        })) {
+            IncSignal::Ready(v) => v,
+            other => panic!("编辑后期望 Ready，实际: {other:?}"),
+        };
+        let kept_ids_after: Vec<u64> = edited_focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|slot| slot.measured_block().map(|b| b.block_id))
+            .filter(|id| untouched_before.iter().any(|(old_id, _)| old_id == id))
+            .collect();
+        let expected_ids: Vec<u64> = untouched_before.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            kept_ids_after, expected_ids,
+            "中段 WAL splice 后未触碰块必须 100% 沿用原 block_id"
+        );
+
+        // 对已测块执行等价内容重算并调用 merge_chunk：验证块级 Early Cutoff 保留原 Arc<SceneBlock>！
+        let mut block_offset = 0usize;
+        let mut target_idx = None;
+        for (idx, slot) in edited_focus.view.tree.iter().enumerate() {
+            if let Some(b) = slot.measured_block()
+                && b.block_id == expected_ids[0]
+            {
+                target_idx = Some((idx, block_offset, block_offset + b.buf_bytes, Arc::clone(b)));
+                break;
+            }
+            block_offset += slot.buf_bytes();
+        }
+        let (idx, lo, hi, old_arc) = target_idx.expect("must locate preserved measured block");
+        let recomputed = BodyFocusView::compute_chunk(
+            TreeChunkInput {
+                lsn: edited_focus.lsn,
+                snap: edited_focus.snap.clone(),
+                ctx: edited_focus.ctx.clone(),
+                range: EmacsByteRange::new(EmacsBytePos::new(lo), EmacsBytePos::new(hi)),
+            },
+            &NeverCancel,
+        )
+        .unwrap();
+        let (after_cutoff, changed) = edited_focus.merge_chunk(recomputed);
+        assert!(!changed, "语义等价块必须命中块级 Early Cutoff 返回 changed=false");
+        assert_eq!(after_cutoff.version(), edited_focus.version());
+        let kept_arc = after_cutoff.view.tree.get(idx).unwrap().measured_block().unwrap();
+        assert!(
+            Arc::ptr_eq(&old_arc, kept_arc),
+            "命中块级 Early Cutoff 时必须保留原 Arc<SceneBlock>（原 block_id 不变）"
+        );
+
+        // --- 子场景 C：CoalescedBgInterp 遭 P1 UserInput 抢占立即让核取消离屏预热 ---
+        let input_preempt = Arc::new(AtomicBool::new(true));
+        let bg_exec = Arc::new(DeferredExecutor::default());
+        let mut bg_park = BodyParkSlot::new(snap2.clone(), snap2.lsn, ctx.clone());
+        let mut bg = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+            StabilizeRev(5),
+            None,
+            input_preempt,
+            bg_exec,
+            clock,
+            None,
+        );
+        let cbg = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+        let snap2_lsn = snap2.lsn;
+        let snap2_total = snap2.total_bytes();
+        let bg_res = bg.eval(cbg.focus_parked(
+            &mut bg_park,
+            TreeDemand::ByteRange(EmacsByteRange::new(
+                EmacsBytePos::new(16384),
+                EmacsBytePos::new(snap2_total),
+            )),
+            move || BodyFocusView::unmeasured_full(snap2, snap2_lsn, ctx),
+        ));
+        assert_eq!(
+            bg_res,
+            IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+            "CoalescedBgInterp 遇 P1 UserInput 抢占必须立即取消离屏后台预热"
+        );
+        assert_eq!(bg_park.in_flight_count(), 0);
     }
 }
