@@ -576,6 +576,7 @@ fn query_window_layout_impl(
                     .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))
                     .unwrap_or(0x0000_0000),
                 vertical_border_fg: params.vertical_border_fg,
+                zero_width_vertical_border_edge: params.zero_width_vertical_border_edge,
                 near_same_threshold: params.face_near_same_color_threshold,
                 image_scale_environment: params.image_scale_environment,
             }

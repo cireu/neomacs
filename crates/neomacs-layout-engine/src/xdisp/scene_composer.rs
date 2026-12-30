@@ -19,15 +19,12 @@ use neomacs_display_protocol::frame_glyphs::{
     DisplaySlotId, GlyphRowRole, LineNumberFieldWidth, PhysCursor, PresentedCellOrigin,
     PresentedWindowGeometry, PresentedWindowRegions, WindowCursor, WindowInfo,
 };
-use neomacs_display_protocol::FrameRect;
 use neomacs_display_protocol::glyph_matrix::{
     CursorItem, CursorItemRole, FrameDisplayState, FringeBitmapTable,
 };
 use neomacs_display_protocol::presentation_origin::BufferModiff;
 use neomacs_display_protocol::presented_frame::{ParentFrameRect, PresentedFramePlacement};
-use neomacs_display_protocol::presented_pointer::{
-    PresentedHitIndex, PresentedHitRegion, PresentedRegionKind,
-};
+use neomacs_display_protocol::presented_pointer::PresentedResizeEdge;
 use neomacs_display_protocol::scene_ir::{
     ActiveDynamicSurfaces, DecorationPrimitive, DecorationStyle, FrameScene, FrameSceneResources,
     ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives, RowSceneId, RowSceneNode,
@@ -322,6 +319,7 @@ impl XdispSceneComposer {
                     .map(|c| ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))
                     .unwrap_or(0x0000_0000),
                 vertical_border_fg: params.vertical_border_fg,
+                zero_width_vertical_border_edge: params.zero_width_vertical_border_edge,
                 near_same_threshold: params.face_near_same_color_threshold,
                 image_scale_environment: params.image_scale_environment,
             }
@@ -1361,7 +1359,6 @@ impl XdispSceneComposer {
         let mut state_cursors: Vec<CursorItem> = Vec::with_capacity(win_specs.len());
         let mut phys_cursor: Option<PhysCursor> = None;
         let mut window_infos: Vec<WindowInfo> = Vec::with_capacity(win_specs.len());
-        let mut hit_regions: Vec<PresentedHitRegion> = Vec::with_capacity(win_specs.len() * 2);
         let mut window_snapshots: Vec<WindowPresentationSnapshot> =
             Vec::with_capacity(win_specs.len());
         let mut accepted_window_ids: Vec<WindowId> = Vec::with_capacity(win_specs.len());
@@ -1642,25 +1639,35 @@ impl XdispSceneComposer {
                 }
             }
 
-            // 空缓冲或末尾换行后 EOB 处的光标放置
-            if !spec.is_echo_display
-                && found_cursor.is_none()
+            // 空缓冲或末尾换行后 EOB 处的光标与快照空行放置：
+            // 无论当前光标是否位于 EOB，末尾换行后可见的空行均写入 `snap_builder`，
+            // 确保鼠标点击该行与同步查询均能精确命中 `zv + 1`。
+            let need_eob_empty_row = !spec.is_echo_display
                 && spec.text_body.height >= 1.0
-                && (body_rows.is_empty()
-                    || (last_row_ended_with_nl && spec.point_char >= last_row_char_end))
                 && cur_y < body_bottom
-            {
+                && (body_rows.is_empty()
+                    || (last_row_ended_with_nl && last_row_char_end >= spec.zv_char));
+            if need_eob_empty_row {
                 let row_slot = body_rows.len() as u32;
                 let ch = line_h.min((body_bottom - cur_y).max(1.0));
-                let pt_lisp = LispCharPos1::from_one_based_usize(spec.point_char + 1);
-                let cursor_x = spec.text_body.x + spec.line_number_width_px;
-                found_cursor = Some((cursor_x, cur_y, char_w, ch, ascent, row_slot, 0));
+                let eob_c = if body_rows.is_empty() {
+                    spec.start_char.min(spec.zv_char)
+                } else {
+                    spec.zv_char
+                };
+                let eob_lisp = LispCharPos1::from_one_based_usize(eob_c + 1);
+                if found_cursor.is_none()
+                    && (body_rows.is_empty() || spec.point_char >= last_row_char_end)
+                {
+                    let cursor_x = spec.text_body.x + spec.line_number_width_px;
+                    found_cursor = Some((cursor_x, cur_y, char_w, ch, ascent, row_slot, 0));
+                }
                 snap_builder.push_eob_empty_row(
                     row_slot,
                     cur_y,
                     ch,
                     spec.line_number_width_px,
-                    pt_lisp,
+                    eob_lisp,
                 );
             }
 
@@ -1979,106 +1986,6 @@ impl XdispSceneComposer {
                 line: (spec.outer_bounds.y / line_h).round() as i64,
             };
 
-            if let Some(tl) = regions.tab_line {
-                if tl.width > 0.0 && tl.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(tl.x, tl.y, tl.width, tl.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::TabLine,
-                            fr,
-                            1,
-                        ));
-                    }
-                }
-            }
-            if let Some(hl) = regions.header_line {
-                if hl.width > 0.0 && hl.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(hl.x, hl.y, hl.width, hl.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::HeaderLine,
-                            fr,
-                            1,
-                        ));
-                    }
-                }
-            }
-            if let Some(lf) = regions.left_fringe {
-                if lf.width > 0.0 && lf.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(lf.x, lf.y, lf.width, lf.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::LeftFringe,
-                            fr,
-                            0,
-                        ));
-                    }
-                }
-            }
-            if let Some(lm) = regions.left_margin {
-                if lm.width > 0.0 && lm.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(lm.x, lm.y, lm.width, lm.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::LeftMargin,
-                            fr,
-                            0,
-                        ));
-                    }
-                }
-            }
-            if regions.text_body.width > 0.0 && regions.text_body.height > 0.0 {
-                if let Ok(fr) = FrameRect::new(
-                    regions.text_body.x,
-                    regions.text_body.y,
-                    regions.text_body.width,
-                    regions.text_body.height,
-                ) {
-                    hit_regions.push(PresentedHitRegion::new(
-                        Some(spec.display_window_id),
-                        PresentedRegionKind::TextBody,
-                        fr,
-                        0,
-                    ));
-                }
-            }
-            if let Some(rm) = regions.right_margin {
-                if rm.width > 0.0 && rm.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(rm.x, rm.y, rm.width, rm.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::RightMargin,
-                            fr,
-                            0,
-                        ));
-                    }
-                }
-            }
-            if let Some(rf) = regions.right_fringe {
-                if rf.width > 0.0 && rf.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(rf.x, rf.y, rf.width, rf.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::RightFringe,
-                            fr,
-                            0,
-                        ));
-                    }
-                }
-            }
-            if let Some(ml) = regions.mode_line {
-                if ml.width > 0.0 && ml.height > 0.0 {
-                    if let Ok(fr) = FrameRect::new(ml.x, ml.y, ml.width, ml.height) {
-                        hit_regions.push(PresentedHitRegion::new(
-                            Some(spec.display_window_id),
-                            PresentedRegionKind::ModeLine,
-                            fr,
-                            1,
-                        ));
-                    }
-                }
-            }
-
             window_infos.push(WindowInfo {
                 window_id: spec.display_window_id,
                 buffer_id: spec.buffer_id.0,
@@ -2126,7 +2033,7 @@ impl XdispSceneComposer {
                 })
                 .flatten();
 
-            window_snapshots.push(WindowPresentationSnapshot::live(WindowDisplaySnapshot {
+            let mut snapshot_pub = WindowPresentationSnapshot::live(WindowDisplaySnapshot {
                 window_id: spec.window_id,
                 cell_origin: neovm_core::window::geometry::CellOrigin::new(
                     cell_origin.column,
@@ -2157,7 +2064,11 @@ impl XdispSceneComposer {
                     MatrixRow0::new(last_matrix_row),
                 )),
                 ..WindowDisplaySnapshot::default()
-            }));
+            });
+            if spec.is_echo_display {
+                snapshot_pub.retain_as_geometry_only();
+            }
+            window_snapshots.push(snapshot_pub);
             accepted_window_ids.push(spec.window_id);
 
             scene_windows.push(WindowSceneNode {
@@ -2298,9 +2209,6 @@ impl XdispSceneComposer {
         let mut meta_state = FrameDisplayState::new(frame_cols, frame_rows, char_w, line_h);
         meta_state.presentation_id = presentation_id;
         meta_state.frame_placement = frame_placement;
-        meta_state.presented_hit_index =
-            PresentedHitIndex::from_parts(presentation_id, hit_regions, Vec::new())
-                .unwrap_or_else(|_| PresentedHitIndex::empty(presentation_id));
         meta_state.frame_pixel_width = frame_snapshot.width_px;
         meta_state.frame_pixel_height = frame_snapshot.height_px;
         meta_state.font_pixel_size = frame_snapshot.font_pixel_size;
@@ -2314,6 +2222,22 @@ impl XdispSceneComposer {
         meta_state.window_infos = window_infos;
         meta_state.cursors = state_cursors;
         meta_state.phys_cursor = phys_cursor;
+
+        // 通过标准空间索引编译器组装完整 PresentedHitIndex（含全部窗口区域、零宽竖向分隔条
+        // 拖拽手柄与共享 WindowDisplaySnapshot 的延迟文本命中表，稳态非点击帧零额外开销）。
+        let spatial = match crate::presentation::spatial::PresentationSpatialPlan::compile(
+            &meta_state,
+            &window_snapshots,
+            frame_snapshot.zero_width_vertical_border_edge,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => {
+                tracing::warn!(?err, "xdisp spatial plan compile failed");
+                evaluator.retire_interaction_presentation(presentation_raw);
+                return None;
+            }
+        };
+        spatial.install_for_seal(&mut meta_state);
 
         // 9. 回写 window-end、登记本帧 presentation 与 GNU redisplay accuracy（消除 sit-for 冗余空闲重绘）
         let accepted_accuracy: Vec<_> = win_specs
@@ -2431,6 +2355,7 @@ pub(super) struct FrameMetaSnapshot {
     pub(super) default_bg_pixel: u32,
     pub(super) default_fg_pixel: u32,
     pub(super) vertical_border_fg: u32,
+    pub(super) zero_width_vertical_border_edge: PresentedResizeEdge,
     pub(super) near_same_threshold: i64,
     pub(super) image_scale_environment: ImageScaleEnvironment,
 }
@@ -3912,6 +3837,7 @@ fn append_scene_layout_stats(
 mod tests {
     use super::*;
     use crate::xdisp::body_view::{BodyBlockModel, BodyWorkerScratch};
+    use neomacs_display_protocol::presented_pointer::PresentedRegionKind;
     use neovm_core::mv::{MvStep, TreeBlockModel};
 
     fn dummy_frame_meta() -> FrameMetaSnapshot {
@@ -3930,6 +3856,7 @@ mod tests {
             default_bg_pixel: 0x00FF_FFFF,
             default_fg_pixel: 0x0000_0000,
             vertical_border_fg: 0x0080_8080,
+            zero_width_vertical_border_edge: PresentedResizeEdge::Trailing,
             near_same_threshold: 0,
             image_scale_environment: ImageScaleEnvironment::default(),
         }
@@ -4036,6 +3963,319 @@ mod tests {
             s1[0].measured_block().unwrap().lines[0].content_hash,
             s2[0].measured_block().unwrap().lines[0].content_hash,
             "新增无关 defface 后，未受影响行的 content_hash 必须 100% 稳定以直通 GPU node_cache"
+        );
+    }
+
+    fn hit_query(
+        presentation: PresentationId,
+        x: f32,
+        y: f32,
+    ) -> neomacs_display_protocol::PresentedHitQuery {
+        let point = neomacs_display_protocol::InteractionProjection::settled(presentation)
+            .map(
+                neomacs_display_protocol::GeometryPoint::<
+                    neomacs_display_protocol::RootSurfaceSpace,
+                    neomacs_display_protocol::LogicalPixels,
+                >::from_px(x, y)
+                .expect("finite point"),
+            )
+            .expect("settled projection");
+        neomacs_display_protocol::PresentedHitQuery::new(point)
+    }
+
+    #[test]
+    fn prepare_frame_scene_presented_hit_index_resolves_body_chars_eol_eob_and_split_windows() {
+        let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+        let buf1 = eval.buffer_manager_mut().create_buffer("*hit-left*");
+        let buf2 = eval.buffer_manager_mut().create_buffer("*hit-right*");
+        eval.buffer_manager_mut()
+            .get_mut(buf1)
+            .unwrap()
+            .insert("alpha\nbeta\ngamma\n");
+        eval.buffer_manager_mut()
+            .get_mut(buf2)
+            .unwrap()
+            .insert("one\ntwo\n");
+        let _ = eval.switch_current_buffer(buf2);
+        eval.eval_str("(goto-char 1)").expect("goto-char 1 buf2");
+        let _ = eval.switch_current_buffer(buf1);
+        eval.eval_str("(goto-char 1)").expect("goto-char 1 buf1");
+
+        let frame_id = eval
+            .frame_manager_mut()
+            .create_frame("xdisp-hit-test", 400, 200, buf1);
+        {
+            let f = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+            f.char_width = 8.0;
+            f.char_height = 16.0;
+            f.font_pixel_size = 16.0;
+            f.set_window_system(Some(Value::symbol("neomacs")));
+            f.set_parameter(Value::symbol("left-fringe"), Value::fixnum(0));
+            f.set_parameter(Value::symbol("right-fringe"), Value::fixnum(0));
+        }
+        let win1 = eval.frame_manager().get(frame_id).unwrap().selected_window;
+        let win2 = eval
+            .frame_manager_mut()
+            .split_window(
+                frame_id,
+                win1,
+                neovm_core::window::SplitDirection::Horizontal,
+                buf2,
+                None,
+                neovm_core::window::SplitPlacement::AfterTarget,
+            )
+            .expect("split horizontally");
+
+        // 给左窗挂上 header-line，验证 TextBody 命中坐标精确扣除 header-line 偏移
+        let _ = eval.switch_current_buffer(buf1);
+        eval.eval_str(
+            "(progn (make-local-variable 'header-line-format) (setq header-line-format \"HDR\"))",
+        )
+        .expect("set header-line");
+        eval.eval_str("(goto-char 1)").expect("goto-char 1");
+
+        let mut wm = WindowManager::new(None);
+        let mut composer = XdispSceneComposer::new();
+        let mut font_metrics = FontMetricsService::new();
+
+        let prepared = composer
+            .prepare_frame_scene(
+                &mut eval,
+                &mut wm,
+                &mut font_metrics,
+                FontSizing::native_gui(),
+                frame_id,
+            )
+            .expect("prepare_frame_scene should succeed");
+
+        let state = prepared.sealed.state();
+        let pres = state.presentation_id;
+        // 默认采用懒求值文本索引，避免非点击帧产生任何逐字符命中桶构建开销
+        assert!(
+            state.presented_hit_index.text_deferred(),
+            "prepare_frame_scene 应启用延迟文本命中索引以保持稳态帧零开销"
+        );
+
+        // 通过渲染线程实际消费的 materialize_metadata_only() 校验完整命中链路
+        let rendered = state.materialize_metadata_only();
+        let w1_info = rendered
+            .window_infos
+            .iter()
+            .find(|w| w.window_id == DisplayWindowId::new(win1.0 as i64))
+            .expect("win1 WindowInfo");
+        let w2_info = rendered
+            .window_infos
+            .iter()
+            .find(|w| w.window_id == DisplayWindowId::new(win2.0 as i64))
+            .expect("win2 WindowInfo");
+        let PresentedWindowGeometry::Complete { regions: r1, .. } = w1_info.geometry else {
+            panic!("win1 geometry must be Complete");
+        };
+        let PresentedWindowGeometry::Complete { regions: r2, .. } = w2_info.geometry else {
+            panic!("win2 geometry must be Complete");
+        };
+        let line_h = state.char_height;
+        let char_w = state.char_width;
+        let hl1 = r1.header_line.expect("win1 header_line");
+        let ml1 = r1.mode_line.expect("win1 mode_line");
+
+        // 1. 点击左窗 header-line
+        let hit_hl = rendered
+            .resolve_presented_hit(hit_query(pres, hl1.x + 4.0, hl1.y + 4.0))
+            .expect("hl hit ok")
+            .and_then(|u| u.semantic())
+            .expect("hl semantic");
+        assert_eq!(hit_hl.region().kind(), PresentedRegionKind::HeaderLine);
+        assert_eq!(hit_hl.region().window(), Some(w1_info.window_id));
+        assert!(hit_hl.text_position().is_none());
+
+        // 2. 点击左窗第 0 行第 2 列 ('p', pos=3)
+        let hit_p = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r1.text_body.x + char_w * 2.0 + 2.0,
+                r1.text_body.y + 4.0,
+            ))
+            .expect("char p hit ok")
+            .and_then(|u| u.semantic())
+            .expect("char p semantic");
+        assert_eq!(hit_p.region().kind(), PresentedRegionKind::TextBody);
+        assert_eq!(hit_p.region().window(), Some(w1_info.window_id));
+        let pos_p = hit_p.text_position().expect("char p must have text_position");
+        assert_eq!(pos_p.buffer_position(), 3);
+        assert_eq!(pos_p.row(), 0);
+        assert_eq!(pos_p.column(), 2);
+
+        // 3. 点击左窗第 1 行第 2 列 ('t' in "beta\n", pos=9)
+        let hit_t = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r1.text_body.x + char_w * 2.0 + 2.0,
+                r1.text_body.y + line_h + 4.0,
+            ))
+            .expect("char t hit ok")
+            .and_then(|u| u.semantic())
+            .expect("char t semantic");
+        let pos_t = hit_t.text_position().expect("char t must have text_position");
+        assert_eq!(pos_t.buffer_position(), 9);
+        assert_eq!(pos_t.row(), 1);
+        assert_eq!(pos_t.column(), 2);
+
+        // 4. 点击左窗第 0 行行尾右侧空白区（避开右边界 1 字符宽的分隔条拖拽手柄）-> 应落在 '\n' (pos=6)
+        let hit_eol = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r1.text_body.x + char_w * 10.0,
+                r1.text_body.y + 4.0,
+            ))
+            .expect("eol hit ok")
+            .and_then(|u| u.semantic())
+            .expect("eol semantic");
+        let pos_eol = hit_eol.text_position().expect("eol blank must have text_position");
+        assert_eq!(pos_eol.buffer_position(), 6);
+        assert_eq!(pos_eol.row(), 0);
+
+        // 5. 即使当前光标在第 0 行，点击末尾换行后的第 3 行空 EOB 行 -> 应落在 point-max (pos=18)
+        let hit_eob = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r1.text_body.x + 4.0,
+                r1.text_body.y + line_h * 3.0 + 4.0,
+            ))
+            .expect("eob hit ok")
+            .and_then(|u| u.semantic())
+            .expect("eob semantic");
+        let pos_eob = hit_eob.text_position().expect("trailing eob row must have text_position");
+        assert_eq!(pos_eob.buffer_position(), 18);
+        assert_eq!(pos_eob.row(), 3);
+
+        // 6. 点击左窗 mode-line
+        let hit_ml = rendered
+            .resolve_presented_hit(hit_query(pres, ml1.x + 4.0, ml1.y + 4.0))
+            .expect("ml hit ok")
+            .and_then(|u| u.semantic())
+            .expect("ml semantic");
+        assert_eq!(hit_ml.region().kind(), PresentedRegionKind::ModeLine);
+        assert!(hit_ml.text_position().is_none());
+
+        // 7. 点击右窗第 1 行第 1 列 ('w' in "two\n", pos=6)
+        let hit_w2 = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r2.text_body.x + char_w + 2.0,
+                r2.text_body.y + line_h + 4.0,
+            ))
+            .expect("win2 hit ok")
+            .and_then(|u| u.semantic())
+            .expect("win2 semantic");
+        assert_eq!(hit_w2.region().kind(), PresentedRegionKind::TextBody);
+        assert_eq!(hit_w2.region().window(), Some(w2_info.window_id));
+        let pos_w2 = hit_w2.text_position().expect("win2 text_position");
+        assert_eq!(pos_w2.buffer_position(), 6);
+        assert_eq!(pos_w2.row(), 1);
+        assert_eq!(pos_w2.column(), 1);
+
+        // 8. 点击右窗最右侧行尾空白（无右侧邻窗，不存在 RightDivider 手柄）-> 应落在 '\n' (pos=4)
+        let hit_w2_eol = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r2.text_body.x + r2.text_body.width - 2.0,
+                r2.text_body.y + 4.0,
+            ))
+            .expect("win2 eol hit ok")
+            .and_then(|u| u.semantic())
+            .expect("win2 eol semantic");
+        assert_eq!(hit_w2_eol.region().kind(), PresentedRegionKind::TextBody);
+        let pos_w2_eol = hit_w2_eol.text_position().expect("win2 eol text_position");
+        assert_eq!(pos_w2_eol.buffer_position(), 4);
+        assert_eq!(pos_w2_eol.row(), 0);
+
+        // 9. 点击左右分屏共享竖向边界 -> 命中零宽竖向分隔拖拽手柄 (RightDivider)
+        let hit_div = rendered
+            .resolve_presented_hit(hit_query(
+                pres,
+                r1.outer.right() - 1.0,
+                r1.text_body.y + 4.0,
+            ))
+            .expect("divider hit ok")
+            .and_then(|u| u.semantic())
+            .expect("divider semantic");
+        assert_eq!(hit_div.region().kind(), PresentedRegionKind::RightDivider);
+        assert_eq!(hit_div.region().window(), Some(w1_info.window_id));
+
+        // 10. 激活本帧 presentation 后，确认主窗为 LiveWindow 且与命中索引一致
+        {
+            let frame = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+            frame
+                .activate_display_presentation(neovm_core::window::geometry::PresentationId::new(
+                    pres.get(),
+                ))
+                .expect("activate presentation");
+            assert!(matches!(
+                frame.active_window_presentation(win1),
+                Some(WindowPresentationSnapshot::LiveWindow(_))
+            ));
+            assert!(matches!(
+                frame.active_window_presentation(win2),
+                Some(WindowPresentationSnapshot::LiveWindow(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn prepare_frame_scene_inactive_echo_minibuffer_retains_geometry_only_snapshot() {
+        let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+        let buf = eval.buffer_manager_mut().create_buffer("*echo-hit-test*");
+        eval.buffer_manager_mut()
+            .get_mut(buf)
+            .unwrap()
+            .insert("hello\n");
+        let _ = eval.switch_current_buffer(buf);
+        let frame_id = eval
+            .frame_manager_mut()
+            .create_frame("xdisp-echo-test", 320, 160, buf);
+        {
+            let f = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+            f.char_width = 8.0;
+            f.char_height = 16.0;
+            f.font_pixel_size = 16.0;
+            f.set_window_system(Some(Value::symbol("neomacs")));
+        }
+        let mini_win = eval
+            .frame_manager()
+            .get(frame_id)
+            .unwrap()
+            .minibuffer_window
+            .expect("minibuffer window");
+        eval.eval_str("(let ((noninteractive nil)) (message \"echo status\"))")
+            .expect("set echo message");
+        assert!(eval.has_current_message(), "echo message should be active");
+
+        let mut wm = WindowManager::new(None);
+        let mut composer = XdispSceneComposer::new();
+        let mut font_metrics = FontMetricsService::new();
+        let prepared = composer
+            .prepare_frame_scene(
+                &mut eval,
+                &mut wm,
+                &mut font_metrics,
+                FontSizing::native_gui(),
+                frame_id,
+            )
+            .expect("prepare_frame_scene with echo message");
+        let pres = prepared.sealed.state().presentation_id;
+        let frame = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+        frame
+            .activate_display_presentation(neovm_core::window::geometry::PresentationId::new(
+                pres.get(),
+            ))
+            .expect("activate presentation");
+        assert!(
+            matches!(
+                frame.active_window_presentation(mini_win),
+                Some(WindowPresentationSnapshot::GeometryOnly(_))
+            ),
+            "非活跃 echo minibuffer 必须以 GeometryOnly 登记，避免点击 echo 区误映射到 minibuffer 缓冲位置"
         );
     }
 }
