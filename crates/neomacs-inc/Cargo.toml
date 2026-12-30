@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Declarative Tagless Final incremental computation DSL, Rope-Spine FocusView, ParkSlot and CML strategy interpreters for Neomacs"
 
 [dependencies]
+neomacs-mlmod.workspace = true
 neomacs-tagless.workspace = true
 neomacs-cml.workspace = true
 smallvec.workspace = true

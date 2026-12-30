@@ -3908,6 +3908,7 @@ dependencies = [
 name = "neomacs-cml"
 version = "0.0.22"
 dependencies = [
+ "neomacs-mlmod",
  "neomacs-tagless",
  "smallvec",
 ]
@@ -4079,6 +4080,7 @@ name = "neomacs-inc"
 version = "0.0.22"
 dependencies = [
  "neomacs-cml",
+ "neomacs-mlmod",
  "neomacs-tagless",
  "smallvec",
 ]
@@ -4183,6 +4185,22 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "neomacs-mlmod"
+version = "0.0.22"
+dependencies = [
+ "neomacs-mlmod-macros",
+]
+
+[[package]]
+name = "neomacs-mlmod-macros"
+version = "0.0.22"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4291,6 +4309,9 @@ dependencies = [
 [[package]]
 name = "neomacs-tagless"
 version = "0.0.22"
+dependencies = [
+ "neomacs-mlmod",
+]
 
 [[package]]
 name = "neomacs-terminfo"
@@ -4698,6 +4719,7 @@ dependencies = [
  "libloading 0.9.0",
  "malachite",
  "neomacs-cml",
+ "neomacs-mlmod",
  "neomacs-test-env",
  "neovm-edit",
  "neovm-eval",

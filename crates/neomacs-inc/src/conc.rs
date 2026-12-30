@@ -8,7 +8,7 @@
 //! 全状态机仅保留 6 个紧凑 `PendingNode`（`Map`/`Join`/`Bind`/`Memo`/`Reify`/`Reflect`），
 //! 零 `RollbackPendingNode`、零 `IftePendingNode`、零 `FocusPendingNode`。
 
-use crate::algebra::{CoreAlgebra, Inc, IncAlgebra, ReflectAlgebra};
+use crate::algebra::{CoreAlgebra, IncAlgebra, IncInterpreter, ReflectAlgebra};
 use crate::contracts::{
     DepToken, FromCycleError, IncAbort, IncSignal, NackReason, RevLease, WakeNotifier,
 };
@@ -18,10 +18,11 @@ use crate::work::WorkUnit;
 use core::fmt;
 use core::marker::PhantomData;
 use neomacs_cml::{
-    Cml, CmlBackend, CmlDerivedOps, CmlExprExt, CmlInterpreter, CmlOps, EventPriority, EventSync,
-    SourceOps, WaitStatus,
+    CmlAlgebra, CmlBackend, CmlInterpreter, EventPriority, EventSync, EventSyncMod, SourceAlgebra,
+    WaitStatus,
 };
-use neomacs_tagless::{Expr, TaglessBase};
+use neomacs_mlmod::{Family1, NeverFamily, UnitFamily, module};
+use neomacs_tagless::Expr;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -214,8 +215,8 @@ impl ConcClock for ManualClock {
 
 /// 并发解释器编译期策略特征。
 pub trait ConcPolicy: 'static {
-    /// 策略无法于当前观测点兑现精确结果 `T` 时交付给 `reflect::on_pending` 的知识载体。
-    type Pending<T>;
+    /// 策略无法于当前观测点兑现精确结果 `T` 时交付给 `reflect::on_pending` 的知识载体家族。
+    type PendingF: Family1;
     /// 是否允许帧预算到期时以 `Degraded` 让渡并保留 `FlightScope` 在途作业。
     const ALLOW_BUDGET_YIELD: bool;
     /// 是否启用 `P1 UserInput` 外部输入抢占（命中后立刻 `Cancelled` 取消低优预热）。
@@ -225,20 +226,20 @@ pub trait ConcPolicy: 'static {
     /// 是否特化 `ifte(Option)` 为紧预算快路径门控（快路径返 `None` 时拒绝进入慢路径直接降级）。
     const FAST_PATH_ONLY: bool = false;
 
-    /// 构造当前策略的待决知识载体（无超时策略 `ImmediatePolicy` 为 `Infallible` 恒返 `None`）。
-    fn make_pending<T>() -> Option<Self::Pending<T>>;
+    /// 构造当前策略的待决知识载体（无超时策略 `ImmediatePolicy` 为 `NeverFamily` 恒返 `None`）。
+    fn make_pending<T>() -> Option<<Self::PendingF as Family1>::Apply<T>>;
 }
 
 /// 强同步即时策略（`(window-end)` / `(posn-at-point)`）：无放弃 deadline，直接接管在途块。
 pub struct ImmediatePolicy;
 impl ConcPolicy for ImmediatePolicy {
-    type Pending<T> = core::convert::Infallible;
+    type PendingF = NeverFamily;
     const ALLOW_BUDGET_YIELD: bool = false;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
 
     #[inline]
-    fn make_pending<T>() -> Option<Self::Pending<T>> {
+    fn make_pending<T>() -> Option<<Self::PendingF as Family1>::Apply<T>> {
         None
     }
 }
@@ -246,13 +247,13 @@ impl ConcPolicy for ImmediatePolicy {
 /// 交互帧预算策略（如 1ms）：`join` 并发起飞共享截止时刻，超预算由 `reflect` 产出降级视图。
 pub struct BudgetedFramePolicy;
 impl ConcPolicy for BudgetedFramePolicy {
-    type Pending<T> = ();
+    type PendingF = UnitFamily;
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
 
     #[inline]
-    fn make_pending<T>() -> Option<Self::Pending<T>> {
+    fn make_pending<T>() -> Option<<Self::PendingF as Family1>::Apply<T>> {
         Some(())
     }
 }
@@ -260,13 +261,13 @@ impl ConcPolicy for BudgetedFramePolicy {
 /// 离屏/合帧后台预热策略：`P1` 输入抢占立即让核，对多窗 `join` 按块量子公平轮转防队头阻塞。
 pub struct CoalescedBgPolicy;
 impl ConcPolicy for CoalescedBgPolicy {
-    type Pending<T> = ();
+    type PendingF = UnitFamily;
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = true;
     const DEFAULT_QUANTUM: usize = 1;
 
     #[inline]
-    fn make_pending<T>() -> Option<Self::Pending<T>> {
+    fn make_pending<T>() -> Option<<Self::PendingF as Family1>::Apply<T>> {
         Some(())
     }
 }
@@ -274,30 +275,43 @@ impl ConcPolicy for CoalescedBgPolicy {
 /// 紧预算仅快路径策略（特化 `ifte`）：快路径返 `None` 时拒绝启动重型慢路径，直接返回 `Degraded`。
 pub struct FastPathOnlyPolicy;
 impl ConcPolicy for FastPathOnlyPolicy {
-    type Pending<T> = ();
+    type PendingF = UnitFamily;
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
     const FAST_PATH_ONLY: bool = true;
 
     #[inline]
-    fn make_pending<T>() -> Option<Self::Pending<T>> {
+    fn make_pending<T>() -> Option<<Self::PendingF as Family1>::Apply<T>> {
         Some(())
     }
 }
 
-/// 强同步解释器（无超时放弃）。
+/// 强同步解释器宿主（无超时放弃）。
 pub type ImmediateInterp<'f, D, H, E, C = SystemClock> =
     CmlStrategyInterp<'f, ImmediatePolicy, D, H, E, C>;
-/// 帧预算降级解释器（如 1ms）。
+/// 帧预算降级解释器宿主（如 1ms）。
 pub type BudgetedFrameInterp<'f, D, H, E, C = SystemClock> =
     CmlStrategyInterp<'f, BudgetedFramePolicy, D, H, E, C>;
-/// 合帧/离屏后台预热解释器（带 `P1` 输入抢占与按块量子公平派发）。
+/// 合帧/离屏后台预热解释器宿主（带 `P1` 输入抢占与按块量子公平派发）。
 pub type CoalescedBgInterp<'f, D, H, E, C = SystemClock> =
     CmlStrategyInterp<'f, CoalescedBgPolicy, D, H, E, C>;
-/// 紧预算仅快路径解释器（特化 `ifte(Option)` 拒绝进慢路径）。
+/// 紧预算仅快路径解释器宿主（特化 `ifte(Option)` 拒绝进慢路径）。
 pub type FastPathOnlyInterp<'f, D, H, E, C = SystemClock> =
     CmlStrategyInterp<'f, FastPathOnlyPolicy, D, H, E, C>;
+
+/// 强同步解释器 0 字节 ZST 模块 witness。
+pub type ImmediateMod<'f, D, H, E, C = SystemClock> =
+    CmlStrategyMod<'f, ImmediatePolicy, D, H, E, C>;
+/// 帧预算降级解释器 0 字节 ZST 模块 witness。
+pub type BudgetedFrameMod<'f, D, H, E, C = SystemClock> =
+    CmlStrategyMod<'f, BudgetedFramePolicy, D, H, E, C>;
+/// 合帧/离屏后台预热解释器 0 字节 ZST 模块 witness。
+pub type CoalescedBgMod<'f, D, H, E, C = SystemClock> =
+    CmlStrategyMod<'f, CoalescedBgPolicy, D, H, E, C>;
+/// 紧预算仅快路径解释器 0 字节 ZST 模块 witness。
+pub type FastPathOnlyMod<'f, D, H, E, C = SystemClock> =
+    CmlStrategyMod<'f, FastPathOnlyPolicy, D, H, E, C>;
 
 // ============================================================================
 // 3. 统一 CML 并发策略解释器内核
@@ -441,10 +455,13 @@ impl<
         }
     }
 
-    /// 便捷获取零字节领域见证句柄（省去显式生命周期与泛型 turbofish）。
+    /// 便捷获取 0 字节 `Copy` 模块 witness（省去显式生命周期与泛型 turbofish）。
     #[inline]
-    pub fn dsl(&self) -> Inc<Self> {
-        Inc::NEW
+    pub fn dsl(&self) -> CmlStrategyMod<'f, P, D, H, E, C>
+    where
+        E: Send + 'static,
+    {
+        CmlStrategyMod::NEW
     }
 
     #[inline]
@@ -504,9 +521,13 @@ impl<
     /// 3. Phase 2（CML Arbitrate）：经 [`neomacs_cml::EventSync`] 按严格优先级
     ///    `P0 UpstreamDirty ≻ P1 UserInput ≻ P2 ChunkDone ≻ P3 SyncBudget` 裁决；
     /// 4. Phase 3（Sweep）：非中止帧末自动 mark-and-sweep 取消离屏旧键，`Effect` 中止保留同 `rev` 完成缓存。
-    pub fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> IncSignal<T, H, E>
+    pub fn eval<'a, T: 'a>(
+        &mut self,
+        expr: Expr<'a, CmlStrategyModReprFamily<'f, P, D, H, E, C>, T>,
+    ) -> IncSignal<T, H, E>
     where
         Self: 'a,
+        E: Send + 'static,
     {
         self.last_cml_chunk_nack = None;
         if !self.rev_lease.is_live() {
@@ -566,19 +587,27 @@ impl<
                 chunk_arm_nack: None,
             };
 
-            let c = Cml::<EventSync<ArbBackend<'_, '_, 'f, P, D, H, E, C, T>>>::NEW;
+            let c = EventSyncMod::<ArbBackend<'_, '_, 'f, P, D, H, E, C, T>>::NEW;
             let arb_expr = c.choose([
-                c.base(EventPriority::Critical, ArbSource::UpstreamDirty)
-                    .wrap(|()| ArbChoice::UpstreamDirty),
+                c.wrap(
+                    c.base(EventPriority::Critical, ArbSource::UpstreamDirty),
+                    |()| ArbChoice::UpstreamDirty,
+                ),
                 c.opt(preempt_on_input.then(|| {
-                    c.base(EventPriority::UserInput, ArbSource::InputPreempt)
-                        .wrap(|()| ArbChoice::InputPreempt)
+                    c.wrap(
+                        c.base(EventPriority::UserInput, ArbSource::InputPreempt),
+                        |()| ArbChoice::InputPreempt,
+                    )
                 })),
-                c.base(EventPriority::SystemNotification, ArbSource::ChunkReady)
-                    .wrap(|()| ArbChoice::ChunkProgress)
-                    .with_nack(|b, reason| {
+                c.with_nack(
+                    c.wrap(
+                        c.base(EventPriority::SystemNotification, ArbSource::ChunkReady),
+                        |()| ArbChoice::ChunkProgress,
+                    ),
+                    |b, reason| {
                         b.chunk_arm_nack = Some(reason);
-                    }),
+                    },
+                ),
                 c.opt(budget_deadline.map(|dl| {
                     c.deadline(EventPriority::Timer, dl, ArbChoice::BudgetExpired)
                 })),
@@ -632,6 +661,18 @@ impl<
             }
         }
     }
+}
+
+impl<
+    'f,
+    P: ConcPolicy,
+    D: DepToken,
+    H: Clone + Send + Sync + 'static,
+    E: FromCycleError + Send + 'static,
+    C: ConcClock,
+> IncInterpreter for CmlStrategyInterp<'f, P, D, H, E, C>
+{
+    type Mod = CmlStrategyMod<'f, P, D, H, E, C>;
 }
 
 // ============================================================================
@@ -786,21 +827,6 @@ pub struct ConcRepr<
     T: 'a,
 > {
     launch: ConcLaunchFn<'a, 'f, P, D, H, E, C, T>,
-}
-
-impl<
-    'f,
-    P: ConcPolicy,
-    D: DepToken,
-    H: Clone + Send + Sync + 'static,
-    E: FromCycleError,
-    C: ConcClock,
-> TaglessBase for CmlStrategyInterp<'f, P, D, H, E, C>
-{
-    type Repr<'a, T: 'a>
-        = ConcRepr<'a, 'f, P, D, H, E, C, T>
-    where
-        Self: 'a;
 }
 
 // ---- (1) MapPendingNode（线性状态枚举，零 `.expect()`） ----
@@ -1725,7 +1751,7 @@ impl<
     A: 'a,
     B: 'a,
     R: FnOnce(A) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
-    F: FnOnce(P::Pending<A>) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
+    F: FnOnce(<P::PendingF as Family1>::Apply<A>) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
 > PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
     for ReflectPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, A, B, R, F>
 {
@@ -1979,170 +2005,502 @@ impl<
 }
 
 // ============================================================================
-// 6. CoreAlgebra / IncAlgebra / ReflectAlgebra 实现（三层 10 原语）
+// 6. CmlStrategyMod（0 字节 ZST ML 模块，一次性实现 Core / Inc / Reflect 三层 10 原语）
 // ============================================================================
 
-impl<
-    'f,
-    P: ConcPolicy,
-    D: DepToken,
-    H: Clone + Send + Sync + 'static,
-    E: FromCycleError,
-    C: ConcClock,
-> CoreAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
-{
-    type Error = E;
+module! {
+    /// 并发策略解释器家族的 0 字节 `Copy` ZST 模块 witness。
+    pub module CmlStrategyMod<
+        'f,
+        P: ConcPolicy,
+        D: DepToken,
+        H: Clone + Send + Sync + 'static,
+        E: FromCycleError + Send + 'static,
+        C: ConcClock,
+    > : ReflectAlgebra {
+        type Repr<'a, T: 'a> = ConcRepr<'a, 'f, P, D, H, E, C, T>;
+        type Error = E;
+        type Dep = D;
+        type Effect = H;
+        type PendingF = P::PendingF;
 
-    fn pure<'a, T>(value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |_| {
-                LaunchState::Settled(SettledState {
-                    signal: IncSignal::Ready(value),
-                    deps: SmallVec::new(),
-                })
-            }),
-        }
-    }
-
-    fn join<'a, A, B>(left: Self::Repr<'a, A>, right: Self::Repr<'a, B>) -> Self::Repr<'a, (A, B)>
-    where
-        Self: 'a,
-        A: 'a,
-        B: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                let l = match (left.launch)(interp) {
+        fn pure<'a, T: 'a>(self, value: T) -> Expr<'a, Self::ReprF, T> {
+            Expr(ConcRepr {
+                launch: Box::new(move |_| {
                     LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(a),
-                        deps,
-                    }) => {
-                        return LaunchState::Settled(SettledState {
+                        signal: IncSignal::Ready(value),
+                        deps: SmallVec::new(),
+                    })
+                }),
+            })
+        }
+
+        fn join<'a, A: 'a, B: 'a>(
+            self,
+            left: Expr<'a, Self::ReprF, A>,
+            right: Expr<'a, Self::ReprF, B>,
+        ) -> Expr<'a, Self::ReprF, (A, B)> {
+            let left = left.into_repr();
+            let right = right.into_repr();
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| {
+                    let l = match (left.launch)(interp) {
+                        LaunchState::Settled(SettledState {
                             signal: IncSignal::Abort(a),
                             deps,
-                        });
-                    }
-                    other => other,
-                };
-                let r = (right.launch)(interp);
-                match (l, r) {
-                    (LaunchState::Settled(mut ls), LaunchState::Settled(rs)) => {
-                        ls.deps.extend(rs.deps);
-                        LaunchState::Settled(SettledState {
-                            signal: ls.signal.tensor_join(rs.signal),
-                            deps: ls.deps,
-                        })
-                    }
-                    (LaunchState::Pending(lp), LaunchState::Settled(rs)) => {
-                        if let IncSignal::Abort(b) = rs.signal {
-                            lp.cancel(interp, b.to_nack_reason());
+                        }) => {
                             return LaunchState::Settled(SettledState {
-                                signal: IncSignal::Abort(b),
-                                deps: rs.deps,
+                                signal: IncSignal::Abort(a),
+                                deps,
                             });
                         }
-                        LaunchState::Pending(Box::new(JoinPendingNode {
-                            left: JoinSide::Pending(lp),
-                            right: JoinSide::Done(rs),
-                            next_turn_right: false,
-                        }))
+                        other => other,
+                    };
+                    let r = (right.launch)(interp);
+                    match (l, r) {
+                        (LaunchState::Settled(mut ls), LaunchState::Settled(rs)) => {
+                            ls.deps.extend(rs.deps);
+                            LaunchState::Settled(SettledState {
+                                signal: ls.signal.tensor_join(rs.signal),
+                                deps: ls.deps,
+                            })
+                        }
+                        (LaunchState::Pending(lp), LaunchState::Settled(rs)) => {
+                            if let IncSignal::Abort(b) = rs.signal {
+                                lp.cancel(interp, b.to_nack_reason());
+                                return LaunchState::Settled(SettledState {
+                                    signal: IncSignal::Abort(b),
+                                    deps: rs.deps,
+                                });
+                            }
+                            LaunchState::Pending(Box::new(JoinPendingNode {
+                                left: JoinSide::Pending(lp),
+                                right: JoinSide::Done(rs),
+                                next_turn_right: false,
+                            }))
+                        }
+                        (LaunchState::Settled(ls), LaunchState::Pending(rp)) => {
+                            LaunchState::Pending(Box::new(JoinPendingNode {
+                                left: JoinSide::Done(ls),
+                                right: JoinSide::Pending(rp),
+                                next_turn_right: false,
+                            }))
+                        }
+                        (LaunchState::Pending(lp), LaunchState::Pending(rp)) => {
+                            LaunchState::Pending(Box::new(JoinPendingNode {
+                                left: JoinSide::Pending(lp),
+                                right: JoinSide::Pending(rp),
+                                next_turn_right: false,
+                            }))
+                        }
                     }
-                    (LaunchState::Settled(ls), LaunchState::Pending(rp)) => {
-                        LaunchState::Pending(Box::new(JoinPendingNode {
-                            left: JoinSide::Done(ls),
-                            right: JoinSide::Pending(rp),
-                            next_turn_right: false,
-                        }))
-                    }
-                    (LaunchState::Pending(lp), LaunchState::Pending(rp)) => {
-                        LaunchState::Pending(Box::new(JoinPendingNode {
-                            left: JoinSide::Pending(lp),
-                            right: JoinSide::Pending(rp),
-                            next_turn_right: false,
-                        }))
-                    }
-                }
-            }),
-        }
-    }
-
-    fn map<'a, This, B>(
-        this: Self::Repr<'a, This>,
-        f: impl FnOnce(This) -> B + 'a,
-    ) -> Self::Repr<'a, B>
-    where
-        Self: 'a,
-        This: 'a,
-        B: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(s) => LaunchState::Settled(SettledState {
-                    signal: s.signal.map(f),
-                    deps: s.deps,
                 }),
-                LaunchState::Pending(inner) => LaunchState::Pending(Box::new(MapPendingNode {
-                    state: MapPendingState::Running { inner, f },
-                    _marker: PhantomData,
-                })),
-            }),
+            })
         }
-    }
 
-    fn bind<'a, This, B>(
-        this: Self::Repr<'a, This>,
-        next: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-    ) -> Self::Repr<'a, B>
-    where
-        Self: 'a,
-        This: 'a,
-        B: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(mut first) => match first.signal {
-                    IncSignal::Abort(a) => LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(a),
-                        deps: first.deps,
+        fn map<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            f: impl FnOnce(A) -> B + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            let this = this.into_repr();
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| match (this.launch)(interp) {
+                    LaunchState::Settled(s) => LaunchState::Settled(SettledState {
+                        signal: s.signal.map(f),
+                        deps: s.deps,
                     }),
-                    IncSignal::Ready(v) => {
-                        let pushed = !first.deps.is_empty();
-                        if pushed {
-                            interp.dep_stack.push(first.deps.clone());
-                        }
-                        let repr = next(v);
-                        let launched = (repr.launch)(interp);
-                        if pushed {
-                            let _ = interp.dep_stack.pop();
-                        }
-                        match launched {
-                            LaunchState::Settled(second) => {
-                                first.deps.extend(second.deps);
-                                LaunchState::Settled(SettledState {
-                                    signal: second.signal,
-                                    deps: first.deps,
-                                })
-                            }
-                            LaunchState::Pending(second_node) => {
-                                LaunchState::Pending(Box::new(PrefixDepsPendingNode {
-                                    prefix_deps: first.deps,
-                                    degraded_in_flight: None,
-                                    node: second_node,
-                                }))
-                            }
-                        }
+                    LaunchState::Pending(inner) => {
+                        LaunchState::Pending(Box::new(MapPendingNode {
+                            state: MapPendingState::Running { inner, f },
+                            _marker: PhantomData,
+                        }))
                     }
-                    IncSignal::Degraded { value, in_flight } => match value {
-                        Some(v) => {
+                }),
+            })
+        }
+
+        fn bind<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            next: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            let this = this.into_repr();
+            let next_raw = move |a: A| next(a).into_repr();
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| match (this.launch)(interp) {
+                    LaunchState::Settled(mut first) => match first.signal {
+                        IncSignal::Abort(a) => LaunchState::Settled(SettledState {
+                            signal: IncSignal::Abort(a),
+                            deps: first.deps,
+                        }),
+                        IncSignal::Ready(v) => {
                             let pushed = !first.deps.is_empty();
                             if pushed {
                                 interp.dep_stack.push(first.deps.clone());
                             }
-                            let repr = next(v);
+                            let repr = next_raw(v);
+                            let launched = (repr.launch)(interp);
+                            if pushed {
+                                let _ = interp.dep_stack.pop();
+                            }
+                            match launched {
+                                LaunchState::Settled(second) => {
+                                    first.deps.extend(second.deps);
+                                    LaunchState::Settled(SettledState {
+                                        signal: second.signal,
+                                        deps: first.deps,
+                                    })
+                                }
+                                LaunchState::Pending(second_node) => {
+                                    LaunchState::Pending(Box::new(PrefixDepsPendingNode {
+                                        prefix_deps: first.deps,
+                                        degraded_in_flight: None,
+                                        node: second_node,
+                                    }))
+                                }
+                            }
+                        }
+                        IncSignal::Degraded { value, in_flight } => match value {
+                            Some(v) => {
+                                let pushed = !first.deps.is_empty();
+                                if pushed {
+                                    interp.dep_stack.push(first.deps.clone());
+                                }
+                                let repr = next_raw(v);
+                                let launched = (repr.launch)(interp);
+                                if pushed {
+                                    let _ = interp.dep_stack.pop();
+                                }
+                                match launched {
+                                    LaunchState::Settled(second) => {
+                                        first.deps.extend(second.deps);
+                                        LaunchState::Settled(SettledState {
+                                            signal: second.signal.taint_degraded(in_flight),
+                                            deps: first.deps,
+                                        })
+                                    }
+                                    LaunchState::Pending(second_node) => {
+                                        LaunchState::Pending(Box::new(PrefixDepsPendingNode {
+                                            prefix_deps: first.deps,
+                                            degraded_in_flight: Some(in_flight),
+                                            node: second_node,
+                                        }))
+                                    }
+                                }
+                            }
+                            None => LaunchState::Settled(SettledState {
+                                signal: IncSignal::Degraded {
+                                    value: None,
+                                    in_flight,
+                                },
+                                deps: first.deps,
+                            }),
+                        },
+                    },
+                    LaunchState::Pending(node) => LaunchState::Pending(Box::new(BindPendingNode {
+                        stage: BindStage::First {
+                            node,
+                            next: next_raw,
+                        },
+                    })),
+                }),
+            })
+        }
+
+        fn ifte<'a, A: 'a, B: 'a>(
+            self,
+            test: Expr<'a, Self::ReprF, Option<A>>,
+            on_some: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+            on_none: impl FnOnce() -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            if P::FAST_PATH_ONLY {
+                // 紧预算仅快路径特化：快路径返 None 时拒绝进入慢路径，直接返回 Degraded 交外层 SWR 兜底！
+                self.bind(test, move |opt| match opt {
+                    Some(x) => on_some(x),
+                    None => Expr(ConcRepr {
+                        launch: Box::new(move |_| {
+                            LaunchState::Settled(SettledState {
+                                signal: IncSignal::Degraded {
+                                    value: None,
+                                    in_flight: false,
+                                },
+                                deps: SmallVec::new(),
+                            })
+                        }),
+                    }),
+                })
+            } else {
+                self.bind(test, move |opt| match opt {
+                    Some(x) => on_some(x),
+                    None => on_none(),
+                })
+            }
+        }
+
+        fn track<'a, T: 'a>(
+            self,
+            dep: Self::Dep,
+            read: impl FnOnce() -> T + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| {
+                    if !dep.is_valid() {
+                        return LaunchState::Settled(SettledState {
+                            signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+                            deps: SmallVec::new(),
+                        });
+                    }
+                    if let Some(frame) = interp.dep_stack.last_mut() {
+                        frame.push(dep.clone());
+                    }
+                    let val = read();
+                    let mut deps = SmallVec::new();
+                    deps.push(dep);
+                    LaunchState::Settled(SettledState {
+                        signal: IncSignal::Ready(val),
+                        deps,
+                    })
+                }),
+            })
+        }
+
+        fn memo<'a, T: 'a, K: 'a>(
+            self,
+            slot: &'a mut IncSlot<T, Self::Dep, K>,
+            key_fn: fn(&T) -> Option<K>,
+            make_compute: impl FnOnce() -> Expr<'a, Self::ReprF, T> + 'a,
+        ) -> Expr<'a, Self::ReprF, MemoVal<T>>
+        where
+            T: Clone + PartialEq,
+            K: PartialEq,
+        {
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| {
+                    let guard = match slot.begin_force(&interp.rev_lease) {
+                        ForceEntry::Green { value, epoch, deps } => {
+                            let mut out_deps = SmallVec::new();
+                            for d in deps {
+                                out_deps.push(d.clone());
+                            }
+                            return LaunchState::Settled(SettledState {
+                                signal: IncSignal::Ready(MemoVal {
+                                    value: value.clone(),
+                                    changed: false,
+                                    epoch,
+                                }),
+                                deps: out_deps,
+                            });
+                        }
+                        ForceEntry::Cycle => {
+                            return LaunchState::Settled(SettledState {
+                                signal: IncSignal::Abort(IncAbort::Backend(E::cycle_detected())),
+                                deps: SmallVec::new(),
+                            });
+                        }
+                        ForceEntry::Force(guard) => guard,
+                    };
+
+                    interp.dep_stack.push(SmallVec::new());
+                    let body_repr = make_compute().into_repr();
+                    let launched = (body_repr.launch)(interp);
+                    let mut recorded = interp.dep_stack.pop().unwrap_or_default();
+
+                    match launched {
+                        LaunchState::Settled(out) => {
+                            recorded.extend(out.deps);
+                            match out.signal {
+                                IncSignal::Ready(new_val) => {
+                                    let new_key = key_fn(&new_val);
+                                    match guard.try_commit(recorded, new_val, new_key) {
+                                        Ok((memo, committed_deps)) => {
+                                            if let Some(parent) = interp.dep_stack.last_mut() {
+                                                parent.extend(committed_deps.iter().cloned());
+                                            }
+                                            LaunchState::Settled(SettledState {
+                                                signal: IncSignal::Ready(memo),
+                                                deps: committed_deps,
+                                            })
+                                        }
+                                        Err(_) => LaunchState::Settled(SettledState {
+                                            signal: IncSignal::Abort(IncAbort::Preempted(
+                                                NackReason::Cancelled,
+                                            )),
+                                            deps: SmallVec::new(),
+                                        }),
+                                    }
+                                }
+                                IncSignal::Degraded { value, in_flight } => {
+                                    let (old_val, epoch) = guard.degrade();
+                                    let fallback = value.or(old_val);
+                                    LaunchState::Settled(SettledState {
+                                        signal: IncSignal::Degraded {
+                                            value: fallback.map(|v| MemoVal {
+                                                value: v,
+                                                changed: false,
+                                                epoch,
+                                            }),
+                                            in_flight,
+                                        },
+                                        deps: recorded,
+                                    })
+                                }
+                                IncSignal::Abort(a) => {
+                                    guard.abort();
+                                    LaunchState::Settled(SettledState {
+                                        signal: IncSignal::Abort(a),
+                                        deps: SmallVec::new(),
+                                    })
+                                }
+                            }
+                        }
+                        LaunchState::Pending(inner) => {
+                            LaunchState::Pending(Box::new(MemoPendingNode {
+                                state: MemoPendingState::Active {
+                                    guard,
+                                    key_fn,
+                                    recorded_prefix: recorded,
+                                    inner,
+                                },
+                            }))
+                        }
+                    }
+                }),
+            })
+        }
+
+        fn effect<'a, T: 'a>(self, eff: Self::Effect) -> Expr<'a, Self::ReprF, T> {
+            Expr(ConcRepr {
+                launch: Box::new(move |_| {
+                    LaunchState::Settled(SettledState {
+                        signal: IncSignal::Abort(IncAbort::Effect(eff)),
+                        deps: SmallVec::new(),
+                    })
+                }),
+            })
+        }
+
+        fn reify<'a, W: 'a>(self, unit: W) -> Expr<'a, Self::ReprF, W::Output>
+        where
+            W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
+        {
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| {
+                    let active_deps = interp.active_deps_snapshot();
+                    if !active_deps.iter().all(DepToken::is_valid) {
+                        return LaunchState::Settled(SettledState {
+                            signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+                            deps: SmallVec::new(),
+                        });
+                    }
+
+                    // 有限量子策略（如 CoalescedBg quantum=1）：若既无完成缓存又未在途，先入队等待公平轮转派发！
+                    if interp.quantum < usize::MAX {
+                        let already_ready_or_in_flight = unit.work_key().is_some_and(|k| {
+                            interp.flight.has_completed_cached(&k)
+                                || interp.flight.is_in_flight(&k)
+                        });
+                        if !already_ready_or_in_flight {
+                            return LaunchState::Pending(Box::new(ReifyPendingNode {
+                                state: ReifyState::Queued {
+                                    unit,
+                                    deps: active_deps,
+                                },
+                            }));
+                        }
+                    }
+
+                    match interp
+                        .flight
+                        .submit_or_claim(unit, &active_deps, interp.executor.as_ref())
+                    {
+                        SubmitOutcome::Ready(res) => LaunchState::Settled(SettledState {
+                            signal: match res {
+                                Ok(v) => IncSignal::Ready(v),
+                                Err(a) => IncSignal::Abort(a),
+                            },
+                            deps: SmallVec::new(),
+                        }),
+                        SubmitOutcome::InFlight { id, .. } => {
+                            if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
+                                return LaunchState::Settled(SettledState {
+                                    signal: match res {
+                                        Ok(v) => IncSignal::Ready(v),
+                                        Err(a) => IncSignal::Abort(a),
+                                    },
+                                    deps: SmallVec::new(),
+                                });
+                            }
+                            LaunchState::Pending(Box::new(ReifyPendingNode::<W, D> {
+                                state: ReifyState::InFlight {
+                                    id,
+                                    deps: active_deps,
+                                },
+                            }))
+                        }
+                    }
+                }),
+            })
+        }
+
+        fn reflect<'a, This: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            on_ready: impl FnOnce(This) -> Expr<'a, Self::ReprF, B> + 'a,
+            on_pending: impl FnOnce(Self::Pending<This>) -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            let this = this.into_repr();
+            let on_ready_raw = move |v: This| on_ready(v).into_repr();
+            let on_pending_raw = move |p: <P::PendingF as Family1>::Apply<This>| on_pending(p).into_repr();
+            Expr(ConcRepr {
+                launch: Box::new(move |interp| match (this.launch)(interp) {
+                    LaunchState::Settled(mut first) => match first.signal {
+                        IncSignal::Abort(a) => LaunchState::Settled(SettledState {
+                            signal: IncSignal::Abort(a),
+                            deps: first.deps,
+                        }),
+                        IncSignal::Ready(v) => {
+                            let pushed = !first.deps.is_empty();
+                            if pushed {
+                                interp.dep_stack.push(first.deps.clone());
+                            }
+                            let repr = on_ready_raw(v);
+                            let launched = (repr.launch)(interp);
+                            if pushed {
+                                let _ = interp.dep_stack.pop();
+                            }
+                            match launched {
+                                LaunchState::Settled(second) => {
+                                    first.deps.extend(second.deps);
+                                    LaunchState::Settled(SettledState {
+                                        signal: second.signal,
+                                        deps: first.deps,
+                                    })
+                                }
+                                LaunchState::Pending(second_node) => {
+                                    LaunchState::Pending(Box::new(PrefixDepsPendingNode {
+                                        prefix_deps: first.deps,
+                                        degraded_in_flight: None,
+                                        node: second_node,
+                                    }))
+                                }
+                            }
+                        }
+                        IncSignal::Degraded { in_flight, .. } => {
+                            let Some(pending) = P::make_pending::<This>() else {
+                                return LaunchState::Settled(SettledState {
+                                    signal: IncSignal::Degraded {
+                                        value: None,
+                                        in_flight,
+                                    },
+                                    deps: first.deps,
+                                });
+                            };
+                            let pushed = !first.deps.is_empty();
+                            if pushed {
+                                interp.dep_stack.push(first.deps.clone());
+                            }
+                            let repr = on_pending_raw(pending);
                             let launched = (repr.launch)(interp);
                             if pushed {
                                 let _ = interp.dep_stack.pop();
@@ -2164,382 +2522,18 @@ impl<
                                 }
                             }
                         }
-                        None => LaunchState::Settled(SettledState {
-                            signal: IncSignal::Degraded {
-                                value: None,
-                                in_flight,
-                            },
-                            deps: first.deps,
-                        }),
                     },
-                },
-                LaunchState::Pending(node) => LaunchState::Pending(Box::new(BindPendingNode {
-                    stage: BindStage::First { node, next },
-                })),
-            }),
-        }
-    }
-
-    fn ifte<'a, A, B>(
-        test: Self::Repr<'a, Option<A>>,
-        on_some: impl FnOnce(A) -> Self::Repr<'a, B> + 'a,
-        on_none: impl FnOnce() -> Self::Repr<'a, B> + 'a,
-    ) -> Self::Repr<'a, B>
-    where
-        Self: 'a,
-        A: 'a,
-        B: 'a,
-    {
-        if P::FAST_PATH_ONLY {
-            // 紧预算仅快路径特化：快路径返 None 时拒绝进入慢路径，直接返回 Degraded 交外层 SWR 兜底！
-            Self::bind(test, move |opt| match opt {
-                Some(x) => on_some(x),
-                None => ConcRepr {
-                    launch: Box::new(move |_| {
-                        LaunchState::Settled(SettledState {
-                            signal: IncSignal::Degraded {
-                                value: None,
-                                in_flight: false,
-                            },
-                            deps: SmallVec::new(),
-                        })
-                    }),
-                },
-            })
-        } else {
-            Self::bind(test, move |opt| match opt {
-                Some(x) => on_some(x),
-                None => on_none(),
-            })
-        }
-    }
-}
-
-impl<
-    'f,
-    P: ConcPolicy,
-    D: DepToken,
-    H: Clone + Send + Sync + 'static,
-    E: FromCycleError,
-    C: ConcClock,
-> IncAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
-{
-    type Dep = D;
-    type Effect = H;
-
-    fn track<'a, T>(dep: Self::Dep, read: impl FnOnce() -> T + 'a) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                if !dep.is_valid() {
-                    return LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
-                        deps: SmallVec::new(),
-                    });
-                }
-                if let Some(frame) = interp.dep_stack.last_mut() {
-                    frame.push(dep.clone());
-                }
-                let val = read();
-                let mut deps = SmallVec::new();
-                deps.push(dep);
-                LaunchState::Settled(SettledState {
-                    signal: IncSignal::Ready(val),
-                    deps,
-                })
-            }),
-        }
-    }
-
-    fn memo<'a, T, K>(
-        slot: &'a mut IncSlot<T, Self::Dep, K>,
-        key_fn: fn(&T) -> Option<K>,
-        make_compute: impl FnOnce() -> Self::Repr<'a, T> + 'a,
-    ) -> Self::Repr<'a, MemoVal<T>>
-    where
-        Self: 'a,
-        T: 'a,
-        K: 'a,
-        T: Clone + PartialEq,
-        K: PartialEq,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                let guard = match slot.begin_force(&interp.rev_lease) {
-                    ForceEntry::Green { value, epoch, deps } => {
-                        let mut out_deps = SmallVec::new();
-                        for d in deps {
-                            out_deps.push(d.clone());
-                        }
-                        return LaunchState::Settled(SettledState {
-                            signal: IncSignal::Ready(MemoVal {
-                                value: value.clone(),
-                                changed: false,
-                                epoch,
-                            }),
-                            deps: out_deps,
-                        });
-                    }
-                    ForceEntry::Cycle => {
-                        return LaunchState::Settled(SettledState {
-                            signal: IncSignal::Abort(IncAbort::Backend(E::cycle_detected())),
-                            deps: SmallVec::new(),
-                        });
-                    }
-                    ForceEntry::Force(guard) => guard,
-                };
-
-                interp.dep_stack.push(SmallVec::new());
-                let body_repr = make_compute();
-                let launched = (body_repr.launch)(interp);
-                let mut recorded = interp.dep_stack.pop().unwrap_or_default();
-
-                match launched {
-                    LaunchState::Settled(out) => {
-                        recorded.extend(out.deps);
-                        match out.signal {
-                            IncSignal::Ready(new_val) => {
-                                let new_key = key_fn(&new_val);
-                                match guard.try_commit(recorded, new_val, new_key) {
-                                    Ok((memo, committed_deps)) => {
-                                        if let Some(parent) = interp.dep_stack.last_mut() {
-                                            parent.extend(committed_deps.iter().cloned());
-                                        }
-                                        LaunchState::Settled(SettledState {
-                                            signal: IncSignal::Ready(memo),
-                                            deps: committed_deps,
-                                        })
-                                    }
-                                    Err(_) => LaunchState::Settled(SettledState {
-                                        signal: IncSignal::Abort(IncAbort::Preempted(
-                                            NackReason::Cancelled,
-                                        )),
-                                        deps: SmallVec::new(),
-                                    }),
-                                }
-                            }
-                            IncSignal::Degraded { value, in_flight } => {
-                                let (old_val, epoch) = guard.degrade();
-                                let fallback = value.or(old_val);
-                                LaunchState::Settled(SettledState {
-                                    signal: IncSignal::Degraded {
-                                        value: fallback.map(|v| MemoVal {
-                                            value: v,
-                                            changed: false,
-                                            epoch,
-                                        }),
-                                        in_flight,
-                                    },
-                                    deps: recorded,
-                                })
-                            }
-                            IncSignal::Abort(a) => {
-                                guard.abort();
-                                LaunchState::Settled(SettledState {
-                                    signal: IncSignal::Abort(a),
-                                    deps: SmallVec::new(),
-                                })
-                            }
-                        }
-                    }
-                    LaunchState::Pending(inner) => LaunchState::Pending(Box::new(MemoPendingNode {
-                        state: MemoPendingState::Active {
-                            guard,
-                            key_fn,
-                            recorded_prefix: recorded,
-                            inner,
-                        },
-                    })),
-                }
-            }),
-        }
-    }
-
-    fn effect<'a, T>(eff: Self::Effect) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |_| {
-                LaunchState::Settled(SettledState {
-                    signal: IncSignal::Abort(IncAbort::Effect(eff)),
-                    deps: SmallVec::new(),
-                })
-            }),
-        }
-    }
-}
-
-impl<
-    'f,
-    P: ConcPolicy,
-    D: DepToken,
-    H: Clone + Send + Sync + 'static,
-    E: FromCycleError + Send + 'static,
-    C: ConcClock,
-> ReflectAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
-{
-    type Pending<T> = P::Pending<T>;
-
-    fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
-    where
-        Self: 'a,
-        W: 'a,
-        W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                let active_deps = interp.active_deps_snapshot();
-                if !active_deps.iter().all(DepToken::is_valid) {
-                    return LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
-                        deps: SmallVec::new(),
-                    });
-                }
-
-                // 有限量子策略（如 CoalescedBg quantum=1）：若既无完成缓存又未在途，先入队等待公平轮转派发！
-                if interp.quantum < usize::MAX {
-                    let already_ready_or_in_flight = unit.work_key().is_some_and(|k| {
-                        interp.flight.has_completed_cached(&k) || interp.flight.is_in_flight(&k)
-                    });
-                    if !already_ready_or_in_flight {
-                        return LaunchState::Pending(Box::new(ReifyPendingNode {
-                            state: ReifyState::Queued {
-                                unit,
-                                deps: active_deps,
-                            },
-                        }));
-                    }
-                }
-
-                match interp
-                    .flight
-                    .submit_or_claim(unit, &active_deps, interp.executor.as_ref())
-                {
-                    SubmitOutcome::Ready(res) => LaunchState::Settled(SettledState {
-                        signal: match res {
-                            Ok(v) => IncSignal::Ready(v),
-                            Err(a) => IncSignal::Abort(a),
-                        },
-                        deps: SmallVec::new(),
-                    }),
-                    SubmitOutcome::InFlight { id, .. } => {
-                        if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
-                            return LaunchState::Settled(SettledState {
-                                signal: match res {
-                                    Ok(v) => IncSignal::Ready(v),
-                                    Err(a) => IncSignal::Abort(a),
-                                },
-                                deps: SmallVec::new(),
-                            });
-                        }
-                        LaunchState::Pending(Box::new(ReifyPendingNode::<W, D> {
-                            state: ReifyState::InFlight {
-                                id,
-                                deps: active_deps,
+                    LaunchState::Pending(node) => {
+                        LaunchState::Pending(Box::new(ReflectPendingNode {
+                            stage: ReflectStage::Spec {
+                                node,
+                                on_ready: on_ready_raw,
+                                on_pending: on_pending_raw,
                             },
                         }))
                     }
-                }
-            }),
-        }
-    }
-
-    fn reflect<'a, This, B>(
-        this: Self::Repr<'a, This>,
-        on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
-    ) -> Self::Repr<'a, B>
-    where
-        Self: 'a,
-        This: 'a,
-        B: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(mut first) => match first.signal {
-                    IncSignal::Abort(a) => LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(a),
-                        deps: first.deps,
-                    }),
-                    IncSignal::Ready(v) => {
-                        let pushed = !first.deps.is_empty();
-                        if pushed {
-                            interp.dep_stack.push(first.deps.clone());
-                        }
-                        let repr = on_ready(v);
-                        let launched = (repr.launch)(interp);
-                        if pushed {
-                            let _ = interp.dep_stack.pop();
-                        }
-                        match launched {
-                            LaunchState::Settled(second) => {
-                                first.deps.extend(second.deps);
-                                LaunchState::Settled(SettledState {
-                                    signal: second.signal,
-                                    deps: first.deps,
-                                })
-                            }
-                            LaunchState::Pending(second_node) => {
-                                LaunchState::Pending(Box::new(PrefixDepsPendingNode {
-                                    prefix_deps: first.deps,
-                                    degraded_in_flight: None,
-                                    node: second_node,
-                                }))
-                            }
-                        }
-                    }
-                    IncSignal::Degraded { in_flight, .. } => {
-                        let Some(pending) = P::make_pending::<This>() else {
-                            return LaunchState::Settled(SettledState {
-                                signal: IncSignal::Degraded {
-                                    value: None,
-                                    in_flight,
-                                },
-                                deps: first.deps,
-                            });
-                        };
-                        let pushed = !first.deps.is_empty();
-                        if pushed {
-                            interp.dep_stack.push(first.deps.clone());
-                        }
-                        let repr = on_pending(pending);
-                        let launched = (repr.launch)(interp);
-                        if pushed {
-                            let _ = interp.dep_stack.pop();
-                        }
-                        match launched {
-                            LaunchState::Settled(second) => {
-                                first.deps.extend(second.deps);
-                                LaunchState::Settled(SettledState {
-                                    signal: second.signal.taint_degraded(in_flight),
-                                    deps: first.deps,
-                                })
-                            }
-                            LaunchState::Pending(second_node) => {
-                                LaunchState::Pending(Box::new(PrefixDepsPendingNode {
-                                    prefix_deps: first.deps,
-                                    degraded_in_flight: Some(in_flight),
-                                    node: second_node,
-                                }))
-                            }
-                        }
-                    }
-                },
-                LaunchState::Pending(node) => {
-                    LaunchState::Pending(Box::new(ReflectPendingNode {
-                        stage: ReflectStage::Spec {
-                            node,
-                            on_ready,
-                            on_pending,
-                        },
-                    }))
-                }
-            }),
+                }),
+            })
         }
     }
 }

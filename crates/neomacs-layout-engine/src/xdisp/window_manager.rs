@@ -25,11 +25,10 @@ use std::time::{Duration, Instant};
 
 use neomacs_cml::WakeNotifier;
 use neomacs_inc::{
-    BudgetedFrameInterp, CancelCheck, ChunkExecutor, CoalescedBgInterp, ConcClock, CoreExprExt,
-    CoreOps, ExplainNode, Expr, FlightScope, ImmediateInterp, Inc, IncAbort, IncDerivedOps,
-    IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager, InvariantBrand, MemoVal,
-    NackReason, ReflectAlgebra, RevCap, RevClock, RevId, RevLease, StaleRootDroppable,
-    StaticExplain, SystemClock,
+    BudgetedFrameInterp, CancelCheck, ChunkExecutor, CoalescedBgInterp, ConcClock, CoreAlgebra,
+    ExplainNode, Expr, FlightScope, ImmediateInterp, IncAbort, IncError, IncSignal, IncSlot,
+    IncrementalWindowManager, InvariantBrand, MemoVal, NackReason, ReflectAlgebra, RevCap,
+    RevClock, RevId, RevLease, StaleRootDroppable, StaticExplain, SystemClock,
 };
 use neovm_core::buffer::{
     Buffer, BufferId, BufferSnapshot, EmacsBytePos, Lsn, OwnedWalSlice,
@@ -835,16 +834,16 @@ pub struct WindowPipelineArgs<'a> {
 /// - [`ImmediateInterp`]：突发 Elisp 强同步查询（经 `FlightScope` 自动接管在途块，0 双发）；
 /// - [`CoalescedBgInterp`]：后台空闲多窗 `join` 预热（按块量子公平派发 + `P1` 键盘输入即刻抢占）；
 /// - [`StaticExplain`]：零副作用输出静态 DAG 依赖图谱（完整可见 `Join`/`Memo`/`Track`/`Ifte`/`Reify`/`Reflect`）。
-pub fn window_pipeline<'a, I>(
+pub fn window_pipeline<'a, S>(
+    c: S,
     body_slot: &'a mut IncSlot<WindowBodyOutput, DepGuard, u64>,
     chrome_slot: &'a mut IncSlot<WindowChromeSnapshot, DepGuard, u64>,
     args: WindowPipelineArgs<'a>,
-) -> Expr<'a, I, WindowEvalOutput>
+) -> Expr<'a, S::ReprF, WindowEvalOutput>
 where
-    I: ReflectAlgebra<Dep = DepGuard, Effect = HostEffectReq, Error = IncError<()>> + 'a,
+    S: ReflectAlgebra<Dep = DepGuard, Effect = HostEffectReq, Error = IncError<()>> + 'a,
+    S::ReprF: 'a,
 {
-    let c = Inc::<I>::NEW;
-
     let face_dep = args.shared.face_dep.clone();
     let vars_dep = args.shared.vars_dep.clone();
     let preempt_dep = args.shared.active_face_preempt_dep.clone();
@@ -868,25 +867,26 @@ where
             );
             // 快路径：把同步 WAL 小改探测包裹在 `track` 中（StaticExplain 不执行）；
             // 命中宿主副作用转 `c.effect(req)` 穿透，否则值域返 `Option` 送入 `ifte`。
-            let fast_test = c
-                .track(body_input_dep, move || {
+            let fast_test = c.bind(
+                c.track(body_input_dep, move || {
                     fast_candidate.map(|view| {
                         view.try_compute_fast_inline(demand, max_blocks, &preempt_cancel)
                     })
-                })
-                .bind(move |res| match res {
+                }),
+                move |res| match res {
                     Some(Ok(Some(done))) => c.pure(Some(WindowBodyOutput {
                         focus: done,
                         used_fast_path: true,
                     })),
                     Some(Err(IncAbort::Effect(req))) => c.effect(req),
                     _ => c.pure(None),
-                });
+                },
+            );
             let work = c.ifte(
                 fast_test,
                 move |hit| c.pure(hit),
                 move || {
-                    tree_demand_expr(working_seed, work_tag, demand).map(|focus| {
+                    c.map(tree_demand_expr(c, working_seed, work_tag, demand), |focus| {
                         WindowBodyOutput {
                             focus,
                             used_fast_path: false,
@@ -894,7 +894,7 @@ where
                     })
                 },
             );
-            c.join(deps, work).map(|(_, out)| out)
+            c.map(c.join(deps, work), |(_, out)| out)
         },
     );
 
@@ -916,7 +916,7 @@ where
                 c.depend(chrome_input_dep),
                 c.join(c.depend(chrome_face_dep), c.depend(chrome_buf_dep)),
             );
-            deps.map(move |_| WindowChromeSnapshot {
+            c.map(deps, move |_| WindowChromeSnapshot {
                 buffer_id: chrome_buf_id,
                 lsn: chrome_lsn,
                 point_byte: chrome_point_byte,
@@ -929,8 +929,9 @@ where
         },
     );
 
-    c.join(body_expr, chrome_expr)
-        .map(|(body, chrome)| WindowEvalOutput { body, chrome })
+    c.map(c.join(body_expr, chrome_expr), |(body, chrome)| {
+        WindowEvalOutput { body, chrome }
+    })
 }
 
 // ============================================================================
@@ -1633,7 +1634,9 @@ impl WindowManager {
                 clock,
                 None,
             );
+            let c = interp.dsl();
             let expr = window_pipeline(
+                c,
                 &mut win.body_slot,
                 &mut win.chrome_slot,
                 WindowPipelineArgs {
@@ -1736,7 +1739,9 @@ impl WindowManager {
                 Arc::new(SystemClock),
                 None,
             );
+            let c = interp.dsl();
             let expr = window_pipeline(
+                c,
                 &mut win.body_slot,
                 &mut win.chrome_slot,
                 WindowPipelineArgs {
@@ -1831,8 +1836,9 @@ impl WindowManager {
                     Arc::new(SystemClock),
                     wake,
                 );
-                let c = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+                let c = interp.dsl();
                 let expr_a = window_pipeline(
+                    c,
                     &mut win_a.body_slot,
                     &mut win_a.chrome_slot,
                     WindowPipelineArgs {
@@ -1850,6 +1856,7 @@ impl WindowManager {
                     },
                 );
                 let expr_b = window_pipeline(
+                    c,
                     &mut win_b.body_slot,
                     &mut win_b.chrome_slot,
                     WindowPipelineArgs {
@@ -1984,7 +1991,9 @@ impl WindowManager {
             let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
             let max_blocks = win.sync_fast_path_max_blocks;
             let working_seed = win.working_body.clone();
-            let expr = window_pipeline::<StaticExplain<DepGuard, HostEffectReq, IncError<()>>>(
+            let c = StaticExplain::<DepGuard, HostEffectReq, IncError<()>>::NEW;
+            let expr = window_pipeline(
+                c,
                 &mut win.body_slot,
                 &mut win.chrome_slot,
                 WindowPipelineArgs {

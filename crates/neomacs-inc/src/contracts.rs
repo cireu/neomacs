@@ -1,18 +1,12 @@
 //! 增量计算底层无关契约、三态控制通道、精确作业键与基础取消/依赖原语。
 
 use core::fmt;
-use core::marker::PhantomData;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use neomacs_cml::{NackReason, WakeNotifier};
-
-/// 零大小不变名义品牌（`generativity` 核心机制，0 字节、0 `unsafe`）：
-/// `fn(&'id ()) -> &'id ()` 使 `'id` 严格不变（invariant），
-/// 编译器绝不允许缩短、延长或合并两个不同稳定化轮次的品牌。
-#[derive(Clone, Copy, Debug)]
-pub struct InvariantBrand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
+pub use neomacs_mlmod::{AsBrand, Branded, Guard, InvariantBrand, with_fresh, with_fresh_state};
 
 /// 内部只读轮次序号（私有构造，禁止外部伪造 `RevId(42)`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -91,6 +85,13 @@ impl<'id> RevCap<'id> {
     }
 }
 
+impl<'id> AsBrand<'id> for RevCap<'id> {
+    #[inline]
+    fn as_brand(&self) -> InvariantBrand<'id> {
+        self._brand
+    }
+}
+
 /// 根单调名义时钟（由宿主独占）：
 /// - 只允许单调推进（跳过 0），绝不允许回退或外部指定数值；
 /// - 每次推进自动令所有历史 [`RevLease`] 原子失效。
@@ -161,9 +162,11 @@ impl RevClock {
     #[inline]
     pub fn advance_with<R>(&mut self, f: impl for<'id> FnOnce(RevCap<'id>) -> R) -> R {
         let lease = self.advance();
-        f(RevCap {
-            lease,
-            _brand: InvariantBrand(PhantomData),
+        with_fresh(move |guard| {
+            f(RevCap {
+                lease,
+                _brand: guard.brand(),
+            })
         })
     }
 
@@ -177,13 +180,15 @@ impl RevClock {
         f: impl for<'id> FnOnce(S, RevCap<'id>) -> R,
     ) -> R {
         let lease = clock_of(&mut state).advance();
-        f(
-            state,
-            RevCap {
-                lease,
-                _brand: InvariantBrand(PhantomData),
-            },
-        )
+        with_fresh_state(state, move |state, guard| {
+            f(
+                state,
+                RevCap {
+                    lease,
+                    _brand: guard.brand(),
+                },
+            )
+        })
     }
 }
 

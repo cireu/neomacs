@@ -7,13 +7,13 @@
 use neomacs_cml::WaitStatus;
 use neomacs_inc::{
     AtomicDepSource, AtomicDepToken, BudgetedFrameInterp, CachedExplain, CancelCheck,
-    ChunkExecutor, CoalescedBgInterp, ConcClock, CondvarWakeNotifier, CoreExprDerivedExt,
-    CoreExprExt, CoreOps, ExplainNode, Expr, FastPathOnlyInterp, FlightScope, ImmediateInterp, Inc,
-    IncAbort, IncDerivedOps, IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager,
+    ChunkExecutor, CoalescedBgInterp, Compose, ConcClock, CondvarWakeNotifier, CoreAlgebra,
+    ExplainNode, Expr, FastPathOnlyInterp, FlightScope, ForceEntry, ImmediateInterp, Inc,
+    IncAbort, IncAlgebra, IncError, IncSignal, IncSlot, IncrementalWindowManager,
     InlineChunkExecutor, ManualClock, MemoVal, NackReason, PullDemandInterp, ReflectAlgebra,
-    ForceEntry, ReflectDerivedOps, ReflectExprDerivedExt, ReflectExprExt, ReflectOps, RevClock, RevLease,
+    ReflectAlgebraEndoFunctor, ReflectAlgebraFreshen, ReflectAlgebraFunctor, RevClock, RevLease,
     StaleRootDroppable, StaticExplain, SystemClock, ThreadChunkExecutor, TraceEvent, TraceExplain,
-    WorkKey, WorkUnit, join_balanced, tagless_do,
+    WorkKey, WorkUnit, join_balanced, module, tagless_do,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -413,24 +413,27 @@ impl RopeView {
 }
 
 /// 声明式视口排版组合子（纯 10 原语：`join_balanced` + `reify` + `reflect`/`speculate`）。
-fn rope_viewport_expr<'a, I>(
+fn rope_viewport_expr<'a, S>(
+    c: S,
     base: RopeView,
     tag: u32,
     demand: ViewportDemand,
-) -> Expr<'a, I, RopeView>
+) -> Expr<'a, S::ReprF, RopeView>
 where
-    I: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+    S: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+    S::ReprF: 'a,
 {
-    let c = Inc::<I>::NEW;
     match base.plan_dirty_chunks(tag, demand) {
         RopeDirtyPlan::Ready => c.pure(base),
         RopeDirtyPlan::NeedEffect(eff) => c.effect(eff),
         RopeDirtyPlan::Chunks(chunks) => {
             let exprs = chunks
                 .into_iter()
-                .map(|w| c.reify(w).speculate())
+                .map(|w| c.speculate(c.reify(w)))
                 .collect();
-            join_balanced(exprs).map(move |patches| base.apply_ready_patches(patches))
+            c.map(join_balanced(c, exprs), move |patches| {
+                base.apply_ready_patches(patches)
+            })
         }
     }
 }
@@ -441,17 +444,18 @@ where
 
 #[test]
 fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specialization() {
-    fn pipeline<'a, I>(
+    fn pipeline<'a, S>(
+        c: S,
         mode_slot: &'a mut IncSlot<bool, AtomicDepToken, bool>,
         dep: AtomicDepToken,
         mode_val: bool,
         run_counter: Arc<AtomicUsize>,
-    ) -> Expr<'a, I, u32>
+    ) -> Expr<'a, S::ReprF, u32>
     where
-        I: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+        S: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+        S::ReprF: 'a,
     {
-        let c = Inc::<I>::NEW;
-        tagless_do! {
+        tagless_do!(c;
             mode <- c.memo(mode_slot, |b| Some(*b), move || {
                 c.track(dep, move || mode_val)
             });
@@ -465,14 +469,17 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
                 move |fast| c.pure(fast + 1),
                 move || {
                     let key = WorkKey::new(1, 1, 0, 1);
-                    c.reify_keyed(key, move |_| {
-                        run_counter.fetch_add(1, Ordering::SeqCst);
-                        Ok(99u32)
-                    })
-                    .reflect(move |v| c.pure(v), move |_| c.pure(0u32))
+                    c.reflect(
+                        c.reify_keyed(key, move |_| {
+                            run_counter.fetch_add(1, Ordering::SeqCst);
+                            Ok(99u32)
+                        }),
+                        move |v| c.pure(v),
+                        move |_| c.pure(0u32),
+                    )
                 },
             )
-        }
+        )
     }
 
     let dep_src = AtomicDepSource::new();
@@ -480,7 +487,8 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
     let run_counter = Arc::new(AtomicUsize::new(0));
 
     // 1. StaticExplain：0 执行、0 槽位修改，遇 bind 停在 DynamicContinuation，reify 绝不调 run()！
-    let static_tree = StaticExp::explain(pipeline::<StaticExp>(
+    let static_tree = StaticExp::explain(pipeline(
+        StaticExp::NEW,
         &mut slot,
         dep_src.token(),
         true,
@@ -507,11 +515,14 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
         c_s.pure::<Option<u32>>(None),
         |x| c_s.pure(x),
         move || {
-            c_s.reify_keyed(key, move |_| {
-                rc2.fetch_add(1, Ordering::SeqCst);
-                Ok(42u32)
-            })
-            .reflect(move |v| c_s.pure(v), move |_| c_s.pure(0u32))
+            c_s.reflect(
+                c_s.reify_keyed(key, move |_| {
+                    rc2.fetch_add(1, Ordering::SeqCst);
+                    Ok(42u32)
+                }),
+                move |v| c_s.pure(v),
+                move |_| c_s.pure(0u32),
+            )
         },
     ));
     assert_eq!(run_counter.load(Ordering::SeqCst), 0, "StaticExplain 绝不可执行 reify::run()");
@@ -532,7 +543,9 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
 
     // 2. TraceExplain<PullDemandInterp>：记录 IfteFallback + ReifyEntered + ReflectHit。
     let mut tracer = TraceExplain::new(Pull::new(fresh_lease()));
+    let c_t = tracer.dsl();
     let res = tracer.eval(pipeline(
+        c_t,
         &mut slot,
         dep_src.token(),
         false,
@@ -550,7 +563,8 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
     assert!(evs.contains(&TraceEvent::ReflectHit));
 
     // 3. CachedExplain（热槽已有 false）：只读代入 bind 展开 Ifte 与 Reflect，不触发 reify::run()！
-    let cached_warm = CachedExp::explain(pipeline::<CachedExp>(
+    let cached_warm = CachedExp::explain(pipeline(
+        CachedExp::NEW,
         &mut slot,
         dep_src.token(),
         true,
@@ -600,22 +614,21 @@ fn c2_join_abort_cancels_sibling_flight_and_effect_penetrates_ifte_and_reflect()
     let refl_pend_ref = Arc::clone(&refl_pend_called);
 
     // 外层同时套 reflect 与 ifte：Effect 必须穿透一切组合子，且 join 取消 left 在途作业！
-    let expr = c
-        .ifte(
-            c.join(left, right).map(|(p, r)| Some((p, r))),
+    let expr = c.reflect(
+        c.ifte(
+            c.map(c.join(left, right), |(p, r)| Some((p, r))),
             |(p, r)| c.pure(p.idx as u32 + r),
             move || {
                 ifte_fb_ref.store(true, Ordering::SeqCst);
                 c.pure(777)
             },
-        )
-        .reflect(
-            |v| c.pure(v),
-            move |never: core::convert::Infallible| {
-                refl_pend_ref.store(true, Ordering::SeqCst);
-                match never {}
-            },
-        );
+        ),
+        |v| c.pure(v),
+        move |never: core::convert::Infallible| {
+            refl_pend_ref.store(true, Ordering::SeqCst);
+            match never {}
+        },
+    );
 
     let out = imm.eval(expr);
     assert_eq!(
@@ -673,15 +686,17 @@ fn c3_diamond_glitch_free_and_prefix_track_dep_propagation_without_memo() {
             let v = buf_ver_f.load(Ordering::SeqCst);
             c.track(buf_dep_f.token(), move || v)
         });
-        faces.bind(move |f_memo| {
+        c.bind(faces, move |f_memo| {
             // 模拟中途外部并发修改 Buffer 进入 r11
             buf_ver_s.store(11, Ordering::SeqCst);
             buf_dep_s.bump();
-            c.memo(syntax_ref, |v| Some(*v), move || {
-                let v = buf_ver_s.load(Ordering::SeqCst);
-                c.track(buf_dep_s.token(), move || v)
-            })
-            .map(move |s_memo| (f_memo.value, s_memo.value))
+            c.map(
+                c.memo(syntax_ref, |v| Some(*v), move || {
+                    let v = buf_ver_s.load(Ordering::SeqCst);
+                    c.track(buf_dep_s.token(), move || v)
+                }),
+                move |s_memo| (f_memo.value, s_memo.value),
+            )
         })
     }));
     assert_eq!(
@@ -769,7 +784,7 @@ fn c5_compound_window_epoch_avoids_xor_collision() {
         interp.eval(c.memo(agg, |e| Some(*e), || {
             let a = c.memo(sa, |v| Some(*v), || c.track(dep_a.token(), move || va));
             let b = c.memo(sb, |v| Some(*v), || c.track(dep_b.token(), move || vb));
-            c.join(a, b).map(|(ma, mb)| WindowEpoch {
+            c.map(c.join(a, b), |(ma, mb)| WindowEpoch {
                 body: ma.epoch,
                 chrome: mb.epoch,
             })
@@ -874,8 +889,9 @@ fn c7_budgeted_reflect_partial_degraded_never_commits_memo_then_immediate_takeov
     );
     let c_b = budgeted.dsl();
     let frame_sig = budgeted.eval(c_b.memo(&mut body_slot, |v| Some(v.applied_lsn), move || {
-        c_b.depend(tok1)
-            .bind(move |()| rope_viewport_expr(seed1, ROPE_WORK_TAG, demand))
+        c_b.bind(c_b.depend(tok1), move |()| {
+            rope_viewport_expr(c_b, seed1, ROPE_WORK_TAG, demand)
+        })
     }));
 
     let half_view = match frame_sig {
@@ -913,8 +929,9 @@ fn c7_budgeted_reflect_partial_degraded_never_commits_memo_then_immediate_takeov
     );
     let c_i = immediate.dsl();
     let exact_sig = immediate.eval(c_i.memo(&mut body_slot, |v| Some(v.applied_lsn), move || {
-        c_i.depend(tok2)
-            .bind(move |()| rope_viewport_expr(half_view, ROPE_WORK_TAG, demand))
+        c_i.bind(c_i.depend(tok2), move |()| {
+            rope_viewport_expr(c_i, half_view, ROPE_WORK_TAG, demand)
+        })
     }));
     releaser.join().unwrap();
 
@@ -973,17 +990,16 @@ fn c8_p0_upstream_dirty_beats_p3_budget_same_tick_and_bypasses_reflect() {
 
     let tok = dep.token();
     let seed = RopeView::new_unmeasured(4, hooks);
-    let out = budgeted.eval(
-        c.depend(tok)
-            .bind(move |()| rope_viewport_expr(seed, ROPE_WORK_TAG, ViewportDemand::new(0, 2)))
-            .reflect(
-                |v| c.pure(v),
-                move |()| {
-                    on_pending_ref.store(true, Ordering::SeqCst);
-                    c.pure(RopeView::new_unmeasured(0, Arc::new(RopeHooks::default())))
-                },
-            ),
-    );
+    let out = budgeted.eval(c.reflect(
+        c.bind(c.depend(tok), move |()| {
+            rope_viewport_expr(c, seed, ROPE_WORK_TAG, ViewportDemand::new(0, 2))
+        }),
+        |v| c.pure(v),
+        move |()| {
+            on_pending_ref.store(true, Ordering::SeqCst);
+            c.pure(RopeView::new_unmeasured(0, Arc::new(RopeHooks::default())))
+        },
+    ));
 
     assert_eq!(
         out,
@@ -1075,12 +1091,17 @@ fn c9_multi_round_effect_retry_inside_ifte_zero_borrow_conflict_and_flight_cache
                         hooks: Arc::clone(&h),
                         effect_if_unready: c2_eff,
                     };
-                    join_balanced(vec![
-                        c.reify(w0).speculate(),
-                        c.reify(w1).speculate(),
-                        c.reify(w2).speculate(),
-                    ])
-                    .map(move |patches| seed.apply_ready_patches(patches))
+                    c.map(
+                        join_balanced(
+                            c,
+                            vec![
+                                c.speculate(c.reify(w0)),
+                                c.speculate(c.reify(w1)),
+                                c.speculate(c.reify(w2)),
+                            ],
+                        ),
+                        move |patches| seed.apply_ready_patches(patches),
+                    )
                 },
             )
         }))
@@ -1160,11 +1181,13 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
 
     let sig = budgeted.eval(c.join(
         rope_viewport_expr(
+            c,
             RopeView::new_unmeasured(4, Arc::clone(&hooks_a)),
             101,
             ViewportDemand::new(0, 2),
         ),
         rope_viewport_expr(
+            c,
             RopeView::new_unmeasured(2, Arc::clone(&hooks_b)),
             102,
             ViewportDemand::new(0, 1),
@@ -1210,23 +1233,21 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
     let cb = bud2.dsl();
     let k1 = WorkKey::new(200, 1, 0, 1);
     let k2 = WorkKey::new(200, 1, 1, 2);
-    let w_sig1 = bud2.eval(
+    let w_sig1 = bud2.eval(cb.reflect(
         cb.reify_keyed(k1, move |cancel| {
             if !g1_b.wait_or_cancel(cancel) {
                 return Err(IncAbort::Preempted(NackReason::Cancelled));
             }
             Ok(10u32)
-        })
-        .reflect(
-            move |v1| {
-                cb.reify_keyed(k2, move |_| {
-                    f2_b.store(true, Ordering::SeqCst);
-                    Ok(v1 + 32)
-                })
-            },
-            |()| cb.pure(999u32),
-        ),
-    );
+        }),
+        move |v1| {
+            cb.reify_keyed(k2, move |_| {
+                f2_b.store(true, Ordering::SeqCst);
+                Ok(v1 + 32)
+            })
+        },
+        |()| cb.pure(999u32),
+    ));
     assert_eq!(
         w_sig1,
         IncSignal::Degraded {
@@ -1245,15 +1266,12 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
     );
     let cbr = bud_res.dsl();
     let g1_r = Arc::clone(&wave1_gate);
-    let res_sig = bud_res.eval(
-        cbr.reify_keyed(k1, move |cancel| {
-            if !g1_r.wait_or_cancel(cancel) {
-                return Err(IncAbort::Preempted(NackReason::Cancelled));
-            }
-            Ok(10u32)
-        })
-        .reflect_result(),
-    );
+    let res_sig = bud_res.eval(cbr.reflect_result(cbr.reify_keyed(k1, move |cancel| {
+        if !g1_r.wait_or_cancel(cancel) {
+            return Err(IncAbort::Preempted(NackReason::Cancelled));
+        }
+        Ok(10u32)
+    })));
     assert_eq!(
         res_sig,
         IncSignal::Degraded {
@@ -1282,23 +1300,21 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
         None,
     );
     let ci = imm2.dsl();
-    let w_sig2 = imm2.eval(
+    let w_sig2 = imm2.eval(ci.reflect(
         ci.reify_keyed(k1, move |cancel| {
             if !g1_i.wait_or_cancel(cancel) {
                 return Err(IncAbort::Preempted(NackReason::Cancelled));
             }
             Ok(10u32)
-        })
-        .reflect(
-            move |v1| {
-                ci.reify_keyed(k2, move |_| {
-                    f2_i.store(true, Ordering::SeqCst);
-                    Ok(v1 + 32)
-                })
-            },
-            |never: core::convert::Infallible| match never {},
-        ),
-    );
+        }),
+        move |v1| {
+            ci.reify_keyed(k2, move |_| {
+                f2_i.store(true, Ordering::SeqCst);
+                Ok(v1 + 32)
+            })
+        },
+        |never: core::convert::Infallible| match never {},
+    ));
     assert_eq!(w_sig2, IncSignal::Ready(42));
     assert!(wave2_started.load(Ordering::SeqCst));
     assert_eq!(wave_flight.total_dispatched(), 2, "波 1 接管 0 双发，波 2 派发 1 次");
@@ -1324,7 +1340,9 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
         clock.clone(),
         None,
     );
+    let c_imm = imm.dsl();
     let IncSignal::Ready(v1) = imm.eval(rope_viewport_expr(
+        c_imm,
         init_view,
         ROPE_WORK_TAG,
         ViewportDemand::new(0, 2),
@@ -1343,7 +1361,9 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
         clock.clone(),
         None,
     );
+    let c_bud = bud.dsl();
     let _ = bud.eval(rope_viewport_expr(
+        c_bud,
         v1.clone(),
         ROPE_WORK_TAG,
         ViewportDemand::new(2, 4),
@@ -1360,7 +1380,9 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
         clock,
         None,
     );
+    let c_imm2 = imm2.dsl();
     let IncSignal::Ready(v3) = imm2.eval(rope_viewport_expr(
+        c_imm2,
         spliced,
         ROPE_WORK_TAG,
         ViewportDemand::new(50, 52),
@@ -1410,42 +1432,45 @@ fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
     // (L-Fun) 恒等律与复合律
     let f = |x: i32| x + 3;
     let g = |x: i32| x * 2;
-    assert_eq!(interp.eval(c.pure(7).map(|x| x)), interp.eval(c.pure(7)));
+    assert_eq!(interp.eval(c.map(c.pure(7), |x| x)), interp.eval(c.pure(7)));
     assert_eq!(
-        interp.eval(c.pure(7).map(f).map(g)),
-        interp.eval(c.pure(7).map(move |x| g(f(x))))
+        interp.eval(c.map(c.map(c.pure(7), f), g)),
+        interp.eval(c.map(c.pure(7), move |x| g(f(x))))
     );
 
     // (L-App) join 左右幺元与结合律
     assert_eq!(
-        interp.eval(c.join(c.pure(()), c.pure(42)).map(|((), v)| v)),
+        interp.eval(c.map(c.join(c.pure(()), c.pure(42)), |((), v)| v)),
         interp.eval(c.pure(42))
     );
     assert_eq!(
-        interp.eval(c.join(c.pure(42), c.pure(())).map(|(v, ())| v)),
+        interp.eval(c.map(c.join(c.pure(42), c.pure(())), |(v, ())| v)),
         interp.eval(c.pure(42))
     );
     assert_eq!(
-        interp.eval(
-            c.join(c.join(c.pure(1), c.pure(2)), c.pure(3))
-                .map(|((a, b), d)| (a, (b, d)))
-        ),
+        interp.eval(c.map(
+            c.join(c.join(c.pure(1), c.pure(2)), c.pure(3)),
+            |((a, b), d)| (a, (b, d))
+        )),
         interp.eval(c.join(c.pure(1), c.join(c.pure(2), c.pure(3))))
     );
 
     // (L-Mon) bind 左右幺元与中止左零律
-    assert_eq!(interp.eval(c.pure(5).bind(|x| c.pure(x + 1))), IncSignal::Ready(6));
-    assert_eq!(interp.eval(c.pure(5).bind(|x| c.pure(x))), IncSignal::Ready(5));
+    assert_eq!(
+        interp.eval(c.bind(c.pure(5), |x| c.pure(x + 1))),
+        IncSignal::Ready(6)
+    );
+    assert_eq!(
+        interp.eval(c.bind(c.pure(5), |x| c.pure(x))),
+        IncSignal::Ready(5)
+    );
     let called = Rc::new(AtomicBool::new(false));
     let called_c = Rc::clone(&called);
     assert_eq!(
-        interp.eval(
-            c.effect::<i32>(TestEffect::NeedFontify(0))
-                .bind(move |x| {
-                    called_c.store(true, Ordering::SeqCst);
-                    c.pure(x + 1)
-                })
-        ),
+        interp.eval(c.bind(c.effect::<i32>(TestEffect::NeedFontify(0)), move |x| {
+            called_c.store(true, Ordering::SeqCst);
+            c.pure(x + 1)
+        })),
         IncSignal::Abort(IncAbort::Effect(TestEffect::NeedFontify(0)))
     );
     assert!(!called.load(Ordering::SeqCst));
@@ -1467,7 +1492,7 @@ fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
 
     // (L-Ifte) 值域 Option 分流 + 下游不回溯（伪定律反证）
     assert_eq!(
-        interp.eval(c.pure::<Option<i32>>(None).or_else(|| c.pure(99))),
+        interp.eval(c.or_else(c.pure::<Option<i32>>(None), || c.pure(99))),
         IncSignal::Ready(99)
     );
     let fb_hit = Rc::new(AtomicBool::new(false));
@@ -1540,31 +1565,35 @@ fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
 
 #[test]
 fn meta_law_strategy_confluence_across_all_four_executors() {
-    fn sample_program<'a, I>(
+    fn sample_program<'a, S>(
+        c: S,
         slot: &'a mut IncSlot<u32, AtomicDepToken, u32>,
         dep: AtomicDepToken,
         hooks: Arc<RopeHooks>,
-    ) -> Expr<'a, I, (u32, u32)>
+    ) -> Expr<'a, S::ReprF, (u32, u32)>
     where
-        I: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+        S: ReflectAlgebra<Dep = AtomicDepToken, Effect = TestEffect, Error = IncError> + 'a,
+        S::ReprF: 'a,
     {
-        let c = Inc::<I>::NEW;
-        let left = c
-            .memo(slot, |v| Some(*v), move || c.track(dep, || 10u32))
-            .map(|mv| mv.value);
-        let right = c
-            .ifte(
+        let left = c.map(
+            c.memo(slot, |v| Some(*v), move || c.track(dep, || 10u32)),
+            |mv| mv.value,
+        );
+        let right = c.map(
+            c.ifte(
                 c.pure::<Option<RopeView>>(None),
                 move |fast| c.pure(fast),
                 move || {
                     rope_viewport_expr(
+                        c,
                         RopeView::new_unmeasured(2, hooks),
                         ROPE_WORK_TAG,
                         ViewportDemand::new(0, 2),
                     )
                 },
-            )
-            .map(|rope| rope.summary().height);
+            ),
+            |rope| rope.summary().height,
+        );
         c.join(left, right)
     }
 
@@ -1573,7 +1602,10 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let clock = Arc::new(ManualClock::new(0));
 
     let mut s1 = IncSlot::new();
-    let out_pull = Pull::new(fresh_lease()).eval(sample_program::<Pull>(
+    let mut p1 = Pull::new(fresh_lease());
+    let cp1 = p1.dsl();
+    let out_pull = p1.eval(sample_program(
+        cp1,
         &mut s1,
         dep.token(),
         Arc::new(RopeHooks::default()),
@@ -1581,14 +1613,16 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
 
     let mut s2 = IncSlot::new();
     let mut f2 = FlightScope::new();
-    let out_imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
+    let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
         fresh_lease(),
         exec.clone(),
         &mut f2,
         clock.clone(),
         None,
-    )
-    .eval(sample_program(
+    );
+    let c_imm = imm.dsl();
+    let out_imm = imm.eval(sample_program(
+        c_imm,
         &mut s2,
         dep.token(),
         Arc::new(RopeHooks::default()),
@@ -1596,15 +1630,17 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
 
     let mut s3 = IncSlot::new();
     let mut f3 = FlightScope::new();
-    let out_bud = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
+    let mut bud = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
         fresh_lease(),
         100,
         exec.clone(),
         &mut f3,
         clock.clone(),
         None,
-    )
-    .eval(sample_program(
+    );
+    let c_bud = bud.dsl();
+    let out_bud = bud.eval(sample_program(
+        c_bud,
         &mut s3,
         dep.token(),
         Arc::new(RopeHooks::default()),
@@ -1613,7 +1649,7 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let mut s4 = IncSlot::new();
     let mut f4 = FlightScope::new();
     let input_flag = Arc::new(AtomicBool::new(false));
-    let out_bg = CoalescedBgInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
+    let mut bg = CoalescedBgInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
         fresh_lease(),
         Some(100),
         input_flag,
@@ -1621,8 +1657,10 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
         &mut f4,
         clock,
         None,
-    )
-    .eval(sample_program(
+    );
+    let c_bg = bg.dsl();
+    let out_bg = bg.eval(sample_program(
+        c_bg,
         &mut s4,
         dep.token(),
         Arc::new(RopeHooks::default()),
@@ -1686,11 +1724,13 @@ fn coalesced_bg_fair_quantum_join_and_p1_user_input_preemption() {
 
     let sig = bg.eval(c.join(
         rope_viewport_expr(
+            c,
             RopeView::new_unmeasured(6, Arc::clone(&hooks_big)),
             301,
             ViewportDemand::new(0, 6),
         ),
         rope_viewport_expr(
+            c,
             RopeView::new_unmeasured(2, Arc::clone(&hooks_small)),
             302,
             ViewportDemand::new(0, 2),
@@ -1801,7 +1841,9 @@ fn e2e_window_manager_three_buckets_flight_scope_and_raii_cleanup() {
             clock,
             None,
         );
+        let c_bud = bud.dsl();
         let sig = bud.eval(rope_viewport_expr(
+            c_bud,
             RopeView::new_unmeasured(2, Arc::clone(&hooks_a)),
             ROPE_WORK_TAG,
             ViewportDemand::new(0, 1),
@@ -1837,7 +1879,7 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
     let c1 = pull1.dsl();
     let d1 = dep_src.token();
     let sig1 = pull1.eval(c1.memo(&mut slot, |v| Some(*v), move || {
-        c1.depend(d1).map(|()| 10u32)
+        c1.map(c1.depend(d1), |()| 10u32)
     }));
     assert!(matches!(sig1, IncSignal::Ready(ref m) if m.value == 10 && m.changed));
 
@@ -1855,7 +1897,7 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
     let c2 = pull2.dsl();
     let d2 = dep_src.token();
     let sig2 = pull2.eval(c2.memo(&mut slot, |v| Some(*v), move || {
-        c2.depend(d2).map(|()| 20u32)
+        c2.map(c2.depend(d2), |()| 20u32)
     }));
     assert!(
         matches!(sig2, IncSignal::Ready(ref m) if m.value == 20 && m.changed),
@@ -1877,7 +1919,7 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
     let c3 = imm.dsl();
     let d3 = dep_src.token();
     let sig3 = imm.eval(c3.memo(&mut slot, |v| Some(*v), move || {
-        c3.depend(d3).map(|()| 30u32)
+        c3.map(c3.depend(d3), |()| 30u32)
     }));
     assert!(
         matches!(sig3, IncSignal::Ready(ref m) if m.value == 30 && m.changed),
@@ -1936,7 +1978,7 @@ fn rev_clock_advance_auto_invalidates_old_lease_blackhole_and_aborts_stale_commi
     let c3 = pull3.dsl();
     let tok = dep.token();
     let sig = pull3.eval(c3.memo(&mut slot, |v| Some(*v), move || {
-        c3.depend(tok).map(|()| 100u32)
+        c3.map(c3.depend(tok), |()| 100u32)
     }));
     assert!(matches!(sig, IncSignal::Ready(ref m) if m.value == 100 && !m.changed && m.epoch == 1));
 }
@@ -1982,4 +2024,48 @@ fn force_guard_drop_restores_previous_swr_value_and_cutoff_key_zero_leak() {
         cap.rev_id().raw()
     });
     assert!(rev_raw > 0);
+}
+
+#[test]
+fn mlmod_endo_functor_compose_and_rev_cap_generative_fresh_isolation() {
+    // 1. 定义保持全部 sharing 约束的 0 字节 EndoFunctor 并用 Compose 复合，直接无损混拼并喂给 PullDemandInterp::eval
+    module! {
+        module IdentityReflect(inner: S: ReflectAlgebra) as IdReflector :> ReflectAlgebra with ..S {
+            include inner;
+        }
+    }
+
+    assert_eq!(core::mem::size_of::<IdReflector>(), 0);
+    assert_eq!(core::mem::size_of::<Compose<IdReflector, IdReflector>>(), 0);
+
+    let mut rev_clock = RevClock::new();
+    let mut pull = Pull::new(rev_clock.advance());
+    let base_mod = pull.dsl();
+    let pipe = Compose(IdReflector, IdReflector);
+    let wrapped = pipe.apply_endo(base_mod);
+
+    // 因为 EndoFunctor 保持 ReprF = PullModReprFamily，wrapped 与 base_mod 的 Expr 零转换互通
+    let mixed = wrapped.map(wrapped.join(base_mod.pure(19u32), wrapped.pure(23u32)), |(a, b)| a + b);
+    assert_eq!(pull.eval(mixed), IncSignal::Ready(42));
+
+    // 2. 用统一后的 RevClock::advance_with 铸造 RevCap<'id>，直接驱动 ReflectAlgebraFreshen::new(cap.brand())
+    let out = rev_clock.advance_with(|cap| {
+        let mut pull_in_rev = Pull::new(cap.lease());
+        let freshen = ReflectAlgebraFreshen::new(cap.brand());
+        assert_eq!(core::mem::size_of_val(&freshen), 0);
+
+        let fresh_mod = freshen.apply(pull_in_rev.dsl());
+        assert_eq!(core::mem::size_of_val(&fresh_mod), 0);
+
+        // #[generative(Repr)] 保留 PendingF = NeverFamily（Infallible 编译期证伪），仅品牌化 ReprF
+        let branded_expr = fresh_mod.reflect(
+            fresh_mod.map(fresh_mod.pure(21u32), |x| x * 2),
+            |v| fresh_mod.pure(v),
+            |never: core::convert::Infallible| match never {},
+        );
+        // 用本轮次不可伪造品牌拆封后直接送入 PullDemandInterp::eval
+        let raw_expr = Expr::from_repr(branded_expr.into_repr().into_inner(cap.brand()));
+        pull_in_rev.eval(raw_expr)
+    });
+    assert_eq!(out, IncSignal::Ready(42));
 }

@@ -4555,7 +4555,8 @@ mod tests {
                     clock.clone(),
                     None,
                 );
-            budgeted.eval(tree_demand_expr(v0, 1, demand))
+            let c = budgeted.dsl();
+            budgeted.eval(tree_demand_expr(c, v0, 1, demand))
         };
 
         let (half_view, block0_arc) = match frame_sig {
@@ -4587,7 +4588,8 @@ mod tests {
                 clock,
                 None,
             );
-            immediate.eval(tree_demand_expr(half_view, 1, demand))
+            let c = immediate.dsl();
+            immediate.eval(tree_demand_expr(c, half_view, 1, demand))
         };
         releaser.join().unwrap();
 
@@ -4611,8 +4613,8 @@ mod tests {
     fn body_view_c8_p0_upstream_watch_guard_dirty_beats_p3_budget_same_tick() {
         use neomacs_cml::WaitStatus;
         use neomacs_inc::{
-            BudgetedFrameInterp, ConcClock, CondvarWakeNotifier, CoreExprExt, FlightScope, Inc,
-            IncAbort, IncDerivedOps, IncError, IncSignal, NackReason, RevClock,
+            BudgetedFrameInterp, ConcClock, CondvarWakeNotifier, CoreAlgebra, FlightScope,
+            IncAbort, IncAlgebra, IncError, IncSignal, NackReason, RevClock,
         };
         use neovm_core::mv::tree_demand_expr;
         use neovm_core::tagged::watch::{DepGuard, WatchSignal};
@@ -4668,13 +4670,10 @@ mod tests {
                 IncError<()>,
                 SameTickWatchClock,
             >::new(RevClock::new().current_lease(), 10, exec, &mut flight, clock, None);
-            let c = Inc::<
-                BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>, SameTickWatchClock>,
-            >::NEW;
-            let out = budgeted.eval(
-                c.depend(dep_guard)
-                    .bind(move |()| tree_demand_expr(v0, 1, demand)),
-            );
+            let c = budgeted.dsl();
+            let out = budgeted.eval(c.bind(c.depend(dep_guard), move |()| {
+                tree_demand_expr(c, v0, 1, demand)
+            }));
             (out, budgeted.last_cml_chunk_nack())
         };
 
@@ -4731,7 +4730,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            imm1.eval(tree_demand_expr(cur_focus.clone(), 1, demand))
+            let c = imm1.dsl();
+            imm1.eval(tree_demand_expr(c, cur_focus.clone(), 1, demand))
         };
         let range0 = match r1 {
             IncSignal::Abort(IncAbort::Effect(HostEffectReq::NeedFontify(r))) => r,
@@ -4763,7 +4763,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            imm2a.eval(tree_demand_expr(cur_focus.clone(), 1, demand0))
+            let c = imm2a.dsl();
+            imm2a.eval(tree_demand_expr(c, cur_focus.clone(), 1, demand0))
         };
         cur_focus = match r2a {
             IncSignal::Ready(v) => v,
@@ -4786,7 +4787,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            imm2b.eval(tree_demand_expr(cur_focus.clone(), 1, demand))
+            let c = imm2b.dsl();
+            imm2b.eval(tree_demand_expr(c, cur_focus.clone(), 1, demand))
         };
         let range1 = match r2b {
             IncSignal::Abort(IncAbort::Effect(HostEffectReq::NeedFontify(r))) => r,
@@ -4816,7 +4818,8 @@ mod tests {
                 clock,
                 None,
             );
-            imm3.eval(tree_demand_expr(cur_focus, 1, demand))
+            let c = imm3.dsl();
+            imm3.eval(tree_demand_expr(c, cur_focus, 1, demand))
         };
         match r3 {
             IncSignal::Ready(full) => {
@@ -4835,7 +4838,7 @@ mod tests {
     #[test]
     fn body_view_c10_join_launches_both_windows_concurrently_and_degrades_half_materialized() {
         use neomacs_inc::{
-            BudgetedFrameInterp, CoreOps, FlightScope, ImmediateInterp, Inc, IncError, IncSignal,
+            BudgetedFrameInterp, CoreAlgebra, FlightScope, ImmediateInterp, IncError, IncSignal,
             RevClock, SystemClock,
         };
         use neovm_core::mv::tree_demand_expr;
@@ -4886,10 +4889,10 @@ mod tests {
                     clock.clone(),
                     None,
                 );
-            let c_b = Inc::<BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+            let c_b = budgeted.dsl();
             budgeted.eval(c_b.join(
-                tree_demand_expr(v_a0, 1, demand),
-                tree_demand_expr(v_b0, 2, demand),
+                tree_demand_expr(c_b, v_a0, 1, demand),
+                tree_demand_expr(c_b, v_b0, 2, demand),
             ))
         };
 
@@ -4920,10 +4923,10 @@ mod tests {
                 clock,
                 None,
             );
-            let c_i = Inc::<ImmediateInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+            let c_i = imm.dsl();
             imm.eval(c_i.join(
-                tree_demand_expr(half_a, 1, demand),
-                tree_demand_expr(half_b, 2, demand),
+                tree_demand_expr(c_i, half_a, 1, demand),
+                tree_demand_expr(c_i, half_b, 2, demand),
             ))
         };
         match sig2 {
@@ -4984,7 +4987,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            bud1.eval(tree_demand_expr(cur_focus.clone(), 1, vp1))
+            let c = bud1.dsl();
+            bud1.eval(tree_demand_expr(c, cur_focus.clone(), 1, vp1))
         };
         assert!(matches!(r_vp1, IncSignal::Degraded { in_flight: true, .. }));
         assert_eq!(flight.total_dispatched(), 4);
@@ -5004,7 +5008,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            imm_vp2.eval(tree_demand_expr(cur_focus.clone(), 1, vp2))
+            let c = imm_vp2.dsl();
+            imm_vp2.eval(tree_demand_expr(c, cur_focus.clone(), 1, vp2))
         };
         cur_focus = match r_vp2 {
             IncSignal::Ready(v) => v,
@@ -5032,7 +5037,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            match imm_head.eval(tree_demand_expr(cur_focus.clone(), 1, vp_head)) {
+            let c = imm_head.dsl();
+            match imm_head.eval(tree_demand_expr(c, cur_focus.clone(), 1, vp_head)) {
                 IncSignal::Ready(v) => v,
                 other => panic!("期望 Ready，实际: {other:?}"),
             }
@@ -5066,7 +5072,8 @@ mod tests {
                 clock.clone(),
                 None,
             );
-            match imm_after_edit.eval(tree_demand_expr(after_wal, 1, vp_head)) {
+            let c = imm_after_edit.dsl();
+            match imm_after_edit.eval(tree_demand_expr(c, after_wal, 1, vp_head)) {
                 IncSignal::Ready(v) => v,
                 other => panic!("编辑后期望 Ready，实际: {other:?}"),
             }
@@ -5132,7 +5139,9 @@ mod tests {
                 clock,
                 None,
             );
+            let c = bg.dsl();
             bg.eval(tree_demand_expr(
+                c,
                 bg_seed,
                 1,
                 TreeDemand::ByteRange(EmacsByteRange::new(

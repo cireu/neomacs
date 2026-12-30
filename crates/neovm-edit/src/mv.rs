@@ -16,8 +16,8 @@ use crate::buffer::wal::{
 use crate::mv_pool::{BudgetedJob, CancelSource, CancelToken, Cancelled, MvComputePool, PendingJob};
 use neomacs_cml::WakeNotifier;
 use neomacs_inc::{
-    CancelCheck, CoreExprExt, CoreOps, Expr, Inc, IncAbort, IncError, IncOps, NackReason,
-    ReflectAlgebra, ReflectExprDerivedExt, ReflectOps, WorkKey, WorkUnit, join_balanced,
+    CancelCheck, Expr, IncAbort, IncError, NackReason, ReflectAlgebra, WorkKey, WorkUnit,
+    join_balanced,
 };
 use neovm_value::sum_tree::{Bias, Dimension, SoaSummary, SumTree, TreeItem};
 use neovm_value::tagged::watch::WatchGuard;
@@ -1719,29 +1719,32 @@ where
 /// 面向 Rope-Spine 不可变视图 [`TreeFocusView<M>`] 的统一增量按需物化表达式（零特设原语）：
 /// - 目标区间全绿时零派发直返 `c.pure(base)`；
 /// - 外层预检命中宿主副作用时直返 `c.effect(req)`；
-/// - 存在脏块时通过 `c.reify(chunk).speculate()` + `join_balanced` 并发起飞与归并：
+/// - 存在脏块时通过 `c.speculate(c.reify(chunk))` + `join_balanced` 并发起飞与归并：
 ///   全部完成输出 `Ready(full_view)`，预算到期时自动合入已完成块产出 `Degraded(Some(half_view))` 并保留其余块在途。
-pub fn tree_demand_expr<'a, M, I>(
+pub fn tree_demand_expr<'a, M, S>(
+    c: S,
     base: TreeFocusView<M>,
     work_tag: u32,
     demand: TreeDemand,
-) -> Expr<'a, I, TreeFocusView<M>>
+) -> Expr<'a, S::ReprF, TreeFocusView<M>>
 where
     M: TreeBlockModel + 'static,
     <M::Leaf as TreeItem>::Summary: Send + Sync,
     <<M::Leaf as TreeItem>::Summary as SoaSummary<16>>::Array: Send + Sync,
-    I: ReflectAlgebra<Effect = HostEffectReq, Error = IncError<()>> + 'a,
+    S: ReflectAlgebra<Effect = HostEffectReq, Error = IncError<()>> + 'a,
+    S::ReprF: 'a,
 {
-    let c = Inc::<I>::NEW;
     match base.plan_dirty_chunks(work_tag, demand) {
         TreeDirtyPlan::Ready => c.pure(base),
         TreeDirtyPlan::NeedEffect(req) => c.effect(req),
         TreeDirtyPlan::Chunks(chunks) => {
-            let specs: Vec<Expr<'a, I, Option<TreeChunkOutput<M>>>> = chunks
+            let specs: Vec<Expr<'a, S::ReprF, Option<TreeChunkOutput<M>>>> = chunks
                 .into_iter()
-                .map(|chunk| c.reify(chunk).speculate())
+                .map(|chunk| c.speculate(c.reify(chunk)))
                 .collect();
-            join_balanced::<I, _>(specs).map(move |patches| base.apply_ready_chunks(patches))
+            c.map(join_balanced(c, specs), move |patches| {
+                base.apply_ready_chunks(patches)
+            })
         }
     }
 }
@@ -2293,7 +2296,8 @@ mod tests {
         let rev_lease = rev_clock.current_lease();
         let mut pull =
             PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(rev_lease.clone());
-        let r_pull = pull.eval(tree_demand_expr(v0.clone(), 1, demand));
+        let c_pull = pull.dsl();
+        let r_pull = pull.eval(tree_demand_expr(c_pull, v0.clone(), 1, demand));
         let IncSignal::Ready(view_pull) = r_pull else {
             panic!("pull must converge, got {r_pull:?}");
         };
@@ -2306,7 +2310,8 @@ mod tests {
             clock.clone(),
             None,
         );
-        let r_imm = imm.eval(tree_demand_expr(v0.clone(), 1, demand));
+        let c_imm = imm.dsl();
+        let r_imm = imm.eval(tree_demand_expr(c_imm, v0.clone(), 1, demand));
         let IncSignal::Ready(view_imm) = r_imm else {
             panic!("immediate must converge, got {r_imm:?}");
         };
@@ -2320,7 +2325,8 @@ mod tests {
             clock,
             None,
         );
-        let r_bud = bud.eval(tree_demand_expr(v0.clone(), 1, demand));
+        let c_bud = bud.dsl();
+        let r_bud = bud.eval(tree_demand_expr(c_bud, v0.clone(), 1, demand));
         let IncSignal::Ready(view_bud) = r_bud else {
             panic!("budgeted with 2s deadline must converge, got {r_bud:?}");
         };

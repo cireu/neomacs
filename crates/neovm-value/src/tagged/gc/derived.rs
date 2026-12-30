@@ -11,8 +11,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use neomacs_inc::{
-    CancelCheck, CoreExprExt, DepScope, DepToken, Inc, IncAbort, IncDerivedOps, IncError, IncOps,
-    IncSignal, IncSlot, MemoVal, NackReason, PullDemandInterp,
+    CancelCheck, CoreAlgebra, DepScope, DepToken, IncAbort, IncAlgebra, IncError, IncSignal,
+    IncSlot, MemoVal, NackReason, PullDemandInterp,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -723,7 +723,7 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
             self.slot.drop_value_keep_cutoff();
         }
 
-        let dsl = Inc::<PullDemandInterp<DepGuard, (), IncError<()>>>::NEW;
+        let dsl = interp.dsl();
         let expr = dsl.memo(
             &mut self.slot,
             Q::cutoff_key,
@@ -751,14 +751,14 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
                     let base = sig.epoch();
                     sig.bump();
                     cancelled_dep.push_signal_at(sig, base);
-                    return dsl.depend(cancelled_dep).map(|()| computed);
+                    return dsl.map(dsl.depend(cancelled_dep), |()| computed);
                 };
                 let new_dep = DepGuard {
                     watch: Some(watch_guard),
                     extra_signals,
                     static_epochs,
                 };
-                dsl.depend(new_dep).map(|()| computed)
+                dsl.map(dsl.depend(new_dep), |()| computed)
             },
         );
 

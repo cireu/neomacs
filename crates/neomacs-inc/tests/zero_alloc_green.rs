@@ -3,8 +3,8 @@
 //! 与 `zst` 编译期零字节闭包防回归断言。
 
 use neomacs_inc::{
-    AtomicDepSource, AtomicDepToken, CoreExprExt, CoreOps, Inc, IncDerivedOps, IncError, IncOps,
-    IncSignal, IncSlot, PullDemandInterp, RevClock, zst,
+    AtomicDepSource, AtomicDepToken, CoreAlgebra, Inc, IncAlgebra, IncError, IncSignal, IncSlot,
+    PullDemandInterp, RevClock, zst,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -72,18 +72,17 @@ fn c4_pull_demand_green_memo_join_map_is_strictly_zero_alloc_and_zero_calls() {
     let mut rev_clock = RevClock::new();
     let mut interp = Pull::new(rev_clock.advance());
     let c = Inc::<Pull>::NEW;
-    let init_res = interp.eval(
+    let init_res = interp.eval(c.map(
         c.join(
             c.memo(&mut face_slot, |v| Some(v.len() as u64), || {
-                c.depend(dep_face.token())
-                    .map(|()| Arc::new(vec![0xABu8; 4096]))
+                c.map(c.depend(dep_face.token()), |()| Arc::new(vec![0xABu8; 4096]))
             }),
             c.memo(&mut var_slot, |v| Some(*v), || {
-                c.depend(dep_var.token()).map(|()| 42u64)
+                c.map(c.depend(dep_var.token()), |()| 42u64)
             }),
-        )
-        .map(|(f, v)| (f.epoch, v.epoch, f.value.len(), v.value)),
-    );
+        ),
+        |(f, v)| (f.epoch, v.epoch, f.value.len(), v.value),
+    ));
     assert_eq!(init_res, IncSignal::Ready((1, 1, 4096, 42)));
 
     // 2. Green 命中路径：即使闭包内有昂贵 Vec 分配，必须 0 次闭包调用、0 次堆分配、0 字节！
@@ -94,19 +93,22 @@ fn c4_pull_demand_green_memo_join_map_is_strictly_zero_alloc_and_zero_calls() {
     let (green_res, alloc_calls, alloc_bytes) = measure_allocs(|| {
         let faces = c.memo(&mut face_slot, |v| Some(v.len() as u64), || {
             face_calls.set(face_calls.get() + 1);
-            c.depend(dep_face.token())
-                .map(|()| Arc::new(vec![0xFFu8; 1024 * 1024]))
+            c.map(c.depend(dep_face.token()), |()| {
+                Arc::new(vec![0xFFu8; 1024 * 1024])
+            })
         });
         let vars = c.memo(&mut var_slot, |v| Some(*v), || {
             var_calls.set(var_calls.get() + 1);
-            c.depend(dep_var.token()).map(|()| 99u64)
+            c.map(c.depend(dep_var.token()), |()| 99u64)
         });
-        interp.eval(
-            c.join(faces, vars)
-                .map(zst(|(f, v): (neomacs_inc::MemoVal<Arc<Vec<u8>>>, neomacs_inc::MemoVal<u64>)| {
+        interp.eval(c.map(
+            c.join(faces, vars),
+            zst(
+                |(f, v): (neomacs_inc::MemoVal<Arc<Vec<u8>>>, neomacs_inc::MemoVal<u64>)| {
                     (f.changed, v.changed, f.epoch, v.epoch, f.value.len(), v.value)
-                })),
-        )
+                },
+            ),
+        ))
     });
 
     assert_eq!(green_res, IncSignal::Ready((false, false, 1, 1, 4096, 42)));
