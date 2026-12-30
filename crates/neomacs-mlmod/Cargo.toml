@@ -1,0 +1,14 @@
+[package]
+name = "neomacs-mlmod"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-cost ZST ML-style module system (signature!, module!, sig!, mdl!) for Neomacs"
+
+[dependencies]
+neomacs-mlmod-macros.workspace = true
+
+[lints]
+workspace = true
