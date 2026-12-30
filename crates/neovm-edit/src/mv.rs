@@ -10,7 +10,9 @@
 //!   增量 WAL Rebase 后原子发布，避免后台 Stale 白算。
 
 use crate::buffer::position::{EmacsBytePos, EmacsByteRange};
-use crate::buffer::wal::{BufferChange, Lsn, OwnedWalSlice, RingWal, WalEntry, WalInterest};
+use crate::buffer::wal::{
+    BufferChange, DisplayVarMask, Lsn, OwnedWalSlice, RingWal, WalEntry, WalInterest,
+};
 use crate::mv_pool::{BudgetedJob, CancelSource, CancelToken, Cancelled, MvComputePool, PendingJob};
 use neomacs_cml::WakeNotifier;
 use neomacs_inc::{
@@ -32,6 +34,20 @@ pub enum WalApplyOutcome {
     Applied,
     /// 当前 WAL 批次无法低成本增量修补（如倒排脏块比例超阈值），请驱动切到 `rebuild`。
     NeedsRebuild,
+}
+
+/// 上下文变更对持久化 `SumTreeView` 已有已测块的影响分类。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextChange {
+    /// 上下文语义完全等价（无需替换 `ctx`，无需标脏）。
+    Unchanged,
+    /// 全局结构上下文未变，可无缝替换为新 `ctx`，并仅对 `dirty_ranges` 中的字节区间局部标脏
+    /// （若 `dirty_ranges` 为空，则已有已测块 100% 保留零失效，仅新未测块使用新 `ctx`）。
+    LocalDirty {
+        dirty_ranges: SmallVec<[EmacsByteRange; 4]>,
+    },
+    /// 全局结构上下文变化（如窗口宽度/字体/折行模式/tab-width 变更），必须 O(1) 折叠整树重建。
+    FullReset,
 }
 
 /// 后台调度优先级。
@@ -584,6 +600,9 @@ pub trait TreeBlockModel: Clone + Send + Sync + 'static {
     type WorkerScratch: Default;
 
     const INTEREST: WalInterest;
+    /// 触发 `SumTreeView::apply_wal` 整树 `NeedsRebuild` 的 `VarsChanged` 变量域掩码（默认全部）。
+    /// 对已在 `Context` 中按值直接对比的变量，模型可从该掩码中排除以避免重复同值 `setq-local` 误重置。
+    const VARS_REBUILD_MASK: DisplayVarMask = DisplayVarMask::ALL;
     const PRIORITY: ComputePriority = ComputePriority::Background;
     /// 脏块数达到该阈值时自动在 Rayon `MvComputePool` 上并行计算，低于则主线程直算省去唤醒税。
     const PAR_THRESHOLD_BLOCKS: usize = 8;
@@ -664,6 +683,31 @@ pub trait TreeBlockModel: Clone + Send + Sync + 'static {
     fn with_worker_scratch<R>(f: impl FnOnce(&mut Self::WorkerScratch) -> R) -> R {
         let mut scratch = Self::WorkerScratch::default();
         f(&mut scratch)
+    }
+
+    /// 判断带有 `window_only` 限定的 Overlay WAL 事件是否作用于当前上下文所属窗口。
+    #[inline]
+    fn accepts_overlay_window(_ctx: &Self::Context, _window_only: Option<u64>) -> bool {
+        true
+    }
+
+    /// 评估上下文从 `old_ctx` 变为 `new_ctx` 对已有已测块的影响范围。
+    ///
+    /// 默认按 `old_ctx == new_ctx` 返回 `Unchanged` 或 `FullReset`；具备视口局部资产
+    /// （如 `BodyBlockModel` 的 `WindowRenderAssets`）的模型可覆写此钩子，结合当拍 `wal_entries`
+    /// 返回精准的 `LocalDirty { dirty_ranges }`，避免滚屏、局部 Overlay 或绝对行号移动触发整树重排。
+    #[inline]
+    fn classify_context_change(
+        old_ctx: &Self::Context,
+        new_ctx: &Self::Context,
+        _new_snap: &Self::Snapshot,
+        _wal_entries: &[WalEntry],
+    ) -> ContextChange {
+        if old_ctx == new_ctx {
+            ContextChange::Unchanged
+        } else {
+            ContextChange::FullReset
+        }
     }
 
     /// 纯函数：计算连续字节区间 `range`，产出 1..N 个填实叶子（天然可进 Rayon 多核并跑）。
@@ -770,10 +814,19 @@ impl<M: TreeBlockModel> SumTreeView<M> {
         let (start_idx, covered_start) = match self.seek_byte_offset(lo) {
             Some(found) => found,
             None => {
-                // 在最末尾追加
+                // 在最末尾追加：若树非空，必须将旧末叶一并标脏并合并（避免残存旧末叶里的
+                // EOB 零宽 overlay/affix 幽灵行或把无尾换行的末行拦腰劈裂，也防流式追加碎叶化）。
                 if new_len > 0 {
-                    let tail = M::dirty_placeholder(new_len, snap, ctx);
-                    self.tree.push(tail);
+                    if let Some(last_idx) = self.tree.len().checked_sub(1) {
+                        let last_len = M::leaf_byte_len(self.tree.get(last_idx).unwrap());
+                        let merged = M::dirty_placeholder(last_len + new_len, snap, ctx);
+                        self.tree = self
+                            .tree
+                            .splice_index_range(last_idx, self.tree.len(), vec![merged]);
+                    } else {
+                        let tail = M::dirty_placeholder(new_len, snap, ctx);
+                        self.tree.push(tail);
+                    }
                 }
                 return;
             }
@@ -786,7 +839,10 @@ impl<M: TreeBlockModel> SumTreeView<M> {
             let lb = M::leaf_byte_len(l);
             covered_end += lb;
             end_idx += 1;
-            if covered_end >= hi && (lo < hi || covered_end > lo) {
+            // 若删除区恰好贴着当前叶尾（可能删掉了叶尾 `\n` 使下一叶与本行拼接），
+            // 多并入相邻后继叶以确保拼接行不会分裂在两个块之间。
+            let deleted_touches_leaf_end = hi > lo && new_len < (hi - lo) && covered_end == hi;
+            if covered_end >= hi && (lo < hi || covered_end > lo) && !deleted_touches_leaf_end {
                 break;
             }
         }
@@ -799,6 +855,77 @@ impl<M: TreeBlockModel> SumTreeView<M> {
             vec![M::dirty_placeholder(new_span_bytes, snap, ctx)]
         };
         self.tree = self.tree.splice_index_range(start_idx, end_idx, repl);
+    }
+
+    /// 将一批 WAL 条目应用到持久化树，返回 `(outcome, mutated_any_leaf)`。
+    fn apply_wal_tracking(
+        &mut self,
+        snap: &M::Snapshot,
+        ctx: &M::Context,
+        changes: &[WalEntry],
+    ) -> (WalApplyOutcome, bool) {
+        let mut mutated = false;
+        for entry in changes {
+            match entry.change {
+                BufferChange::Reset => {
+                    return (WalApplyOutcome::NeedsRebuild, true);
+                }
+                BufferChange::VarsChanged { mask } => {
+                    if mask.intersects(M::VARS_REBUILD_MASK) {
+                        return (WalApplyOutcome::NeedsRebuild, true);
+                    }
+                }
+                BufferChange::TextEdit {
+                    old_bytes,
+                    new_byte_len,
+                    ..
+                } => {
+                    self.apply_single_edit(
+                        snap,
+                        ctx,
+                        old_bytes.start().get(),
+                        old_bytes.end().get(),
+                        new_byte_len,
+                    );
+                    mutated = true;
+                }
+                BufferChange::PropChange { range, .. } => {
+                    let expanded = M::expand_dirty_range(range, snap, ctx);
+                    let len = expanded.end().get().saturating_sub(expanded.start().get());
+                    if len > 0 {
+                        self.apply_single_edit(
+                            snap,
+                            ctx,
+                            expanded.start().get(),
+                            expanded.end().get(),
+                            len,
+                        );
+                        mutated = true;
+                    }
+                }
+                BufferChange::OverlayChange {
+                    range, window_only, ..
+                } => {
+                    if !M::accepts_overlay_window(ctx, window_only) {
+                        continue;
+                    }
+                    let expanded = M::expand_dirty_range(range, snap, ctx);
+                    let len = expanded.end().get().saturating_sub(expanded.start().get());
+                    if len > 0 {
+                        self.apply_single_edit(
+                            snap,
+                            ctx,
+                            expanded.start().get(),
+                            expanded.end().get(),
+                            len,
+                        );
+                        mutated = true;
+                    }
+                }
+                BufferChange::RestrictionChanged { .. } => {}
+            }
+        }
+        (WalApplyOutcome::Applied, mutated)
     }
 
     /// 计算一批连续脏字节区间（超过 `PAR_THRESHOLD_BLOCKS` 自动启用 Rayon `MvComputePool` 并行爆算）。
@@ -876,42 +1003,7 @@ where
         ctx: &Self::Context,
         changes: &[WalEntry],
     ) -> WalApplyOutcome {
-        for entry in changes {
-            match entry.change {
-                BufferChange::Reset | BufferChange::VarsChanged { .. } => {
-                    return WalApplyOutcome::NeedsRebuild;
-                }
-                BufferChange::TextEdit {
-                    old_bytes,
-                    new_byte_len,
-                    ..
-                } => {
-                    self.apply_single_edit(
-                        snap,
-                        ctx,
-                        old_bytes.start().get(),
-                        old_bytes.end().get(),
-                        new_byte_len,
-                    );
-                }
-                BufferChange::PropChange { range, .. }
-                | BufferChange::OverlayChange { range, .. } => {
-                    let expanded = M::expand_dirty_range(range, snap, ctx);
-                    let len = expanded.end().get().saturating_sub(expanded.start().get());
-                    if len > 0 {
-                        self.apply_single_edit(
-                            snap,
-                            ctx,
-                            expanded.start().get(),
-                            expanded.end().get(),
-                            len,
-                        );
-                    }
-                }
-                BufferChange::RestrictionChanged { .. } => {}
-            }
-        }
-        WalApplyOutcome::Applied
+        self.apply_wal_tracking(snap, ctx, changes).0
     }
 
     fn rebuild(
@@ -1306,56 +1398,100 @@ where
             return (self.clone(), WalSyncOutcome::Unchanged);
         }
 
-        if self.ctx != new_ctx {
+        if matches!(wal_slice, OwnedWalSlice::ResetRequired) {
             let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
             next.ctx_gen = self.ctx_gen.wrapping_add(1).max(1);
             next.version = self.version.wrapping_add(1).max(1);
             return (next, WalSyncOutcome::ResetVirtualized);
         }
 
-        match wal_slice {
-            OwnedWalSlice::UpToDate => {
-                let mut next = self.clone();
-                next.snap = new_snap;
-                next.lsn = new_lsn;
-                (next, WalSyncOutcome::FastForwarded)
-            }
-            OwnedWalSlice::ResetRequired => {
+        let all_entries: &[WalEntry] = match &wal_slice {
+            OwnedWalSlice::Incremental(entries) => entries.as_slice(),
+            OwnedWalSlice::UpToDate | OwnedWalSlice::ResetRequired => &[],
+        };
+
+        let ctx_change = M::classify_context_change(&self.ctx, &new_ctx, &new_snap, all_entries);
+        let local_dirty_ranges = match ctx_change {
+            ContextChange::FullReset => {
                 let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
                 next.ctx_gen = self.ctx_gen.wrapping_add(1).max(1);
                 next.version = self.version.wrapping_add(1).max(1);
-                (next, WalSyncOutcome::ResetVirtualized)
+                return (next, WalSyncOutcome::ResetVirtualized);
             }
-            OwnedWalSlice::Incremental(entries) => {
-                let relevant = filter_entries(&entries, M::INTEREST);
-                if relevant.is_empty() {
-                    let mut next = self.clone();
-                    next.snap = new_snap;
-                    next.lsn = new_lsn;
-                    return (next, WalSyncOutcome::FastForwarded);
+            ContextChange::Unchanged => {
+                if self.lsn == new_lsn {
+                    return (self.clone(), WalSyncOutcome::Unchanged);
                 }
+                SmallVec::new()
+            }
+            ContextChange::LocalDirty { dirty_ranges } => dirty_ranges,
+        };
 
-                let mut next_view = self.view.clone();
-                match next_view.apply_wal(&new_snap, &new_ctx, &relevant) {
-                    WalApplyOutcome::Applied => (
-                        Self {
-                            view: next_view,
-                            snap: new_snap,
-                            ctx: new_ctx,
-                            lsn: new_lsn,
-                            ctx_gen: self.ctx_gen,
-                            version: self.version.wrapping_add(1).max(1),
-                        },
-                        WalSyncOutcome::IncrementalSpliced,
-                    ),
-                    WalApplyOutcome::NeedsRebuild => {
-                        let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
-                        next.ctx_gen = self.ctx_gen.wrapping_add(1).max(1);
-                        next.version = self.version.wrapping_add(1).max(1);
-                        (next, WalSyncOutcome::ResetVirtualized)
-                    }
-                }
+        let relevant = if all_entries.is_empty() {
+            SmallVec::new()
+        } else {
+            filter_entries(all_entries, M::INTEREST)
+        };
+
+        let mut next_view = self.view.clone();
+        let mut wal_mutated = false;
+        if !relevant.is_empty() {
+            let (outcome, mutated) = next_view.apply_wal_tracking(&new_snap, &new_ctx, &relevant);
+            if outcome == WalApplyOutcome::NeedsRebuild {
+                let mut next = Self::unmeasured_full(new_snap, new_lsn, new_ctx);
+                next.ctx_gen = self.ctx_gen.wrapping_add(1).max(1);
+                next.version = self.version.wrapping_add(1).max(1);
+                return (next, WalSyncOutcome::ResetVirtualized);
             }
+            wal_mutated = mutated;
+        }
+
+        let mut ctx_mutated = false;
+        for rng in local_dirty_ranges {
+            let expanded = M::expand_dirty_range(rng, &new_snap, &new_ctx);
+            let len = expanded.end().get().saturating_sub(expanded.start().get());
+            if len > 0 {
+                next_view.apply_single_edit(
+                    &new_snap,
+                    &new_ctx,
+                    expanded.start().get(),
+                    expanded.end().get(),
+                    len,
+                );
+                ctx_mutated = true;
+            }
+        }
+
+        if wal_mutated || ctx_mutated {
+            let next_ctx_gen = if ctx_mutated {
+                self.ctx_gen.wrapping_add(1).max(1)
+            } else {
+                self.ctx_gen
+            };
+            (
+                Self {
+                    view: next_view,
+                    snap: new_snap,
+                    ctx: new_ctx,
+                    lsn: new_lsn,
+                    ctx_gen: next_ctx_gen,
+                    version: self.version.wrapping_add(1).max(1),
+                },
+                WalSyncOutcome::IncrementalSpliced,
+            )
+        } else {
+            // WAL 无实质脏叶且上下文更新未破坏任何已测块：保留全部已测子树并无缝换入新 `ctx` 与新 `lsn`。
+            (
+                Self {
+                    view: self.view.clone(),
+                    snap: new_snap,
+                    ctx: new_ctx,
+                    lsn: new_lsn,
+                    ctx_gen: self.ctx_gen,
+                    version: self.version,
+                },
+                WalSyncOutcome::FastForwarded,
+            )
         }
     }
 
