@@ -11,8 +11,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use neomacs_inc::{
-    CancelCheck, CoreExprExt, DepScope, DepToken, Inc, IncAbort, IncError, IncOps, IncSignal,
-    IncSlot, MemoVal, NackReason, PullDemandInterp, StabilizeRev, StepOps,
+    CancelCheck, CoreExprExt, DepScope, DepToken, Inc, IncAbort, IncDerivedOps, IncError, IncOps,
+    IncSignal, IncSlot, MemoVal, NackReason, PullDemandInterp, StabilizeRev,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -720,17 +720,17 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
                     WatchScope::new()
                 } else {
                     let Some(s) = WatchScope::with_domains(Q::DOMAINS) else {
-                        return dsl.reject();
+                        return dsl.effect(());
                     };
                     s
                 };
                 let mut reg = DepRegistrar::new(&scope);
                 let Some(computed) = Q::compute(input, &mut reg) else {
-                    return dsl.reject();
+                    return dsl.effect(());
                 };
                 let (extra_signals, static_epochs, tainted) = reg.into_parts();
                 if tainted {
-                    return dsl.reject();
+                    return dsl.effect(());
                 }
                 let Some(watch_guard) = scope.commit() else {
                     // 并发写撕裂：返回明确被取消的中止信号，绝不提交。
@@ -758,7 +758,7 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
                 }
             }
             IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled))
-            | IncSignal::Abort(IncAbort::Rejected) => {
+            | IncSignal::Abort(IncAbort::Effect(())) => {
                 self.slot.drop_value_keep_cutoff();
             }
             _ => {}

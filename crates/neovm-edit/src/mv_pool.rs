@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cancelled;
 
-/// 取消信号源（归 `MvSlot` / `ParkSlot` 所有，底层统一收编 [`WatchSignal`]）。
+/// 取消信号源（归 `MvSlot` / 视图状态所有，底层统一收编 [`WatchSignal`]）。
 #[derive(Clone, Debug)]
 pub struct CancelSource {
     signal: WatchSignal,
