@@ -456,6 +456,8 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> IncAlgebr
 impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> ReflectAlgebra
     for PullDemandInterp<D, H, E>
 {
+    type Pending<T> = core::convert::Infallible;
+
     fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
@@ -482,56 +484,18 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> ReflectAl
         }))
     }
 
+    #[inline]
     fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
         on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        _on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
         This: 'a,
         B: 'a,
     {
-        PullRepr::Thunk(Box::new(move |interp| {
-            let mut first = interp.eval_repr(this);
-            match first.signal {
-                IncSignal::Ready(v) => {
-                    let pushed = !first.deps.is_empty();
-                    if pushed {
-                        interp.dep_stack.push(first.deps.clone());
-                    }
-                    let second_repr = on_ready(v);
-                    let second = interp.eval_repr(second_repr);
-                    if pushed {
-                        let _ = interp.dep_stack.pop();
-                    }
-                    first.deps.extend(second.deps);
-                    PullEval {
-                        signal: second.signal,
-                        deps: first.deps,
-                    }
-                }
-                IncSignal::Degraded { in_flight, .. } => {
-                    let pushed = !first.deps.is_empty();
-                    if pushed {
-                        interp.dep_stack.push(first.deps.clone());
-                    }
-                    let pend_repr = on_pending();
-                    let pend = interp.eval_repr(pend_repr);
-                    if pushed {
-                        let _ = interp.dep_stack.pop();
-                    }
-                    first.deps.extend(pend.deps);
-                    PullEval {
-                        signal: pend.signal.taint_degraded(in_flight),
-                        deps: first.deps,
-                    }
-                }
-                IncSignal::Abort(a) => PullEval {
-                    signal: IncSignal::Abort(a),
-                    deps: first.deps,
-                },
-            }
-        }))
+        // 串行解释器无帧预算超时（`Pending<T> = Infallible`），严格退化为 `bind(this, on_ready)`。
+        Self::bind(this, on_ready)
     }
 }

@@ -86,6 +86,13 @@ define_algebra! {
         ops = ReflectOps;
         expr_ext = ReflectExprExt;
 
+        /// 解释器在无法于当前观测点兑现精确结果 `T` 时，交付给 `on_pending` 的替代知识载体：
+        /// - 串行 / 强同步解释器（`PullDemandInterp` / `ImmediateInterp`）：`Infallible`（编译期证伪不可达）；
+        /// - 预算 / 后台解释器（`BudgetedFrameInterp` / `CoalescedBgInterp` / `FastPathOnlyInterp`）：`()`
+        ///   （未来可按需特化为 `WakeEvent` / `Previous<T>` / `Approx<T>` / `Partial<T>`）；
+        /// - 静态 / 缓存 / 追踪诊断解释器：`()` 或透传内层 `Inner::Pending<T>`。
+        type Pending<T>;
+
         /// 将极简具象化纯作业 `WorkUnit` 接入计算图（唯一 `'a -> Send + 'static` 物理边界）：
         /// - 串行解释器原地同步调用 `unit.run(&cancel)`；
         /// - 并发解释器经私有 `FlightScope` 按 `work_key` 命中完成缓存、接管在途作业或卸荷至线程池；
@@ -94,16 +101,17 @@ define_algebra! {
         where
             W: WorkUnit<Effect = Self::Effect, Error = Self::Error>;
 
-        /// 投机执行与运行态反思（`ifte` 的运行态对偶）：
+        /// 投机执行与运行态进度反思（`Result<This, Self::Pending<This>>` 的双闭包 Church encoding）：
         /// - `this` 收敛出 `Ready(a)` → 进入 `on_ready(a)`；
-        /// - `this` 遇预算耗尽仍在途（`Degraded`）→ 进入 `on_pending()`“看情况”，
-        ///   且输出强制保真 `Degraded { in_flight: true }` 控制通道（绝不误提交外层 `memo`）；
+        /// - `this` 遇预算耗尽仍在途（`Degraded`）→ 将解释器提供的替代知识 `p: Self::Pending<This>`
+        ///   交给 `on_pending(p)`“看情况”，且输出强制保真 `Degraded { in_flight: true }` 控制通道
+        ///   （绝不误提交外层 `memo`）；
         /// - `this` 触发硬中止 `Abort(Preempted | Effect | Backend)` → 原样穿透，绝不吞掉；
-        /// - 无预算限制解释器永不进 `on_pending`，退化为 `this.bind(on_ready)`。
+        /// - 无预算限制解释器（`Pending<T> = Infallible`）永不进 `on_pending`，退化为 `this.bind(on_ready)`。
         postfix fn reflect<B>(
             expr this: This,
             cont on_ready(This) -> B,
-            thunk on_pending: B,
+            cont on_pending(Self::Pending<This>) -> B,
         ) -> B;
     }
 }
@@ -195,6 +203,12 @@ pub trait ReflectExprDerivedExt<'a, I: ReflectAlgebra + 'a, T: 'a>: Sized {
     /// 与 [`join_balanced`] 组合即可天然实现单帧部分块合并。
     fn speculate(self) -> Expr<'a, I, Option<T>>;
 
+    /// 数据形态观察（将双闭包 Church encoding 还原为一元 `Result<T, I::Pending<T>>`）：
+    /// 收敛得 `Ready(Ok(v))`，未决得 `Degraded(Some(Err(pending)), in_flight=true)`。
+    fn reflect_result(self) -> Expr<'a, I, Result<T, I::Pending<T>>>
+    where
+        I::Pending<T>: 'a;
+
     /// 整段表达式降级兜底：收敛得 `Ready(v)`，预算耗尽仍在途执行 `fallback` 并保持 `Degraded` 通道。
     fn or_pending(self, fallback: impl FnOnce() -> Expr<'a, I, T> + 'a) -> Expr<'a, I, T>;
 }
@@ -203,13 +217,22 @@ impl<'a, I: ReflectAlgebra + 'a, T: 'a> ReflectExprDerivedExt<'a, I, T> for Expr
     #[inline]
     fn speculate(self) -> Expr<'a, I, Option<T>> {
         let c = Inc::<I>::NEW;
-        self.reflect(move |v| c.pure(Some(v)), move || c.pure(None))
+        self.reflect(move |v| c.pure(Some(v)), move |_| c.pure(None))
+    }
+
+    #[inline]
+    fn reflect_result(self) -> Expr<'a, I, Result<T, I::Pending<T>>>
+    where
+        I::Pending<T>: 'a,
+    {
+        let c = Inc::<I>::NEW;
+        self.reflect(move |v| c.pure(Ok(v)), move |p| c.pure(Err(p)))
     }
 
     #[inline]
     fn or_pending(self, fallback: impl FnOnce() -> Expr<'a, I, T> + 'a) -> Expr<'a, I, T> {
         let c = Inc::<I>::NEW;
-        self.reflect(move |v| c.pure(v), fallback)
+        self.reflect(move |v| c.pure(v), move |_| fallback())
     }
 }
 

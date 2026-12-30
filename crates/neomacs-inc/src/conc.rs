@@ -214,6 +214,8 @@ impl ConcClock for ManualClock {
 
 /// 并发解释器编译期策略特征。
 pub trait ConcPolicy: 'static {
+    /// 策略无法于当前观测点兑现精确结果 `T` 时交付给 `reflect::on_pending` 的知识载体。
+    type Pending<T>;
     /// 是否允许帧预算到期时以 `Degraded` 让渡并保留 `FlightScope` 在途作业。
     const ALLOW_BUDGET_YIELD: bool;
     /// 是否启用 `P1 UserInput` 外部输入抢占（命中后立刻 `Cancelled` 取消低优预热）。
@@ -222,39 +224,66 @@ pub trait ConcPolicy: 'static {
     const DEFAULT_QUANTUM: usize;
     /// 是否特化 `ifte(Option)` 为紧预算快路径门控（快路径返 `None` 时拒绝进入慢路径直接降级）。
     const FAST_PATH_ONLY: bool = false;
+
+    /// 构造当前策略的待决知识载体（无超时策略 `ImmediatePolicy` 为 `Infallible` 恒返 `None`）。
+    fn make_pending<T>() -> Option<Self::Pending<T>>;
 }
 
 /// 强同步即时策略（`(window-end)` / `(posn-at-point)`）：无放弃 deadline，直接接管在途块。
 pub struct ImmediatePolicy;
 impl ConcPolicy for ImmediatePolicy {
+    type Pending<T> = core::convert::Infallible;
     const ALLOW_BUDGET_YIELD: bool = false;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
+
+    #[inline]
+    fn make_pending<T>() -> Option<Self::Pending<T>> {
+        None
+    }
 }
 
 /// 交互帧预算策略（如 1ms）：`join` 并发起飞共享截止时刻，超预算由 `reflect` 产出降级视图。
 pub struct BudgetedFramePolicy;
 impl ConcPolicy for BudgetedFramePolicy {
+    type Pending<T> = ();
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
+
+    #[inline]
+    fn make_pending<T>() -> Option<Self::Pending<T>> {
+        Some(())
+    }
 }
 
 /// 离屏/合帧后台预热策略：`P1` 输入抢占立即让核，对多窗 `join` 按块量子公平轮转防队头阻塞。
 pub struct CoalescedBgPolicy;
 impl ConcPolicy for CoalescedBgPolicy {
+    type Pending<T> = ();
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = true;
     const DEFAULT_QUANTUM: usize = 1;
+
+    #[inline]
+    fn make_pending<T>() -> Option<Self::Pending<T>> {
+        Some(())
+    }
 }
 
 /// 紧预算仅快路径策略（特化 `ifte`）：快路径返 `None` 时拒绝启动重型慢路径，直接返回 `Degraded`。
 pub struct FastPathOnlyPolicy;
 impl ConcPolicy for FastPathOnlyPolicy {
+    type Pending<T> = ();
     const ALLOW_BUDGET_YIELD: bool = true;
     const PREEMPT_ON_INPUT: bool = false;
     const DEFAULT_QUANTUM: usize = usize::MAX;
     const FAST_PATH_ONLY: bool = true;
+
+    #[inline]
+    fn make_pending<T>() -> Option<Self::Pending<T>> {
+        Some(())
+    }
 }
 
 /// 强同步解释器（无超时放弃）。
@@ -1630,7 +1659,7 @@ impl<
     A: 'a,
     B: 'a,
     R: FnOnce(A) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
-    F: FnOnce() -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
+    F: FnOnce(P::Pending<A>) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
 > PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
     for ReflectPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, A, B, R, F>
 {
@@ -1698,11 +1727,20 @@ impl<
                         }
                     }
                     IncSignal::Degraded { in_flight, .. } => {
+                        let Some(pending) = P::make_pending::<A>() else {
+                            return ProgressOutcome::Finished(SettledState {
+                                signal: IncSignal::Degraded {
+                                    value: None,
+                                    in_flight,
+                                },
+                                deps: first.deps,
+                            });
+                        };
                         let pushed = !first.deps.is_empty();
                         if pushed {
                             interp.dep_stack.push(first.deps.clone());
                         }
-                        let repr = on_pending();
+                        let repr = on_pending(pending);
                         let launched = (repr.launch)(interp);
                         if pushed {
                             let _ = interp.dep_stack.pop();
@@ -1834,8 +1872,14 @@ impl<
                     }
                 }
                 IncSignal::Degraded { in_flight, .. } => {
-                    // 预算耗尽进入 on_pending() “看情况”，但强制保持 Degraded 通道绝不洗白为 Ready！
-                    let repr = on_pending();
+                    // 预算耗尽进入 on_pending(pending) “看情况”，但强制保持 Degraded 通道绝不洗白为 Ready！
+                    let Some(pending) = P::make_pending::<A>() else {
+                        return IncSignal::Degraded {
+                            value: None,
+                            in_flight,
+                        };
+                    };
+                    let repr = on_pending(pending);
                     let pend_sig = match (repr.launch)(interp) {
                         LaunchState::Settled(s) => s.signal,
                         LaunchState::Pending(Some(p)) => p.snapshot_degraded(interp),
@@ -2295,6 +2339,8 @@ impl<
     C: ConcClock,
 > ReflectAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
 {
+    type Pending<T> = P::Pending<T>;
+
     fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
@@ -2362,7 +2408,7 @@ impl<
     fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
         on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
@@ -2405,11 +2451,20 @@ impl<
                         }
                     }
                     IncSignal::Degraded { in_flight, .. } => {
+                        let Some(pending) = P::make_pending::<This>() else {
+                            return LaunchState::Settled(SettledState {
+                                signal: IncSignal::Degraded {
+                                    value: None,
+                                    in_flight,
+                                },
+                                deps: first.deps,
+                            });
+                        };
                         let pushed = !first.deps.is_empty();
                         if pushed {
                             interp.dep_stack.push(first.deps.clone());
                         }
-                        let repr = on_pending();
+                        let repr = on_pending(pending);
                         let launched = (repr.launch)(interp);
                         if pushed {
                             let _ = interp.dep_stack.pop();

@@ -465,7 +465,7 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
                         run_counter.fetch_add(1, Ordering::SeqCst);
                         Ok(99u32)
                     })
-                    .reflect(move |v| c.pure(v), move || c.pure(0u32))
+                    .reflect(move |v| c.pure(v), move |_| c.pure(0u32))
                 },
             )
         }
@@ -507,7 +507,7 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
                 rc2.fetch_add(1, Ordering::SeqCst);
                 Ok(42u32)
             })
-            .reflect(move |v| c_s.pure(v), move || c_s.pure(0u32))
+            .reflect(move |v| c_s.pure(v), move |_| c_s.pure(0u32))
         },
     ));
     assert_eq!(run_counter.load(Ordering::SeqCst), 0, "StaticExplain 绝不可执行 reify::run()");
@@ -607,9 +607,9 @@ fn c2_join_abort_cancels_sibling_flight_and_effect_penetrates_ifte_and_reflect()
         )
         .reflect(
             |v| c.pure(v),
-            move || {
+            move |never: core::convert::Infallible| {
                 refl_pend_ref.store(true, Ordering::SeqCst);
-                c.pure(888)
+                match never {}
             },
         );
 
@@ -971,7 +971,7 @@ fn c8_p0_upstream_dirty_beats_p3_budget_same_tick_and_bypasses_reflect() {
             .bind(move |()| rope_viewport_expr(seed, ROPE_WORK_TAG, ViewportDemand::new(0, 2)))
             .reflect(
                 |v| c.pure(v),
-                move || {
+                move |()| {
                     on_pending_ref.store(true, Ordering::SeqCst);
                     c.pure(RopeView::new_unmeasured(0, Arc::new(RopeHooks::default())))
                 },
@@ -1215,13 +1215,40 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
                     Ok(v1 + 32)
                 })
             },
-            || cb.pure(999u32),
+            |()| cb.pure(999u32),
         ),
     );
     assert_eq!(
         w_sig1,
         IncSignal::Degraded {
             value: Some(999),
+            in_flight: true
+        }
+    );
+    // 同步验证 Church encoding 还原回数据版 `reflect_result()` 的语义等价性！
+    let mut bud_res = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
+        StabilizeRev(2),
+        Instant::now() + Duration::from_millis(10),
+        exec.clone(),
+        &mut wave_flight,
+        clock.clone(),
+        None,
+    );
+    let cbr = bud_res.dsl();
+    let g1_r = Arc::clone(&wave1_gate);
+    let res_sig = bud_res.eval(
+        cbr.reify_keyed(k1, move |cancel| {
+            if !g1_r.wait_or_cancel(cancel) {
+                return Err(IncAbort::Preempted(NackReason::Cancelled));
+            }
+            Ok(10u32)
+        })
+        .reflect_result(),
+    );
+    assert_eq!(
+        res_sig,
+        IncSignal::Degraded {
+            value: Some(Err(())),
             in_flight: true
         }
     );
@@ -1260,7 +1287,7 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
                     Ok(v1 + 32)
                 })
             },
-            || ci.pure(999u32),
+            |never: core::convert::Infallible| match never {},
         ),
     );
     assert_eq!(w_sig2, IncSignal::Ready(42));

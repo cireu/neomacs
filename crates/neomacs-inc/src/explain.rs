@@ -209,6 +209,8 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlg
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send + 'static>
     ReflectAlgebra for StaticExplain<D, H, E>
 {
+    type Pending<T> = ();
+
     fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
@@ -226,14 +228,14 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send +
     fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
         _on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
         This: 'a,
         B: 'a,
     {
-        let pend = on_pending().node;
+        let pend = on_pending(()).node;
         StaticRepr {
             node: ExplainNode::Reflect {
                 spec: Box::new(this.node),
@@ -449,6 +451,8 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlg
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send + 'static>
     ReflectAlgebra for CachedExplain<D, H, E>
 {
+    type Pending<T> = ();
+
     fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
@@ -466,14 +470,14 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send +
     fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
         on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
         This: 'a,
         B: 'a,
     {
-        let pend = on_pending();
+        let pend = on_pending(());
         match this.peek {
             Some(v) => {
                 let ready = on_ready(v);
@@ -771,6 +775,8 @@ impl<Inner: ReflectAlgebra> ReflectAlgebra for TraceExplain<Inner>
 where
     Inner::Effect: core::fmt::Debug,
 {
+    type Pending<T> = Inner::Pending<T>;
+
     fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
@@ -790,7 +796,7 @@ where
     fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
         on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce(Self::Pending<This>) -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
@@ -807,9 +813,9 @@ where
                         log_ready.borrow_mut().push(TraceEvent::ReflectHit);
                         (on_ready(v).build)(log_ready)
                     },
-                    move || {
+                    move |pending| {
                         log.borrow_mut().push(TraceEvent::ReflectPending);
-                        (on_pending().build)(log)
+                        (on_pending(pending).build)(log)
                     },
                 )
             }),
