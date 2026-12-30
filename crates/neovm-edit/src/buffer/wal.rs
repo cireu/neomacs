@@ -7,8 +7,9 @@
 use crate::buffer::position::EmacsByteRange;
 use smallvec::SmallVec;
 
-/// 环形 WAL 固定槽位容量（2 的幂，占内存 < 4 KiB）。
-pub const RING_WAL_CAPACITY: usize = 64;
+/// 环形 WAL 最大槽位容量（2 的幂；按需增长至 512 槽，避免 `diredfl` / `agent-shell` / `comint`
+/// 单帧批量属性与 Overlay 写入溢出触发全量 `ResetRequired`，同时临时缓冲保持极低内存占用）。
+pub const RING_WAL_CAPACITY: usize = 512;
 
 /// 单调递增逻辑序列号（Log Sequence Number）。
 ///
@@ -241,8 +242,12 @@ impl BufferChange {
         match *self {
             Self::TextEdit { .. } => WalInterest::TEXT,
             Self::PropChange { domains, .. } => {
+                if domains.is_empty() {
+                    return WalInterest::EMPTY;
+                }
                 let mut bits = 0u16;
                 if domains.intersects(PropDomainMask::DISPLAY_ALL)
+                    || domains.intersects(PropDomainMask::CATEGORY)
                     || domains.intersects(PropDomainMask::FONTIFIED)
                 {
                     bits |= WalInterest::PROP_DISPLAY.0;
@@ -250,8 +255,7 @@ impl BufferChange {
                 if domains.intersects(PropDomainMask::SYNTAX_ALL) {
                     bits |= WalInterest::PROP_SYNTAX.0;
                 }
-                if bits == 0
-                    || domains.intersects(PropDomainMask::READ_ONLY)
+                if domains.intersects(PropDomainMask::READ_ONLY)
                     || domains.intersects(PropDomainMask::STICKY)
                     || domains.intersects(PropDomainMask::OTHER)
                 {
@@ -259,7 +263,15 @@ impl BufferChange {
                 }
                 WalInterest(bits)
             }
-            Self::OverlayChange { .. } => WalInterest::OVERLAY,
+            Self::OverlayChange { domains, .. } => {
+                if domains.intersects(OvlDomainMask::RENDER_ALL) {
+                    WalInterest::OVERLAY
+                } else if !domains.is_empty() {
+                    WalInterest::PROP_OTHER
+                } else {
+                    WalInterest::EMPTY
+                }
+            }
             Self::VarsChanged { .. } => WalInterest::DISPLAY_VARS,
             Self::RestrictionChanged { .. } => WalInterest::RESTRICTION,
             Self::Reset => WalInterest::ALL,
@@ -337,10 +349,10 @@ pub enum OwnedWalSlice {
     ResetRequired,
 }
 
-/// 固定 64 槽有界环形变更日志（总尺寸约 3.1 KiB，写时 O(1) 无堆分配）。
+/// 有界环形变更日志（按需增长至 `RING_WAL_CAPACITY` 槽，写满后 O(1) 原地覆写零分配）。
 #[derive(Clone, Debug)]
 pub struct RingWal {
-    entries: [WalEntry; RING_WAL_CAPACITY],
+    entries: Vec<WalEntry>,
     /// 下一个写入位置（`0..RING_WAL_CAPACITY`）。
     write_pos: usize,
     /// 当前有效条目数（上限 `RING_WAL_CAPACITY`）。
@@ -359,12 +371,8 @@ impl Default for RingWal {
 
 impl RingWal {
     pub fn new() -> Self {
-        let placeholder = WalEntry {
-            lsn: Lsn(0),
-            change: BufferChange::Reset,
-        };
         Self {
-            entries: [placeholder; RING_WAL_CAPACITY],
+            entries: Vec::new(),
             write_pos: 0,
             len: 0,
             current_lsn: Lsn::INITIAL,
@@ -394,14 +402,20 @@ impl RingWal {
         self.current_lsn = lsn;
         if change.is_reset() {
             self.reset_lsn = lsn;
+            self.entries.clear();
             self.write_pos = 0;
             self.len = 0;
             return lsn;
         }
-        self.entries[self.write_pos] = WalEntry { lsn, change };
-        self.write_pos = (self.write_pos + 1) & (RING_WAL_CAPACITY - 1);
-        if self.len < RING_WAL_CAPACITY {
-            self.len += 1;
+        let entry = WalEntry { lsn, change };
+        if self.entries.len() < RING_WAL_CAPACITY {
+            self.entries.push(entry);
+            self.len = self.entries.len();
+            self.write_pos = self.len & (RING_WAL_CAPACITY - 1);
+        } else {
+            self.entries[self.write_pos] = entry;
+            self.write_pos = (self.write_pos + 1) & (RING_WAL_CAPACITY - 1);
+            self.len = RING_WAL_CAPACITY;
         }
         lsn
     }
@@ -425,12 +439,19 @@ impl RingWal {
             return WalSlice::ResetRequired;
         }
         let count = delta as usize;
+        if self.entries.len() < RING_WAL_CAPACITY {
+            let start = self.entries.len() - count;
+            return WalSlice::Incremental(&self.entries[start..], &[]);
+        }
         // 环内最新 `count` 条记录起点：`start = (write_pos + CAP - count) % CAP`。
         let start = (self.write_pos + RING_WAL_CAPACITY - count) & (RING_WAL_CAPACITY - 1);
         if start + count <= RING_WAL_CAPACITY {
             WalSlice::Incremental(&self.entries[start..start + count], &[])
         } else {
-            WalSlice::Incremental(&self.entries[start..RING_WAL_CAPACITY], &self.entries[..self.write_pos])
+            WalSlice::Incremental(
+                &self.entries[start..RING_WAL_CAPACITY],
+                &self.entries[..self.write_pos],
+            )
         }
     }
 }
@@ -473,19 +494,20 @@ mod tests {
     fn wal_wraparound_and_overflow_triggers_reset_required() {
         let mut wal = RingWal::new();
         let mut lsns = vec![wal.current_lsn()];
-        // 连续写入 80 条（跨过 64 槽边界并回绕）
-        for i in 0..80 {
+        let total = RING_WAL_CAPACITY + 16;
+        // 连续写入超过环形容量并回绕
+        for i in 0..total {
             lsns.push(wal.append(text_edit(i, i, 1)));
         }
-        // 恰好落后 64 条仍可完整增量读取，且严格按 LSN 升序
-        let boundary = lsns[80 - RING_WAL_CAPACITY];
+        // 恰好落后 RING_WAL_CAPACITY 条仍可完整增量读取，且严格按 LSN 升序
+        let boundary = lsns[total - RING_WAL_CAPACITY];
         let s = wal.slice_since(boundary);
         let got: Vec<u64> = s.iter().map(|e| e.lsn.get()).collect();
         let expected: Vec<u64> = (boundary.get() + 1..=wal.current_lsn().get()).collect();
         assert_eq!(got, expected);
 
-        // 落后 65 条必须熔断返回 ResetRequired
-        let too_old = lsns[80 - RING_WAL_CAPACITY - 1];
+        // 落后 RING_WAL_CAPACITY + 1 条必须熔断返回 ResetRequired
+        let too_old = lsns[total - RING_WAL_CAPACITY - 1];
         assert_eq!(wal.slice_since(too_old), WalSlice::ResetRequired);
     }
 

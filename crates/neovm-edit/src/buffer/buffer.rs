@@ -1291,7 +1291,10 @@ pub fn variable_affects_display_by_sym_id(sym_id: SymId) -> bool {
         .unwrap_or(false)
 }
 
-/// 将已知显示相关变量名映射为细粒度 [`super::wal::DisplayVarMask`]（供 `RingWal` `VarsChanged` 发射）。
+/// 将已知影响正文块排版的显示变量名映射为细粒度 [`super::wal::DisplayVarMask`]（供 `RingWal` `VarsChanged` 发射）。
+///
+/// 仅影响 Chrome（mode-line/header-line/tab-line）、光标形态、滚动策略或已由窗口几何字段追踪的变量
+/// 返回 `DisplayVarMask::EMPTY`，避免 `(setq header-line-format ...)` 等高频写入触发整树 `NeedsRebuild`。
 pub(crate) fn display_var_mask_for_name(name: &str) -> super::wal::DisplayVarMask {
     use super::wal::DisplayVarMask;
     match name {
@@ -1304,16 +1307,67 @@ pub(crate) fn display_var_mask_for_name(name: &str) -> super::wal::DisplayVarMas
         "bidi-display-reordering"
         | "bidi-paragraph-direction"
         | "bidi-paragraph-separate-re"
-        | "bidi-paragraph-start-re" => DisplayVarMask::BIDI,
-        "buffer-display-table" => DisplayVarMask::DISPLAY_TABLE,
+        | "bidi-paragraph-start-re"
+        | "bidi-inhibit-bpa" => DisplayVarMask::BIDI,
+        "buffer-display-table" | "standard-display-table" | "glyphless-char-display" => {
+            DisplayVarMask::DISPLAY_TABLE
+        }
         "selective-display" | "selective-display-ellipses" => DisplayVarMask::SELECTIVE_DISPLAY,
+        // Chrome / 光标 / 滚动 / 边距 / fringe 等不改变正文块内容的变量：交由 Chrome 脏标与窗口几何直接感知
+        "mode-line-format"
+        | "header-line-format"
+        | "header-line-indent-width"
+        | "tab-line-format"
+        | "cursor-type"
+        | "cursor-in-non-selected-windows"
+        | "x-cursor-fore-pixel"
+        | "x-stretch-cursor"
+        | "neomacs-cursor-effect"
+        | "neomacs-cursor-follow-glyph"
+        | "neomacs-visual-cursors"
+        | "fill-column"
+        | "left-fringe-width"
+        | "right-fringe-width"
+        | "left-margin-width"
+        | "right-margin-width"
+        | "left-margin"
+        | "fringes-outside-margins"
+        | "vertical-scroll-bar"
+        | "horizontal-scroll-bar"
+        | "scroll-bar-width"
+        | "scroll-bar-height"
+        | "scroll-margin"
+        | "maximum-scroll-margin"
+        | "scroll-step"
+        | "scroll-conservatively"
+        | "scroll-up-aggressively"
+        | "scroll-down-aggressively"
+        | "scroll-minibuffer-conservatively"
+        | "large-hscroll-threshold"
+        | "resize-mini-windows"
+        | "max-mini-window-height"
+        | "redisplay-adhoc-scroll-in-resize-mini-windows"
+        | "compact-bar-mode"
+        | "menu-bar-final-items"
+        | "tool-bar-map"
+        | "tab-bar-button-margin"
+        | "tab-bar-button-relief"
+        | "neomacs-toolbar-icon-directory"
+        | "neomacs-toolbar-icon-theme"
+        | "overlay-arrow-position"
+        | "overlay-arrow-string"
+        | "overlay-arrow-variable-list"
+        | "indicate-empty-lines"
+        | "indicate-buffer-boundaries"
+        | "fringe-cursor-alist"
+        | "fringe-indicator-alist" => DisplayVarMask::EMPTY,
         _ => DisplayVarMask::ALL,
     }
 }
 
 /// 查表获取 `SymId` 对应的细粒度 [`super::wal::DisplayVarMask`]。
 #[inline]
-pub(crate) fn display_var_mask_for_sym_id(sym_id: SymId) -> super::wal::DisplayVarMask {
+pub fn display_var_mask_for_sym_id(sym_id: SymId) -> super::wal::DisplayVarMask {
     if !variable_affects_display_by_sym_id(sym_id) {
         return super::wal::DisplayVarMask::EMPTY;
     }
@@ -1337,14 +1391,63 @@ pub(crate) fn display_var_mask_for_slot(slot: BufferSlot) -> super::wal::Display
     table[slot.index()]
 }
 
-/// 将 Overlay 属性名映射为细粒度 [`super::wal::OvlDomainMask`]。
+/// 将 Text Property 属性名映射为细粒度 [`super::wal::PropDomainMask`]（严格对齐 GNU `src/xdisp.c` `it_props`）。
+#[inline]
+pub(crate) fn prop_domain_mask_for_name(name: Value) -> super::wal::PropDomainMask {
+    use super::wal::PropDomainMask;
+    if let Some(sym) = name.as_bare_symbol_name() {
+        match sym {
+            "face" | "font-lock-face" => PropDomainMask::FACE,
+            "display" | "line-prefix" | "wrap-prefix" | "composition" | "line-height"
+            | "line-spacing" => PropDomainMask::DISPLAY,
+            "invisible" => PropDomainMask::INVISIBLE,
+            "category" => PropDomainMask::CATEGORY,
+            "syntax-table" => PropDomainMask::SYNTAX,
+            "read-only" => PropDomainMask::READ_ONLY,
+            "front-sticky" | "rear-nonsticky" => PropDomainMask::STICKY,
+            "fontified" => PropDomainMask::FONTIFIED,
+            _ => PropDomainMask::OTHER,
+        }
+    } else {
+        PropDomainMask::OTHER
+    }
+}
+
+/// 计算一批 Text Property 名称对应的联合 [`super::wal::PropDomainMask`]。
+#[inline]
+pub(crate) fn prop_domain_mask_for_names(names: &[Value]) -> super::wal::PropDomainMask {
+    let mut mask = super::wal::PropDomainMask::EMPTY;
+    for &name in names {
+        mask = mask.union(prop_domain_mask_for_name(name));
+    }
+    mask
+}
+
+/// 计算一个 Lisp plist 链上所有属性键对应的联合 [`super::wal::PropDomainMask`]。
+#[inline]
+pub(crate) fn prop_domain_mask_for_plist(mut plist: Value) -> super::wal::PropDomainMask {
+    let mut mask = super::wal::PropDomainMask::EMPTY;
+    while plist.is_cons() {
+        let key = plist.cons_car();
+        let rest = plist.cons_cdr();
+        if !rest.is_cons() {
+            break;
+        }
+        mask = mask.union(prop_domain_mask_for_name(key));
+        plist = rest.cons_cdr();
+    }
+    mask
+}
+
+/// 将 Overlay 属性名映射为细粒度 [`super::wal::OvlDomainMask`]（对齐 GNU `xdisp.c` Overlay 渲染属性集合）。
 #[inline]
 pub(crate) fn ovl_domain_mask_for_prop(name: Value) -> super::wal::OvlDomainMask {
     use super::wal::OvlDomainMask;
     if let Some(sym) = name.as_bare_symbol_name() {
         match sym {
-            "face" => OvlDomainMask::FACE,
-            "display" => OvlDomainMask::DISPLAY,
+            "face" | "font-lock-face" => OvlDomainMask::FACE,
+            "display" | "line-prefix" | "wrap-prefix" | "category" | "line-height"
+            | "line-spacing" => OvlDomainMask::DISPLAY,
             "invisible" => OvlDomainMask::INVISIBLE,
             "before-string" | "after-string" => OvlDomainMask::BEFORE_AFTER_STR,
             "priority" => OvlDomainMask::PRIORITY,
@@ -1353,6 +1456,35 @@ pub(crate) fn ovl_domain_mask_for_prop(name: Value) -> super::wal::OvlDomainMask
         }
     } else {
         OvlDomainMask::OTHER
+    }
+}
+
+/// 计算一个 Overlay 当前所携全部非 nil 属性对应的联合 [`super::wal::OvlDomainMask`]。
+/// 空 Overlay 或仅含元数据属性（如 `evaporate`/`agent-shell-chat--tag`）返回 `OvlDomainMask::OTHER`。
+#[inline]
+pub(crate) fn overlay_render_domain_mask(overlay: Value) -> super::wal::OvlDomainMask {
+    use super::wal::OvlDomainMask;
+    let Some(obj) = overlay.as_overlay_data() else {
+        return OvlDomainMask::ALL;
+    };
+    let mut mask = OvlDomainMask::EMPTY;
+    let mut cur = obj.plist;
+    while cur.is_cons() {
+        let key = cur.cons_car();
+        let rest = cur.cons_cdr();
+        if !rest.is_cons() {
+            break;
+        }
+        let val = rest.cons_car();
+        if !val.is_nil() {
+            mask = mask.union(ovl_domain_mask_for_prop(key));
+        }
+        cur = rest.cons_cdr();
+    }
+    if mask.is_empty() {
+        OvlDomainMask::OTHER
+    } else {
+        mask
     }
 }
 
@@ -3445,7 +3577,7 @@ impl Buffer {
     }
 
     #[inline]
-    pub(crate) fn bump_display_var_write_epoch_with_mask(
+    pub fn bump_display_var_write_epoch_with_mask(
         &mut self,
         mask: super::wal::DisplayVarMask,
     ) {
@@ -3457,10 +3589,14 @@ impl Buffer {
 
     #[inline]
     pub fn set_slot(&mut self, slot: BufferSlot, value: Value) {
+        let old = self.slots[slot.index()];
         self.slots[slot.index()] = value;
         let mask = display_var_mask_for_slot(slot);
         if !mask.is_empty() {
-            self.bump_display_var_write_epoch_with_mask(mask);
+            self.display_var_write_epoch = self.display_var_write_epoch.wrapping_add(1);
+            if old != value {
+                self.text.record_vars_changed_wal(mask);
+            }
         }
     }
 
@@ -3645,13 +3781,21 @@ impl Buffer {
     #[inline]
     pub fn set_slot_local_flag(&mut self, slot: BufferSlot, on: bool) {
         let bit = 1u64 << (slot.index() as u32);
+        let prev = self.local_flags;
         if on {
             self.local_flags |= bit;
         } else {
             self.local_flags &= !bit;
         }
         if buffer_slot_affects_display(slot) {
-            self.bump_display_var_write_epoch();
+            // 仅当条件局部标志确实翻转且该槽影响正文排版时才记录细粒度 WAL；
+            // chrome 槽（如 `header-line-format`/`mode-line-format`）仅推进传统 epoch，绝不发射 `VarsChanged(ALL)`！
+            if self.local_flags != prev {
+                let mask = display_var_mask_for_slot(slot);
+                self.bump_display_var_write_epoch_with_mask(mask);
+            } else {
+                self.display_var_write_epoch = self.display_var_write_epoch.wrapping_add(1);
+            }
         }
     }
 
@@ -6221,13 +6365,17 @@ impl Buffer {
 
     pub fn set_buffer_local_by_sym_id(&mut self, sym_id: SymId, value: Value) {
         if let Some(info) = lookup_buffer_slot_by_sym_id(sym_id) {
+            let old = self.slots[info.offset.index()];
             self.slots[info.offset.index()] = value;
             if info.local_flags_idx >= 0 {
                 self.set_slot_local_flag(info.offset, true);
-            } else {
+            }
+            if old != value {
                 let mask = display_var_mask_for_slot(info.offset);
                 if !mask.is_empty() {
                     self.bump_display_var_write_epoch_with_mask(mask);
+                } else if buffer_slot_affects_display(info.offset) {
+                    self.display_var_write_epoch = self.display_var_write_epoch.wrapping_add(1);
                 }
             }
             return;
@@ -9163,12 +9311,13 @@ impl BufferManager {
                 .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay_id))
                 .map(|(s, e)| EmacsByteRange::new(s, e));
             let win_only = overlay_window_bits(overlay_id);
+            let domains = overlay_render_domain_mask(overlay_id);
             let removed = buf.overlays.delete_overlay(overlay_id);
             if removed {
                 let range = old_range.unwrap_or_else(|| buf.full_emacs_byte_range());
                 buf.text.record_overlay_change_wal(
                     range,
-                    super::wal::OvlDomainMask::ALL,
+                    domains,
                     win_only,
                 );
             }
@@ -9191,6 +9340,7 @@ impl BufferManager {
     ) -> Option<()> {
         let changed = {
             let buf = self.storage_mut().buffers.get_mut(&id)?;
+            let is_window_prop = name.is_bare_symbol_named("window");
             let changed = buf.overlays.overlay_put(overlay_id, name, value).ok()?;
             if changed {
                 let range = buf
@@ -9199,11 +9349,15 @@ impl BufferManager {
                     .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay_id))
                     .map(|(s, e)| EmacsByteRange::new(s, e))
                     .unwrap_or_else(|| buf.full_emacs_byte_range());
-                buf.text.record_overlay_change_wal(
-                    range,
-                    ovl_domain_mask_for_prop(name),
-                    overlay_window_bits(overlay_id),
-                );
+                let (domains, win_only) = if is_window_prop {
+                    (overlay_render_domain_mask(overlay_id), None)
+                } else {
+                    (
+                        ovl_domain_mask_for_prop(name),
+                        overlay_window_bits(overlay_id),
+                    )
+                };
+                buf.text.record_overlay_change_wal(range, domains, win_only);
             }
             changed
         };

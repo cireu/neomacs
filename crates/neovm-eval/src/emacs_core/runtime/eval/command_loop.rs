@@ -1423,7 +1423,8 @@ impl Context {
     ) {
         if neovm_edit::buffer::buffer::variable_affects_display_by_sym_id(resolved) {
             if let Some(buf) = self.edit.buffers.get_mut(buffer) {
-                buf.bump_display_var_write_epoch();
+                let mask = neovm_edit::buffer::buffer::display_var_mask_for_sym_id(resolved);
+                buf.bump_display_var_write_epoch_with_mask(mask);
             }
             self.invalidate_redisplay();
             if neovm_edit::buffer::buffer::variable_affects_chrome_by_sym_id(resolved) {

@@ -5021,9 +5021,10 @@ pub(crate) fn builtin_make_overlay_in_buffers(
         rear_advance,
     });
     buf.overlays.insert_overlay(overlay);
+    // 新建 Overlay 的 plist 为 nil，不携带任何渲染属性；记为 OTHER，待 overlay-put 挂载渲染属性后再精确标脏。
     buf.record_overlay_change_wal(
         byte_range,
-        crate::buffer::wal::OvlDomainMask::ALL,
+        crate::buffer::wal::OvlDomainMask::OTHER,
         None,
     );
     // Creating an overlay changes what redisplay must consider (it can carry a
@@ -5106,6 +5107,7 @@ pub(crate) fn builtin_overlay_put_in_buffers(
         let buf = buffers
             .get_mut(buf_id)
             .ok_or_else(|| signal("error", vec![Value::string("Buffer does not exist")]))?;
+        let is_window_prop = args[1].is_bare_symbol_named("window");
         let changed = buf.overlays.overlay_put(overlay, args[1], val)?;
         if changed {
             let range = buf
@@ -5114,11 +5116,17 @@ pub(crate) fn builtin_overlay_put_in_buffers(
                 .zip(buf.overlays.overlay_end_emacs_byte_pos(overlay))
                 .map(|(s, e)| EmacsByteRange::new(s, e))
                 .unwrap_or_else(|| buf.full_emacs_byte_range());
-            buf.record_overlay_change_wal(
-                range,
-                crate::buffer::buffer::ovl_domain_mask_for_prop(args[1]),
-                crate::buffer::buffer::overlay_window_bits(overlay),
-            );
+            // 修改 `'window` 属性同时影响旧目标窗与新目标窗，必须广播到所有观察该 Buffer 的窗口；
+            // 且仅当该 overlay 实际带有渲染属性时才携带渲染域，避免纯元数据 overlay 误标脏。
+            let (domains, win_only) = if is_window_prop {
+                (crate::buffer::buffer::overlay_render_domain_mask(overlay), None)
+            } else {
+                (
+                    crate::buffer::buffer::ovl_domain_mask_for_prop(args[1]),
+                    crate::buffer::buffer::overlay_window_bits(overlay),
+                )
+            };
+            buf.record_overlay_change_wal(range, domains, win_only);
         }
         changed
     } else {
@@ -5375,23 +5383,35 @@ pub(crate) fn builtin_move_overlay_in_buffers(
             let byte_range = elisp_range_to_byte_clipped_full(buf, beg, end);
             buf.overlays
                 .move_overlay_to_emacs_byte_range(overlay, byte_range);
-            let dirty = match old_range {
-                Some(old) => EmacsByteRange::new(
-                    old.start().min(byte_range.start()),
-                    old.end().max(byte_range.end()),
-                ),
-                None => byte_range,
-            };
-            buf.record_overlay_change_wal(
-                dirty,
-                crate::buffer::wal::OvlDomainMask::ALL,
-                crate::buffer::buffer::overlay_window_bits(overlay),
-            );
+            let domains = crate::buffer::buffer::overlay_render_domain_mask(overlay);
+            let win_only = crate::buffer::buffer::overlay_window_bits(overlay);
+            match old_range {
+                Some(old) if old == byte_range => {}
+                Some(old)
+                    if old.end() < byte_range.start() || byte_range.end() < old.start() =>
+                {
+                    // 旧/新区间不重叠时拆分为两条局部记录（如 show-paren / hl-line 跨行跳动），
+                    // 绝不把中间数十行未触及正文合并标脏。
+                    buf.record_overlay_change_wal(old, domains, win_only);
+                    buf.record_overlay_change_wal(byte_range, domains, win_only);
+                }
+                Some(old) => {
+                    let dirty = EmacsByteRange::new(
+                        old.start().min(byte_range.start()),
+                        old.end().max(byte_range.end()),
+                    );
+                    buf.record_overlay_change_wal(dirty, domains, win_only);
+                }
+                None => {
+                    buf.record_overlay_change_wal(byte_range, domains, win_only);
+                }
+            }
         }
         let _ = buffers.note_overlay_modification(new_buf_id);
         Ok(args[0])
     } else {
         let win_only = crate::buffer::buffer::overlay_window_bits(overlay);
+        let domains = crate::buffer::buffer::overlay_render_domain_mask(overlay);
         if let Some(old_buf_id) = old_buf_id {
             let detached = buffers.get_mut(old_buf_id).is_some_and(|buf| {
                 let old_range = buf
@@ -5404,7 +5424,7 @@ pub(crate) fn builtin_move_overlay_in_buffers(
                 if ok {
                     buf.record_overlay_change_wal(
                         old_range,
-                        crate::buffer::wal::OvlDomainMask::ALL,
+                        domains,
                         win_only,
                     );
                 }
@@ -5428,7 +5448,7 @@ pub(crate) fn builtin_move_overlay_in_buffers(
             new_buf.overlays.insert_overlay(overlay);
             new_buf.record_overlay_change_wal(
                 byte_range,
-                crate::buffer::wal::OvlDomainMask::ALL,
+                domains,
                 win_only,
             );
             byte_range.is_empty()

@@ -1781,27 +1781,19 @@ impl BufferText {
     /// properties may have changed at or after `syntax_from` (the first
     /// character the mutation can touch).
     #[inline]
-    fn mutate_text_props<R>(
-        &self,
-        syntax_from: CharPos0,
-        f: impl FnOnce(&mut TextPropertyTable) -> R,
-    ) -> R {
-        self.mutate_text_props_wal(syntax_from, None, f)
-    }
-
     fn mutate_text_props_wal<R>(
         &self,
         syntax_from: CharPos0,
         byte_range: Option<EmacsByteRange>,
+        explicit_domains: Option<PropDomainMask>,
         f: impl FnOnce(&mut TextPropertyTable) -> R,
     ) -> R {
         let mut storage = self.storage.borrow_mut();
-        let was_empty = storage.text_props.is_empty();
         let tick = storage.text_props.syntax_prop_tick();
         let mut_tick_before = storage.text_props.mutation_tick();
         let out = f(Rc::make_mut(&mut storage.text_props));
-        // 空表无实质变更（如纯文本 insert 附带的空 plist 设置）直接跳过字节换算与冗余 WAL 写入。
-        if was_empty && storage.text_props.is_empty() && storage.text_props.mutation_tick() == mut_tick_before {
+        // 无实质属性表写入（包括同值覆写、移除不存在属性或空表操作）直接跳过冗余 WAL 写入。
+        if storage.text_props.mutation_tick() == mut_tick_before {
             return out;
         }
         storage.prop_tree_synced_key = None;
@@ -1811,13 +1803,18 @@ impl BufferText {
                 .syntax_cache
                 .note_prop_change(syntax_from.get(), moved);
         }
-        let domains = if moved != 0 {
-            PropDomainMask::ALL
-        } else {
+        let mut domains = explicit_domains.unwrap_or_else(|| {
             PropDomainMask::DISPLAY_ALL
+                .union(PropDomainMask::CATEGORY)
                 .union(PropDomainMask::FONTIFIED)
                 .union(PropDomainMask::OTHER)
-        };
+        });
+        if moved != 0 {
+            domains = domains.union(PropDomainMask::SYNTAX_ALL);
+        }
+        if domains.is_empty() {
+            return out;
+        }
         let wal_range = byte_range.unwrap_or_else(|| {
             let start = storage
                 .leaf_cache
@@ -2051,7 +2048,8 @@ impl BufferText {
         // from buffer byte offsets into interval positions.
         let range = self.byte_range_to_char_range(byte_range);
         let object_len = self.storage.borrow().metrics.char_len();
-        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
+        let domains = super::buffer::prop_domain_mask_for_name(name);
+        self.mutate_text_props_wal(range.start(), Some(byte_range), Some(domains), |props| {
             props.put_property_for_object_char_len(range, object_len, name, value)
         })
     }
@@ -2404,7 +2402,8 @@ impl BufferText {
         name: Value,
     ) -> bool {
         let range = self.byte_range_to_char_range(byte_range);
-        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
+        let domains = super::buffer::prop_domain_mask_for_name(name);
+        self.mutate_text_props_wal(range.start(), Some(byte_range), Some(domains), |props| {
             props.remove_property_in_char_range(range, name)
         })
     }
@@ -2415,7 +2414,8 @@ impl BufferText {
         names: &[Value],
     ) -> bool {
         let range = self.byte_range_to_char_range(byte_range);
-        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
+        let domains = super::buffer::prop_domain_mask_for_names(names);
+        self.mutate_text_props_wal(range.start(), Some(byte_range), Some(domains), |props| {
             props.remove_properties_in_char_range(range, names)
         })
     }
@@ -2426,8 +2426,27 @@ impl BufferText {
         plist: Vec<(Value, Value)>,
     ) {
         let range = self.byte_range_to_char_range(byte_range);
-        let object_len = self.storage.borrow().metrics.char_len();
-        self.mutate_text_props_wal(range.start(), Some(byte_range), |props| {
+        let (object_len, had_any) = {
+            let s = self.storage.borrow();
+            (
+                s.metrics.char_len(),
+                s.text_props.range_has_any_interval_in_char_range(range),
+            )
+        };
+        if !had_any && plist.is_empty() {
+            return;
+        }
+        let domains = if had_any {
+            // 覆盖原有区间可能移除任意显示/语法属性，保守上报全量域（区间本身已精确界定）。
+            PropDomainMask::ALL
+        } else {
+            let mut m = PropDomainMask::EMPTY;
+            for &(k, _) in &plist {
+                m = m.union(super::buffer::prop_domain_mask_for_name(k));
+            }
+            m
+        };
+        self.mutate_text_props_wal(range.start(), Some(byte_range), Some(domains), |props| {
             props.set_properties_for_object_char_len(range, object_len, plist)
         });
     }
@@ -2439,11 +2458,30 @@ impl BufferText {
         range: CharRange,
         plist: Vec<(Value, Value)>,
     ) {
-        if plist.is_empty() && self.storage.borrow().text_props.is_empty() {
-            return;
-        }
-        let object_len = self.storage.borrow().metrics.char_len();
-        self.mutate_text_props(range.start(), |props| {
+        let (object_len, had_any, byte_range) = {
+            let s = self.storage.borrow();
+            let had = s.text_props.range_has_any_interval_in_char_range(range);
+            if !had && plist.is_empty() {
+                return;
+            }
+            let b0 = s
+                .leaf_cache
+                .char_pos_to_emacs_byte_pos(&s.rope, range.start());
+            let b1 = s
+                .leaf_cache
+                .char_pos_to_emacs_byte_pos(&s.rope, range.end());
+            (s.metrics.char_len(), had, EmacsByteRange::new(b0, b1))
+        };
+        let domains = if had_any {
+            PropDomainMask::ALL
+        } else {
+            let mut m = PropDomainMask::EMPTY;
+            for &(k, _) in &plist {
+                m = m.union(super::buffer::prop_domain_mask_for_name(k));
+            }
+            m
+        };
+        self.mutate_text_props_wal(range.start(), Some(byte_range), Some(domains), |props| {
             props.set_properties_for_object_char_len(range, object_len, plist)
         });
     }
@@ -2684,16 +2722,58 @@ impl BufferText {
         prev.map(|prev| self.char_pos_to_emacs_byte_pos(prev))
     }
 
+    fn summarize_shifted_table_wal(
+        &self,
+        other: &TextPropertyTable,
+        byte_pos: EmacsBytePos,
+        char_pos: CharPos0,
+    ) -> Option<(EmacsByteRange, PropDomainMask)> {
+        if other.is_empty() {
+            return None;
+        }
+        let mut max_end_c = 0usize;
+        let mut domains = PropDomainMask::EMPTY;
+        let _ = other.try_for_each_interval_plist_in_char_range::<()>(
+            CharRange::new(CharPos0::ZERO, CharPos0::new(usize::MAX)),
+            |rng, plist| {
+                max_end_c = max_end_c.max(rng.end().get());
+                domains = domains.union(super::buffer::prop_domain_mask_for_plist(plist));
+                Ok(())
+            },
+        );
+        if max_end_c == 0 || domains.is_empty() {
+            return None;
+        }
+        let s = self.storage.borrow();
+        let total_chars = s.metrics.char_len().get();
+        let end_char = CharPos0::new(char_pos.get().saturating_add(max_end_c).min(total_chars));
+        let end_byte = s
+            .leaf_cache
+            .char_pos_to_emacs_byte_pos(&s.rope, end_char)
+            .max(byte_pos);
+        Some((EmacsByteRange::new(byte_pos, end_byte), domains))
+    }
+
     pub(crate) fn text_props_append_shifted_at_emacs_byte_pos(
         &self,
         other: &TextPropertyTable,
         byte_pos: EmacsBytePos,
     ) {
+        if other.is_empty() {
+            return;
+        }
         let char_pos = self
             .byte_range_to_char_range(EmacsByteRange::new(byte_pos, byte_pos))
             .start();
-        let wal_range = EmacsByteRange::new(byte_pos, self.storage.borrow().metrics.emacs_byte_end());
-        self.mutate_text_props_wal(char_pos, Some(wal_range), |props| {
+        let (wal_range, domains) = self
+            .summarize_shifted_table_wal(other, byte_pos, char_pos)
+            .unwrap_or_else(|| {
+                (
+                    EmacsByteRange::new(byte_pos, byte_pos),
+                    PropDomainMask::EMPTY,
+                )
+            });
+        self.mutate_text_props_wal(char_pos, Some(wal_range), Some(domains), |props| {
             props.append_shifted_at_char_pos(other, char_pos)
         });
     }
@@ -2703,13 +2783,22 @@ impl BufferText {
         other: &TextPropertyTable,
         byte_pos: EmacsBytePos,
     ) {
-        let char_offset = self
+        if other.is_empty() {
+            return;
+        }
+        let char_pos = self
             .byte_range_to_char_range(EmacsByteRange::new(byte_pos, byte_pos))
-            .start()
-            .get();
-        let wal_range = EmacsByteRange::new(byte_pos, self.storage.borrow().metrics.emacs_byte_end());
-        self.mutate_text_props_wal(CharPos0::new(char_offset), Some(wal_range), |props| {
-            props.merge_missing_shifted_at_char_offset(other, CharLen::new(char_offset))
+            .start();
+        let (wal_range, domains) = self
+            .summarize_shifted_table_wal(other, byte_pos, char_pos)
+            .unwrap_or_else(|| {
+                (
+                    EmacsByteRange::new(byte_pos, byte_pos),
+                    PropDomainMask::EMPTY,
+                )
+            });
+        self.mutate_text_props_wal(char_pos, Some(wal_range), Some(domains), |props| {
+            props.merge_missing_shifted_at_char_offset(other, CharLen::new(char_pos.get()))
         });
     }
 
@@ -2718,11 +2807,22 @@ impl BufferText {
         byte_range: EmacsByteRange,
     ) {
         let range = self.byte_range_to_char_range(byte_range);
-        // Merging `eq`-equal neighbours changes no value; were it ever to move
-        // the syntax tick, "around" can reach before the range.
-        self.mutate_text_props(CharPos0::ZERO, |props| {
-            props.merge_adjacent_equal_properties_around_char_range(range)
-        });
+        // 合并相邻 `eq` 相等区间不改变任何字符的语义属性值，严禁向 WAL 发射 `[0, EOF]` 全缓冲假脏区！
+        let mut storage = self.storage.borrow_mut();
+        if storage.text_props.is_empty() {
+            return;
+        }
+        let tick = storage.text_props.syntax_prop_tick();
+        let mut_tick_before = storage.text_props.mutation_tick();
+        Rc::make_mut(&mut storage.text_props)
+            .merge_adjacent_equal_properties_around_char_range(range);
+        if storage.text_props.mutation_tick() != mut_tick_before {
+            storage.prop_tree_synced_key = None;
+            let moved = storage.text_props.syntax_prop_tick().wrapping_sub(tick);
+            if moved != 0 {
+                storage.syntax_cache.note_prop_change(0, moved);
+            }
+        }
     }
 
     pub(crate) fn text_props_slice_emacs_byte_range(
