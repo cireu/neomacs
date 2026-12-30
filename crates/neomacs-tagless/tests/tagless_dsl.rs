@@ -1,160 +1,179 @@
-//! 跨 crate 集成测试：以外部消费者视角验证 `neomacs-tagless` 纯 `macro_rules!` 宏集
-//! 的 `$crate` 卫生性、全参数形态、多模块子代数组合、`Self -> Interp` 深度替换、
-//! `postfix` 链式扩展、`tagless_do!`、`delegate_tagless_base!` 与多解释器（直求值 / Trace / StaticExplain）。
+//! 跨 crate 集成测试：验证基于 `neomacs-mlmod`（`signature!` / `module!` / `sig!` / `mdl!`）
+//! 重造的 `neomacs-tagless` 完整能力：
+//! - 单块多签名与继承链（`ArithAlgebra` → `CmpAlgebra`、`CoreAlgebra` → `IncAlgebra` → `StepAlgebra`）；
+//! - 0 字节 ZST 模块 witness + 外部 `&mut Runner` 分离；
+//! - `Expr<'a, F, T>` 跨 `EndoFunctor` 零转换互通与 `Compose` 组合；
+//! - `tagless_do!(s; ...)` 零缩进绑定糖；
+//! - `#[generative]` 跨作用域隔离。
 
 use core::marker::PhantomData;
-use neomacs_tagless::{
-    Dsl, Expr, TaglessBase, TaglessInterpreter, define_algebra, delegate_tagless_base, tagless_do,
-};
+use core::mem::size_of;
+use neomacs_tagless::{Compose, Expr, IdFamily, mdl, module, sig, signature, tagless_do, with_fresh};
 
 // ============================================================================
-// 场景 1：模块化算术 + 比较子代数，同一程序跑在零分配直求值与静态打印两套解释器上
+// 场景 1：模块化算术 + 比较子代数 + EndoFunctor 变换 + 生成性隔离
 // ============================================================================
 
-define_algebra! {
-    /// 基础整数算术代数（测试根代数自动继承 `TaglessBase`）。
-    pub trait ArithAlgebra {
-        ops = ArithOps;
-        expr_ext = ArithExprExt;
+signature! {
+    #[generative]
+    pub sig ArithAlgebra {
+        type Repr<'a, T: 'a>;
 
-        fn lit(value: i64) -> i64;
-        fn add(expr lhs: i64, expr rhs: i64) -> i64;
-        postfix fn scale(expr this: This, factor: i64) -> i64
+        fn lit<'a>(self, value: i64) -> Expr<'a, Self::ReprF, i64>;
+        fn add<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, i64>;
+        fn scale<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            factor: i64,
+        ) -> Expr<'a, Self::ReprF, i64>
         where
             This: Into<i64>;
+
+        /// 默认派生方法（走 open recursion）。
+        fn double<'a>(self, x: Expr<'a, Self::ReprF, i64>) -> Expr<'a, Self::ReprF, i64> {
+            self.scale(x, 2)
+        }
+    }
+
+    pub sig CmpAlgebra : ArithAlgebra {
+        fn gt<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, bool>;
     }
 }
 
-define_algebra! {
-    /// 扩展比较子代数（测试显式超 Trait、无 `expr_ext` 与多代数共享同一 `Dsl<Interp>`）。
-    pub trait CmpAlgebra: ArithAlgebra {
-        ops = CmpOps;
+pub struct PrettyRepr<T>(pub String, PhantomData<fn() -> T>);
 
-        fn gt(expr lhs: i64, expr rhs: i64) -> bool;
+module! {
+    pub module DirectArith : CmpAlgebra {
+        type ReprF = IdFamily;
+
+        fn lit<'a>(self, value: i64) -> Expr<'a, Self::ReprF, i64> {
+            Expr(value)
+        }
+        fn add<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, i64> {
+            Expr(lhs.0 + rhs.0)
+        }
+        fn scale<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            factor: i64,
+        ) -> Expr<'a, Self::ReprF, i64>
+        where
+            This: Into<i64>,
+        {
+            Expr(this.0.into() * factor)
+        }
+        fn gt<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, bool> {
+            Expr(lhs.0 > rhs.0)
+        }
     }
-}
 
-struct DirectArith;
+    pub module PrettyArith : CmpAlgebra {
+        type Repr<'a, T: 'a> = PrettyRepr<T>;
 
-impl TaglessBase for DirectArith {
-    type Repr<'a, T: 'a>
-        = T
-    where
-        Self: 'a;
-}
-
-impl TaglessInterpreter for DirectArith {
-    type EvalError = core::convert::Infallible;
-
-    fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, Self::EvalError>
-    where
-        Self: 'a,
-    {
-        Ok(expr.into_repr())
+        fn lit<'a>(self, value: i64) -> Expr<'a, Self::ReprF, i64> {
+            Expr(PrettyRepr(value.to_string(), PhantomData))
+        }
+        fn add<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, i64> {
+            Expr(PrettyRepr(format!("({} + {})", lhs.0.0, rhs.0.0), PhantomData))
+        }
+        fn scale<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            factor: i64,
+        ) -> Expr<'a, Self::ReprF, i64>
+        where
+            This: Into<i64>,
+        {
+            Expr(PrettyRepr(format!("({} * {factor})", this.0.0), PhantomData))
+        }
+        fn gt<'a>(
+            self,
+            lhs: Expr<'a, Self::ReprF, i64>,
+            rhs: Expr<'a, Self::ReprF, i64>,
+        ) -> Expr<'a, Self::ReprF, bool> {
+            Expr(PrettyRepr(format!("({} > {})", lhs.0.0, rhs.0.0), PhantomData))
+        }
     }
-}
 
-impl ArithAlgebra for DirectArith {
-    fn lit<'a>(value: i64) -> i64
-    where
-        Self: 'a,
-    {
-        value
-    }
-    fn add<'a>(lhs: i64, rhs: i64) -> i64
-    where
-        Self: 'a,
-    {
-        lhs + rhs
-    }
-    fn scale<'a, This>(this: This, factor: i64) -> i64
-    where
-        Self: 'a,
-        This: 'a + Into<i64>,
-    {
-        this.into() * factor
-    }
-}
+    /// 密封 EndoFunctor：覆写 `scale` 使因子 +1，其余方法由 `include inner;` 自动差集委派。
+    pub module BoostScale(inner: S: CmpAlgebra) as ScaleBooster :> CmpAlgebra with ..S {
+        include inner;
 
-impl CmpAlgebra for DirectArith {
-    fn gt<'a>(lhs: i64, rhs: i64) -> bool
-    where
-        Self: 'a,
-    {
-        lhs > rhs
-    }
-}
-
-struct PrettyArith;
-
-struct PrettyRepr<T>(String, PhantomData<fn() -> T>);
-
-impl TaglessBase for PrettyArith {
-    type Repr<'a, T: 'a>
-        = PrettyRepr<T>
-    where
-        Self: 'a;
-}
-
-impl ArithAlgebra for PrettyArith {
-    fn lit<'a>(value: i64) -> PrettyRepr<i64>
-    where
-        Self: 'a,
-    {
-        PrettyRepr(value.to_string(), PhantomData)
-    }
-    fn add<'a>(lhs: PrettyRepr<i64>, rhs: PrettyRepr<i64>) -> PrettyRepr<i64>
-    where
-        Self: 'a,
-    {
-        PrettyRepr(format!("({} + {})", lhs.0, rhs.0), PhantomData)
-    }
-    fn scale<'a, This>(this: PrettyRepr<This>, factor: i64) -> PrettyRepr<i64>
-    where
-        Self: 'a,
-        This: 'a + Into<i64>,
-    {
-        PrettyRepr(format!("({} * {factor})", this.0), PhantomData)
-    }
-}
-
-impl CmpAlgebra for PrettyArith {
-    fn gt<'a>(lhs: PrettyRepr<i64>, rhs: PrettyRepr<i64>) -> PrettyRepr<bool>
-    where
-        Self: 'a,
-    {
-        PrettyRepr(format!("({} > {})", lhs.0, rhs.0), PhantomData)
+        fn scale<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            factor: i64,
+        ) -> Expr<'a, Self::ReprF, i64>
+        where
+            This: Into<i64>,
+        {
+            self.inner.scale(this, factor + 1)
+        }
     }
 }
 
 #[test]
-fn modular_sub_algebras_share_single_dsl_handle_across_interpreters() {
-    fn program<'a, I>() -> Expr<'a, I, bool>
+fn modular_sub_algebras_and_endo_functor_sharing() {
+    fn program<'a, S: CmpAlgebra + 'a>(s: S) -> Expr<'a, S::ReprF, bool>
     where
-        I: CmpAlgebra + 'a,
+        S::ReprF: 'a,
     {
-        let d = Dsl::<I>::NEW;
-        let sum = d.add(d.lit(2), d.lit(5)).scale(3);
-        d.gt(sum, d.lit(20))
+        let sum = s.scale(s.add(s.lit(2), s.lit(5)), 3);
+        s.gt(sum, s.lit(20))
     }
 
-    let mut eval = DirectArith;
-    assert!(eval.eval(program::<DirectArith>()).unwrap());
-    assert_eq!(program::<PrettyArith>().into_repr().0, "(((2 + 5) * 3) > 20)");
+    assert_eq!(size_of::<DirectArith>(), 0);
+    assert_eq!(size_of::<PrettyArith>(), 0);
+    assert_eq!(size_of::<mdl!(BoostScale(DirectArith))>(), 0);
+
+    assert!(program(DirectArith).into_repr());
+    assert_eq!(program(PrettyArith).into_repr().0, "(((2 + 5) * 3) > 20)");
+
+    // BoostScale 保持 ReprF = IdFamily，可直接与 DirectArith 混拼 Expr，且 double() 经 open recursion 触发 factor+1
+    fn make_boosted() -> sig!(CmpAlgebra with type Repr = DirectArith::Repr) {
+        boost_scale(DirectArith)
+    }
+    let boosted = make_boosted();
+    let expr_from_direct = DirectArith.lit(10);
+    let doubled: i64 = boosted.double(expr_from_direct).into_repr();
+    assert_eq!(doubled, 30); // 10 * (2 + 1)
+
+    let pipe = Compose(ScaleBooster, ScaleBooster);
+    let s2 = pipe.apply(DirectArith);
+    assert_eq!(s2.double(DirectArith.lit(10)).into_repr(), 40); // 10 * (2 + 1 + 1)
 }
 
 // ============================================================================
-// 场景 2：Neomacs v2.0 `Core` + `Inc` + `Step` (`LogicT` 启发) + `tagless_do!` +
-//         `delegate_tagless_base!`（验证复杂泛型、`Self::Dep` 嵌套替换与三类解释器）
+// 场景 2：三层增量 + Step 代数 + 外部 `&mut Runner` + `tagless_do!(s; ...)`
 // ============================================================================
 
 #[derive(Clone, Debug)]
-struct MockDep {
+pub struct MockDep {
     valid: bool,
     tag: &'static str,
 }
 
-struct MockSlot<T, D> {
+pub struct MockSlot<T, D> {
     cached: Option<T>,
     _dep: PhantomData<D>,
 }
@@ -168,58 +187,57 @@ impl<T, D> MockSlot<T, D> {
     }
 }
 
-define_algebra! {
-    /// Layer 0 核心组合代数。
-    pub trait CoreAlgebra {
-        ops = CoreOps;
-        expr_ext = CoreExprExt;
+signature! {
+    pub sig CoreAlg {
+        type Repr<'a, T: 'a>;
 
-        fn pure<T>(value: T) -> T;
-        fn join<A, B>(expr left: A, expr right: B) -> (A, B);
-        postfix fn map<B>(expr this: This, f: impl FnOnce(This) -> B + 'a) -> B;
-        postfix fn bind<B>(expr this: This, cont next(This) -> B) -> B;
+        fn pure<'a, T: 'a>(self, value: T) -> Expr<'a, Self::ReprF, T>;
+        fn join<'a, A: 'a, B: 'a>(
+            self,
+            left: Expr<'a, Self::ReprF, A>,
+            right: Expr<'a, Self::ReprF, B>,
+        ) -> Expr<'a, Self::ReprF, (A, B)>;
+        fn map<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            f: impl FnOnce(A) -> B + 'a,
+        ) -> Expr<'a, Self::ReprF, B>;
+        fn bind<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            next: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B>;
     }
-}
 
-define_algebra! {
-    /// Layer 1 增量计算代数（测试 `type Dep`、复杂 `&'a mut MockSlot<T, Self::Dep>` 替换、`thunk`、`where`）。
-    pub trait IncAlgebra: CoreAlgebra {
-        ops = IncOps;
-        expr_ext = IncExprExt;
-
+    pub sig IncAlg : CoreAlg {
         type Dep: Clone + Send + Sync + 'static;
+        type Host;
 
-        fn depend(dep: Self::Dep) -> ();
-        fn memo<T>(
+        fn depend<'a>(self, dep: Self::Dep) -> Expr<'a, Self::ReprF, ()>;
+        fn memo<'a, T: 'a>(
+            self,
             slot: &'a mut MockSlot<T, Self::Dep>,
-            thunk make_compute: T,
-        ) -> T
+            make_compute: impl FnOnce() -> Expr<'a, Self::ReprF, T> + 'a,
+        ) -> Expr<'a, Self::ReprF, T>
         where
             T: Clone + PartialEq;
-        postfix fn with_rollback(
-            expr this: This,
-            on_rollback: impl FnOnce(&mut Self) + 'a,
-        ) -> This;
+        fn with_rollback<'a, T: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, T>,
+            on_rollback: impl FnOnce(&mut Self::Host) + 'a,
+        ) -> Expr<'a, Self::ReprF, T>;
+    }
+
+    pub sig StepAlg : IncAlg {
+        fn reject<'a, T: 'a>(self) -> Expr<'a, Self::ReprF, T>;
+        fn ifte<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            on_hit: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+            fallback: impl FnOnce() -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B>;
     }
 }
-
-define_algebra! {
-    /// Layer 2 受 Oleg `LogicT` 启发的受控软截断与公平交错代数。
-    pub trait StepAlgebra: IncAlgebra {
-        ops = StepOps;
-        expr_ext = StepExprExt;
-
-        fn reject<T>() -> T;
-        postfix fn ifte<B>(
-            expr this: This,
-            cont on_hit(This) -> B,
-            thunk fallback: B,
-        ) -> B;
-    }
-}
-
-/// 领域别名：0 字节见证句柄直接复用 `Dsl`。
-type Inc<I> = Dsl<I>;
 
 #[derive(Debug, PartialEq, Eq)]
 enum StepEval<T> {
@@ -227,423 +245,183 @@ enum StepEval<T> {
     Rejected,
 }
 
-type EvalThunk<'a, I, T> = Box<dyn FnOnce(&mut I) -> StepEval<T> + 'a>;
+type EvalThunk<'a, T> = Box<dyn FnOnce(&mut PullRunner) -> StepEval<T> + 'a>;
 
-struct EvalRepr<'a, I, T>(EvalThunk<'a, I, T>);
+pub struct EvalRepr<'a, T>(EvalThunk<'a, T>);
 
-struct PullInterp {
+/// 外部 `&mut Runner`（负责托管运行期可变状态，与 0 字节 ZST 模块 witness 彻底正交）。
+pub struct PullRunner {
     rollbacks: Vec<&'static str>,
 }
 
-impl TaglessBase for PullInterp {
-    type Repr<'a, T: 'a>
-        = EvalRepr<'a, Self, T>
-    where
-        Self: 'a;
+impl PullRunner {
+    fn new() -> Self {
+        Self {
+            rollbacks: Vec::new(),
+        }
+    }
+
+    fn run<'a, T: 'a>(&mut self, expr: Expr<'a, PullModReprFamily, T>) -> StepEval<T> {
+        (expr.into_repr().0)(self)
+    }
 }
 
-impl CoreAlgebra for PullInterp {
-    fn pure<'a, T: 'a>(value: T) -> Self::Repr<'a, T> {
-        EvalRepr(Box::new(move |_| StepEval::Ready(value)))
-    }
-    fn join<'a, A: 'a, B: 'a>(
-        left: Self::Repr<'a, A>,
-        right: Self::Repr<'a, B>,
-    ) -> Self::Repr<'a, (A, B)> {
-        EvalRepr(Box::new(move |i| match (left.0)(i) {
-            StepEval::Ready(a) => match (right.0)(i) {
-                StepEval::Ready(b) => StepEval::Ready((a, b)),
+module! {
+    /// 0 字节 ZST 构造模块（一个块内写完三层签名，proc-macro 自动拆分成 3 个 impl）。
+    pub module PullMod : StepAlg {
+        type Repr<'a, T: 'a> = EvalRepr<'a, T>;
+        type Dep = MockDep;
+        type Host = PullRunner;
+
+        fn pure<'a, T: 'a>(self, value: T) -> Expr<'a, Self::ReprF, T> {
+            Expr(EvalRepr(Box::new(move |_| StepEval::Ready(value))))
+        }
+
+        fn join<'a, A: 'a, B: 'a>(
+            self,
+            left: Expr<'a, Self::ReprF, A>,
+            right: Expr<'a, Self::ReprF, B>,
+        ) -> Expr<'a, Self::ReprF, (A, B)> {
+            Expr(EvalRepr(Box::new(move |r| match (left.0.0)(r) {
+                StepEval::Ready(a) => match (right.0.0)(r) {
+                    StepEval::Ready(b) => StepEval::Ready((a, b)),
+                    StepEval::Rejected => StepEval::Rejected,
+                },
                 StepEval::Rejected => StepEval::Rejected,
-            },
-            StepEval::Rejected => StepEval::Rejected,
-        }))
-    }
-    fn map<'a, This: 'a, B: 'a>(
-        this: Self::Repr<'a, This>,
-        f: impl FnOnce(This) -> B + 'a,
-    ) -> Self::Repr<'a, B> {
-        EvalRepr(Box::new(move |i| match (this.0)(i) {
-            StepEval::Ready(a) => StepEval::Ready(f(a)),
-            StepEval::Rejected => StepEval::Rejected,
-        }))
-    }
-    fn bind<'a, This: 'a, B: 'a>(
-        this: Self::Repr<'a, This>,
-        next: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-    ) -> Self::Repr<'a, B> {
-        EvalRepr(Box::new(move |i| match (this.0)(i) {
-            StepEval::Ready(a) => (next(a).0)(i),
-            StepEval::Rejected => StepEval::Rejected,
-        }))
-    }
-}
-
-impl IncAlgebra for PullInterp {
-    type Dep = MockDep;
-
-    fn depend<'a>(dep: MockDep) -> Self::Repr<'a, ()> {
-        EvalRepr(Box::new(move |_| {
-            if dep.valid {
-                StepEval::Ready(())
-            } else {
-                StepEval::Rejected
-            }
-        }))
-    }
-    fn memo<'a, T>(
-        slot: &'a mut MockSlot<T, MockDep>,
-        make_compute: impl FnOnce() -> Self::Repr<'a, T> + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        T: 'a + Clone + PartialEq,
-    {
-        if let Some(val) = slot.cached.clone() {
-            return EvalRepr(Box::new(move |_| StepEval::Ready(val)));
+            })))
         }
-        EvalRepr(Box::new(move |i| match (make_compute().0)(i) {
-            StepEval::Ready(val) => {
-                slot.cached = Some(val.clone());
-                StepEval::Ready(val)
-            }
-            StepEval::Rejected => StepEval::Rejected,
-        }))
-    }
-    fn with_rollback<'a, This: 'a>(
-        this: Self::Repr<'a, This>,
-        on_rollback: impl FnOnce(&mut Self) + 'a,
-    ) -> Self::Repr<'a, This> {
-        EvalRepr(Box::new(move |i| {
-            let res = (this.0)(i);
-            if matches!(res, StepEval::Rejected) {
-                on_rollback(i);
-            }
-            res
-        }))
-    }
-}
 
-impl StepAlgebra for PullInterp {
-    fn reject<'a, T: 'a>() -> Self::Repr<'a, T> {
-        EvalRepr(Box::new(|_| StepEval::Rejected))
-    }
-    fn ifte<'a, This: 'a, B: 'a>(
-        this: Self::Repr<'a, This>,
-        on_hit: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        fallback: impl FnOnce() -> Self::Repr<'a, B> + 'a,
-    ) -> Self::Repr<'a, B> {
-        EvalRepr(Box::new(move |i| match (this.0)(i) {
-            StepEval::Ready(a) => (on_hit(a).0)(i),
-            StepEval::Rejected => (fallback().0)(i),
-        }))
-    }
-}
-
-// 演示 `delegate_tagless_base!` + `StaticExplain`（遇 `bind` 诚实标 `DynamicContinuation`）
-#[derive(Debug, PartialEq, Eq)]
-enum Plan {
-    Pure,
-    Depend(&'static str),
-    Memo(Box<Plan>),
-    Join(Box<Plan>, Box<Plan>),
-    Bind(Box<Plan>, &'static str),
-    Ifte(Box<Plan>, &'static str, Box<Plan>),
-    Reject,
-}
-
-struct PlanRepr<T>(Plan, PhantomData<fn() -> T>);
-
-struct StaticExplain;
-
-impl TaglessBase for StaticExplain {
-    type Repr<'a, T: 'a>
-        = PlanRepr<T>
-    where
-        Self: 'a;
-}
-
-struct ExplainWrapper<Inner>(Inner);
-
-delegate_tagless_base!(impl<Inner: TaglessBase> for ExplainWrapper<Inner> => Inner);
-
-impl CoreAlgebra for StaticExplain {
-    fn pure<'a, T: 'a>(_: T) -> PlanRepr<T> {
-        PlanRepr(Plan::Pure, PhantomData)
-    }
-    fn join<'a, A: 'a, B: 'a>(l: PlanRepr<A>, r: PlanRepr<B>) -> PlanRepr<(A, B)> {
-        PlanRepr(Plan::Join(Box::new(l.0), Box::new(r.0)), PhantomData)
-    }
-    fn map<'a, This: 'a, B: 'a>(
-        this: PlanRepr<This>,
-        _: impl FnOnce(This) -> B + 'a,
-    ) -> PlanRepr<B> {
-        PlanRepr(this.0, PhantomData)
-    }
-    fn bind<'a, This: 'a, B: 'a>(
-        this: PlanRepr<This>,
-        _: impl FnOnce(This) -> PlanRepr<B> + 'a,
-    ) -> PlanRepr<B> {
-        PlanRepr(
-            Plan::Bind(Box::new(this.0), "DynamicContinuation"),
-            PhantomData,
-        )
-    }
-}
-
-impl IncAlgebra for StaticExplain {
-    type Dep = MockDep;
-    fn depend<'a>(dep: MockDep) -> PlanRepr<()>
-    where
-        Self: 'a,
-    {
-        PlanRepr(Plan::Depend(dep.tag), PhantomData)
-    }
-    fn memo<'a, T>(
-        _: &'a mut MockSlot<T, MockDep>,
-        make_compute: impl FnOnce() -> PlanRepr<T> + 'a,
-    ) -> PlanRepr<T>
-    where
-        T: 'a + Clone + PartialEq,
-    {
-        PlanRepr(Plan::Memo(Box::new(make_compute().0)), PhantomData)
-    }
-    fn with_rollback<'a, This: 'a>(
-        this: PlanRepr<This>,
-        _: impl FnOnce(&mut Self) + 'a,
-    ) -> PlanRepr<This> {
-        this
-    }
-}
-
-impl StepAlgebra for StaticExplain {
-    fn reject<'a, T: 'a>() -> PlanRepr<T> {
-        PlanRepr(Plan::Reject, PhantomData)
-    }
-    fn ifte<'a, This: 'a, B: 'a>(
-        this: PlanRepr<This>,
-        _: impl FnOnce(This) -> PlanRepr<B> + 'a,
-        fallback: impl FnOnce() -> PlanRepr<B> + 'a,
-    ) -> PlanRepr<B> {
-        PlanRepr(
-            Plan::Ifte(
-                Box::new(this.0),
-                "DynamicContinuation",
-                Box::new(fallback().0),
-            ),
-            PhantomData,
-        )
-    }
-}
-
-#[test]
-fn inc_step_algebras_and_tagless_do_run_on_pull_and_static_explain() {
-    fn pipeline<'a, I>(
-        slot: &'a mut MockSlot<i32, MockDep>,
-        wal_ok: bool,
-    ) -> Expr<'a, I, i32>
-    where
-        I: StepAlgebra<Dep = MockDep> + 'a,
-    {
-        let c = Inc::<I>::NEW;
-        tagless_do! {
-            let fast = c
-                .depend(MockDep { valid: wal_ok, tag: "wal" })
-                .map(|()| 10);
-            let resolved = fast.ifte(move |v| c.pure(v + 5), move || c.pure(99));
-            let memoized = c.memo(slot, move || resolved);
-            do c.depend(MockDep { valid: true, tag: "commit" });
-            base <- memoized;
-            c.pure(base * 2)
+        fn map<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            f: impl FnOnce(A) -> B + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            Expr(EvalRepr(Box::new(move |r| match (this.0.0)(r) {
+                StepEval::Ready(a) => StepEval::Ready(f(a)),
+                StepEval::Rejected => StepEval::Rejected,
+            })))
         }
-    }
 
-    // 1. WAL 有效 -> 走 on_hit (10 + 5 = 15)，乘 2 得 30，slot 写入 15。
-    let mut slot = MockSlot::new();
-    let mut interp = PullInterp {
-        rollbacks: Vec::new(),
-    };
-    let expr = pipeline::<PullInterp>(&mut slot, true);
-    assert_eq!((expr.into_repr().0)(&mut interp), StepEval::Ready(30));
-    assert_eq!(slot.cached, Some(15));
-    assert!(interp.rollbacks.is_empty());
+        fn bind<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            next: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            Expr(EvalRepr(Box::new(move |r| match (this.0.0)(r) {
+                StepEval::Ready(a) => (next(a).0.0)(r),
+                StepEval::Rejected => StepEval::Rejected,
+            })))
+        }
 
-    // 2. 冷槽 + WAL 失效 -> ifte 软截断回退到 fallback (99)，乘 2 得 198。
-    let mut cold = MockSlot::new();
-    let expr2 = pipeline::<PullInterp>(&mut cold, false);
-    assert_eq!((expr2.into_repr().0)(&mut interp), StepEval::Ready(198));
-    assert_eq!(cold.cached, Some(99));
-
-    // 2b. 直接验证 `with_rollback` 回调中的 `&mut Self -> &mut PullInterp` 替换。
-    let c = Inc::<PullInterp>::NEW;
-    let rb_expr = c
-        .depend(MockDep {
-            valid: false,
-            tag: "stale",
-        })
-        .with_rollback(|i| i.rollbacks.push("stale-rollback"));
-    assert_eq!((rb_expr.into_repr().0)(&mut interp), StepEval::Rejected);
-    assert_eq!(interp.rollbacks, vec!["stale-rollback"]);
-
-    // 3. 同一份程序交给 StaticExplain：不修改 slot，且遇 bind/ifte 诚实标记 DynamicContinuation。
-    let mut explain_slot = MockSlot::new();
-    let plan = pipeline::<StaticExplain>(&mut explain_slot, true).into_repr().0;
-    assert_eq!(explain_slot.cached, None);
-    assert_eq!(
-        plan,
-        Plan::Bind(Box::new(Plan::Depend("commit")), "DynamicContinuation")
-    );
-
-    // 验证 delegate_tagless_base! 共享 Repr。
-    let _wrapped: <ExplainWrapper<StaticExplain> as TaglessBase>::Repr<'_, i32> =
-        PlanRepr(Plan::Pure, PhantomData);
-}
-
-// ============================================================================
-// 场景 3：验证 `iter_expr`、`opt_expr`、`guard_fn`、`try_guard_fn`、关联返回类型与同名参数 `expr: u32`
-// ============================================================================
-
-define_algebra! {
-    /// 覆盖 `neomacs-cml` 全量高级参数种类（含 `Self::Time`/`Self::Error`/`&mut Self`）。
-    pub trait CmlLikeAlgebra {
-        ops = CmlLikeOps;
-        expr_ext = CmlLikeExprExt;
-
-        type Time: Copy + Ord;
-        type Error;
-
-        fn never<T>() -> T;
-        fn opt<T>(opt_expr inner: T) -> T;
-        fn choose<T>(iter_expr events: T) -> T;
-        fn at_time<T>(at: Option<Self::Time>, expr: u32, value: T) -> T;
-        fn guard<T>(guard_fn f -> T) -> T;
-        fn try_guard<T>(try_guard_fn f -> T) -> T;
-        postfix fn with_nack(
-            expr this: This,
-            on_nack: impl FnOnce(&mut Self, &'static str) + 'a,
-        ) -> This;
-    }
-}
-
-define_algebra! {
-    /// 验证返回类型为关联类型 `Self::Payload` 并带 `where Self::Payload: 'a`。
-    pub trait SourceLikeAlgebra: CmlLikeAlgebra {
-        ops = SourceLikeOps;
-
-        type Source: Copy + Eq;
-        type Payload;
-
-        fn base(src: Self::Source) -> Self::Payload
-        where
-            Self::Payload: 'a;
-    }
-}
-
-struct MockCml {
-    nacked: Vec<&'static str>,
-}
-
-type MockCmlThunk<'a, T> =
-    Box<dyn FnOnce(&mut MockCml) -> Result<Option<T>, &'static str> + 'a>;
-
-struct MockCmlRepr<'a, T>(MockCmlThunk<'a, T>);
-
-impl TaglessBase for MockCml {
-    type Repr<'a, T: 'a>
-        = MockCmlRepr<'a, T>
-    where
-        Self: 'a;
-}
-
-impl CmlLikeAlgebra for MockCml {
-    type Time = u64;
-    type Error = &'static str;
-
-    fn never<'a, T: 'a>() -> Self::Repr<'a, T> {
-        MockCmlRepr(Box::new(|_| Ok(None)))
-    }
-    fn opt<'a, T: 'a>(inner: Option<Self::Repr<'a, T>>) -> Self::Repr<'a, T> {
-        inner.unwrap_or_else(Self::never)
-    }
-    fn choose<'a, T: 'a>(
-        events: impl IntoIterator<Item = Self::Repr<'a, T>>,
-    ) -> Self::Repr<'a, T> {
-        let list: Vec<_> = events.into_iter().collect();
-        MockCmlRepr(Box::new(move |m| {
-            for ev in list {
-                if let Some(v) = (ev.0)(m)? {
-                    return Ok(Some(v));
+        fn depend<'a>(self, dep: MockDep) -> Expr<'a, Self::ReprF, ()> {
+            Expr(EvalRepr(Box::new(move |_| {
+                if dep.valid {
+                    StepEval::Ready(())
+                } else {
+                    let _ = dep.tag;
+                    StepEval::Rejected
                 }
-            }
-            Ok(None)
-        }))
-    }
-    fn at_time<'a, T: 'a>(at: Option<u64>, expr: u32, value: T) -> Self::Repr<'a, T> {
-        MockCmlRepr(Box::new(move |_| Ok((at.is_some() && expr > 0).then_some(value))))
-    }
-    fn guard<'a, T: 'a>(
-        f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a,
-    ) -> Self::Repr<'a, T> {
-        MockCmlRepr(Box::new(move |m| (f(m).0)(m)))
-    }
-    fn try_guard<'a, T: 'a>(
-        f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, &'static str> + 'a,
-    ) -> Self::Repr<'a, T> {
-        MockCmlRepr(Box::new(move |m| (f(m)?.0)(m)))
-    }
-    fn with_nack<'a, This: 'a>(
-        this: Self::Repr<'a, This>,
-        on_nack: impl FnOnce(&mut Self, &'static str) + 'a,
-    ) -> Self::Repr<'a, This> {
-        MockCmlRepr(Box::new(move |m| {
-            let res = (this.0)(m);
-            if matches!(res, Ok(None) | Err(_)) {
-                on_nack(m, "nacked");
-            }
-            res
-        }))
-    }
-}
+            })))
+        }
 
-impl SourceLikeAlgebra for MockCml {
-    type Source = u8;
-    type Payload = &'static str;
+        fn memo<'a, T: 'a>(
+            self,
+            slot: &'a mut MockSlot<T, MockDep>,
+            make_compute: impl FnOnce() -> Expr<'a, Self::ReprF, T> + 'a,
+        ) -> Expr<'a, Self::ReprF, T>
+        where
+            T: Clone + PartialEq,
+        {
+            Expr(EvalRepr(Box::new(move |r| {
+                if let Some(v) = &slot.cached {
+                    return StepEval::Ready(v.clone());
+                }
+                match (make_compute().0.0)(r) {
+                    StepEval::Ready(v) => {
+                        slot.cached = Some(v.clone());
+                        StepEval::Ready(v)
+                    }
+                    StepEval::Rejected => StepEval::Rejected,
+                }
+            })))
+        }
 
-    fn base<'a>(src: u8) -> Self::Repr<'a, &'static str>
-    where
-        Self::Payload: 'a,
-    {
-        MockCmlRepr(Box::new(move |_| Ok((src == 1).then_some("hit"))))
+        fn with_rollback<'a, T: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, T>,
+            on_rollback: impl FnOnce(&mut PullRunner) + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(EvalRepr(Box::new(move |r| match (this.0.0)(r) {
+                StepEval::Ready(v) => StepEval::Ready(v),
+                StepEval::Rejected => {
+                    on_rollback(r);
+                    StepEval::Rejected
+                }
+            })))
+        }
+
+        fn reject<'a, T: 'a>(self) -> Expr<'a, Self::ReprF, T> {
+            Expr(EvalRepr(Box::new(|_| StepEval::Rejected)))
+        }
+
+        fn ifte<'a, A: 'a, B: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, A>,
+            on_hit: impl FnOnce(A) -> Expr<'a, Self::ReprF, B> + 'a,
+            fallback: impl FnOnce() -> Expr<'a, Self::ReprF, B> + 'a,
+        ) -> Expr<'a, Self::ReprF, B> {
+            Expr(EvalRepr(Box::new(move |r| match (this.0.0)(r) {
+                StepEval::Ready(a) => (on_hit(a).0.0)(r),
+                StepEval::Rejected => (fallback().0.0)(r),
+            })))
+        }
     }
 }
 
 #[test]
-fn cml_like_all_param_kinds_and_self_substitution_work_cleanly() {
-    fn race<'a, I>() -> Expr<'a, I, &'static str>
-    where
-        I: SourceLikeAlgebra<Time = u64, Error = &'static str, Source = u8, Payload = &'static str>
-            + 'a,
-    {
-        let c = Dsl::<I>::NEW;
-        c.guard(move |_| {
-            c.choose([
-                c.opt(None),
-                c.base(0).with_nack(|i, tag| {
-                    let _ = (i, tag);
-                }),
-                c.try_guard(move |_| Ok(c.at_time(Some(42), 1, "deadline-hit"))),
-                c.base(1),
-            ])
-        })
-    }
+fn three_layer_inc_step_with_tagless_do_and_rollback() {
+    assert_eq!(size_of::<PullMod>(), 0);
 
-    let mut m = MockCml { nacked: Vec::new() };
-    let res = (race::<MockCml>().into_repr().0)(&mut m);
-    assert_eq!(res, Ok(Some("deadline-hit")));
+    let mut runner = PullRunner::new();
+    let mut slot = MockSlot::<i32, MockDep>::new();
+    let s = PullMod::NEW;
 
-    // 显式测试 `with_nack` 回调中 `&mut Self -> &mut MockCml` 替换后可正常修改解释器状态。
-    let c = Dsl::<MockCml>::NEW;
-    let err_expr = c
-        .try_guard::<&'static str>(|_| Err("boom"))
-        .with_nack(|m, tag| m.nacked.push(tag));
-    assert_eq!((err_expr.into_repr().0)(&mut m), Err("boom"));
-    assert_eq!(m.nacked, vec!["nacked"]);
+    let res = {
+        let slot_ref = &mut slot;
+        let expr = s.ifte(
+            s.with_rollback(
+                tagless_do!(s;
+                    do s.depend(MockDep { valid: false, tag: "dirty" });
+                    x <- s.pure(10);
+                    s.pure(x + 1)
+                ),
+                |r| r.rollbacks.push("rolled_back_fast_path"),
+            ),
+            move |v| s.pure(v),
+            move || {
+                s.memo(slot_ref, move || {
+                    tagless_do!(s;
+                        let base: i32 = 20;
+                        (a, b) <- s.join(s.pure(base), s.pure(22));
+                        s.pure(a + b)
+                    )
+                })
+            },
+        );
+        runner.run(expr)
+    };
+
+    assert_eq!(res, StepEval::Ready(42));
+    assert_eq!(runner.rollbacks, vec!["rolled_back_fast_path"]);
+    assert_eq!(slot.cached, Some(42));
+}
+
+#[test]
+fn fresh_guard_isolates_unrelated_tagless_scopes() {
+    let v = with_fresh(|g| {
+        let b = g.brand();
+        let x = neomacs_tagless::Branded::new(b, 42i64);
+        x.into_inner(b)
+    });
+    assert_eq!(v, 42);
 }

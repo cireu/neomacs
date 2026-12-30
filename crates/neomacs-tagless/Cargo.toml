@@ -5,9 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Zero-dependency GAT Tagless Final DSL foundation and pure macro_rules! algebra generators for Neomacs"
+description = "Thin Tagless Final DSL combinators built on neomacs-mlmod zero-cost ZST ML modules"
 
 [dependencies]
+neomacs-mlmod.workspace = true
 
 [lints]
 workspace = true

@@ -1,82 +1,71 @@
-//! 零依赖 GAT Tagless Final DSL 底座与纯 `macro_rules!` 代数批量生成宏。
+//! 构建于 [`neomacs_mlmod`] ZST ML 模块系统之上的极薄 Tagless Final DSL 层。
 //!
-//! 为 Neomacs 各类声明式嵌入式 DSL（如事件调度、增量计算、布局与诊断分析）提供统一、
-//! 零运行时开销、零外部依赖的基础设施：
-//! - [`TaglessBase`]：所有 GAT Tagless Final 解释器的最小根契约（仅含 `type Repr<'a, T: 'a>`）；
-//! - [`TaglessInterpreter`]：可选的通用解释执行契约；
-//! - [`Expr`]：`#[repr(transparent)]` 零开销表达式包装，承载 `.map` / `.bind` / `.ifte` 等链式方法；
-//! - [`Dsl`]：0 字节 `Copy` 通用见证句柄（`let d = Dsl::<Interp>::NEW;`），消除 `&mut self` 嵌套借用冲突；
-//! - [`define_algebra!`]：一份代数定义一键生成 GAT Trait、句柄扩展 `Ops` Trait、转发 `impl` 及 `postfix` 后缀链扩展；
-//! - [`tagless_do!`]：消除多层 `.bind(move |x| ...)` 缩进的 `do`-notation 声明宏；
-//! - [`delegate_tagless_base!`]：为装饰器/包装解释器一行透传 [`TaglessBase`]。
+//! 旧版 1451 行 `define_algebra!` 纯 `macro_rules!` TT muncher 已被 `neomacs_mlmod`
+//! 过程宏（`signature!` / `module!` / `sig!` / `mdl!`）彻底替代：
+//! - 代数契约直接用 `signature!` 声明为单一带 `self` / `&self` 的 ML Signature；
+//! - 解释器构造句柄直接是 0 字节 `Copy` ZST 模块 witness（不再需要 `Dsl<I>` 与三套镜像 trait）；
+//! - [`Expr<'a, F, T>`] 仅绑定表示家族 `F: FamilyLt1` 而非具体模块 `S`，
+//!   因此任意 `EndoFunctor`（如 `Optimize<S>`）与原模块 `S` 零转换共享同一表达式类型；
+//! - [`Bound<'a, S, F, T>`] 提供 0 开销局部链式视图（`expr.on(s)` / `.done()`）；
+//! - [`tagless_do!`] 提供面向 ZST witness 的零缩进 `do`-notation 语法糖。
 
-use core::marker::PhantomData;
+#![no_std]
 
-/// 所有 GAT Tagless Final 解释器的最小根契约。
+pub use neomacs_mlmod::{
+    AsBrand, Branded, Compose, ConstFamily, Family1, Family2, FamilyLt1, FamilyLt2, FreshFamily,
+    FreshFamily1, FreshFamily2, FreshFamilyLt2, Guard, IdFamily, InvariantBrand, NeverFamily,
+    UnitFamily, mdl, module, sig, signature, with_fresh, with_fresh_state,
+};
+
+/// 面向 [`FamilyLt1`] 的零开销表达式包装（`#[repr(transparent)]`）。
 ///
-/// 刻意不耦合 `Time` / `Error` / `Dep` 等领域概念，使不同子系统的独立代数能共享同一套
-/// [`Dsl`] 见证句柄与 [`Expr`] 链式基础设施，并支持多解释器自由切换（栈上直求值、
-/// 编译至 `neomacs-cml`、静态/追踪诊断等）。
-pub trait TaglessBase: Sized {
-    /// 解释器的语义域表示（如直接栈值、状态机枚举、闭包或静态计划节点）。
-    type Repr<'a, T: 'a>
-    where
-        Self: 'a;
-}
-
-/// 可选的通用 Tagless Final 解释执行契约：将 [`Expr`] 结算为结果值。
-pub trait TaglessInterpreter: TaglessBase {
-    type EvalError;
-
-    fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, Self::EvalError>
-    where
-        Self: 'a;
-}
-
-/// 面向 [`TaglessBase`] 的零开销表达式包装（`#[repr(transparent)]`）。
-///
-/// 职责专一：将解释器 `Interp` 与逻辑产出类型 `T` 绑定在一起，承载由 [`define_algebra!`]
-/// 生成的后缀链式扩展方法；所有无接收者构造原语统一由 [`Dsl<Interp>`] 提供。
+/// 刻意仅绑定表示家族 `F` 而不绑定具体模块 `S`，使得所有保持 `ReprF = S::ReprF` 的
+/// `EndoFunctor`（以及 `Compose` 管道）都能与原模块零转换自由混拼表达式；
+/// 而生成性 `FreshFamily<'id, F>` 则在编译期严格隔离不同作用域的表达式。
 #[repr(transparent)]
-pub struct Expr<'a, Interp: TaglessBase + 'a, T: 'a>(pub Interp::Repr<'a, T>);
+pub struct Expr<'a, F: FamilyLt1 + 'a, T: 'a>(pub F::Apply<'a, T>);
 
-impl<'a, Interp: TaglessBase + 'a, T: 'a> Expr<'a, Interp, T> {
+impl<'a, F: FamilyLt1 + 'a, T: 'a> Expr<'a, F, T> {
+    /// 从底层语义域表示零开销构造表达式。
     #[inline]
-    pub fn from_repr(repr: Interp::Repr<'a, T>) -> Self {
+    pub fn from_repr(repr: F::Apply<'a, T>) -> Self {
         Self(repr)
     }
 
+    /// 零开销拆包取出底层语义域表示。
     #[inline]
-    pub fn into_repr(self) -> Interp::Repr<'a, T> {
+    pub fn into_repr(self) -> F::Apply<'a, T> {
         self.0
     }
-}
 
-/// 0 字节 `Copy` 的通用 Tagless Final 代数见证句柄（`let d = Dsl::<Interp>::NEW;`）。
-///
-/// 按值 `Copy` 传参，既避免嵌套组合（`d.join(d.memo(...), d.memo(...))`）触发 `&mut self`
-/// 双重借用冲突，又把解释器类型 `Interp` 一次性钉死在 `d` 上，使子树内所有闭包参数自动推导。
-/// 下游领域可直接定义类型别名（例如 `pub type Inc<I> = neomacs_tagless::Dsl<I>;`）。
-pub struct Dsl<Interp>(PhantomData<fn() -> Interp>);
-
-impl<Interp> Copy for Dsl<Interp> {}
-
-impl<Interp> Clone for Dsl<Interp> {
+    /// 临时绑定 0 字节 `Copy` 模块 witness `s` 以启用流畅的点号链式糖（收尾 `.done()` 还原为裸 `Expr`）。
     #[inline]
-    fn clone(&self) -> Self {
-        *self
+    pub fn on<S: Copy>(self, witness: S) -> Bound<'a, S, F, T> {
+        Bound {
+            expr: self,
+            witness,
+        }
     }
 }
 
-impl<Interp> Default for Dsl<Interp> {
-    #[inline]
-    fn default() -> Self {
-        Self::NEW
-    }
+/// 零开销局部链式绑定视图（`S` 为 0 字节 `Copy` ZST 时与 [`Expr<'a, F, T>`] 完全同尺寸）。
+pub struct Bound<'a, S: Copy, F: FamilyLt1 + 'a, T: 'a> {
+    expr: Expr<'a, F, T>,
+    witness: S,
 }
 
-impl<Interp> Dsl<Interp> {
-    pub const NEW: Self = Self(PhantomData);
+impl<'a, S: Copy, F: FamilyLt1 + 'a, T: 'a> Bound<'a, S, F, T> {
+    /// 取出绑定的 0 字节模块 witness。
+    #[inline]
+    pub const fn witness(&self) -> S {
+        self.witness
+    }
+
+    /// 脱壳还原为裸 [`Expr<'a, F, T>`]，供跨 `EndoFunctor` 混拼或交付外部 `Runner` 执行。
+    #[inline]
+    pub fn done(self) -> Expr<'a, F, T> {
+        self.expr
+    }
 }
 
 mod macros;
