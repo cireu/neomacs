@@ -2777,7 +2777,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         request: &WaitRequest,
         mut scratch: WaitWakeScratch,
     ) -> Result<WaitServiceOutcome, Flow> {
-        use self::cml_interp::NonblockingPassInterp;
+        use self::cml_interp::{NonblockingPassInterp, NonblockingPassMod};
         use neomacs_cml::prelude::*;
 
         loop {
@@ -2787,8 +2787,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     request,
                     scratch: &mut scratch,
                 });
-                let c = Cml::<NonblockingPassInterp<NonblockingPassBackend<'_>>>::NEW;
-                // 必须用 `move` 按值捕获 0 字节 `Cml` 见证句柄，避免按引用捕获 `&c` 产生 8 字节堆分配。
+                let c = NonblockingPassMod::<NonblockingPassBackend<'_>>::NEW;
+                // 必须用 `move` 按值捕获 0 字节 ZST 模块 witness，避免按引用捕获产生 8 字节堆分配。
                 let pass_expr = c.guard(move |b| {
                     c.choose([
                         c.opt(b.scratch.after_block_status.is_some().then(|| {
@@ -2817,7 +2817,8 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                         c.opt(b.scratch.process_service.is_some().then(|| {
                             c.choose([
                                 c.base(EventPriority::ProcessIo, PassSrc::TargetTerminated),
-                                c.base(EventPriority::ProcessIo, PassSrc::ProcessIo).with_nack(
+                                c.with_nack(
+                                    c.base(EventPriority::ProcessIo, PassSrc::ProcessIo),
                                     |b, reason| {
                                         b.invalidate_process_scratch(reason);
                                     },
@@ -2995,7 +2996,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
         &mut self,
         request: WaitRequest,
     ) -> Result<WaitCompletion, Flow> {
-        use self::cml_interp::BlockingWaitInterp;
+        use self::cml_interp::{BlockingWaitInterp, BlockingWaitMod};
         use neomacs_cml::prelude::*;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3279,7 +3280,7 @@ impl WaitProcessLoopExt for neovm_eval::emacs_core::eval::Context {
                     .flatten()
                     .and_then(|d| turn_now.checked_add(d));
 
-                    let c = Cml::<BlockingWaitInterp<BlockingWaitCmlBackend<'_>>>::NEW;
+                    let c = BlockingWaitMod::<BlockingWaitCmlBackend<'_>>::NEW;
                     let wait_expr = c.choose([
                         c.base(EventPriority::Critical, BlockWaitSrc::PendingQuitChar),
                         c.base(EventPriority::UserInput, BlockWaitSrc::OsBlock),

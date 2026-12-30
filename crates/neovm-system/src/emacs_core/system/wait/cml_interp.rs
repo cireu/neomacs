@@ -2,7 +2,7 @@
 //!
 //! [`neomacs_cml::EventSync`] 通过 `Event<'a, B, T>` 装箱闭包树支持任意一等事件组合；而在
 //! `wait_reading_process_output` 的两条热路径上，事件源集固定、无捕获型 `.wrap()`、且
-//! `with_nack` / `guard` 均为零大小闭包。本模块直接基于统一的 [`CmlBackend`] 与 [`TaglessBase`]
+//! `with_nack` / `guard` 均为零大小闭包。本模块直接基于统一的 [`CmlBackend`] 与 `neomacs_mlmod::module!`
 //! 提供两个零堆分配特化解释器：
 //! - [`NonblockingPassInterp`]：面向非阻塞轮询（`Time = ()`），将所有 `always` / `deadline`
 //!   代数折叠为单个槽位，所有源臂压入定长栈数组，热路径严格 **0 次堆分配**；
@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use neomacs_cml::{
     CmlAlgebra, CmlBackend, CmlInterpreter, CmlSyncError, EventPriority, Expr, MAX_NACK_SCOPES,
-    NackReason, SourceAlgebra, TaglessBase, WaitStatus,
+    NackReason, SourceAlgebra, WaitStatus, module,
 };
 
 // ============================================================================
@@ -507,181 +507,167 @@ impl<'a, B: CmlBackend<Time = ()> + 'a, T: 'a> PassRepr<'a, B, T> {
     }
 }
 
-impl<B: CmlBackend<Time = ()>> TaglessBase for NonblockingPassInterp<B> {
-    type Repr<'a, T: 'a>
-        = PassRepr<'a, B, T>
-    where
-        Self: 'a;
-}
+module! {
+    /// [`NonblockingPassInterp<B>`] 对应的 0 字节 ZST ML 模块 witness。
+    pub(super) module NonblockingPassMod<B: CmlBackend<Time = ()>> : SourceAlgebra {
+        type Repr<'a, T: 'a> = PassRepr<'a, B, T>;
+        type Host = NonblockingPassInterp<B>;
+        type Time = ();
+        type Error = B::Error;
+        type Source = B::Source;
+        type Payload = B::Payload;
 
-impl<B: CmlBackend<Time = ()>> CmlAlgebra for NonblockingPassInterp<B> {
-    type Time = ();
-    type Error = B::Error;
-
-    #[inline]
-    fn never<'a, T>() -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        PassRepr::Empty
-    }
-
-    #[inline]
-    fn always<'a, T>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        let mut plan = PassInlinePlan::empty();
-        plan.arms[0] = Some(PassArm {
-            priority,
-            nack_mask: 0,
-            kind: PassArmKind::Always,
-        });
-        plan.arm_len = 1;
-        plan.always_val = Some(value);
-        PassRepr::Inline(plan)
-    }
-
-    #[inline]
-    fn deadline<'a, T>(priority: EventPriority, _at: (), value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        // `Time = ()` 下 `now >= ()` 恒成立，故 `deadline` 与 `always` 代数等价。
-        Self::always(priority, value)
-    }
-
-    #[inline]
-    fn choose<'a, T>(events: impl IntoIterator<Item = Self::Repr<'a, T>>) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        enum Acc<'a, B: CmlBackend<Time = ()> + 'a, T: 'a> {
-            Inline(PassInlinePlan<'a, B, T>),
-            Fallback(FallbackEvent<'a, NonblockingPassInterp<B>, B, T>),
+        #[inline]
+        fn never<'a, T: 'a>(self) -> Expr<'a, Self::ReprF, T> {
+            Expr(PassRepr::Empty)
         }
 
-        let mut acc = Acc::Inline(PassInlinePlan::empty());
-        for ev in events {
-            if matches!(ev, PassRepr::Empty) {
-                continue;
+        #[inline]
+        fn always<'a, T: 'a>(
+            self,
+            priority: EventPriority,
+            value: T,
+        ) -> Expr<'a, Self::ReprF, T> {
+            let mut plan = PassInlinePlan::empty();
+            plan.arms[0] = Some(PassArm {
+                priority,
+                nack_mask: 0,
+                kind: PassArmKind::Always,
+            });
+            plan.arm_len = 1;
+            plan.always_val = Some(value);
+            Expr(PassRepr::Inline(plan))
+        }
+
+        #[inline]
+        fn deadline<'a, T: 'a>(
+            self,
+            priority: EventPriority,
+            _at: (),
+            value: T,
+        ) -> Expr<'a, Self::ReprF, T> {
+            // `Time = ()` 下 `now >= ()` 恒成立，故 `deadline` 与 `always` 代数等价。
+            self.always(priority, value)
+        }
+
+        #[inline]
+        fn choose<'a, T: 'a>(
+            self,
+            events: impl IntoIterator<Item = Expr<'a, Self::ReprF, T>>,
+        ) -> Expr<'a, Self::ReprF, T> {
+            enum Acc<'a, B: CmlBackend<Time = ()> + 'a, T: 'a> {
+                Inline(PassInlinePlan<'a, B, T>),
+                Fallback(FallbackEvent<'a, NonblockingPassInterp<B>, B, T>),
             }
-            acc = match (acc, ev) {
-                (Acc::Inline(mut plan), PassRepr::Inline(other)) => match plan.try_merge(other) {
-                    Ok(()) => Acc::Inline(plan),
-                    Err(other) => Acc::Fallback(FallbackEvent::choose_pair(
+
+            let mut acc = Acc::Inline(PassInlinePlan::empty());
+            for ev in events.into_iter().map(Expr::into_repr) {
+                if matches!(ev, PassRepr::Empty) {
+                    continue;
+                }
+                acc = match (acc, ev) {
+                    (Acc::Inline(mut plan), PassRepr::Inline(other)) => match plan.try_merge(other) {
+                        Ok(()) => Acc::Inline(plan),
+                        Err(other) => Acc::Fallback(FallbackEvent::choose_pair(
+                            plan.into_fallback(),
+                            other.into_fallback(),
+                        )),
+                    },
+                    (Acc::Inline(plan), other) => Acc::Fallback(FallbackEvent::choose_pair(
                         plan.into_fallback(),
                         other.into_fallback(),
                     )),
-                },
-                (Acc::Inline(plan), other) => Acc::Fallback(FallbackEvent::choose_pair(
-                    plan.into_fallback(),
-                    other.into_fallback(),
-                )),
-                (Acc::Fallback(fb), other) => {
-                    Acc::Fallback(FallbackEvent::choose_pair(fb, other.into_fallback()))
-                }
-            };
-        }
-
-        match acc {
-            Acc::Inline(plan) if plan.arm_len == 0 && plan.nack0.is_none() => PassRepr::Empty,
-            Acc::Inline(plan) => PassRepr::Inline(plan),
-            Acc::Fallback(fb) => PassRepr::Fallback(fb),
-        }
-    }
-
-    #[inline]
-    fn guard<'a, T>(f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        PassRepr::Guard(Box::new(f))
-    }
-
-    #[inline]
-    fn try_guard<'a, T>(
-        f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, Self::Error> + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        PassRepr::Fallback(FallbackEvent::try_guard(move |interp| {
-            f(interp).map(PassRepr::into_fallback)
-        }))
-    }
-
-    #[inline]
-    fn wrap<'a, This, U>(
-        this: Self::Repr<'a, This>,
-        f: impl FnOnce(This) -> U + 'a,
-    ) -> Self::Repr<'a, U>
-    where
-        Self: 'a,
-        This: 'a,
-        U: 'a,
-    {
-        match this {
-            PassRepr::Empty => PassRepr::Empty,
-            other => PassRepr::Fallback(other.into_fallback().wrap(f)),
-        }
-    }
-
-    #[inline]
-    fn with_nack<'a, This>(
-        this: Self::Repr<'a, This>,
-        on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        match this {
-            PassRepr::Empty => {
-                let mut plan = PassInlinePlan::empty();
-                plan.nack0 = Some(Box::new(on_nack));
-                PassRepr::Inline(plan)
-            }
-            PassRepr::Inline(mut plan) if plan.nack0.is_none() => {
-                let len = usize::from(plan.arm_len);
-                for slot in &mut plan.arms[..len] {
-                    if let Some(arm) = slot {
-                        arm.nack_mask = 1;
+                    (Acc::Fallback(fb), other) => {
+                        Acc::Fallback(FallbackEvent::choose_pair(fb, other.into_fallback()))
                     }
-                }
-                plan.nack0 = Some(Box::new(on_nack));
-                PassRepr::Inline(plan)
+                };
             }
-            other => PassRepr::Fallback(other.into_fallback().with_nack(on_nack)),
+
+            let repr = match acc {
+                Acc::Inline(plan) if plan.arm_len == 0 && plan.nack0.is_none() => PassRepr::Empty,
+                Acc::Inline(plan) => PassRepr::Inline(plan),
+                Acc::Fallback(fb) => PassRepr::Fallback(fb),
+            };
+            Expr(repr)
         }
-    }
-}
 
-impl<B: CmlBackend<Time = ()>> SourceAlgebra for NonblockingPassInterp<B> {
-    type Source = B::Source;
-    type Payload = B::Payload;
+        #[inline]
+        fn guard<'a, T: 'a>(
+            self,
+            f: impl FnOnce(&mut NonblockingPassInterp<B>) -> Expr<'a, Self::ReprF, T> + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(PassRepr::Guard(Box::new(move |host| f(host).into_repr())))
+        }
 
-    #[inline]
-    fn base<'a>(priority: EventPriority, source: Self::Source) -> Self::Repr<'a, Self::Payload>
-    where
-        Self: 'a,
-        Self::Payload: 'a,
-    {
-        let mut plan = PassInlinePlan::empty();
-        plan.arms[0] = Some(PassArm {
-            priority,
-            nack_mask: 0,
-            kind: PassArmKind::Source(source),
-        });
-        plan.arm_len = 1;
-        plan.source_map = Some(|payload| payload);
-        PassRepr::Inline(plan)
+        #[inline]
+        fn try_guard<'a, T: 'a>(
+            self,
+            f: impl FnOnce(&mut NonblockingPassInterp<B>) -> Result<Expr<'a, Self::ReprF, T>, B::Error> + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(PassRepr::Fallback(FallbackEvent::try_guard(move |interp| {
+                f(interp).map(|e| e.into_repr().into_fallback())
+            })))
+        }
+
+        #[inline]
+        fn wrap<'a, This: 'a, U: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            f: impl FnOnce(This) -> U + 'a,
+        ) -> Expr<'a, Self::ReprF, U> {
+            let repr = match this.into_repr() {
+                PassRepr::Empty => PassRepr::Empty,
+                other => PassRepr::Fallback(other.into_fallback().wrap(f)),
+            };
+            Expr(repr)
+        }
+
+        #[inline]
+        fn with_nack<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            on_nack: impl FnOnce(&mut NonblockingPassInterp<B>, NackReason) + 'a,
+        ) -> Expr<'a, Self::ReprF, This> {
+            let repr = match this.into_repr() {
+                PassRepr::Empty => {
+                    let mut plan = PassInlinePlan::empty();
+                    plan.nack0 = Some(Box::new(on_nack));
+                    PassRepr::Inline(plan)
+                }
+                PassRepr::Inline(mut plan) if plan.nack0.is_none() => {
+                    let len = usize::from(plan.arm_len);
+                    for slot in &mut plan.arms[..len] {
+                        if let Some(arm) = slot {
+                            arm.nack_mask = 1;
+                        }
+                    }
+                    plan.nack0 = Some(Box::new(on_nack));
+                    PassRepr::Inline(plan)
+                }
+                other => PassRepr::Fallback(other.into_fallback().with_nack(on_nack)),
+            };
+            Expr(repr)
+        }
+
+        #[inline]
+        fn base<'a>(
+            self,
+            priority: EventPriority,
+            source: B::Source,
+        ) -> Expr<'a, Self::ReprF, B::Payload>
+        where
+            B::Payload: 'a,
+        {
+            let mut plan = PassInlinePlan::empty();
+            plan.arms[0] = Some(PassArm {
+                priority,
+                nack_mask: 0,
+                kind: PassArmKind::Source(source),
+            });
+            plan.arm_len = 1;
+            plan.source_map = Some(|payload| payload);
+            Expr(PassRepr::Inline(plan))
+        }
     }
 }
 
@@ -773,11 +759,17 @@ impl<B: CmlBackend<Time = ()>> NonblockingPassInterp<B> {
 }
 
 impl<B: CmlBackend<Time = ()>> CmlInterpreter for NonblockingPassInterp<B> {
+    type Mod = NonblockingPassMod<B>;
+
     #[inline]
-    fn sync<'a, T>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, CmlSyncError<Self::Error>>
+    fn sync<'a, T: 'a>(
+        &mut self,
+        expr: Expr<'a, NonblockingPassModReprFamily<B>, T>,
+    ) -> Result<T, CmlSyncError<B::Error>>
     where
         Self: 'a,
-        T: 'a,
+        Self::Mod: 'a,
+        NonblockingPassModReprFamily<B>: 'a,
     {
         let mut current = expr.into_repr();
         loop {
@@ -993,187 +985,172 @@ impl<'a, B: CmlBackend + 'a, T: 'a> BlockingRepr<'a, B, T> {
     }
 }
 
-impl<B: CmlBackend> TaglessBase for BlockingWaitInterp<B> {
-    type Repr<'a, T: 'a>
-        = BlockingRepr<'a, B, T>
-    where
-        Self: 'a;
-}
+module! {
+    /// [`BlockingWaitInterp<B>`] 对应的 0 字节 ZST ML 模块 witness。
+    pub(super) module BlockingWaitMod<B: CmlBackend> : SourceAlgebra {
+        type Repr<'a, T: 'a> = BlockingRepr<'a, B, T>;
+        type Host = BlockingWaitInterp<B>;
+        type Time = B::Time;
+        type Error = B::Error;
+        type Source = B::Source;
+        type Payload = B::Payload;
 
-impl<B: CmlBackend> CmlAlgebra for BlockingWaitInterp<B> {
-    type Time = B::Time;
-    type Error = B::Error;
-
-    #[inline]
-    fn never<'a, T>() -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        BlockingRepr::Empty
-    }
-
-    #[inline]
-    fn always<'a, T>(priority: EventPriority, value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        let mut plan = BlockingInlinePlan::empty();
-        plan.arms[0] = Some(BlockingArm {
-            priority,
-            nack_mask: 0,
-            kind: BlockingArmKind::Always(value),
-        });
-        plan.arm_len = 1;
-        BlockingRepr::Inline(plan)
-    }
-
-    #[inline]
-    fn deadline<'a, T>(priority: EventPriority, at: B::Time, value: T) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        let mut plan = BlockingInlinePlan::empty();
-        plan.arms[0] = Some(BlockingArm {
-            priority,
-            nack_mask: 0,
-            kind: BlockingArmKind::Deadline { at, value },
-        });
-        plan.arm_len = 1;
-        BlockingRepr::Inline(plan)
-    }
-
-    #[inline]
-    fn choose<'a, T>(events: impl IntoIterator<Item = Self::Repr<'a, T>>) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        enum Acc<'a, B: CmlBackend + 'a, T: 'a> {
-            Inline(BlockingInlinePlan<'a, B, T>),
-            Fallback(FallbackEvent<'a, BlockingWaitInterp<B>, B, T>),
+        #[inline]
+        fn never<'a, T: 'a>(self) -> Expr<'a, Self::ReprF, T> {
+            Expr(BlockingRepr::Empty)
         }
 
-        let mut acc = Acc::Inline(BlockingInlinePlan::empty());
-        for ev in events {
-            if matches!(ev, BlockingRepr::Empty) {
-                continue;
+        #[inline]
+        fn always<'a, T: 'a>(
+            self,
+            priority: EventPriority,
+            value: T,
+        ) -> Expr<'a, Self::ReprF, T> {
+            let mut plan = BlockingInlinePlan::empty();
+            plan.arms[0] = Some(BlockingArm {
+                priority,
+                nack_mask: 0,
+                kind: BlockingArmKind::Always(value),
+            });
+            plan.arm_len = 1;
+            Expr(BlockingRepr::Inline(plan))
+        }
+
+        #[inline]
+        fn deadline<'a, T: 'a>(
+            self,
+            priority: EventPriority,
+            at: B::Time,
+            value: T,
+        ) -> Expr<'a, Self::ReprF, T> {
+            let mut plan = BlockingInlinePlan::empty();
+            plan.arms[0] = Some(BlockingArm {
+                priority,
+                nack_mask: 0,
+                kind: BlockingArmKind::Deadline { at, value },
+            });
+            plan.arm_len = 1;
+            Expr(BlockingRepr::Inline(plan))
+        }
+
+        #[inline]
+        fn choose<'a, T: 'a>(
+            self,
+            events: impl IntoIterator<Item = Expr<'a, Self::ReprF, T>>,
+        ) -> Expr<'a, Self::ReprF, T> {
+            enum Acc<'a, B: CmlBackend + 'a, T: 'a> {
+                Inline(BlockingInlinePlan<'a, B, T>),
+                Fallback(FallbackEvent<'a, BlockingWaitInterp<B>, B, T>),
             }
-            acc = match (acc, ev) {
-                (Acc::Inline(mut plan), BlockingRepr::Inline(other)) => match plan.try_merge(other)
-                {
-                    Ok(()) => Acc::Inline(plan),
-                    Err(other) => Acc::Fallback(FallbackEvent::choose_pair(
+
+            let mut acc = Acc::Inline(BlockingInlinePlan::empty());
+            for ev in events.into_iter().map(Expr::into_repr) {
+                if matches!(ev, BlockingRepr::Empty) {
+                    continue;
+                }
+                acc = match (acc, ev) {
+                    (Acc::Inline(mut plan), BlockingRepr::Inline(other)) => match plan.try_merge(other) {
+                        Ok(()) => Acc::Inline(plan),
+                        Err(other) => Acc::Fallback(FallbackEvent::choose_pair(
+                            plan.into_fallback(),
+                            other.into_fallback(),
+                        )),
+                    },
+                    (Acc::Inline(plan), other) => Acc::Fallback(FallbackEvent::choose_pair(
                         plan.into_fallback(),
                         other.into_fallback(),
                     )),
-                },
-                (Acc::Inline(plan), other) => Acc::Fallback(FallbackEvent::choose_pair(
-                    plan.into_fallback(),
-                    other.into_fallback(),
-                )),
-                (Acc::Fallback(fb), other) => {
-                    Acc::Fallback(FallbackEvent::choose_pair(fb, other.into_fallback()))
-                }
-            };
-        }
-
-        match acc {
-            Acc::Inline(plan) if plan.arm_len == 0 && plan.nack0.is_none() => BlockingRepr::Empty,
-            Acc::Inline(plan) => BlockingRepr::Inline(plan),
-            Acc::Fallback(fb) => BlockingRepr::Fallback(fb),
-        }
-    }
-
-    #[inline]
-    fn guard<'a, T>(f: impl FnOnce(&mut Self) -> Self::Repr<'a, T> + 'a) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        BlockingRepr::Guard(Box::new(f))
-    }
-
-    #[inline]
-    fn try_guard<'a, T>(
-        f: impl FnOnce(&mut Self) -> Result<Self::Repr<'a, T>, Self::Error> + 'a,
-    ) -> Self::Repr<'a, T>
-    where
-        Self: 'a,
-        T: 'a,
-    {
-        BlockingRepr::Fallback(FallbackEvent::try_guard(move |interp| {
-            f(interp).map(BlockingRepr::into_fallback)
-        }))
-    }
-
-    #[inline]
-    fn wrap<'a, This, U>(
-        this: Self::Repr<'a, This>,
-        f: impl FnOnce(This) -> U + 'a,
-    ) -> Self::Repr<'a, U>
-    where
-        Self: 'a,
-        This: 'a,
-        U: 'a,
-    {
-        match this {
-            BlockingRepr::Empty => BlockingRepr::Empty,
-            other => BlockingRepr::Fallback(other.into_fallback().wrap(f)),
-        }
-    }
-
-    #[inline]
-    fn with_nack<'a, This>(
-        this: Self::Repr<'a, This>,
-        on_nack: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        match this {
-            BlockingRepr::Empty => {
-                let mut plan = BlockingInlinePlan::empty();
-                plan.nack0 = Some(Box::new(on_nack));
-                BlockingRepr::Inline(plan)
-            }
-            BlockingRepr::Inline(mut plan) if plan.nack0.is_none() => {
-                let len = usize::from(plan.arm_len);
-                for slot in &mut plan.arms[..len] {
-                    if let Some(arm) = slot {
-                        arm.nack_mask = 1;
+                    (Acc::Fallback(fb), other) => {
+                        Acc::Fallback(FallbackEvent::choose_pair(fb, other.into_fallback()))
                     }
-                }
-                plan.nack0 = Some(Box::new(on_nack));
-                BlockingRepr::Inline(plan)
+                };
             }
-            other => BlockingRepr::Fallback(other.into_fallback().with_nack(on_nack)),
+
+            let repr = match acc {
+                Acc::Inline(plan) if plan.arm_len == 0 && plan.nack0.is_none() => BlockingRepr::Empty,
+                Acc::Inline(plan) => BlockingRepr::Inline(plan),
+                Acc::Fallback(fb) => BlockingRepr::Fallback(fb),
+            };
+            Expr(repr)
         }
-    }
-}
 
-impl<B: CmlBackend> SourceAlgebra for BlockingWaitInterp<B> {
-    type Source = B::Source;
-    type Payload = B::Payload;
+        #[inline]
+        fn guard<'a, T: 'a>(
+            self,
+            f: impl FnOnce(&mut BlockingWaitInterp<B>) -> Expr<'a, Self::ReprF, T> + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(BlockingRepr::Guard(Box::new(move |host| f(host).into_repr())))
+        }
 
-    #[inline]
-    fn base<'a>(priority: EventPriority, source: Self::Source) -> Self::Repr<'a, Self::Payload>
-    where
-        Self: 'a,
-        Self::Payload: 'a,
-    {
-        let mut plan = BlockingInlinePlan::empty();
-        plan.arms[0] = Some(BlockingArm {
-            priority,
-            nack_mask: 0,
-            kind: BlockingArmKind::Source(source),
-        });
-        plan.arm_len = 1;
-        plan.source_map = Some(|payload| payload);
-        BlockingRepr::Inline(plan)
+        #[inline]
+        fn try_guard<'a, T: 'a>(
+            self,
+            f: impl FnOnce(&mut BlockingWaitInterp<B>) -> Result<Expr<'a, Self::ReprF, T>, B::Error> + 'a,
+        ) -> Expr<'a, Self::ReprF, T> {
+            Expr(BlockingRepr::Fallback(FallbackEvent::try_guard(move |interp| {
+                f(interp).map(|e| e.into_repr().into_fallback())
+            })))
+        }
+
+        #[inline]
+        fn wrap<'a, This: 'a, U: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            f: impl FnOnce(This) -> U + 'a,
+        ) -> Expr<'a, Self::ReprF, U> {
+            let repr = match this.into_repr() {
+                BlockingRepr::Empty => BlockingRepr::Empty,
+                other => BlockingRepr::Fallback(other.into_fallback().wrap(f)),
+            };
+            Expr(repr)
+        }
+
+        #[inline]
+        fn with_nack<'a, This: 'a>(
+            self,
+            this: Expr<'a, Self::ReprF, This>,
+            on_nack: impl FnOnce(&mut BlockingWaitInterp<B>, NackReason) + 'a,
+        ) -> Expr<'a, Self::ReprF, This> {
+            let repr = match this.into_repr() {
+                BlockingRepr::Empty => {
+                    let mut plan = BlockingInlinePlan::empty();
+                    plan.nack0 = Some(Box::new(on_nack));
+                    BlockingRepr::Inline(plan)
+                }
+                BlockingRepr::Inline(mut plan) if plan.nack0.is_none() => {
+                    let len = usize::from(plan.arm_len);
+                    for slot in &mut plan.arms[..len] {
+                        if let Some(arm) = slot {
+                            arm.nack_mask = 1;
+                        }
+                    }
+                    plan.nack0 = Some(Box::new(on_nack));
+                    BlockingRepr::Inline(plan)
+                }
+                other => BlockingRepr::Fallback(other.into_fallback().with_nack(on_nack)),
+            };
+            Expr(repr)
+        }
+
+        #[inline]
+        fn base<'a>(
+            self,
+            priority: EventPriority,
+            source: B::Source,
+        ) -> Expr<'a, Self::ReprF, B::Payload>
+        where
+            B::Payload: 'a,
+        {
+            let mut plan = BlockingInlinePlan::empty();
+            plan.arms[0] = Some(BlockingArm {
+                priority,
+                nack_mask: 0,
+                kind: BlockingArmKind::Source(source),
+            });
+            plan.arm_len = 1;
+            plan.source_map = Some(|payload| payload);
+            Expr(BlockingRepr::Inline(plan))
+        }
     }
 }
 
@@ -1300,11 +1277,17 @@ impl<B: CmlBackend> BlockingWaitInterp<B> {
 }
 
 impl<B: CmlBackend> CmlInterpreter for BlockingWaitInterp<B> {
+    type Mod = BlockingWaitMod<B>;
+
     #[inline]
-    fn sync<'a, T>(&mut self, expr: Expr<'a, Self, T>) -> Result<T, CmlSyncError<Self::Error>>
+    fn sync<'a, T: 'a>(
+        &mut self,
+        expr: Expr<'a, BlockingWaitModReprFamily<B>, T>,
+    ) -> Result<T, CmlSyncError<B::Error>>
     where
         Self: 'a,
-        T: 'a,
+        Self::Mod: 'a,
+        BlockingWaitModReprFamily<B>: 'a,
     {
         let mut current = expr.into_repr();
         loop {
@@ -1486,17 +1469,14 @@ mod tests {
         }
     }
 
-    fn build_nonblocking_pass_program<'a, Interp>() -> Expr<'a, Interp, MockPassEv>
+    fn build_nonblocking_pass_program<'a, M>(c: M) -> Expr<'a, M::ReprF, MockPassEv>
     where
-        Interp: SourceAlgebra<
-                Time = (),
-                Source = MockPassSrc,
-                Payload = MockPassEv,
-                Error = &'static str,
-            > + PassHooks
+        M: SourceAlgebra<Source = MockPassSrc, Payload = MockPassEv>
+            + CmlAlgebra<Time = (), Error = &'static str>
             + 'a,
+        M::Host: PassHooks,
+        M::ReprF: 'a,
     {
-        let c = Cml::<Interp>::NEW;
         c.guard(move |b| {
             let all = b.armed_all();
             c.choose([
@@ -1518,8 +1498,10 @@ mod tests {
                 c.opt(all.then(|| {
                     c.choose([
                         c.base(EventPriority::ProcessIo, MockPassSrc::TargetTerminated),
-                        c.base(EventPriority::ProcessIo, MockPassSrc::ProcessIo)
-                            .with_nack(|b, reason| b.on_process_nack(reason)),
+                        c.with_nack(
+                            c.base(EventPriority::ProcessIo, MockPassSrc::ProcessIo),
+                            |b, reason| b.on_process_nack(reason),
+                        ),
                     ])
                 })),
                 c.opt(all.then(|| {
@@ -1552,16 +1534,18 @@ mod tests {
 
         for (ready, fail) in scenarios {
             let mut default_interp = EventSync(MockPassState::new(ready, fail));
-            let (default_res, (default_calls, _)) =
-                measured(|| default_interp.sync(build_nonblocking_pass_program()));
+            let (default_res, (default_calls, _)) = measured(|| {
+                default_interp.sync(build_nonblocking_pass_program(EventSyncMod::NEW))
+            });
             assert!(
                 default_calls > 0,
                 "default Event interpreter should allocate on 12-arm choose"
             );
 
             let mut fast_interp = NonblockingPassInterp(MockPassState::new(ready, fail));
-            let (fast_res, (fast_calls, fast_bytes)) =
-                measured(|| fast_interp.sync(build_nonblocking_pass_program()));
+            let (fast_res, (fast_calls, fast_bytes)) = measured(|| {
+                fast_interp.sync(build_nonblocking_pass_program(NonblockingPassMod::NEW))
+            });
 
             assert_eq!(fast_res, default_res);
             assert_eq!(fast_interp.0.nacks(), default_interp.0.nacks());
@@ -1575,11 +1559,8 @@ mod tests {
         // never().with_nack(...) 也必须 0 堆分配并触发 NackReason::Closed。
         let mut fast_empty = NonblockingPassInterp(MockPassState::new(None, None));
         let (res, allocs) = measured(|| {
-            let c = Cml::<NonblockingPassInterp<MockPassState>>::NEW;
-            fast_empty.sync(
-                c.never::<MockPassEv>()
-                    .with_nack(|b, r| b.on_process_nack(r)),
-            )
+            let c = NonblockingPassMod::<MockPassState>::NEW;
+            fast_empty.sync(c.with_nack(c.never::<MockPassEv>(), |b, r| b.on_process_nack(r)))
         });
         assert_eq!(res, Err(CmlSyncError::NoArmedEvents));
         assert_eq!(fast_empty.0.nacks(), &[Some(NackReason::Closed)]);
@@ -1676,18 +1657,16 @@ mod tests {
         }
     }
 
-    fn build_blocking_wait_program<'a, Interp>(
+    fn build_blocking_wait_program<'a, M>(
+        c: M,
         deadlines: [Option<u64>; 8],
-    ) -> Expr<'a, Interp, MockBlockTurn>
+    ) -> Expr<'a, M::ReprF, MockBlockTurn>
     where
-        Interp: SourceAlgebra<
-                Time = u64,
-                Source = MockBlockSrc,
-                Payload = MockBlockTurn,
-                Error = &'static str,
-            > + 'a,
+        M: SourceAlgebra<Source = MockBlockSrc, Payload = MockBlockTurn>
+            + CmlAlgebra<Time = u64, Error = &'static str>
+            + 'a,
+        M::ReprF: 'a,
     {
-        let c = Cml::<Interp>::NEW;
         c.choose([
             c.base(EventPriority::Critical, MockBlockSrc::PendingQuitChar),
             c.base(EventPriority::UserInput, MockBlockSrc::OsBlock),
@@ -1805,16 +1784,18 @@ mod tests {
 
         for (now, quit, behavior, deadlines) in cases {
             let mut default_interp = EventSync(MockBlockState::new(now, quit, behavior));
-            let (default_res, (default_calls, _)) =
-                measured(|| default_interp.sync(build_blocking_wait_program(deadlines)));
+            let (default_res, (default_calls, _)) = measured(|| {
+                default_interp.sync(build_blocking_wait_program(EventSyncMod::NEW, deadlines))
+            });
             assert!(
                 default_calls > 0,
                 "default Event interpreter should allocate on 10-arm choose"
             );
 
             let mut fast_interp = BlockingWaitInterp(MockBlockState::new(now, quit, behavior));
-            let (fast_res, (fast_calls, fast_bytes)) =
-                measured(|| fast_interp.sync(build_blocking_wait_program(deadlines)));
+            let (fast_res, (fast_calls, fast_bytes)) = measured(|| {
+                fast_interp.sync(build_blocking_wait_program(BlockingWaitMod::NEW, deadlines))
+            });
 
             assert_eq!(fast_res, default_res);
             assert_eq!(fast_interp.0.last_wait, default_interp.0.last_wait);
@@ -1829,42 +1810,51 @@ mod tests {
     #[test]
     fn specialized_interpreters_fallback_preserves_full_cml_algebra_semantics() {
         // 1. 嵌套多层 with_nack + 捕获型 wrap + 内部 guard：验证 NonblockingPassInterp 与默认 Event 完全等价。
-        fn complex_pass<'a, Interp>(
+        fn complex_pass<'a, M>(
+            c: M,
             prefix: String,
             wrap_hits: Rc<RefCell<usize>>,
-        ) -> Expr<'a, Interp, String>
+        ) -> Expr<'a, M::ReprF, String>
         where
-            Interp: SourceAlgebra<
-                    Time = (),
-                    Source = MockPassSrc,
-                    Payload = MockPassEv,
-                    Error = &'static str,
-                > + PassHooks
+            M: SourceAlgebra<Source = MockPassSrc, Payload = MockPassEv>
+                + CmlAlgebra<Time = (), Error = &'static str>
                 + 'a,
+            M::Host: PassHooks,
+            M::ReprF: 'a,
         {
-            let c = Cml::<Interp>::NEW;
             let hits_loser = Rc::clone(&wrap_hits);
             let hits_outer = Rc::clone(&wrap_hits);
-            let winner_arm = c
-                .base(EventPriority::UserInput, MockPassSrc::AfterBlockStatus)
-                .with_nack(|b, r| b.on_process_nack(r))
-                .wrap(move |ev| format!("{prefix}:{ev:?}"));
-            let loser_arm = c
-                .always(EventPriority::Render, "fallback")
-                .with_nack(|b, r| b.on_process_nack(r))
-                .wrap(move |s| {
-                    *hits_loser.borrow_mut() += 1;
-                    s.to_string()
-                })
-                .with_nack(|b, r| b.on_process_nack(r));
-            let guarded_never = c
-                .guard(move |_| c.never::<String>())
-                .with_nack(|b, r| b.on_process_nack(r));
-            c.choose([winner_arm, loser_arm, guarded_never])
-                .wrap(move |s| {
+            let winner_arm = c.wrap(
+                c.with_nack(
+                    c.base(EventPriority::UserInput, MockPassSrc::AfterBlockStatus),
+                    |b, r| b.on_process_nack(r),
+                ),
+                move |ev| format!("{prefix}:{ev:?}"),
+            );
+            let loser_arm = c.with_nack(
+                c.wrap(
+                    c.with_nack(
+                        c.always(EventPriority::Render, "fallback"),
+                        |b, r| b.on_process_nack(r),
+                    ),
+                    move |s| {
+                        *hits_loser.borrow_mut() += 1;
+                        s.to_string()
+                    },
+                ),
+                |b, r| b.on_process_nack(r),
+            );
+            let guarded_never = c.with_nack(
+                c.guard(move |_| c.never::<String>()),
+                |b, r| b.on_process_nack(r),
+            );
+            c.wrap(
+                c.choose([winner_arm, loser_arm, guarded_never]),
+                move |s| {
                     *hits_outer.borrow_mut() += 1;
                     format!("{s}!")
-                })
+                },
+            )
         }
 
         let hits_default = Rc::new(RefCell::new(0));
@@ -1873,7 +1863,11 @@ mod tests {
             None,
         ));
         let default_out = default_p
-            .sync(complex_pass("p".to_string(), Rc::clone(&hits_default)))
+            .sync(complex_pass(
+                EventSyncMod::NEW,
+                "p".to_string(),
+                Rc::clone(&hits_default),
+            ))
             .unwrap();
 
         let hits_fast = Rc::new(RefCell::new(0));
@@ -1882,7 +1876,11 @@ mod tests {
             None,
         ));
         let fast_out = fast_p
-            .sync(complex_pass("p".to_string(), Rc::clone(&hits_fast)))
+            .sync(complex_pass(
+                NonblockingPassMod::NEW,
+                "p".to_string(),
+                Rc::clone(&hits_fast),
+            ))
             .unwrap();
 
         assert_eq!(fast_out, default_out);
@@ -1900,19 +1898,19 @@ mod tests {
         let nack_log = Rc::new(RefCell::new(Vec::new()));
         let nl1 = Rc::clone(&nack_log);
         let nl2 = Rc::clone(&nack_log);
-        let c = Cml::<BlockingWaitInterp<MockBlockState>>::NEW;
+        let c = BlockingWaitMod::<MockBlockState>::NEW;
         let mut arms = Vec::new();
         for i in 0..14_u64 {
             arms.push(c.deadline(EventPriority::Timer, 100 - i, i));
         }
-        arms.push(
-            c.always(EventPriority::Render, 999)
-                .with_nack(move |_, r| nl1.borrow_mut().push(("render", r))),
-        );
-        arms.push(
-            c.always(EventPriority::Critical, 777)
-                .with_nack(move |_, r| nl2.borrow_mut().push(("critical", r))),
-        );
+        arms.push(c.with_nack(
+            c.always(EventPriority::Render, 999),
+            move |_, r| nl1.borrow_mut().push(("render", r)),
+        ));
+        arms.push(c.with_nack(
+            c.always(EventPriority::Critical, 777),
+            move |_, r| nl2.borrow_mut().push(("critical", r)),
+        ));
         assert_eq!(fast_b.sync(c.choose(arms)).unwrap(), 777);
         assert_eq!(*nack_log.borrow(), vec![("render", NackReason::LostChoice)]);
     }

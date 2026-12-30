@@ -23,6 +23,7 @@ test-support = ["neovm-value/test-support", "neovm-text/test-support", "neovm-ev
 # is unchanged (peer-signed mechanism V1-V6).
 visibility = { version = "0.1.1", optional = true }
 neomacs-cml.workspace = true
+neomacs-mlmod.workspace = true
 neovm-value = { path = "../neovm-value", default-features = false }
 neovm-edit = { path = "../neovm-edit", default-features = false }
 neovm-text = { path = "../neovm-text", default-features = false }
