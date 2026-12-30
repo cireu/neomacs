@@ -65,6 +65,8 @@ pub struct OverlayRenderEntry {
     /// 该 Overlay 携带的渲染/语义域掩码。
     pub domains: OvlDomainMask,
     pub face_bits: u64,
+    /// `font-lock-face` 属性值的 `eq` 身份指纹（Magit 等包在 Overlay 上广泛使用）。
+    pub font_lock_face_bits: u64,
     pub display_bits: u64,
     pub category_bits: u64,
     pub invisible: bool,
@@ -91,6 +93,16 @@ impl OverlayRenderEntry {
             .then_with(|| self.start.cmp(&other.start))
             .then_with(|| other.end.cmp(&self.end))
             .then_with(|| self.serial.cmp(&other.serial))
+    }
+
+    /// 返回该 Overlay 生效的 Face 指纹（显式 `face` 优先于 `font-lock-face`）。
+    #[inline]
+    pub const fn effective_face_bits(&self) -> u64 {
+        if self.face_bits != 0 {
+            self.face_bits
+        } else {
+            self.font_lock_face_bits
+        }
     }
 
     /// 检查本 Overlay 是否对给定窗口（`window_bits`）可见。
@@ -125,6 +137,7 @@ impl OverlayRenderEntry {
             window_bits: None,
             domains: OvlDomainMask::EMPTY,
             face_bits: 0,
+            font_lock_face_bits: 0,
             display_bits: 0,
             category_bits: 0,
             invisible: false,
@@ -147,6 +160,11 @@ impl OverlayRenderEntry {
                     if !val.is_nil() {
                         entry.domains = entry.domains.union(OvlDomainMask::FACE);
                         entry.face_bits = val.bits() as u64;
+                    }
+                } else if sym == syms.font_lock_face {
+                    if !val.is_nil() {
+                        entry.domains = entry.domains.union(OvlDomainMask::FACE);
+                        entry.font_lock_face_bits = val.bits() as u64;
                     }
                 } else if sym == syms.display {
                     if !val.is_nil() {
@@ -201,6 +219,7 @@ impl OverlayRenderEntry {
 
 struct OvlDomainSyms {
     face: SymId,
+    font_lock_face: SymId,
     display: SymId,
     invisible: SymId,
     before_string: SymId,
@@ -215,6 +234,7 @@ fn cached_ovl_domain_syms() -> &'static OvlDomainSyms {
     static SYMS: std::sync::OnceLock<OvlDomainSyms> = std::sync::OnceLock::new();
     SYMS.get_or_init(|| OvlDomainSyms {
         face: intern("face"),
+        font_lock_face: intern("font-lock-face"),
         display: intern("display"),
         invisible: intern("invisible"),
         before_string: intern("before-string"),
@@ -408,6 +428,7 @@ mod tests {
             window_bits: win,
             domains,
             face_bits: serial,
+            font_lock_face_bits: 0,
             display_bits: 0,
             category_bits: 0,
             invisible: false,

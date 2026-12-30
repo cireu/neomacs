@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use neomacs_display_protocol::face::{BasicFaceId, Face, FrameFaceMap};
 use neomacs_display_protocol::font::{CharFontTable, ResolvedFontTable};
+use neomacs_display_protocol::frame_glyphs::FringeSide;
 use neomacs_display_protocol::types::{Color, FaceId, ImageId, Rect};
 use neomacs_display_protocol::{
     ImageFaceFont, ImageGlyphPresentation, ImageSourceRect, PlatformColorMap,
@@ -39,8 +40,8 @@ use crate::display_property::{
 };
 use crate::display_row::face_state::resolved_display_row_face;
 use crate::display_spec::{
-    DisplayImageAscentPolicy, DisplayImageDimensionEnvironment, DisplayImageMargin,
-    DisplayImageSliceSpec, parse_display_image_layout_with_colors,
+    DisplayFringeSide, DisplayImageAscentPolicy, DisplayImageDimensionEnvironment,
+    DisplayImageMargin, DisplayImageSliceSpec, parse_display_image_layout_with_colors,
 };
 use crate::display_when::{DisplayWhenConditions, DisplayWhenLookup};
 use crate::font::metrics::{
@@ -52,8 +53,8 @@ use crate::types::SharedImageCatalog;
 
 use super::body_view::{
     BodyStyleEntry, BodyStylePalette, ByteRangeSegments, ByteRangeStyle, InvisibleByteRange,
-    LineNumberConfig, PointAffix, ResolvedDisplayItem, ResolvedImageRun, ResolvedSpaceSpec,
-    RichSegment, WindowRenderAssets,
+    LineNumberConfig, PointAffix, ResolvedDisplayItem, ResolvedFringeMark, ResolvedImageRun,
+    ResolvedSpaceSpec, RichSegment, WindowRenderAssets,
 };
 
 /// 每个已注册 `FaceId` 的字体选择元数据（用于按需实测该 Face 下的字符字宽与图片字体上下文）。
@@ -231,6 +232,7 @@ impl FrameFaceRegistry {
             bg,
             has_fg,
             has_bg,
+            has_font: differs,
             bold: weight >= 700,
             italic,
             underline: resolved.underline_style != 0,
@@ -844,13 +846,26 @@ pub(crate) fn collect_window_render_assets(
                     hash_lisp_value_bounded(plist)
                 });
             }
-            let direct_face = buf.overlays().overlay_get_named(ov, sym_face);
-            let cat_face = if direct_face.is_none_or(|v| v.is_nil()) {
+            let direct_face = buf
+                .overlays()
+                .overlay_get_named(ov, sym_face)
+                .filter(|v| !v.is_nil())
+                .or_else(|| {
+                    buf.overlays()
+                        .overlay_get_named(ov, sym_font_lock_face)
+                        .filter(|v| !v.is_nil())
+                });
+            let cat_face = if direct_face.is_none() {
                 overlay_category_prop(evaluator, buf, ov, sym_face, sym_category)
+                    .filter(|v| !v.is_nil())
+                    .or_else(|| {
+                        overlay_category_prop(evaluator, buf, ov, sym_font_lock_face, sym_category)
+                            .filter(|v| !v.is_nil())
+                    })
             } else {
                 None
             };
-            if let Some(fv) = direct_face.filter(|v| !v.is_nil()) {
+            if let Some(fv) = direct_face {
                 let bits = fv.bits() as u64;
                 if !registry.palette.by_face_bits.contains_key(&bits)
                     && !assets.extra_faces.contains_key(&bits)
@@ -879,7 +894,7 @@ pub(crate) fn collect_window_render_assets(
                 {
                     viewport_non_default_fids.insert(st.face_id);
                 }
-            } else if let Some(fv) = cat_face.filter(|v| !v.is_nil()) {
+            } else if let Some(fv) = cat_face {
                 let r_start = ov_start.clamp(begv_b, zv_b);
                 let r_end = ov_end.clamp(begv_b, zv_b);
                 if !is_zero_width
@@ -1161,29 +1176,36 @@ pub(crate) fn collect_window_render_assets(
                 if let Some(fv) = val_opt
                     && !fv.is_nil()
                     && full_start < full_end
-                    && let Some(st) = registry.resolve_or_register_face(
-                        fv,
-                        &default_face_clone,
-                        &resolver,
-                        font_metrics.as_deref_mut(),
-                        &mut newly_registered_faces,
-                    )
                 {
-                    if registry
-                        .face_font_specs
-                        .get(&st.face_id)
-                        .is_some_and(|s| s.differs_from_default)
+                    // `ResolvedPropStyle` 已直接投影 `font_lock_face_bits`，这里只需确保非调色板值
+                    // （匿名 plist / 列表 face）登记进 `assets.extra_faces` 并收集异字体 `FaceId`。
+                    let bits = fv.bits() as u64;
+                    if let Some(st) = registry.palette.by_face_bits.get(&bits) {
+                        if registry
+                            .face_font_specs
+                            .get(&st.face_id)
+                            .is_some_and(|s| s.differs_from_default)
+                        {
+                            viewport_non_default_fids.insert(st.face_id);
+                        }
+                    } else if !assets.extra_faces.contains_key(&bits)
+                        && let Some(st) = registry.resolve_or_register_face(
+                            fv,
+                            &default_face_clone,
+                            &resolver,
+                            font_metrics.as_deref_mut(),
+                            &mut newly_registered_faces,
+                        )
                     {
-                        viewport_non_default_fids.insert(st.face_id);
+                        if registry
+                            .face_font_specs
+                            .get(&st.face_id)
+                            .is_some_and(|s| s.differs_from_default)
+                        {
+                            viewport_non_default_fids.insert(st.face_id);
+                        }
+                        assets.extra_faces.insert(bits, st);
                     }
-                    assets.extra_byte_faces.push(ByteRangeStyle {
-                        start_byte: char_to_byte(full_start),
-                        end_byte: char_to_byte(full_end),
-                        is_overlay: false,
-                        priority: (i64::MIN, i64::MIN),
-                        order: 0,
-                        style: st,
-                    });
                 }
                 let next_c = full_end;
                 if next_c <= c {
@@ -1646,6 +1668,13 @@ pub(crate) fn flatten_lisp_string_to_segments(
                             }
                             continue;
                         }
+                        ResolvedDisplayItem::Fringe(mark) => {
+                            if last_display_bits != Some(dbits) {
+                                last_display_bits = Some(dbits);
+                                out.push(RichSegment::Fringe(mark));
+                            }
+                            continue;
+                        }
                         ResolvedDisplayItem::Empty => {
                             last_display_bits = Some(dbits);
                             continue;
@@ -1704,6 +1733,7 @@ fn prefix_value_to_segments(
             ResolvedDisplayItem::Image(img) => vec![RichSegment::Image(img)],
             ResolvedDisplayItem::Space(spec) => vec![RichSegment::Space { spec, style: None }],
             ResolvedDisplayItem::String(segs) => segs.to_vec(),
+            ResolvedDisplayItem::Fringe(mark) => vec![RichSegment::Fringe(mark)],
             ResolvedDisplayItem::Modifiers { .. } | ResolvedDisplayItem::Empty => Vec::new(),
         };
     }
@@ -1780,9 +1810,44 @@ pub(crate) fn resolve_display_value(
             )
         }
         Some(DisplayReplacementProperty::Media(_)) => Some(ResolvedDisplayItem::Empty),
-        Some(DisplayReplacementProperty::Fringe(_) | DisplayReplacementProperty::Margin(_)) => {
-            Some(ResolvedDisplayItem::Empty)
+        Some(DisplayReplacementProperty::Fringe(layout)) => {
+            // 严格对齐 GNU `src/xdisp.c` (`handle_single_display_spec`) 与 `src/fringe.c`
+            // (`draw_fringe_bitmap_1`)：从 `fringe-bitmap-registry` 解析位图索引，并依次在
+            // `fringe` 基础 Face 上派生 `spec FACE` > `set-fringe-bitmap-face` > `fringe`。
+            let Some((index, bitmap)) = env.evaluator.fringe_bitmap_for_symbol(layout.bitmap)
+            else {
+                return Some(ResolvedDisplayItem::Empty);
+            };
+            if index > u32::from(u16::MAX) {
+                return Some(ResolvedDisplayItem::Empty);
+            }
+            let fringe_sym = Value::symbol("fringe");
+            let fringe_base = env
+                .resolver
+                .resolve_face_from_value(&fringe_sym)
+                .unwrap_or_else(|| registry.default_resolved.clone());
+            let derived = layout
+                .face
+                .and_then(|fv| env.resolver.resolve_face_value_over(&fringe_base, &fv))
+                .or_else(|| {
+                    bitmap.face.as_deref().and_then(|name| {
+                        let sym = Value::from_sym_id(intern(name));
+                        env.resolver.resolve_face_value_over(&fringe_base, &sym)
+                    })
+                })
+                .unwrap_or(fringe_base);
+            let side = match layout.side {
+                DisplayFringeSide::Left => FringeSide::Left,
+                DisplayFringeSide::Right => FringeSide::Right,
+            };
+            Some(ResolvedDisplayItem::Fringe(ResolvedFringeMark {
+                side,
+                bitmap_index: index as u16,
+                fg: FrameFaceRegistry::pixel_to_color(derived.fg),
+                bg: FrameFaceRegistry::pixel_to_color(derived.bg),
+            }))
         }
+        Some(DisplayReplacementProperty::Margin(_)) => Some(ResolvedDisplayItem::Empty),
         None => {
             let m = classified.modifiers();
             if m.raise.is_some() || m.height.is_some() || m.space_width.is_some() {
@@ -2231,6 +2296,7 @@ fn hash_style_entry(st: &BodyStyleEntry, h: &mut FxHasher) {
     st.bg.a.to_bits().hash(h);
     st.has_fg.hash(h);
     st.has_bg.hash(h);
+    st.has_font.hash(h);
     st.bold.hash(h);
     st.italic.hash(h);
     st.underline.hash(h);
@@ -2306,6 +2372,19 @@ fn hash_resolved_display_item_into(item: &ResolvedDisplayItem, h: &mut FxHasher)
             3u8.hash(h);
             hash_rich_segments(segs, h);
         }
+        ResolvedDisplayItem::Fringe(mark) => {
+            6u8.hash(h);
+            (mark.side as u8).hash(h);
+            mark.bitmap_index.hash(h);
+            mark.fg.r.to_bits().hash(h);
+            mark.fg.g.to_bits().hash(h);
+            mark.fg.b.to_bits().hash(h);
+            mark.fg.a.to_bits().hash(h);
+            mark.bg.r.to_bits().hash(h);
+            mark.bg.g.to_bits().hash(h);
+            mark.bg.b.to_bits().hash(h);
+            mark.bg.a.to_bits().hash(h);
+        }
         ResolvedDisplayItem::Modifiers {
             raise_factor,
             height_factor,
@@ -2362,6 +2441,19 @@ fn hash_rich_segments(segs: &[RichSegment], h: &mut FxHasher) {
                 if let Some(st) = style {
                     hash_style_entry(st, h);
                 }
+            }
+            RichSegment::Fringe(mark) => {
+                4u8.hash(h);
+                (mark.side as u8).hash(h);
+                mark.bitmap_index.hash(h);
+                mark.fg.r.to_bits().hash(h);
+                mark.fg.g.to_bits().hash(h);
+                mark.fg.b.to_bits().hash(h);
+                mark.fg.a.to_bits().hash(h);
+                mark.bg.r.to_bits().hash(h);
+                mark.bg.g.to_bits().hash(h);
+                mark.bg.b.to_bits().hash(h);
+                mark.bg.a.to_bits().hash(h);
             }
         }
     }

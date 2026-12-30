@@ -16,8 +16,9 @@ use neomacs_display_protocol::font::{
 };
 use neomacs_display_protocol::frame_chrome::PresentationId;
 use neomacs_display_protocol::frame_glyphs::{
-    DisplaySlotId, GlyphRowRole, LineNumberFieldWidth, PhysCursor, PresentedCellOrigin,
-    PresentedWindowGeometry, PresentedWindowRegions, WindowCursor, WindowInfo,
+    DisplaySlotId, FringeBitmapData, FringeBitmapKind, FringeSide, GlyphRowRole,
+    LineNumberFieldWidth, PhysCursor, PresentedCellOrigin, PresentedWindowGeometry,
+    PresentedWindowRegions, WindowCursor, WindowInfo,
 };
 use neomacs_display_protocol::glyph_matrix::{
     CursorItem, CursorItemRole, FrameDisplayState, FringeBitmapTable,
@@ -27,8 +28,8 @@ use neomacs_display_protocol::presented_frame::{ParentFrameRect, PresentedFrameP
 use neomacs_display_protocol::presented_pointer::PresentedResizeEdge;
 use neomacs_display_protocol::scene_ir::{
     ActiveDynamicSurfaces, DecorationPrimitive, DecorationStyle, FrameScene, FrameSceneResources,
-    ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives, RowSceneId, RowSceneNode,
-    SceneBuildStats, SceneTextGlyph, WindowSceneNode,
+    FringePrimitive, ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives, RowSceneId,
+    RowSceneNode, SceneBuildStats, SceneTextGlyph, WindowSceneNode,
 };
 use neomacs_display_protocol::types::{
     Color, DisplayFrameId, DisplayWindowId, FaceId, ImageId, Point, Rect, Size,
@@ -1474,7 +1475,7 @@ impl XdispSceneComposer {
                                         spec.text_body.width,
                                         row_h,
                                     );
-                                    let row_node = RowSceneNode::from_local_subscene(
+                                    let mut row_node = RowSceneNode::from_local_subscene(
                                         RowSceneId {
                                             window_id: spec.display_window_id,
                                             role: GlyphRowRole::Text,
@@ -1486,6 +1487,50 @@ impl XdispSceneComposer {
                                         &line.local_primitives,
                                         Arc::clone(&line.sub_scene),
                                     );
+                                    if line.left_fringe.is_some() || line.right_fringe.is_some() {
+                                        let fringe_clip = Some(Rect::new(
+                                            spec.outer_bounds.x,
+                                            spec.text_body.y,
+                                            spec.outer_bounds.width,
+                                            spec.text_body.height,
+                                        ));
+                                        if let Some(lf) = line.left_fringe
+                                            && let Some(lf_rect) = spec.left_fringe_rect
+                                        {
+                                            row_node.primitives.fringes.push(FringePrimitive {
+                                                bounds: Rect::new(
+                                                    lf_rect.x,
+                                                    cur_y,
+                                                    lf_rect.width,
+                                                    row_h,
+                                                ),
+                                                clip_rect: fringe_clip,
+                                                bitmap_index: lf.bitmap_index,
+                                                fg: lf.fg,
+                                                bg: lf.bg,
+                                                side: FringeSide::Left,
+                                                kind: FringeBitmapKind::RowBitmap,
+                                            });
+                                        }
+                                        if let Some(rf) = line.right_fringe
+                                            && let Some(rf_rect) = spec.right_fringe_rect
+                                        {
+                                            row_node.primitives.fringes.push(FringePrimitive {
+                                                bounds: Rect::new(
+                                                    rf_rect.x,
+                                                    cur_y,
+                                                    rf_rect.width,
+                                                    row_h,
+                                                ),
+                                                clip_rect: fringe_clip,
+                                                bitmap_index: rf.bitmap_index,
+                                                fg: rf.fg,
+                                                bg: rf.bg,
+                                                side: FringeSide::Right,
+                                                kind: FringeBitmapKind::RowBitmap,
+                                            });
+                                        }
+                                    }
 
                                     // 收集本行活跃动图 ID
                                     for &img_id in &line.animated_images {
@@ -2115,7 +2160,23 @@ impl XdispSceneComposer {
         stats.reused_rows = reused_rows_scene as usize;
         stats.relaid_body_rows = relaid_body_rows_scene as usize;
 
-        // 7. 增量补齐本帧新出现的 ASCII / CJK / Emoji 精确字体表项（稳态帧 0 开销）
+        // 7. 增量补齐本帧新出现的 ASCII / CJK / Emoji 精确字体表项（稳态帧 0 开销），并导出用户 Fringe 位图
+        let mut fringe_bitmaps = FringeBitmapTable::default();
+        for (index, bitmap) in evaluator.fringe_bitmap_registry().iter_indexed() {
+            if index > u32::from(u16::MAX) {
+                continue;
+            }
+            fringe_bitmaps.insert(
+                index as u16,
+                FringeBitmapData {
+                    bits: bitmap.bits.clone(),
+                    width: bitmap.width,
+                    height: bitmap.height,
+                    period: bitmap.period,
+                    align: bitmap.align.as_u8(),
+                },
+            );
+        }
         let (resources, faces_clone, fonts_clone, char_fonts_clone) = {
             let cached = self.palette_cache.get_mut(&frame_id)?;
             if !new_ascii_by_face.is_empty() || !new_non_ascii.is_empty() {
@@ -2148,7 +2209,7 @@ impl XdispSceneComposer {
                 fonts: fonts_c.clone(),
                 char_fonts: char_fonts_c.clone(),
                 shaped_clusters: ShapedClusterTable::default(),
-                fringe_bitmaps: FringeBitmapTable::default(),
+                fringe_bitmaps: fringe_bitmaps.clone(),
             });
             (res, faces_c, fonts_c, char_fonts_c)
         };
@@ -2219,6 +2280,7 @@ impl XdispSceneComposer {
         meta_state.faces = faces_clone;
         meta_state.fonts = fonts_clone;
         meta_state.char_fonts = char_fonts_clone;
+        meta_state.fringe_bitmaps = fringe_bitmaps;
         meta_state.window_infos = window_infos;
         meta_state.cursors = state_cursors;
         meta_state.phys_cursor = phys_cursor;
@@ -2523,6 +2585,7 @@ pub(super) fn build_frame_palette(
         bg: pixel_to_color(default_resolved.bg),
         has_fg: true,
         has_bg: true,
+        has_font: false,
         bold: default_resolved.font_weight >= 700,
         italic: default_resolved.font_slant.is_italic(),
         underline: default_resolved.underline_style != 0,
@@ -3236,6 +3299,11 @@ fn hash_chrome_segments(segments: &[RichSegment], base_style: &BodyStyleEntry) -
                     st.bg.r.to_bits().hash(&mut h);
                 }
             }
+            RichSegment::Fringe(mark) => {
+                4u8.hash(&mut h);
+                (mark.side as u8).hash(&mut h);
+                mark.bitmap_index.hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -3417,6 +3485,7 @@ pub(super) fn build_empty_buffer_affix_rows(
                     }
                     x += adv;
                 }
+                RichSegment::Fringe(_) => {}
             }
         }
     }
@@ -3686,6 +3755,7 @@ fn build_rich_chrome_row_node(
                 }
                 x += clamped_adv;
             }
+            RichSegment::Fringe(_) => {}
         }
     }
 
@@ -4276,6 +4346,263 @@ mod tests {
                 Some(WindowPresentationSnapshot::GeometryOnly(_))
             ),
             "非活跃 echo minibuffer 必须以 GeometryOnly 登记，避免点击 echo 区误映射到 minibuffer 缓冲位置"
+        );
+    }
+
+    #[test]
+    fn prepare_frame_scene_magit_section_highlight_fringe_and_collapsed_child_isolation() {
+        let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+        let buf = eval.buffer_manager_mut().create_buffer("*magit-sec-test*");
+        let _ = eval.switch_current_buffer(buf);
+        let frame_id = eval
+            .frame_manager_mut()
+            .create_frame("xdisp-magit-test", 480, 240, buf);
+        {
+            let f = eval.frame_manager_mut().get_mut(frame_id).unwrap();
+            f.char_width = 8.0;
+            f.char_height = 16.0;
+            f.font_pixel_size = 16.0;
+            f.set_window_system(Some(Value::symbol("neomacs")));
+        }
+
+        // 模拟真实 magit-section 渲染模式：
+        // - text-property `font-lock-face` 用于标题(bold)与 diff(+行带 :extend t)
+        // - overlay `font-lock-face` 用于高亮当前节(:background :extend t，无 :foreground/:weight)
+        // - 高优先级 cons priority `(nil . 9)` selection overlay 仅改前景色
+        // - `before-string` 带 `(left-fringe BITMAP fringe)` 渲染折叠/展开箭头
+        // - 折叠父节以 `invisible t` 隐藏其子节；子节起点自带 `before-string` fringe 箭头不得泄漏
+        eval.eval_str(
+            r##"(progn
+                 (internal-make-lisp-face 'test-magit-heading)
+                 (internal-set-lisp-face-attribute 'test-magit-heading :foreground "#b8860b" 0)
+                 (internal-set-lisp-face-attribute 'test-magit-heading :weight 'bold 0)
+                 (internal-make-lisp-face 'test-magit-diff-add)
+                 (internal-set-lisp-face-attribute 'test-magit-diff-add :foreground "#228b22" 0)
+                 (internal-set-lisp-face-attribute 'test-magit-diff-add :background "#eeffee" 0)
+                 (internal-set-lisp-face-attribute 'test-magit-diff-add :extend t 0)
+                 (internal-make-lisp-face 'test-magit-hl)
+                 (internal-set-lisp-face-attribute 'test-magit-hl :background "#ebebeb" 0)
+                 (internal-set-lisp-face-attribute 'test-magit-hl :extend t 0)
+                 (internal-make-lisp-face 'test-magit-sel)
+                 (internal-set-lisp-face-attribute 'test-magit-sel :foreground "#8b4c39" 0)
+                 (define-fringe-bitmap 'test-magit-right [#b01000000 #b01100000 #b01110000 #b01100000 #b01000000])
+                 (define-fringe-bitmap 'test-magit-down  [#b00000000 #b11111000 #b01110000 #b00100000 #b00000000])
+                 (make-local-variable 'buffer-invisibility-spec)
+                 (setq buffer-invisibility-spec t)
+                 (erase-buffer)
+                 (let ((p0 (point)))
+                   (insert (propertize "Unstaged changes (1)\n" 'font-lock-face 'test-magit-heading))
+                   (let ((p1 (point)))
+                     (insert (propertize "+added line\n" 'font-lock-face 'test-magit-diff-add))
+                     (let ((p2 (point)))
+                       (insert (propertize "Staged changes (1)\n" 'font-lock-face 'test-magit-heading))
+                       (let ((p3 (point)))
+                         (insert "  hidden-child.rs\n")
+                         (let ((p4 (point)))
+                           (insert (propertize "Recent commits\n" 'font-lock-face 'test-magit-heading))
+                           (let ((p5 (point)))
+                             (setq test-magit-r4-start p4
+                                   test-magit-r4-end p5)
+                             ;; 展开节行0 + 行1 的 highlight overlay（使用 font-lock-face）
+                             (setq test-magit-ov-hl (make-overlay p0 p2))
+                             (overlay-put test-magit-ov-hl 'font-lock-face 'test-magit-hl)
+                             ;; 标题选中叠加 overlay（cons 优先级）
+                             (let ((ov-sel (make-overlay p0 p1)))
+                               (overlay-put ov-sel 'priority '(nil . 9))
+                               (overlay-put ov-sel 'font-lock-face 'test-magit-sel))
+                             ;; 展开节行0 的下箭头 fringe indicator
+                             (let ((ov-f0 (make-overlay p0 p1)))
+                               (overlay-put ov-f0 'before-string
+                                            (propertize "fringe" 'display '(left-fringe test-magit-down fringe))))
+                             ;; 折叠节行2 的右箭头 fringe indicator
+                             (let ((ov-f2 (make-overlay p2 p3)))
+                               (overlay-put ov-f2 'before-string
+                                            (propertize "fringe" 'display '(left-fringe test-magit-right fringe))))
+                             ;; 折叠节内容行3 不可见 overlay
+                             (let ((ov-inv (make-overlay p3 p4)))
+                               (overlay-put ov-inv 'invisible t))
+                             ;; 被隐藏的子节行3 起点带有下箭头 fringe（折叠时绝对禁止泄漏）
+                             (let ((ov-child-f (make-overlay p3 p4)))
+                               (overlay-put ov-child-f 'before-string
+                                            (propertize "fringe" 'display '(left-fringe test-magit-down fringe))))))))))
+                 (goto-char (point-min)))"##,
+        )
+        .expect("setup magit section buffer");
+
+        let idx_right = eval
+            .fringe_bitmap_for_symbol(Value::symbol("test-magit-right"))
+            .expect("test-magit-right registered")
+            .0 as u16;
+        let idx_down = eval
+            .fringe_bitmap_for_symbol(Value::symbol("test-magit-down"))
+            .expect("test-magit-down registered")
+            .0 as u16;
+
+        let mut wm = WindowManager::new(None);
+        let mut composer = XdispSceneComposer::new();
+        let mut font_metrics = FontMetricsService::new();
+        let prepared = composer
+            .prepare_frame_scene(
+                &mut eval,
+                &mut wm,
+                &mut font_metrics,
+                FontSizing::native_gui(),
+                frame_id,
+            )
+            .expect("prepare_frame_scene for magit section");
+        let scene = prepared.sealed.prebuilt_scene().expect("prebuilt FrameScene");
+
+        // A. FrameSceneResources 必须导出自定义 fringe 位图
+        assert!(
+            scene.resources.fringe_bitmaps.contains_key(&idx_right)
+                && scene.resources.fringe_bitmaps.contains_key(&idx_down),
+            "FrameSceneResources.fringe_bitmaps 必须包含 define-fringe-bitmap 注册的位图"
+        );
+
+        let main_win = &scene.windows[0];
+        let row_text = |r: &RowSceneNode| -> String {
+            r.primitives.text_glyphs.iter().map(|g| g.ch).collect()
+        };
+        assert_eq!(
+            main_win.body_rows.len(),
+            4,
+            "折叠后应渲染 4 个可见正文行，实际 rows={:?}",
+            main_win
+                .body_rows
+                .iter()
+                .map(|r| row_text(r))
+                .collect::<Vec<_>>()
+        );
+        assert!(row_text(&main_win.body_rows[0]).starts_with("Unstaged"));
+        assert!(row_text(&main_win.body_rows[1]).starts_with("+added"));
+        assert!(row_text(&main_win.body_rows[2]).starts_with("Staged"));
+        assert!(row_text(&main_win.body_rows[3]).starts_with("Recent"));
+
+        let hl_color = Color::from_pixel(0x00EB_EBEB);
+        let sel_fg = Color::from_pixel(0x008B_4C39);
+        let diff_fg = Color::from_pixel(0x0022_8B22);
+        let diff_bg = Color::from_pixel(0x00EE_FFEE);
+        let approx_col = |a: Color, b: Color| -> bool {
+            (a.r - b.r).abs() < 0.02
+                && (a.g - b.g).abs() < 0.02
+                && (a.b - b.b).abs() < 0.02
+        };
+
+        // B1. 行 0：highlight 背景延展至右边界 + selection 前景 + 标题 bold 字重不被冲掉
+        let r0 = &main_win.body_rows[0];
+        assert!(
+            r0.primitives.bg_quads.iter().any(|q| {
+                approx_col(q.fill_color, hl_color)
+                    && q.bounds.right() >= main_win.body_clip.right() - 1.0
+            }),
+            "行 0 必须带 #ebebeb 且 :extend t 铺满整行，bg_quads={:?}",
+            r0.primitives.bg_quads
+        );
+        let g0 = &r0.primitives.text_glyphs[0];
+        assert!(
+            approx_col(g0.fg, sel_fg),
+            "行 0 前景色应为高优先级 selection overlay 的 #8b4c39，实际={:?}",
+            g0.fg
+        );
+        assert!(
+            g0.overstrike,
+            "行 0 标题必须保留 bold 标记"
+        );
+        let f0 = scene
+            .resources
+            .faces
+            .get(&g0.face_id)
+            .expect("row 0 face exists");
+        assert!(
+            f0.font_weight >= 700,
+            "行 0 标题 face_id={:?} 的字重必须保持 >= 700，不得被无字重的高亮/选区 overlay 覆写为 regular (实际={})",
+            g0.face_id,
+            f0.font_weight
+        );
+
+        // B2. 行 1：highlight 背景覆写 diff 原背景并延展至右边界，但保留 diff 绿色前景
+        let r1 = &main_win.body_rows[1];
+        assert!(
+            r1.primitives.bg_quads.iter().any(|q| {
+                approx_col(q.fill_color, hl_color)
+                    && q.bounds.right() >= main_win.body_clip.right() - 1.0
+            }),
+            "行 1 必须被高亮 overlay 的 #ebebeb 覆写并延展至右边界，bg_quads={:?}",
+            r1.primitives.bg_quads
+        );
+        let g1 = &r1.primitives.text_glyphs[0];
+        assert!(
+            approx_col(g1.fg, diff_fg),
+            "行 1 diff 前景色必须保留绿色 #228b22，实际={:?}",
+            g1.fg
+        );
+
+        // C. Fringe 位图及折叠子节隔离
+        assert_eq!(
+            r0.primitives.fringes.len(),
+            1,
+            "展开节行 0 应有 1 个左侧下箭头 fringe"
+        );
+        assert_eq!(r0.primitives.fringes[0].bitmap_index, idx_down);
+        assert_eq!(
+            r0.primitives.fringes[0].side,
+            neomacs_display_protocol::frame_glyphs::FringeSide::Left
+        );
+        assert!(
+            r0.primitives.fringes[0].bounds.x < main_win.body_clip.x,
+            "左 fringe 应位于 body_clip 左侧 fringe 列中"
+        );
+
+        let r2 = &main_win.body_rows[2];
+        assert_eq!(
+            r2.primitives.fringes.len(),
+            1,
+            "折叠父节行 2 应仅有自身的右箭头 fringe，不得被隐藏子节覆盖"
+        );
+        assert_eq!(r2.primitives.fringes[0].bitmap_index, idx_right);
+
+        let r3 = &main_win.body_rows[3];
+        assert!(
+            r3.primitives.fringes.is_empty(),
+            "折叠区之后的可见行 3 不得泄漏隐藏子节的 fringe，实际={:?}",
+            r3.primitives.fringes
+        );
+
+        // D. 将 highlight overlay 移动到行 3 (Recent commits)，验证 WAL OvlDomainMask::FACE 增量更新
+        eval.eval_str("(move-overlay test-magit-ov-hl test-magit-r4-start test-magit-r4-end)")
+            .expect("move highlight overlay");
+        let prepared2 = composer
+            .prepare_frame_scene(
+                &mut eval,
+                &mut wm,
+                &mut font_metrics,
+                FontSizing::native_gui(),
+                frame_id,
+            )
+            .expect("prepare_frame_scene after moving highlight");
+        let win2 = &prepared2
+            .sealed
+            .prebuilt_scene()
+            .expect("prebuilt FrameScene 2")
+            .windows[0];
+        let r1_after = &win2.body_rows[1];
+        assert!(
+            r1_after
+                .primitives
+                .bg_quads
+                .iter()
+                .any(|q| approx_col(q.fill_color, diff_bg)),
+            "移走高亮 overlay 后，行 1 应恢复 diff 浅绿背景 #eeffee，实际={:?}",
+            r1_after.primitives.bg_quads
+        );
+        let r3_after = &win2.body_rows[3];
+        assert!(
+            r3_after.primitives.bg_quads.iter().any(|q| {
+                approx_col(q.fill_color, hl_color)
+                    && q.bounds.right() >= win2.body_clip.right() - 1.0
+            }),
+            "移入高亮 overlay 后，行 3 应获得 #ebebeb 整行高亮背景，实际={:?}",
+            r3_after.primitives.bg_quads
         );
     }
 }

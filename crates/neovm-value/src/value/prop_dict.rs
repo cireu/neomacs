@@ -63,6 +63,8 @@ pub struct ResolvedPropStyle {
     pub read_only: bool,
     /// `face` 属性值的 `eq` 身份指纹（用于跨快照快速判同与缓存键，不解引用 GC 堆）。
     pub face_bits: u64,
+    /// `font-lock-face` 属性值的 `eq` 身份指纹（供 `face` 为空时按 GNU 规则回退）。
+    pub font_lock_face_bits: u64,
     /// `display` 属性值的 `eq` 身份指纹。
     pub display_bits: u64,
 }
@@ -76,8 +78,19 @@ impl ResolvedPropStyle {
         invisible: false,
         read_only: false,
         face_bits: 0,
+        font_lock_face_bits: 0,
         display_bits: 0,
     };
+
+    /// 按 GNU 显示优先级返回生效的文本 Face 指纹（显式 `face` 优先于 `font-lock-face`）。
+    #[inline]
+    pub const fn effective_face_bits(self) -> u64 {
+        if self.face_bits != 0 {
+            self.face_bits
+        } else {
+            self.font_lock_face_bits
+        }
+    }
 
     /// 从规范有序 `(key, value)` 序列提取窗口无关的纯值渲染投影。
     pub fn from_pairs(pairs: &[(Value, Value)]) -> Self {
@@ -92,6 +105,11 @@ impl ResolvedPropStyle {
                     out.domains |= prop_domain::FACE;
                     if !v.is_nil() {
                         out.face_bits = v.bits() as u64;
+                    }
+                } else if sym == syms.font_lock_face {
+                    out.domains |= prop_domain::FACE;
+                    if !v.is_nil() {
+                        out.font_lock_face_bits = v.bits() as u64;
                     }
                 } else if sym == syms.display {
                     out.domains |= prop_domain::DISPLAY;
@@ -150,6 +168,7 @@ impl ResolvedPropStyle {
 
 struct PropDomainSyms {
     face: crate::intern::SymId,
+    font_lock_face: crate::intern::SymId,
     display: crate::intern::SymId,
     invisible: crate::intern::SymId,
     syntax_table: crate::intern::SymId,
@@ -164,6 +183,7 @@ fn cached_prop_domain_syms() -> &'static PropDomainSyms {
     static SYMS: std::sync::OnceLock<PropDomainSyms> = std::sync::OnceLock::new();
     SYMS.get_or_init(|| PropDomainSyms {
         face: intern("face"),
+        font_lock_face: intern("font-lock-face"),
         display: intern("display"),
         invisible: intern("invisible"),
         syntax_table: intern("syntax-table"),

@@ -565,7 +565,6 @@ impl SubScene {
             + prims.border_quads.len()
             + prims.images.len()
             + prims.external_textures.len()
-            + prims.fringes.len()
             + prims.decoration_quads.len()
             + prims.decorations.len()
             + 2;
@@ -597,11 +596,9 @@ impl SubScene {
                 ext, ox, oy,
             ))));
         }
-        for &fr in &prims.fringes {
-            kids.push(push(SceneNode::Texture(TextureNode::from_fringe_shifted(
-                &fr, ox, oy,
-            ))));
-        }
+        // 注：`prims.fringes` 位于正文裁切区（`win.body_clip` / `row.clip_rect`）左右外侧的 Fringe 列中，
+        // 统一由 `SceneGraphBuilder::emit_frame_scene_subtree` 挂入窗口级 Fringe 裁切层，
+        // 避免在正文 SubScene 中被 `body_clip` 裁空且消除重复绘制。
         if !prims.text_glyphs.is_empty() {
             let local_glyphs: Vec<SceneTextGlyph> = prims
                 .text_glyphs
@@ -2023,9 +2020,28 @@ impl<'a> SceneGraphBuilder<'a> {
                     self.active_dynamic.shader_surfaces.push(id);
                 }
             }
-            TextureSource::Image { .. }
-            | TextureSource::Mask1Bit { .. }
-            | TextureSource::ExternalShared(_) => {}
+            TextureSource::Mask1Bit {
+                bitmap_index,
+                fg,
+                bg,
+                side,
+                kind,
+            } => {
+                // 必须混入位图索引、前景色/背景色、左右边与叠加类别：
+                // 如 Magit 展开/折叠在同一位置切换 `>` <-> `v` 位图时必须令静态签名变化。
+                bitmap_index.hash(&mut self.static_hasher);
+                fg.r.to_bits().hash(&mut self.static_hasher);
+                fg.g.to_bits().hash(&mut self.static_hasher);
+                fg.b.to_bits().hash(&mut self.static_hasher);
+                fg.a.to_bits().hash(&mut self.static_hasher);
+                bg.r.to_bits().hash(&mut self.static_hasher);
+                bg.g.to_bits().hash(&mut self.static_hasher);
+                bg.b.to_bits().hash(&mut self.static_hasher);
+                bg.a.to_bits().hash(&mut self.static_hasher);
+                (side as u8).hash(&mut self.static_hasher);
+                (kind as u8).hash(&mut self.static_hasher);
+            }
+            TextureSource::Image { .. } | TextureSource::ExternalShared(_) => {}
         }
         8u8.hash(&mut self.static_hasher);
         hash_rect_bits(&mut self.static_hasher, tex.dst_rect);
@@ -2206,6 +2222,9 @@ impl<'a> SceneGraphBuilder<'a> {
         }
         for row in &scene.frame_chrome {
             top_children.push(self.emit_row_node(row, 0.0));
+            for fr in &row.primitives.fringes {
+                top_children.push(self.texture(TextureNode::from_fringe_shifted(fr, 0.0, 0.0)));
+            }
         }
 
         for win in &scene.windows {
@@ -2236,13 +2255,40 @@ impl<'a> SceneGraphBuilder<'a> {
                     body,
                 );
                 win_parts.push(self.clip_rect(win.body_clip, scrolled));
+
+                // Fringe 位图位于正文区左右两侧（`body_clip` 横向外部），
+                // 需沿用同一窗口滚动变换但横向放宽至 `outer_bounds`，纵向仍与正文等高裁切。
+                let mut fringe_ids: Vec<NodeId> = Vec::new();
+                for r in &win.body_rows {
+                    for fr in &r.primitives.fringes {
+                        fringe_ids.push(self.texture(TextureNode::from_fringe_shifted(fr, 0.0, 0.0)));
+                    }
+                }
+                if !fringe_ids.is_empty() {
+                    let fringe_clip = Rect::new(
+                        win.outer_bounds.x,
+                        win.body_clip.y,
+                        win.outer_bounds.width,
+                        win.body_clip.height,
+                    );
+                    let fringe_grp = self.group(fringe_clip, &fringe_ids, Volatility::Static);
+                    let scrolled_fringes = self.transform_keyed(
+                        Some(TransformKey::WindowBodyScroll(win.window_id)),
+                        Transform2D::translate(win.scroll_offset_px.x, win.scroll_offset_px.y),
+                        PixelSnapPolicy::Subpixel,
+                        fringe_grp,
+                    );
+                    win_parts.push(self.clip_rect(fringe_clip, scrolled_fringes));
+                }
             }
             if !win.chrome_rows.is_empty() {
-                let chrome_ids: Vec<NodeId> = win
-                    .chrome_rows
-                    .iter()
-                    .map(|r| self.emit_row_node(r, 0.0))
-                    .collect();
+                let mut chrome_ids: Vec<NodeId> = Vec::with_capacity(win.chrome_rows.len());
+                for r in &win.chrome_rows {
+                    chrome_ids.push(self.emit_row_node(r, 0.0));
+                    for fr in &r.primitives.fringes {
+                        chrome_ids.push(self.texture(TextureNode::from_fringe_shifted(fr, 0.0, 0.0)));
+                    }
+                }
                 let chrome = self.group(win.outer_bounds, &chrome_ids, Volatility::Static);
                 win_parts.push(self.clip_rect(win.outer_bounds, chrome));
             }
@@ -3028,5 +3074,175 @@ mod tests {
         updated_child.presentation_id = PresentationId::new(11);
         let g3 = build_graph(&updated_child, Point::new(100.0, 200.0));
         assert_ne!(g1.static_signature, g3.static_signature);
+    }
+
+    #[test]
+    fn body_row_fringe_primitives_are_clipped_to_outer_width_not_body_clip() {
+        use crate::frame_glyphs::{FringeBitmapKind, FringeSide};
+        use crate::glyph_matrix::FringeBitmapTable;
+        use crate::scene_ir::{FringePrimitive, WindowSceneNode};
+
+        let outer = Rect::new(0.0, 0.0, 400.0, 200.0);
+        let body_clip = Rect::new(8.0, 0.0, 384.0, 200.0);
+        let fringe_rect = Rect::new(0.0, 0.0, 8.0, 16.0);
+        let fringe_clip = Rect::new(0.0, 0.0, 400.0, 200.0);
+
+        let make_scene = |bitmap_index: u16| -> FrameScene {
+            let mut prims = RowPrimitives::default();
+            prims.fringes.push(FringePrimitive {
+                bounds: fringe_rect,
+                clip_rect: Some(fringe_clip),
+                bitmap_index,
+                fg: Color::rgb(0.2, 0.2, 0.2),
+                bg: Color::rgb(0.95, 0.95, 0.95),
+                side: FringeSide::Left,
+                kind: FringeBitmapKind::RowBitmap,
+            });
+            let row = Arc::new(RowSceneNode::new(
+                RowSceneId {
+                    window_id: DisplayWindowId::new(1),
+                    role: GlyphRowRole::Text,
+                    row_slot: 0,
+                },
+                0xABCD ^ (bitmap_index as u64),
+                Rect::new(8.0, 0.0, 384.0, 16.0),
+                Some(body_clip),
+                prims,
+            ));
+            let mut scene = empty_frame_scene(400.0, 200.0);
+            scene.resources = Arc::new(FrameSceneResources {
+                faces: FrameFaceMap::default(),
+                fonts: ResolvedFontTable::default(),
+                char_fonts: CharFontTable::default(),
+                shaped_clusters: ShapedClusterTable::default(),
+                fringe_bitmaps: FringeBitmapTable::default(),
+            });
+            scene.windows.push(WindowSceneNode {
+                window_id: DisplayWindowId::new(1),
+                is_selected: true,
+                outer_bounds: outer,
+                body_clip,
+                scroll_offset_px: Point::ZERO,
+                body_rows: vec![row],
+                chrome_rows: Vec::new(),
+                native_views: Vec::new(),
+                layer_effect: None,
+            });
+            scene
+        };
+
+        // 递归收集顶层场景树中所有 Mask1Bit 节点在经历所有祖先 Clip 后的可见交集区域
+        fn collect_visible_mask_rects(
+            g: &SceneGraph,
+            nid: NodeId,
+            xf: Transform2D,
+            clip: Option<Rect>,
+            out: &mut Vec<(u16, Rect)>,
+        ) {
+            let Some(node) = g.node(nid) else { return };
+            match node {
+                SceneNode::Group(grp) => {
+                    for &ch in g.children_of(grp) {
+                        collect_visible_mask_rects(g, ch, xf, clip, out);
+                    }
+                }
+                SceneNode::Transform(t) => {
+                    collect_visible_mask_rects(g, t.child, xf.compose(t.local), clip, out);
+                }
+                SceneNode::Clip(c) => {
+                    let wclip = xf.apply_rect(c.shape.bounding_rect());
+                    let next = match clip {
+                        Some(cur) => intersect_rect(cur, wclip),
+                        None => Some(wclip),
+                    };
+                    if next.is_some() {
+                        collect_visible_mask_rects(g, c.child, xf, next, out);
+                    }
+                }
+                SceneNode::Effect(e) => {
+                    collect_visible_mask_rects(g, e.child, xf, clip, out);
+                }
+                SceneNode::Cache(c) => {
+                    // 同样检视 Cache 内部 SubScene（若 fringe 仍在被 body_clip 裁切的 Cache 中，
+                    // 其可见交集必被 body_clip.x = 8 裁成空）
+                    fn walk_sub(
+                        sub: &SubScene,
+                        sid: NodeId,
+                        xf: Transform2D,
+                        clip: Option<Rect>,
+                        out: &mut Vec<(u16, Rect)>,
+                    ) {
+                        let Some(sn) = sub.node(sid) else { return };
+                        match sn {
+                            SceneNode::Group(grp) => {
+                                for &ch in sub.children_of(grp) {
+                                    walk_sub(sub, ch, xf, clip, out);
+                                }
+                            }
+                            SceneNode::Texture(tex) => {
+                                if let TextureSource::Mask1Bit { bitmap_index, .. } = tex.source {
+                                    let dst = xf.apply_rect(tex.dst_rect);
+                                    let vis = match clip {
+                                        Some(cl) => intersect_rect(dst, cl),
+                                        None => Some(dst),
+                                    };
+                                    if let Some(v) = vis {
+                                        out.push((bitmap_index, v));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    walk_sub(&c.payload, c.payload.root, xf, clip, out);
+                }
+                SceneNode::Texture(tex) => {
+                    if let TextureSource::Mask1Bit { bitmap_index, .. } = tex.source {
+                        let dst = xf.apply_rect(tex.dst_rect);
+                        let vis = match clip {
+                            Some(cl) => intersect_rect(dst, cl),
+                            None => Some(dst),
+                        };
+                        if let Some(v) = vis {
+                            out.push((bitmap_index, v));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let s1 = make_scene(1);
+        let mut b1 = SceneGraphBuilder::new();
+        let r1 = b1.emit_frame_scene_subtree(&s1, None, 0.0, false);
+        let g1 = b1.finish(&s1, r1, 1);
+
+        let mut visible = Vec::new();
+        collect_visible_mask_rects(
+            &g1,
+            g1.root,
+            Transform2D::IDENTITY,
+            Some(outer),
+            &mut visible,
+        );
+        assert_eq!(
+            visible.len(),
+            1,
+            "左 fringe 位图不得被 body_clip(x=8..) 裁死，必须保留完整可见区域"
+        );
+        assert_eq!(visible[0].0, 1);
+        assert!((visible[0].1.x - 0.0).abs() < 0.01);
+        assert!((visible[0].1.width - 8.0).abs() < 0.01);
+        assert!((visible[0].1.height - 16.0).abs() < 0.01);
+
+        // 同位置切换位图索引（如 Magit `>` <-> `v`）必须变更静态签名
+        let s2 = make_scene(2);
+        let mut b2 = SceneGraphBuilder::new();
+        let r2 = b2.emit_frame_scene_subtree(&s2, None, 0.0, false);
+        let g2 = b2.finish(&s2, r2, 1);
+        assert_ne!(
+            g1.static_signature, g2.static_signature,
+            "切换 fringe 位图索引必须使 static_signature 失配"
+        );
     }
 }

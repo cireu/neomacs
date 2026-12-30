@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use neomacs_display_protocol::frame_glyphs::DisplaySlotId;
+use neomacs_display_protocol::frame_glyphs::{DisplaySlotId, FringeSide};
 use neomacs_display_protocol::scene_graph::SubScene;
 use neomacs_display_protocol::scene_ir::{
     DecorationPrimitive, DecorationStyle, ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives,
@@ -54,6 +54,9 @@ pub struct BodyStyleEntry {
     pub has_fg: bool,
     /// `true` 表示此 Face 显式覆盖背景色。
     pub has_bg: bool,
+    /// `true` 表示此 Face 相对默认字体改变了字体族/字重/斜体/字号，
+    /// 合并叠加层时仅当 `has_font` 为 `true` 才覆盖下层的 `face_id`（避免无字体的高亮 Overlay 冲掉加粗标题）。
+    pub has_font: bool,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -88,6 +91,7 @@ impl Default for BodyStyleEntry {
             bg: Color::WHITE,
             has_fg: true,
             has_bg: true,
+            has_font: false,
             bold: false,
             italic: false,
             underline: false,
@@ -140,6 +144,15 @@ pub struct ResolvedSpaceSpec {
     pub zero_width_ok: bool,
 }
 
+/// 已解析的 Fringe 位图标记（来自 `(left-fringe BITMAP [FACE])` / `(right-fringe BITMAP [FACE])`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedFringeMark {
+    pub side: FringeSide,
+    pub bitmap_index: u16,
+    pub fg: Color,
+    pub bg: Color,
+}
+
 /// 富文本片段：供 `before-string`、`after-string`、`display` 字符串、`line-prefix`、`wrap-prefix` 与 chrome 行共用。
 #[derive(Clone, Debug, PartialEq)]
 pub enum RichSegment {
@@ -152,6 +165,7 @@ pub enum RichSegment {
         spec: ResolvedSpaceSpec,
         style: Option<BodyStyleEntry>,
     },
+    Fringe(ResolvedFringeMark),
 }
 
 /// 已解析的单个 `'display` 属性结果（零 GC 根）。
@@ -160,13 +174,14 @@ pub enum ResolvedDisplayItem {
     Image(ResolvedImageRun),
     Space(ResolvedSpaceSpec),
     String(Arc<[RichSegment]>),
+    Fringe(ResolvedFringeMark),
     /// 非替换型显示修饰符（`(raise F)` / `(height F)` / `(space-width F)`）。
     Modifiers {
         raise_factor: Option<f32>,
         height_factor: Option<f32>,
         space_width_factor: Option<f32>,
     },
-    /// 零宽占位（如空图片切片或已转交 fringe/margin 的 display 项）。
+    /// 零宽占位（如空图片切片或未定义位图/margin display 项）。
     Empty,
 }
 
@@ -294,6 +309,54 @@ impl WindowRenderAssets {
             }
         }
         best.map(|r| r.style)
+    }
+
+    /// 查找落在 `byte_pos` 的非 Overlay 附加文本 Face（如文本属性 `category` 继承）。
+    #[inline]
+    pub fn find_extra_text_face(&self, byte_pos: usize) -> Option<BodyStyleEntry> {
+        if self.extra_byte_faces.is_empty() {
+            return None;
+        }
+        let idx = self
+            .extra_byte_faces
+            .partition_point(|r| r.start_byte <= byte_pos);
+        let mut best: Option<&ByteRangeStyle> = None;
+        for r in &self.extra_byte_faces[..idx] {
+            if !r.is_overlay && byte_pos < r.end_byte {
+                let better = match best {
+                    None => true,
+                    Some(prev) => (r.priority, r.order) >= (prev.priority, prev.order),
+                };
+                if better {
+                    best = Some(r);
+                }
+            }
+        }
+        best.map(|r| r.style)
+    }
+
+    /// 收集落在 `byte_pos` 的所有 Overlay 附加 Face（`category` 继承），按 `(priority, order)` 升序排列。
+    #[inline]
+    pub fn collect_extra_overlay_faces(
+        &self,
+        byte_pos: usize,
+        out: &mut SmallVec<[((i64, i64), u32, BodyStyleEntry); 4]>,
+    ) {
+        out.clear();
+        if self.extra_byte_faces.is_empty() {
+            return;
+        }
+        let idx = self
+            .extra_byte_faces
+            .partition_point(|r| r.start_byte <= byte_pos);
+        for r in &self.extra_byte_faces[..idx] {
+            if r.is_overlay && byte_pos < r.end_byte {
+                out.push((r.priority, r.order, r.style));
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable_by_key(|(prio, order, _)| (*prio, *order));
+        }
     }
 
     #[inline]
@@ -456,8 +519,9 @@ pub fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleE
     } else {
         base.underline_style
     };
+    let use_top_font = top.has_font && top.face_id.get() != 0;
     BodyStyleEntry {
-        face_id: if top.face_id.get() != 0 {
+        face_id: if use_top_font || base.face_id.get() == 0 {
             top.face_id
         } else {
             base.face_id
@@ -466,6 +530,7 @@ pub fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleE
         bg: if top.has_bg { top.bg } else { base.bg },
         has_fg: base.has_fg || top.has_fg,
         has_bg: base.has_bg || top.has_bg,
+        has_font: base.has_font || top.has_font,
         bold: base.bold || top.bold,
         italic: base.italic || top.italic,
         underline: base.underline || top.underline || underline_style != 0,
@@ -665,6 +730,10 @@ pub struct BodyVisualLine {
     pub char_anchors: Arc<[RowCharAnchor]>,
     /// 本视觉行内出现的活跃动图 ID（供组装器汇总至 `FrameScene::active_dynamic_surfaces.animated_images`）。
     pub animated_images: SmallVec<[ImageId; 2]>,
+    /// 本视觉行挂接的左侧 Fringe 位图标记（来自 `(left-fringe BITMAP [FACE])`）。
+    pub left_fringe: Option<ResolvedFringeMark>,
+    /// 本视觉行挂接的右侧 Fringe 位图标记（来自 `(right-fringe BITMAP [FACE])`）。
+    pub right_fringe: Option<ResolvedFringeMark>,
 }
 
 impl BodyVisualLine {
@@ -2000,6 +2069,8 @@ impl TreeBlockModel for BodyBlockModel {
             deco_kinds: Vec<u8>,
             anchors: Vec<RowCharAnchor>,
             animated_images: SmallVec<[ImageId; 2]>,
+            left_fringe: Option<ResolvedFringeMark>,
+            right_fringe: Option<ResolvedFringeMark>,
             bg_run: Option<(f32, f32, Color)>,
             box_run: Option<(f32, f32, Color, f32)>,
             underline_run: Option<(f32, f32, Color, u8)>,
@@ -2030,12 +2101,22 @@ impl TreeBlockModel for BodyBlockModel {
                     deco_kinds: Vec::new(),
                     anchors: Vec::with_capacity(64),
                     animated_images: SmallVec::new(),
+                    left_fringe: None,
+                    right_fringe: None,
                     bg_run: None,
                     box_run: None,
                     underline_run: None,
                     strike_run: None,
                     overline_run: None,
                     hasher,
+                }
+            }
+
+            #[inline]
+            fn record_fringe(&mut self, mark: ResolvedFringeMark) {
+                match mark.side {
+                    FringeSide::Left => self.left_fringe = Some(mark),
+                    FringeSide::Right => self.right_fringe = Some(mark),
                 }
             }
 
@@ -2577,6 +2658,24 @@ impl TreeBlockModel for BodyBlockModel {
                 final_line_h.to_bits().hash(&mut self.hasher);
                 final_ascent.to_bits().hash(&mut self.hasher);
                 self.truncated.hash(&mut self.hasher);
+                for (tag, mark) in [(1u8, self.left_fringe), (2u8, self.right_fringe)] {
+                    if let Some(m) = mark {
+                        (
+                            0x46u8,
+                            tag,
+                            m.bitmap_index,
+                            m.fg.r.to_bits(),
+                            m.fg.g.to_bits(),
+                            m.fg.b.to_bits(),
+                            m.fg.a.to_bits(),
+                            m.bg.r.to_bits(),
+                            m.bg.g.to_bits(),
+                            m.bg.b.to_bits(),
+                            m.bg.a.to_bits(),
+                        )
+                            .hash(&mut self.hasher);
+                    }
+                }
                 let content_hash = self.hasher.finish();
                 let local_bounds = Rect::new(0.0, 0.0, wrap_w.max(self.x).max(1.0), final_line_h);
                 let sub_scene = SubScene::from_row_primitives(local_bounds, &self.prims);
@@ -2599,6 +2698,8 @@ impl TreeBlockModel for BodyBlockModel {
                     sub_scene,
                     char_anchors: Arc::from(self.anchors),
                     animated_images: self.animated_images,
+                    left_fringe: self.left_fringe,
+                    right_fringe: self.right_fringe,
                 }
             }
         }
@@ -3071,6 +3172,9 @@ impl TreeBlockModel for BodyBlockModel {
                                 false,
                             );
                         }
+                        RichSegment::Fringe(mark) => {
+                            self.active.record_fringe(*mark);
+                        }
                     }
                 }
             }
@@ -3096,7 +3200,9 @@ impl TreeBlockModel for BodyBlockModel {
                 let has_more_after_seg = |next_seg_idx: usize| -> bool {
                     segments[next_seg_idx..].iter().any(|s| match s {
                         RichSegment::Text { text, .. } => !text.is_empty(),
-                        RichSegment::Image(_) | RichSegment::Space { .. } => true,
+                        RichSegment::Image(_)
+                        | RichSegment::Space { .. }
+                        | RichSegment::Fringe(_) => true,
                     })
                 };
 
@@ -3282,6 +3388,9 @@ impl TreeBlockModel for BodyBlockModel {
                                 rec,
                             );
                         }
+                        RichSegment::Fringe(mark) => {
+                            self.active.record_fringe(*mark);
+                        }
                     }
                     let _ = seg_count;
                 }
@@ -3457,9 +3566,12 @@ impl TreeBlockModel for BodyBlockModel {
 
             scratch.overlay_faces_buf.clear();
             let mut winning_display_owner: Option<DisplayRunOwner> = None;
-            for ov in &span.active_overlays {
-                if ov.face_bits != 0 {
-                    scratch.overlay_faces_buf.push(ov.face_bits);
+            let mut ov_fp = 0u64;
+            for (oi, ov) in span.active_overlays.iter().enumerate() {
+                let ov_fb = ov.effective_face_bits();
+                if ov_fb != 0 {
+                    scratch.overlay_faces_buf.push(ov_fb);
+                    ov_fp ^= ov_fb.rotate_left(((oi as u32) * 7 + 29) & 63);
                 }
                 if winning_display_owner.is_none() && ov.has_display && ov.display_bits != 0 {
                     winning_display_owner = Some(DisplayRunOwner::Overlay {
@@ -3472,23 +3584,70 @@ impl TreeBlockModel for BodyBlockModel {
                 winning_display_owner = Some(DisplayRunOwner::TextProp(span.prop_style.display_bits));
             }
 
-            let fallback_byte_style = assets.and_then(|a| a.find_extra_byte_face(span_start_b));
-            let mut style = palette.resolve_span_style_with_assets(
-                span.prop_style.face_bits,
-                &scratch.overlay_faces_buf,
-                fallback_byte_style,
-                assets,
-            );
+            let prop_face_bits = span.prop_style.effective_face_bits();
+            let fallback_text_style = if prop_face_bits == 0 {
+                assets.and_then(|a| a.find_extra_text_face(span_start_b))
+            } else {
+                None
+            };
+            let mut extra_ov_faces: SmallVec<[((i64, i64), u32, BodyStyleEntry); 4]> =
+                SmallVec::new();
+            if let Some(a) = assets {
+                a.collect_extra_overlay_faces(span_start_b, &mut extra_ov_faces);
+            }
+            let mut style = if extra_ov_faces.is_empty() {
+                palette.resolve_span_style_with_assets(
+                    prop_face_bits,
+                    &scratch.overlay_faces_buf,
+                    fallback_text_style,
+                    assets,
+                )
+            } else {
+                // 先求文本层，再按 `(priority, order)` 升序归并 `category` 继承 Overlay 与直接 Face Overlay。
+                let mut base_s = palette.resolve_span_style_with_assets(
+                    prop_face_bits,
+                    &[],
+                    fallback_text_style,
+                    assets,
+                );
+                let mut direct_ov: SmallVec<[((i64, i64), u64, BodyStyleEntry); 4]> =
+                    SmallVec::new();
+                for ov in &span.active_overlays {
+                    let fb = ov.effective_face_bits();
+                    if fb != 0
+                        && let Some(s) = palette
+                            .by_face_bits
+                            .get(&fb)
+                            .or_else(|| assets.and_then(|a| a.extra_faces.get(&fb)))
+                    {
+                        direct_ov.push(((ov.priority.primary, ov.priority.secondary), ov.serial, *s));
+                    }
+                }
+                direct_ov.reverse();
+                let mut ei = 0usize;
+                let mut di = 0usize;
+                while ei < extra_ov_faces.len() && di < direct_ov.len() {
+                    if extra_ov_faces[ei].0 <= direct_ov[di].0 {
+                        base_s = merge_body_style(base_s, extra_ov_faces[ei].2);
+                        ei += 1;
+                    } else {
+                        base_s = merge_body_style(base_s, direct_ov[di].2);
+                        di += 1;
+                    }
+                }
+                for item in &extra_ov_faces[ei..] {
+                    base_s = merge_body_style(base_s, item.2);
+                }
+                for item in &direct_ov[di..] {
+                    base_s = merge_body_style(base_s, item.2);
+                }
+                base_s
+            };
             last_style = style;
 
-            let span_fp = span.prop_style.face_bits
+            let span_fp = prop_face_bits
                 ^ span.prop_style.display_bits.rotate_left(13)
-                ^ scratch
-                    .overlay_faces_buf
-                    .first()
-                    .copied()
-                    .unwrap_or(0)
-                    .rotate_left(29);
+                ^ ov_fp;
             layouter.active.style_fp ^= span_fp;
 
             // 检查不可见性：若存在主线程基于 `buffer-invisibility-spec` 解析的精确规则则严格遵循；
@@ -3506,10 +3665,11 @@ impl TreeBlockModel for BodyBlockModel {
                             span_start_b,
                             span.char_start,
                             span_start_b > start_b,
-                            true,
+                            false,
                             span_fp,
                         );
                     }
+                    layouter.advance_affix_past(span_end_b);
                     continue;
                 }
             }
@@ -3622,6 +3782,25 @@ impl TreeBlockModel for BodyBlockModel {
                                         span_fp,
                                     );
                                 }
+                                ResolvedDisplayItem::Fringe(mark) => {
+                                    layouter.active.record_fringe(*mark);
+                                    let rel_s = span
+                                        .char_start
+                                        .saturating_sub(layouter.active.char_start)
+                                        as u32;
+                                    let rel_e = span
+                                        .char_end
+                                        .max(span.char_start + 1)
+                                        .saturating_sub(layouter.active.char_start)
+                                        as u32;
+                                    layouter.active.anchors.push(RowCharAnchor {
+                                        rel_start: rel_s,
+                                        rel_end: rel_e,
+                                        x: layouter.active.x,
+                                        cursor_w: char_w,
+                                        end_x: layouter.active.x,
+                                    });
+                                }
                                 ResolvedDisplayItem::Empty => {
                                     let rel_s = span
                                         .char_start
@@ -3717,11 +3896,14 @@ impl TreeBlockModel for BodyBlockModel {
                     layouter.flush_word_buf();
                     layouter.skipped_invisible = true;
                     if char_abs_b == inv_rng.start_byte {
+                        // 不可见区起点仅允许发射在此结束的外部 overlay `after-string`（phase == 0），
+                        // 绝不发射起点落入不可见区内部的 overlay `before-string`（phase == 3，如 Magit 折叠
+                        // 父节内部首个子节自带的 left-fringe 箭头）。
                         layouter.emit_affixes_at(
                             char_abs_b,
                             cur_c,
                             char_abs_b > start_b,
-                            true,
+                            false,
                             span_fp,
                         );
                     }
@@ -3776,6 +3958,7 @@ impl TreeBlockModel for BodyBlockModel {
                         cur_c += 1;
                     }
                     local_b = skip_until_local;
+                    layouter.advance_affix_past(span_start_b + skip_until_local);
                     continue;
                 }
 
