@@ -1,47 +1,54 @@
 //! 顶层长生命周期增量窗口状态宿主（[`WindowManager`]）与纯无状态 `IncDSL` 窗口流水线（[`window_pipeline`]）。
 //!
 //! 严格贯彻三元正交分层：
-//! `WindowManager [三桶状态宿主 + 策略路由]` × `window_pipeline [无状态纯 IncDSL]` × `Interpreter [按次短命策略解释器]`：
-//! 1. **`WindowManager` 绝不自己 `impl StepAlgebra`**：内部不堆砌 `enum Mode` 策略分支，而是按调用入口
+//! `WindowManager [三桶状态宿主 + FlightScope + 策略路由]` × `window_pipeline [无状态纯 IncDSL]` × `Interpreter [按次短命策略解释器]`：
+//! 1. **`WindowManager` 绝不自己 `impl ReflectAlgebra`**：内部不堆砌 `enum Mode` 策略分支，而是按调用入口
 //!    动态分配单调递增的 [`StabilizeRev`]，先在 Frame / Buffer 共享桶用 [`PullDemandInterp`] 收敛
-//!    只读共享摘要，再借出窗口槽位当场实例化 [`BudgetedFrameInterp`] / [`ImmediateInterp`] /
+//!    只读共享摘要，再借出窗口槽位与 [`FlightScope`] 当场实例化 [`BudgetedFrameInterp`] / [`ImmediateInterp`] /
 //!    [`CoalescedBgInterp`] / [`StaticExplain`] 执行同一份 [`window_pipeline`]；
 //! 2. **三桶归属域拆分**：
 //!    - 桶 1 [`FrameIncState`]（按 `FrameId`）：托管 `FrameFaceSummary`（带无 GC 根 `cutoff_key` 截断）与 `FrameDisplayVars`；
 //!    - 桶 2 [`BufferIncState`]（按 `BufferId`）：托管跨多分屏共享的 `BufferSyntaxSummary`（同一 Buffer 多窗打开仅算 1 份）；
-//!    - 桶 3 [`WindowIncState`]（按 `WindowId`）：托管窗口私有 `BodyView`（`IncSlot` + `BodyParkSlot`）、
-//!      轻量同步 `ChromeView`、16ms 合帧窗元数据与统计；
+//!    - 桶 3 [`WindowIncState`]（按 `WindowId`）：托管窗口私有纯不可变 `working_body: BodyFocusView` / `committed_body`、
+//!      `IncSlot`、轻量同步 `ChromeView`、16ms 合帧窗元数据与统计；后台在途态统一由 `WindowManager` 私有 `FlightScope` 按 `window_work_tag` 隔离托管；
 //! 3. **与 Phase C3 主循环信箱无缝贯通**：绑定 [`IncrementalWaitMailbox`] 后，后台 Rayon 块完成自动经
-//!    `view_ready_notifier(BufferId)` 唤醒 `wait_reading_process_output` 的 `P5 IncrementalViewReady` 臂；
-//!    遇到 `NeedHostEffect` 自动透传至 `P4 IncrementalHostEffect` 在 Lisp 安全点执行；
-//! 4. **关窗/杀 Buffer 零泄漏**：`remove_window` / `retain_live_windows` 直接 Drop 对应 `BodyParkSlot`，
-//!    RAII 立即取消全部在途 Rayon 作业；`drop_stale_gc_roots` 释放过期强引用并完整保留 `cutoff_key`。
+//!    `FlightScope::set_tag_wake` + `ArmedWakeNotifier` 唤醒 `wait_reading_process_output` 的 `P5 IncrementalViewReady` 臂；
+//!    遇到 `IncAbort::Effect` 自动透传至 `P4 IncrementalHostEffect` 在 Lisp 安全点执行；
+//! 4. **关窗/杀 Buffer 零泄漏**：`remove_window` / `retain_live_windows*` 立即按 `tag` 取消在途作业并清除唤醒器，
+//!    `FlightScope::Drop` 兜底取消全部在途；`drop_stale_gc_roots` 释放过期强引用并完整保留 `cutoff_key`。
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use neomacs_cml::WakeNotifier;
 use neomacs_inc::{
-    BudgetedFrameInterp, ChunkExecutor, CoalescedBgInterp, ConcClock, CoreExprExt, CoreOps,
-    ExplainNode, Expr, FocusPlan, FocusView, ImmediateInterp, Inc, IncAbort, IncError, IncExprExt,
-    IncOps, IncSignal, IncSlot, IncrementalWindowManager, InFlightQuery, LocalStep,
-    LocalStepResult, MemoVal, NackReason, ParkSlot, PullDemandInterp, StabilizeRev,
-    StaleRootDroppable, StaticExplain, StepAlgebra, StepExprExt, StepOps, SystemClock,
+    BudgetedFrameInterp, CancelCheck, ChunkExecutor, CoalescedBgInterp, ConcClock, CoreExprExt,
+    CoreOps, ExplainNode, Expr, FlightScope, ImmediateInterp, Inc, IncAbort, IncDerivedOps,
+    IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager, MemoVal, NackReason,
+    PullDemandInterp, ReflectAlgebra, StabilizeRev, StaleRootDroppable, StaticExplain, SystemClock,
 };
 use neovm_core::buffer::{
     Buffer, BufferId, BufferSnapshot, EmacsBytePos, Lsn, OwnedWalSlice,
 };
 use neovm_core::host_effect::wake::IncrementalWaitMailbox;
-use neovm_core::mv::{HostEffectReq, TreeChunkKey, TreeDemand, WalSyncOutcome};
+use neovm_core::mv::{
+    HostEffectReq, TreeChunkOutput, TreeDemand, WalSyncOutcome, tree_demand_expr,
+};
 use neovm_core::mv_pool::MvComputePool;
 use neovm_core::tagged::watch::{DepGuard, WatchSignal};
 use neovm_core::window::{FrameId, WindowId};
 use rustc_hash::FxHasher;
 
-use super::body_view::{BodyFocusView, BodyLayoutContext, BodyParkSlot};
+use super::body_view::{BodyBlockModel, BodyFocusView, BodyLayoutContext, BodyView};
+
+/// 将 `WindowId` 稳定映射为 `WorkKey::tag`（在共享 `FlightScope` 内唯一隔离各窗口在途作业与唤醒器）。
+#[inline]
+pub(crate) const fn window_work_tag(window_id: WindowId) -> u32 {
+    (window_id.0 as u32) ^ ((window_id.0 >> 32) as u32)
+}
 
 // ============================================================================
 // 1. 桶 1（Frame）与桶 2（Buffer）共享派生摘要
@@ -399,7 +406,7 @@ pub struct SharedWindowDeps {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowBodyOutput {
     pub focus: BodyFocusView,
-    /// `true` 表示由 `ifte` 同步 WAL 快路径直出（0 Rayon 派发）；`false` 表示由 `focus_parked` 收敛。
+    /// `true` 表示由 `ifte` 同步 WAL 快路径直出（0 Rayon 派发）；`false` 表示由 `tree_demand_expr` 慢路径收敛。
     pub used_fast_path: bool,
 }
 
@@ -488,13 +495,14 @@ impl WakeNotifier for ArmedWakeNotifier {
     }
 }
 
-/// 桶 3：窗口级私有增量状态（托管 `BodyView` + `BodyParkSlot` + `ChromeView` + 合帧元信息）。
+/// 桶 3：窗口级私有增量状态（纯不可变 `working_body` / `committed_body` + `IncSlot` + 合帧元信息）。
 pub struct WindowIncState {
     pub window_id: WindowId,
     pub frame_id: FrameId,
     pub buffer_id: BufferId,
     body_slot: IncSlot<WindowBodyOutput, DepGuard, u64>,
-    body_park: BodyParkSlot,
+    working_body: BodyFocusView,
+    committed_body: Arc<BodyView>,
     chrome_slot: IncSlot<WindowChromeSnapshot, DepGuard, u64>,
     body_input_watch: WatchSignal,
     chrome_input_watch: WatchSignal,
@@ -524,13 +532,15 @@ impl WindowIncState {
         demand: TreeDemand,
     ) -> Self {
         let initial_lsn = snap.lsn;
-        let body_park = BodyParkSlot::new(snap, initial_lsn, ctx);
+        let working_body = BodyFocusView::unmeasured_full(snap, initial_lsn, ctx);
+        let committed_body = Arc::new(working_body.view.clone());
         Self {
             window_id,
             frame_id,
             buffer_id,
             body_slot: IncSlot::new(),
-            body_park,
+            working_body,
+            committed_body,
             chrome_slot: IncSlot::new(),
             body_input_watch: WatchSignal::new(),
             chrome_input_watch: WatchSignal::new(),
@@ -587,32 +597,49 @@ impl WindowIncState {
         &self.chrome_slot
     }
 
+    /// 当前窗口工作正文已应用到的最新 Buffer WAL LSN。
     #[inline]
-    pub fn body_park(&self) -> &BodyParkSlot {
-        &self.body_park
+    pub const fn applied_lsn(&self) -> Lsn {
+        self.working_body.lsn
+    }
+
+    /// 访问窗口当前不可变工作正文聚焦视图。
+    #[inline]
+    pub fn working_body(&self) -> &BodyFocusView {
+        &self.working_body
+    }
+
+    /// 零拷贝读取最新已提交的纯不可变 [`BodyView`]。
+    #[inline]
+    pub fn committed_body(&self) -> &Arc<BodyView> {
+        &self.committed_body
     }
 
     #[inline]
-    pub fn body_park_mut(&mut self) -> &mut BodyParkSlot {
-        &mut self.body_park
+    pub const fn work_tag(&self) -> u32 {
+        window_work_tag(self.window_id)
     }
 
-    /// 将最新 Buffer 快照 + WAL 切片增量同步入 `body_park`，并在发生实质输入变化时推进局部 `WatchSignal`。
+    /// 将最新 Buffer 快照 + WAL 切片增量同步入 `working_body`，在发生实质输入变化时
+    /// 精准取消本窗口旧在途块并推进局部 `WatchSignal`，返回 `(working_seed, fast_candidate)`。
     fn prepare_for_eval(
         &mut self,
         input: &WindowEvalInput,
-        active_face_preempt_sig: WatchSignal,
-    ) -> Option<BodyFocusView> {
-        self.body_park
-            .set_dep_guard(Some(DepGuard::from_signal(active_face_preempt_sig)));
-        let wal_outcome = self.body_park.sync_wal_slice(
+        flight: &mut FlightScope,
+    ) -> (BodyFocusView, Option<BodyFocusView>) {
+        let tag = self.work_tag();
+        let (updated, wal_outcome) = self.working_body.apply_wal_slice(
             input.snap.clone(),
             input.snap.lsn,
             input.wal_slice.clone(),
             input.ctx.clone(),
         );
+        if wal_outcome != WalSyncOutcome::Unchanged {
+            flight.cancel_tag(tag, NackReason::Cancelled);
+            self.working_body = updated;
+        }
         let demand_changed = input.demand != self.last_demand;
-        let in_flight = self.body_park.in_flight_count() > 0;
+        let in_flight = flight.in_flight_count_for_tag(tag) > 0;
         // 仅当上游实质输入变化（WAL / Context / Demand 变化）时才推进 `body_input_watch`；
         // 切勿因 `in_flight` 或上次 `Degraded` 未收敛而假推高 watch（否则会自取消 T2 停泊的在途块，
         // 而 `Degraded` / 未提交态本身即令 `body_slot` 保持脏态，无需伪造上游变更）。
@@ -633,12 +660,10 @@ impl WindowIncState {
         }
 
         // 仅当无在途块时提供 O(1) 不可变候选基准供 `ifte` 同步快路径探测；
-        // 有在途块时返回 `None`，令 `ifte` 软截断进入 `focus_parked` 直接接管在途块（0 双发）。
-        if in_flight {
-            None
-        } else {
-            self.body_park.working_view().cloned()
-        }
+        // 有在途块时返回 `None`，令 `ifte` 切入慢路径 `tree_demand_expr` 直接由 `FlightScope` 0 双发接管。
+        let seed = self.working_body.clone();
+        let fast_candidate = if in_flight { None } else { Some(seed.clone()) };
+        (seed, fast_candidate)
     }
 
     fn record_eval_signal(
@@ -653,13 +678,11 @@ impl WindowIncState {
                     self.stats.green_hits += 1;
                 } else if out.body.value.used_fast_path {
                     self.stats.fast_wal_hits += 1;
-                    // `ifte` 快路径直接产出收敛态，写回 `body_park` 供后续 WAL 复用。
-                    self.body_park.sync_working_view(out.body.value.focus.clone());
-                    self.body_park.commit_focus_view(&out.body.value.focus);
                 } else {
                     self.stats.parked_evals += 1;
-                    self.body_park.commit_focus_view(&out.body.value.focus);
                 }
+                self.working_body = out.body.value.focus.clone();
+                self.committed_body = Arc::new(out.body.value.focus.view.clone());
                 self.last_output = Some(out.clone());
                 if let Some(t) = now {
                     self.last_refreshed = Some(t);
@@ -670,7 +693,9 @@ impl WindowIncState {
             } => {
                 self.stats.parked_evals += 1;
                 self.stats.degraded_frames += 1;
-                self.body_park.commit_focus_view(&out.body.value.focus);
+                // 保留半物化进度（`work_rev` 不变），保障下帧 0 双发接管与已测块零重排复用。
+                self.working_body = out.body.value.focus.clone();
+                self.committed_body = Arc::new(out.body.value.focus.view.clone());
                 self.last_output = Some(out.clone());
                 if let Some(t) = now {
                     self.last_refreshed = Some(t);
@@ -679,7 +704,7 @@ impl WindowIncState {
             IncSignal::Degraded { value: None, .. } => {
                 self.stats.degraded_frames += 1;
             }
-            IncSignal::Abort(IncAbort::NeedHostEffect(_)) => {
+            IncSignal::Abort(IncAbort::Effect(_)) => {
                 self.stats.host_effects_emitted += 1;
             }
             IncSignal::Abort(_) => {}
@@ -700,72 +725,13 @@ impl StaleRootDroppable for WindowIncState {
     }
 }
 
-/// 空在途查询器（供 `ifte` 同步快路径在确认 `in_flight_count == 0` 后调用 `plan_focus`）。
-struct EmptyInFlight;
-impl InFlightQuery<TreeChunkKey> for EmptyInFlight {
+/// 将单根 [`DepGuard`] 适配为同步快路径 [`CancelCheck`]，防止就地排版期间上游活跃 face 已脏。
+struct DepCancelCheck(DepGuard);
+
+impl CancelCheck for DepCancelCheck {
     #[inline]
-    fn is_chunk_in_flight(&self, _key: &TreeChunkKey) -> bool {
-        false
-    }
-}
-
-/// 主线程同步 WAL 局部快路径步进器（实现 [`LocalStep`]）：
-/// - 若视口已完全 `Satisfied` 或仅剩 `<= max_blocks` 个脏块（如单字符敲入），主线程 ~0.05ms 就地收敛；
-/// - 若遇未着色区返回 `IncAbort::NeedHostEffect` 穿透 `ifte`；
-/// - 若脏块数超阈值或存在后台在途块，返回 `IncAbort::Rejected` 软截断切入 `focus_parked`。
-struct TryFastBodyStep {
-    candidate: Option<BodyFocusView>,
-    demand: TreeDemand,
-    max_blocks: usize,
-}
-
-impl LocalStep for TryFastBodyStep {
-    type Output = WindowBodyOutput;
-    type HostEffect = HostEffectReq;
-    type Error = IncError<()>;
-
-    fn run_local(
-        self,
-        cancel: &dyn neomacs_inc::CancelCheck,
-    ) -> LocalStepResult<Self::Output, Self::HostEffect, Self::Error> {
-        if cancel.is_cancelled() {
-            return LocalStepResult::Abort(IncAbort::Preempted(NackReason::Cancelled));
-        }
-        let Some(mut view) = self.candidate else {
-            return LocalStepResult::Abort(IncAbort::Rejected);
-        };
-        match view.plan_focus(&self.demand, &EmptyInFlight) {
-            FocusPlan::Satisfied => LocalStepResult::Done(WindowBodyOutput {
-                focus: view,
-                used_fast_path: true,
-            }),
-            FocusPlan::Abort(abort) => LocalStepResult::Abort(abort),
-            FocusPlan::AwaitInFlight => LocalStepResult::Abort(IncAbort::Rejected),
-            FocusPlan::Dispatch(chunks) => {
-                if chunks.len() > self.max_blocks {
-                    return LocalStepResult::Abort(IncAbort::Rejected);
-                }
-                for (_key, input) in chunks {
-                    match BodyFocusView::compute_chunk(input, cancel) {
-                        Ok(out) => {
-                            let (next, _changed) = view.merge_chunk(out);
-                            view = next;
-                        }
-                        Err(abort) => return LocalStepResult::Abort(abort),
-                    }
-                }
-                match view.plan_focus(&self.demand, &EmptyInFlight) {
-                    FocusPlan::Satisfied => LocalStepResult::Done(WindowBodyOutput {
-                        focus: view,
-                        used_fast_path: true,
-                    }),
-                    FocusPlan::Abort(abort) => LocalStepResult::Abort(abort),
-                    FocusPlan::Dispatch(_) | FocusPlan::AwaitInFlight => {
-                        LocalStepResult::Abort(IncAbort::Rejected)
-                    }
-                }
-            }
-        }
+    fn is_cancelled(&self) -> bool {
+        !self.0.is_valid()
     }
 }
 
@@ -781,8 +747,6 @@ pub struct WindowEvalInput {
     pub point_byte: usize,
     pub point_line_1based: usize,
     pub modified: bool,
-    /// 可选事务回滚观测计数器（供 T4 测试验证 `with_rollback` 在兄弟臂 `NeedHostEffect` 中止时按 LIFO 触发）。
-    pub chrome_rollback_counter: Option<Arc<AtomicUsize>>,
 }
 
 impl WindowEvalInput {
@@ -810,7 +774,6 @@ impl WindowEvalInput {
             point_byte,
             point_line_1based,
             modified,
-            chrome_rollback_counter: None,
         }
     }
 }
@@ -818,8 +781,8 @@ impl WindowEvalInput {
 /// 单窗 `IncDSL` 流水线内部组装参数。
 pub struct WindowPipelineArgs<'a> {
     pub shared: &'a SharedWindowDeps,
-    pub snap: BufferSnapshot,
-    pub ctx: BodyLayoutContext,
+    pub work_tag: u32,
+    pub working_seed: BodyFocusView,
     pub demand: TreeDemand,
     pub point_byte: usize,
     pub point_line_1based: usize,
@@ -828,38 +791,38 @@ pub struct WindowPipelineArgs<'a> {
     pub sync_fast_path_max_blocks: usize,
     pub body_input_dep: DepGuard,
     pub chrome_input_dep: DepGuard,
-    pub chrome_rollback_counter: Option<Arc<AtomicUsize>>,
 }
 
-/// 无状态纯 `IncDSL` 单窗增量流水线（**零策略分支、零 `enum Mode`**）。
+/// 无状态纯 `IncDSL`（三层 10 原语 `ReflectAlgebra`）单窗增量流水线（**零策略分支、零 `enum Mode`**）。
 ///
 /// 同一份表达式可直接交付以下全部解释器执行：
 /// - [`BudgetedFrameInterp`]：交互帧 1ms 预算（小改命中 `ifte` 快路径 0.1ms 直出，大改降级为
 ///   `Degraded(Some((half_body, fresh_chrome)))` 且绝不误标 `body_slot` 为 Green）；
-/// - [`ImmediateInterp`]：突发 Elisp 强同步查询（自动接管 `body_park` 在途块，0 双发）；
+/// - [`ImmediateInterp`]：突发 Elisp 强同步查询（经 `FlightScope` 自动接管在途块，0 双发）；
 /// - [`CoalescedBgInterp`]：后台空闲多窗 `join` 预热（按块量子公平派发 + `P1` 键盘输入即刻抢占）；
-/// - [`StaticExplain`]：零副作用输出静态 DAG 依赖图谱。
+/// - [`StaticExplain`]：零副作用输出静态 DAG 依赖图谱（完整可见 `Join`/`Memo`/`Track`/`Ifte`/`Reify`/`Reflect`）。
 pub fn window_pipeline<'a, I>(
     body_slot: &'a mut IncSlot<WindowBodyOutput, DepGuard, u64>,
-    body_park: &'a mut BodyParkSlot,
     chrome_slot: &'a mut IncSlot<WindowChromeSnapshot, DepGuard, u64>,
     args: WindowPipelineArgs<'a>,
 ) -> Expr<'a, I, WindowEvalOutput>
 where
-    I: StepAlgebra<Dep = DepGuard, HostEffect = HostEffectReq, Error = IncError<()>> + 'a,
+    I: ReflectAlgebra<Dep = DepGuard, Effect = HostEffectReq, Error = IncError<()>> + 'a,
 {
     let c = Inc::<I>::NEW;
 
     let face_dep = args.shared.face_dep.clone();
     let vars_dep = args.shared.vars_dep.clone();
     let preempt_dep = args.shared.active_face_preempt_dep.clone();
+    let preempt_cancel = DepCancelCheck(preempt_dep.clone());
     let body_input_dep = args.body_input_dep;
     let fast_candidate = args.fast_candidate;
+    let working_seed = args.working_seed;
+    let work_tag = args.work_tag;
     let demand = args.demand;
     let max_blocks = args.sync_fast_path_max_blocks;
-    let init_snap = args.snap.clone();
-    let init_lsn = init_snap.lsn;
-    let init_ctx = args.ctx.clone();
+    let chrome_lsn = working_seed.lsn;
+    let chrome_total_bytes = working_seed.snap.total_bytes();
 
     let body_expr = c.memo(
         body_slot,
@@ -867,22 +830,33 @@ where
         move || {
             let deps = c.join(
                 c.join(c.depend(preempt_dep), c.depend(face_dep)),
-                c.join(c.depend(vars_dep), c.depend(body_input_dep)),
+                c.join(c.depend(vars_dep), c.depend(body_input_dep.clone())),
             );
-            let fast = c.step(TryFastBodyStep {
-                candidate: fast_candidate,
-                demand,
-                max_blocks,
-            });
-            let work = fast.ifte(
+            // 快路径：把同步 WAL 小改探测包裹在 `track` 中（StaticExplain 不执行）；
+            // 命中宿主副作用转 `c.effect(req)` 穿透，否则值域返 `Option` 送入 `ifte`。
+            let fast_test = c
+                .track(body_input_dep, move || {
+                    fast_candidate.map(|view| {
+                        view.try_compute_fast_inline(demand, max_blocks, &preempt_cancel)
+                    })
+                })
+                .bind(move |res| match res {
+                    Some(Ok(Some(done))) => c.pure(Some(WindowBodyOutput {
+                        focus: done,
+                        used_fast_path: true,
+                    })),
+                    Some(Err(IncAbort::Effect(req))) => c.effect(req),
+                    _ => c.pure(None),
+                });
+            let work = c.ifte(
+                fast_test,
                 move |hit| c.pure(hit),
                 move || {
-                    c.focus_parked(body_park, demand, move || {
-                        BodyFocusView::unmeasured_full(init_snap, init_lsn, init_ctx)
-                    })
-                    .map(|focus| WindowBodyOutput {
-                        focus,
-                        used_fast_path: false,
+                    tree_demand_expr(working_seed, work_tag, demand).map(|focus| {
+                        WindowBodyOutput {
+                            focus,
+                            used_fast_path: false,
+                        }
                     })
                 },
             );
@@ -894,16 +868,13 @@ where
     let chrome_face_dep = args.shared.face_dep.clone();
     let chrome_buf_dep = args.shared.buffer_dep.clone();
     let chrome_buf_id = args.shared.buffer_id;
-    let chrome_lsn = args.snap.lsn;
-    let chrome_total_bytes = args.snap.total_bytes();
     let chrome_point_byte = args.point_byte;
     let chrome_point_line = args.point_line_1based;
     let chrome_modified = args.modified;
     let chrome_face_hash = args.shared.face_summary.value.active_faces_hash;
     let chrome_syntax_epoch = args.shared.syntax_summary.epoch;
-    let rb_counter = args.chrome_rollback_counter;
 
-    let chrome_core = c.memo(
+    let chrome_expr = c.memo(
         chrome_slot,
         |snap: &WindowChromeSnapshot| Some(snap.cutoff_key()),
         move || {
@@ -924,14 +895,6 @@ where
         },
     );
 
-    let chrome_expr = if let Some(counter) = rb_counter {
-        chrome_core.with_rollback(move |_interp, _reason| {
-            counter.fetch_add(1, Ordering::AcqRel);
-        })
-    } else {
-        chrome_core
-    };
-
     c.join(body_expr, chrome_expr)
         .map(|(body, chrome)| WindowEvalOutput { body, chrome })
 }
@@ -943,9 +906,9 @@ where
 /// 顶层长生命周期增量窗口状态宿主（特化自 [`IncrementalWindowManager`]）。
 ///
 /// 职责边界：
-/// - 统一托管 Frame / Buffer / Window 三桶状态、单调 `StabilizeRev` 与后台 `ChunkExecutor`；
-/// - 自身**不实现 `StepAlgebra`**，按调用场景实例化不同策略解释器驱动同一份 [`window_pipeline`]；
-/// - 自动把后台 `ViewReady` 与 `NeedHostEffect` 桥接到 Phase C3 的 [`IncrementalWaitMailbox`]。
+/// - 统一托管 Frame / Buffer / Window 三桶状态、解释器私有 [`FlightScope`]、单调 `StabilizeRev` 与后台 `ChunkExecutor`；
+/// - 自身**不实现 `ReflectAlgebra`**，按调用场景实例化不同策略解释器驱动同一份 [`window_pipeline`]；
+/// - 自动把后台 `ViewReady` 与 `IncAbort::Effect` 桥接到 Phase C3 的 [`IncrementalWaitMailbox`]。
 pub struct WindowManager {
     inner: IncrementalWindowManager<
         FrameId,
@@ -955,6 +918,7 @@ pub struct WindowManager {
         BufferIncState,
         WindowIncState,
     >,
+    flight: FlightScope,
     executor: Arc<dyn ChunkExecutor>,
     mailbox: Option<Arc<IncrementalWaitMailbox>>,
     external_wake: Option<Arc<dyn WakeNotifier>>,
@@ -975,6 +939,7 @@ impl WindowManager {
     ) -> Self {
         Self {
             inner: IncrementalWindowManager::new(),
+            flight: FlightScope::new(),
             executor,
             mailbox: None,
             external_wake: wake,
@@ -989,6 +954,7 @@ impl WindowManager {
     ) -> Self {
         Self {
             inner: IncrementalWindowManager::new(),
+            flight: FlightScope::new(),
             executor,
             mailbox: Some(mailbox),
             external_wake: None,
@@ -1002,7 +968,7 @@ impl WindowManager {
         Self::with_mailbox(pool, mailbox)
     }
 
-    /// 事后绑定或更换主循环 [`IncrementalWaitMailbox`]，同步重绑所有已注册窗口的 `BodyParkSlot` 唤醒器。
+    /// 事后绑定或更换主循环 [`IncrementalWaitMailbox`]，同步重绑所有已注册窗口的 `FlightScope` 按标签唤醒器。
     pub fn bind_mailbox(&mut self, mailbox: Arc<IncrementalWaitMailbox>) {
         let win_ids: Vec<(WindowId, BufferId)> = self
             .inner
@@ -1011,15 +977,41 @@ impl WindowManager {
             .map(|(&wid, w)| (wid, w.buffer_id))
             .collect();
         for (wid, bid) in win_ids {
-            if let Some(w) = self.inner.window_mut(&wid) {
+            if let Some(w) = self.inner.windows().get(&wid) {
                 let notifier: Arc<dyn WakeNotifier> = Arc::new(ArmedWakeNotifier {
                     armed: Arc::clone(&w.bg_wake_armed),
                     inner: mailbox.view_ready_notifier(bid),
                 });
-                w.body_park.set_wake_notifier(Some(notifier));
+                self.flight.set_tag_wake(window_work_tag(wid), Some(notifier));
             }
         }
         self.mailbox = Some(mailbox);
+    }
+
+    /// 只读访问托管后台在途态的 [`FlightScope`]（用于遥测与单测观测）。
+    #[inline]
+    pub fn flight(&self) -> &FlightScope {
+        &self.flight
+    }
+
+    /// 查询指定窗口当前仍在后台运行中的作业数。
+    #[inline]
+    pub fn window_in_flight_count(&self, window_id: WindowId) -> usize {
+        self.flight.in_flight_count_for_tag(window_work_tag(window_id))
+    }
+
+    /// 查询指定窗口累计向执行器派发过的块数（用于 0 双发断言）。
+    #[inline]
+    pub fn window_total_dispatched(&self, window_id: WindowId) -> usize {
+        self.flight
+            .total_dispatched_for_tag(window_work_tag(window_id))
+    }
+
+    /// 查询指定窗口累计取消过的在途块数。
+    #[inline]
+    pub fn window_total_cancelled(&self, window_id: WindowId) -> usize {
+        self.flight
+            .total_cancelled_for_tag(window_work_tag(window_id))
     }
 
     #[inline]
@@ -1099,7 +1091,7 @@ impl WindowManager {
         }
     }
 
-    /// 确保窗口桶及其关联的 Frame/Buffer 共享桶已注册；若窗口切换了所展示的 Buffer 则平滑重建其 `BodyParkSlot`。
+    /// 确保窗口桶及其关联的 Frame/Buffer 共享桶已注册；若窗口切换了所展示的 Buffer 则取消旧在途并平滑重建。
     pub fn ensure_window(
         &mut self,
         window_id: WindowId,
@@ -1117,13 +1109,17 @@ impl WindowManager {
             .get(&window_id)
             .is_none_or(|w| w.buffer_id != buffer_id || w.frame_id != frame_id);
         if need_create {
-            let mut state = WindowIncState::new(window_id, frame_id, buffer_id, snap, ctx, demand);
+            let tag = window_work_tag(window_id);
+            self.flight.cancel_tag(tag, NackReason::Cancelled);
+            let state = WindowIncState::new(window_id, frame_id, buffer_id, snap, ctx, demand);
             if let Some(inner) = self.wake_for_buffer(buffer_id) {
                 let notifier: Arc<dyn WakeNotifier> = Arc::new(ArmedWakeNotifier {
                     armed: Arc::clone(&state.bg_wake_armed),
                     inner,
                 });
-                state.body_park.set_wake_notifier(Some(notifier));
+                self.flight.set_tag_wake(tag, Some(notifier));
+            } else {
+                self.flight.set_tag_wake(tag, None);
             }
             self.inner.insert_window(window_id, state);
         }
@@ -1225,7 +1221,7 @@ impl WindowManager {
         buffer_id: BufferId,
         sig: &IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>>,
     ) {
-        if let IncSignal::Abort(IncAbort::NeedHostEffect(req)) = sig
+        if let IncSignal::Abort(IncAbort::Effect(req)) = sig
             && let Some(mb) = &self.mailbox
         {
             mb.push_host_effect(buffer_id, *req);
@@ -1297,77 +1293,60 @@ impl WindowManager {
             input.buffer_id,
             &input.snap,
         );
-        let preempt_sig = self
-            .inner
-            .frames()
-            .get(&input.frame_id)
-            .expect("frame exists")
-            .active_face_preempt_signal();
         let wake = self.wake_for_buffer(input.buffer_id);
         let exec = Arc::clone(&self.executor);
 
         // 3. 当场实例化短命 `BudgetedFrameInterp` 求值同一份 `window_pipeline`。
         // 同步试等期先关闭外部主循环唤醒，仅当超时退化为 `Degraded { in_flight: true }` 时才武装，
         // 彻底避免 1ms 内已收敛 `Ready` 的帧触发多余 `IncrementalViewReady` 重绘，也消除双发唤醒。
+        let win_tag = window_work_tag(window_id);
         let win = self.inner.window_mut(&window_id).expect("window exists");
         win.bg_wake_armed.store(false, Ordering::SeqCst);
         win.stats.frame_evals += 1;
-        let fast_candidate = win.prepare_for_eval(input, preempt_sig);
+        let (working_seed, fast_candidate) = win.prepare_for_eval(input, &mut self.flight);
         let was_green = win.body_slot.try_green(rev).is_some();
         let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
         let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
         let max_blocks = win.sync_fast_path_max_blocks;
 
-        let mut interp =
-            BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>, C>::new(
+        self.flight.restrict_next_scope_to(&[win_tag]);
+        let sig = {
+            let mut interp = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>, C>::new(
                 rev,
                 budget_deadline,
                 exec,
+                &mut self.flight,
                 clock,
                 None,
             );
-        let expr = window_pipeline(
-            &mut win.body_slot,
-            &mut win.body_park,
-            &mut win.chrome_slot,
-            WindowPipelineArgs {
-                shared: &shared,
-                snap: input.snap.clone(),
-                ctx: input.ctx.clone(),
-                demand: input.demand,
-                point_byte: input.point_byte,
-                point_line_1based: input.point_line_1based,
-                modified: input.modified,
-                fast_candidate,
-                sync_fast_path_max_blocks: max_blocks,
-                body_input_dep,
-                chrome_input_dep,
-                chrome_rollback_counter: input.chrome_rollback_counter.clone(),
-            },
-        );
-        let sig = interp.eval(expr);
+            let expr = window_pipeline(
+                &mut win.body_slot,
+                &mut win.chrome_slot,
+                WindowPipelineArgs {
+                    shared: &shared,
+                    work_tag: win_tag,
+                    working_seed,
+                    demand: input.demand,
+                    point_byte: input.point_byte,
+                    point_line_1based: input.point_line_1based,
+                    modified: input.modified,
+                    fast_candidate,
+                    sync_fast_path_max_blocks: max_blocks,
+                    body_input_dep,
+                    chrome_input_dep,
+                },
+            );
+            interp.eval(expr)
+        };
         win.record_eval_signal(&sig, was_green, Some(wall_now));
         if matches!(sig, IncSignal::Degraded { in_flight: true, .. }) {
             // 先武装再检查竞态窗口内刚完成的块：若已有块到达则立即并入并轻推一次主循环。
             win.bg_wake_armed.store(true, Ordering::SeqCst);
-            let mut raced = 0usize;
-            while let Some(completion) = win.body_park.try_recv_chunk() {
-                if let Ok(chunk_out) = completion.result
-                    && let Some(cur) = win.body_park.working_view().cloned()
-                {
-                    let (next, changed) = cur.merge_chunk(chunk_out);
-                    if changed {
-                        win.body_park.sync_working_view(next.clone());
-                        win.body_park.commit_focus_view(&next);
-                        raced += 1;
-                    }
-                }
-            }
-            if raced > 0 {
-                win.stats.reaped_chunks += raced as u64;
-                if let Some(ext) = &wake {
-                    ext.wake();
-                }
+            let raced = Self::reap_window_from_flight(win, &mut self.flight);
+            if raced > 0
+                && let Some(ext) = &wake
+            {
+                ext.wake();
             }
         }
         self.forward_host_effect_if_needed(input.buffer_id, &sig);
@@ -1427,48 +1406,45 @@ impl WindowManager {
             input.buffer_id,
             &input.snap,
         );
-        let preempt_sig = self
-            .inner
-            .frames()
-            .get(&input.frame_id)
-            .expect("frame exists")
-            .active_face_preempt_signal();
         let exec = Arc::clone(&self.executor);
+        let win_tag = window_work_tag(window_id);
 
         let win = self.inner.window_mut(&window_id).expect("window exists");
         win.stats.sync_queries += 1;
-        let fast_candidate = win.prepare_for_eval(input, preempt_sig);
+        let (working_seed, fast_candidate) = win.prepare_for_eval(input, &mut self.flight);
         let was_green = win.body_slot.try_green(rev).is_some();
         let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
         let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
         let max_blocks = win.sync_fast_path_max_blocks;
 
-        let mut interp = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-            rev,
-            exec,
-            Arc::new(SystemClock),
-            None,
-        );
-        let expr = window_pipeline(
-            &mut win.body_slot,
-            &mut win.body_park,
-            &mut win.chrome_slot,
-            WindowPipelineArgs {
-                shared: &shared,
-                snap: input.snap.clone(),
-                ctx: input.ctx.clone(),
-                demand: input.demand,
-                point_byte: input.point_byte,
-                point_line_1based: input.point_line_1based,
-                modified: input.modified,
-                fast_candidate,
-                sync_fast_path_max_blocks: max_blocks,
-                body_input_dep,
-                chrome_input_dep,
-                chrome_rollback_counter: input.chrome_rollback_counter.clone(),
-            },
-        );
-        let sig = interp.eval(expr);
+        self.flight.restrict_next_scope_to(&[win_tag]);
+        let sig = {
+            let mut interp = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+                rev,
+                exec,
+                &mut self.flight,
+                Arc::new(SystemClock),
+                None,
+            );
+            let expr = window_pipeline(
+                &mut win.body_slot,
+                &mut win.chrome_slot,
+                WindowPipelineArgs {
+                    shared: &shared,
+                    work_tag: win_tag,
+                    working_seed,
+                    demand: input.demand,
+                    point_byte: input.point_byte,
+                    point_line_1based: input.point_line_1based,
+                    modified: input.modified,
+                    fast_candidate,
+                    sync_fast_path_max_blocks: max_blocks,
+                    body_input_dep,
+                    chrome_input_dep,
+                },
+            );
+            interp.eval(expr)
+        };
         win.record_eval_signal(&sig, was_green, Some(Instant::now()));
         self.forward_host_effect_if_needed(input.buffer_id, &sig);
         sig
@@ -1520,89 +1496,78 @@ impl WindowManager {
             input_b.buffer_id,
             &input_b.snap,
         );
-        let preempt_a = self
-            .inner
-            .frames()
-            .get(&input_a.frame_id)
-            .expect("frame a exists")
-            .active_face_preempt_signal();
-        let preempt_b = self
-            .inner
-            .frames()
-            .get(&input_b.frame_id)
-            .expect("frame b exists")
-            .active_face_preempt_signal();
-
         let exec = Arc::clone(&self.executor);
         let input_preempt = Arc::clone(&self.input_preempt);
         let wake = self.wake_for_buffer(input_a.buffer_id);
+        let tag_a = window_work_tag(win_a_id);
+        let tag_b = window_work_tag(win_b_id);
 
         let Some((win_a, win_b)) = self.inner.disjoint_windows_mut(&win_a_id, &win_b_id) else {
-            return IncSignal::Abort(IncAbort::Rejected);
+            return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
         };
         win_a.stats.bg_prewarms += 1;
         win_b.stats.bg_prewarms += 1;
 
-        let fast_a = win_a.prepare_for_eval(input_a, preempt_a);
+        let (seed_a, fast_a) = win_a.prepare_for_eval(input_a, &mut self.flight);
         let was_green_a = win_a.body_slot.try_green(rev).is_some();
         let body_dep_a = DepGuard::from_signal(win_a.body_input_watch.clone());
         let chrome_dep_a = DepGuard::from_signal(win_a.chrome_input_watch.clone());
         let max_a = win_a.sync_fast_path_max_blocks;
 
-        let fast_b = win_b.prepare_for_eval(input_b, preempt_b);
+        let (seed_b, fast_b) = win_b.prepare_for_eval(input_b, &mut self.flight);
         let was_green_b = win_b.body_slot.try_green(rev).is_some();
         let body_dep_b = DepGuard::from_signal(win_b.body_input_watch.clone());
         let chrome_dep_b = DepGuard::from_signal(win_b.chrome_input_watch.clone());
         let max_b = win_b.sync_fast_path_max_blocks;
 
-        let mut interp = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-            rev,
-            deadline,
-            input_preempt,
-            exec,
-            Arc::new(SystemClock),
-            wake,
-        );
-        let c = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
-        let expr_a = window_pipeline(
-            &mut win_a.body_slot,
-            &mut win_a.body_park,
-            &mut win_a.chrome_slot,
-            WindowPipelineArgs {
-                shared: &shared_a,
-                snap: input_a.snap.clone(),
-                ctx: input_a.ctx.clone(),
-                demand: input_a.demand,
-                point_byte: input_a.point_byte,
-                point_line_1based: input_a.point_line_1based,
-                modified: input_a.modified,
-                fast_candidate: fast_a,
-                sync_fast_path_max_blocks: max_a,
-                body_input_dep: body_dep_a,
-                chrome_input_dep: chrome_dep_a,
-                chrome_rollback_counter: input_a.chrome_rollback_counter.clone(),
-            },
-        );
-        let expr_b = window_pipeline(
-            &mut win_b.body_slot,
-            &mut win_b.body_park,
-            &mut win_b.chrome_slot,
-            WindowPipelineArgs {
-                shared: &shared_b,
-                snap: input_b.snap.clone(),
-                ctx: input_b.ctx.clone(),
-                demand: input_b.demand,
-                point_byte: input_b.point_byte,
-                point_line_1based: input_b.point_line_1based,
-                modified: input_b.modified,
-                fast_candidate: fast_b,
-                sync_fast_path_max_blocks: max_b,
-                body_input_dep: body_dep_b,
-                chrome_input_dep: chrome_dep_b,
-                chrome_rollback_counter: input_b.chrome_rollback_counter.clone(),
-            },
-        );
-        let sig = interp.eval(c.join(expr_a, expr_b));
+        self.flight.restrict_next_scope_to(&[tag_a, tag_b]);
+        let sig = {
+            let mut interp = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+                rev,
+                deadline,
+                input_preempt,
+                exec,
+                &mut self.flight,
+                Arc::new(SystemClock),
+                wake,
+            );
+            let c = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+            let expr_a = window_pipeline(
+                &mut win_a.body_slot,
+                &mut win_a.chrome_slot,
+                WindowPipelineArgs {
+                    shared: &shared_a,
+                    work_tag: tag_a,
+                    working_seed: seed_a,
+                    demand: input_a.demand,
+                    point_byte: input_a.point_byte,
+                    point_line_1based: input_a.point_line_1based,
+                    modified: input_a.modified,
+                    fast_candidate: fast_a,
+                    sync_fast_path_max_blocks: max_a,
+                    body_input_dep: body_dep_a,
+                    chrome_input_dep: chrome_dep_a,
+                },
+            );
+            let expr_b = window_pipeline(
+                &mut win_b.body_slot,
+                &mut win_b.chrome_slot,
+                WindowPipelineArgs {
+                    shared: &shared_b,
+                    work_tag: tag_b,
+                    working_seed: seed_b,
+                    demand: input_b.demand,
+                    point_byte: input_b.point_byte,
+                    point_line_1based: input_b.point_line_1based,
+                    modified: input_b.modified,
+                    fast_candidate: fast_b,
+                    sync_fast_path_max_blocks: max_b,
+                    body_input_dep: body_dep_b,
+                    chrome_input_dep: chrome_dep_b,
+                },
+            );
+            interp.eval(c.join(expr_a, expr_b))
+        };
         match &sig {
             IncSignal::Ready((oa, ob)) => {
                 win_a.record_eval_signal(
@@ -1637,7 +1602,7 @@ impl WindowManager {
                     Some(Instant::now()),
                 );
             }
-            IncSignal::Abort(IncAbort::NeedHostEffect(req)) => {
+            IncSignal::Abort(IncAbort::Effect(req)) => {
                 if let Some(mb) = &self.mailbox {
                     mb.push_host_effect(input_a.buffer_id, *req);
                 }
@@ -1647,21 +1612,18 @@ impl WindowManager {
         sig
     }
 
-    /// 非阻塞收割指定窗口已完成的所有后台 Rayon 块（响应主循环 `P5 IncrementalViewReady` 唤醒）。
-    /// 返回本次实际并入持久化 Rope 的块数。
-    pub fn reap_ready_chunks(&mut self, window_id: WindowId) -> usize {
-        let Some(win) = self.inner.window_mut(&window_id) else {
-            return 0;
-        };
+    fn reap_window_from_flight(win: &mut WindowIncState, flight: &mut FlightScope) -> usize {
+        let ready = flight
+            .drain_ready_for_tag::<TreeChunkOutput<BodyBlockModel>, HostEffectReq, IncError<()>>(
+                win.work_tag(),
+            );
         let mut merged = 0usize;
-        while let Some(completion) = win.body_park.try_recv_chunk() {
-            if let Ok(chunk_out) = completion.result
-                && let Some(cur) = win.body_park.working_view().cloned()
-            {
-                let (next, changed) = cur.merge_chunk(chunk_out);
+        for (_key, res) in ready {
+            if let Ok(chunk_out) = res {
+                let (next, changed) = win.working_body.merge_chunk(chunk_out);
                 if changed {
-                    win.body_park.sync_working_view(next.clone());
-                    win.body_park.commit_focus_view(&next);
+                    win.committed_body = Arc::new(next.view.clone());
+                    win.working_body = next;
                     merged += 1;
                 }
             }
@@ -1670,6 +1632,15 @@ impl WindowManager {
             win.stats.reaped_chunks += merged as u64;
         }
         merged
+    }
+
+    /// 非阻塞收割指定窗口已完成的所有后台 Rayon 块（响应主循环 `P5 IncrementalViewReady` 唤醒）。
+    /// 返回本次实际并入持久化 Rope 的块数。
+    pub fn reap_ready_chunks(&mut self, window_id: WindowId) -> usize {
+        let Some(win) = self.inner.window_mut(&window_id) else {
+            return 0;
+        };
+        Self::reap_window_from_flight(win, &mut self.flight)
     }
 
     /// 非阻塞收割所有展示指定 `buffer_id` 的活体窗口中已完成的后台 Rayon 块（响应主循环 `P5 ViewReady(buffer_id)`）。
@@ -1710,18 +1681,19 @@ impl WindowManager {
             input.buffer_id,
             &input.snap,
         );
+        let win_tag = window_work_tag(window_id);
         let win = self.inner.window_mut(&window_id).expect("window exists");
         let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
         let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
         let max_blocks = win.sync_fast_path_max_blocks;
+        let working_seed = win.working_body.clone();
         let expr = window_pipeline::<StaticExplain<DepGuard, HostEffectReq, IncError<()>>>(
             &mut win.body_slot,
-            &mut win.body_park,
             &mut win.chrome_slot,
             WindowPipelineArgs {
                 shared: &shared,
-                snap: input.snap.clone(),
-                ctx: input.ctx.clone(),
+                work_tag: win_tag,
+                working_seed,
                 demand: input.demand,
                 point_byte: input.point_byte,
                 point_line_1based: input.point_line_1based,
@@ -1730,7 +1702,6 @@ impl WindowManager {
                 sync_fast_path_max_blocks: max_blocks,
                 body_input_dep,
                 chrome_input_dep,
-                chrome_rollback_counter: None,
             },
         );
         StaticExplain::<DepGuard, HostEffectReq, IncError<()>>::explain(expr)
@@ -1741,9 +1712,12 @@ impl WindowManager {
         self.inner.drop_stale_gc_roots()
     }
 
-    /// 入口 5：关窗销毁（RAII 立即 Drop `BodyParkSlot` 取消全部在途 Rayon 作业，零泄漏）。
+    /// 入口 5：关窗销毁（立即按 `tag` 取消该窗全部在途 Rayon 作业并清除唤醒器，零泄漏）。
     #[inline]
     pub fn remove_window(&mut self, window_id: WindowId) -> bool {
+        let tag = window_work_tag(window_id);
+        self.flight.cancel_tag(tag, NackReason::Closed);
+        self.flight.set_tag_wake(tag, None);
         self.inner.remove_window(&window_id).is_some()
     }
 
@@ -1759,7 +1733,7 @@ impl WindowManager {
         self.inner.remove_frame(&frame_id).is_some()
     }
 
-    /// 帧末生命周期收割：清理已关闭窗口，RAII 自动取消其残留后台任务，彻底消除关窗泄漏。
+    /// 帧末生命周期收割：清理已关闭窗口并按 `tag` 立即取消其残留后台任务，彻底消除关窗泄漏。
     pub fn retain_live_windows(&mut self, live: &[WindowId]) -> usize {
         let live_set: HashSet<WindowId> = live.iter().copied().collect();
         let dead: Vec<WindowId> = self
@@ -1771,7 +1745,7 @@ impl WindowManager {
             .collect();
         let count = dead.len();
         for id in dead {
-            self.inner.remove_window(&id);
+            self.remove_window(id);
         }
         count
     }
@@ -1793,7 +1767,7 @@ impl WindowManager {
             .collect();
         let count = dead.len();
         for id in dead {
-            self.inner.remove_window(&id);
+            self.remove_window(id);
         }
         count
     }
@@ -1815,7 +1789,7 @@ impl WindowManager {
             .filter_map(|(&wid, w)| (!live_set.contains(&w.frame_id)).then_some(wid))
             .collect();
         for wid in dead_wins {
-            self.inner.remove_window(&wid);
+            self.remove_window(wid);
         }
         let count = dead_frames.len();
         for fid in dead_frames {
@@ -1853,8 +1827,8 @@ mod tests {
     use neovm_core::host_effect::wake::IncrementalHostNotice;
     use neovm_core::host_input::HostInputPublisher;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::{Condvar, Mutex};
-    use std::sync::atomic::AtomicU64;
 
     #[derive(Default)]
     struct TestGate {
@@ -2023,8 +1997,8 @@ mod tests {
         // ==================== T1 (t = 2ms)：空间轴混合 ====================
         // Win B 收到 20 条进程输出（仍在 16ms 合帧窗内）；Win A 敲入 1 个字符。
         let dispatches_before_t1 = exec.dispatch_count();
-        let lsn_a_before_t1 = wm.window(win_a).unwrap().body_park().applied_lsn();
-        let lsn_b_before_t1 = wm.window(win_b).unwrap().body_park().applied_lsn();
+        let lsn_a_before_t1 = wm.window(win_a).unwrap().applied_lsn();
+        let lsn_b_before_t1 = wm.window(win_b).unwrap().applied_lsn();
         {
             let b_b = ctx.edit.buffers.get_mut(buf_b).unwrap();
             let end_b = b_b.total_emacs_byte_end_pos();
@@ -2080,7 +2054,7 @@ mod tests {
 
         // ==================== T2 (t = 16ms)：同帧内混合（半物化正文 ⊗ 最新 Chrome）====================
         // Win A 粘贴大量文本并跳到尚未测量的新视口（2 块 = 4096B），挂门栓阻塞块 1 触发预算降级。
-        let lsn_a_before_t2 = wm.window(win_a).unwrap().body_park().applied_lsn();
+        let lsn_a_before_t2 = wm.window(win_a).unwrap().applied_lsn();
         {
             let b_a = ctx.edit.buffers.get_mut(buf_a).unwrap();
             let end = b_a.total_emacs_byte_end_pos();
@@ -2144,8 +2118,8 @@ mod tests {
             wm.window(win_a).unwrap().body_slot().is_stale(),
             "T2 Degraded 绝不可误标 body_slot 为 Green"
         );
-        assert_eq!(wm.window(win_a).unwrap().body_park().in_flight_count(), 1);
-        let dispatches_after_t2 = wm.window(win_a).unwrap().body_park().total_dispatched();
+        assert_eq!(wm.window_in_flight_count(win_a), 1);
+        let dispatches_after_t2 = wm.window_total_dispatched(win_a);
 
         // ==================== T3 (t = 17.5ms)：时间轴同步提权（0 双发接管 + 穿透合帧）====================
         // 延迟 15ms 放行 T2 停泊的块 1，同步切 ImmediateInterp 接管；同时对 Win B 穿透 16ms 合帧窗。
@@ -2157,7 +2131,7 @@ mod tests {
         let in_a_t3 = WindowEvalInput::capture_from_buffer(
             frame_id,
             ctx.edit.buffers.get(buf_a).unwrap(),
-            wm.window(win_a).unwrap().body_park().applied_lsn(),
+            wm.window(win_a).unwrap().applied_lsn(),
             base_ctx_a.clone(),
             vp_a_t2,
         );
@@ -2184,7 +2158,7 @@ mod tests {
             other => panic!("T3 Win A 同步提权应 Ready，实际: {other:?}"),
         }
         assert_eq!(
-            wm.window(win_a).unwrap().body_park().total_dispatched(),
+            wm.window_total_dispatched(win_a),
             dispatches_after_t2,
             "T3 接管在途块绝不可双发"
         );
@@ -2202,7 +2176,7 @@ mod tests {
             other => panic!("T3 Win B 同步查询应 Ready，实际: {other:?}"),
         }
 
-        // ==================== T4 (t = 18.2ms)：效应中断 + LIFO 回滚 + 保留已合并块 + 幂等续跑 ====================
+        // ==================== T4 (t = 18.2ms)：效应中断 + 自动写信箱 + 幂等续跑 ====================
         let ctx_a_fontified = BodyLayoutContext {
             require_fontified: true,
             ..base_ctx_a.clone()
@@ -2222,24 +2196,22 @@ mod tests {
             EmacsBytePos::new(0),
             EmacsBytePos::new(4096),
         ));
-        let rollback_hits = Arc::new(AtomicUsize::new(0));
-        let mut in_a_t4 = WindowEvalInput::capture_from_buffer(
+        let in_a_t4 = WindowEvalInput::capture_from_buffer(
             frame_id,
             ctx.edit.buffers.get(buf_a).unwrap(),
-            wm.window(win_a).unwrap().body_park().applied_lsn(),
+            wm.window(win_a).unwrap().applied_lsn(),
             ctx_a_fontified.clone(),
             vp_a_t4,
         );
-        in_a_t4.chrome_rollback_counter = Some(Arc::clone(&rollback_hits));
         mailbox.clear();
         let sig_a_t4 = wm.query_window_sync(win_a, &frame_input, &in_a_t4);
         assert!(
-            matches!(sig_a_t4, IncSignal::Abort(IncAbort::NeedHostEffect(HostEffectReq::NeedFontify(_)))),
-            "T4 遇未着色区间必须返回 NeedHostEffect(NeedFontify)，实际: {sig_a_t4:?}"
+            matches!(sig_a_t4, IncSignal::Abort(IncAbort::Effect(HostEffectReq::NeedFontify(_)))),
+            "T4 遇未着色区间必须返回 IncAbort::Effect(NeedFontify)，实际: {sig_a_t4:?}"
         );
         assert!(
             mailbox.has_pending_host_effect(),
-            "T4 NeedHostEffect 必须自动转发至主循环 IncrementalWaitMailbox 供 P4 安全点执行"
+            "T4 Effect(NeedFontify) 必须自动转发至主循环 IncrementalWaitMailbox 供 P4 安全点执行"
         );
         let popped = mailbox.pop_host_effect().unwrap();
         assert_eq!(popped.0, buf_a);
@@ -2256,7 +2228,7 @@ mod tests {
         let in_a_t4_retry = WindowEvalInput::capture_from_buffer(
             frame_id,
             ctx.edit.buffers.get(buf_a).unwrap(),
-            wm.window(win_a).unwrap().body_park().applied_lsn(),
+            wm.window(win_a).unwrap().applied_lsn(),
             ctx_a_fontified,
             vp_a_t4,
         );
@@ -2324,13 +2296,13 @@ mod tests {
             IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
             "T5 P0 活跃 face 脏与 P3 帧预算同拍到期时，P0 必须绝对击败 P3 取消后台"
         );
-        assert_eq!(wm_t5.window(win_a).unwrap().body_park().in_flight_count(), 0);
+        assert_eq!(wm_t5.window_in_flight_count(win_a), 0);
 
         // 5b. GC 弃根 + 修改未启用注释 face -> 命中无根 cutoff_key 截断，下游 BodyView 保持 Green 0 重排！
         let epoch_before_gc = wm.frame(frame_id).unwrap().face_changed_epoch();
         let green_hits_before_gc = wm.window(win_a).unwrap().stats.green_hits;
         let parked_before_gc = wm.window(win_a).unwrap().stats.parked_evals;
-        let dispatched_before_gc = wm.window(win_a).unwrap().body_park().total_dispatched();
+        let dispatched_before_gc = wm.window_total_dispatched(win_a);
         frame_input.total_face_entries += 1; // 仅改未启用注释 face，active_faces_hash 不变
         wm.notify_frame_face_changed(frame_id);
         let dropped = wm.drop_stale_gc_roots();
@@ -2348,7 +2320,7 @@ mod tests {
         let in_a_t5_green = WindowEvalInput::capture_from_buffer(
             frame_id,
             ctx.edit.buffers.get(buf_a).unwrap(),
-            wm.window(win_a).unwrap().body_park().applied_lsn(),
+            wm.window(win_a).unwrap().applied_lsn(),
             BodyLayoutContext {
                 require_fontified: true,
                 ..base_ctx_a.clone()
@@ -2381,7 +2353,7 @@ mod tests {
             "Early Cutoff 截断后下游 BodyView 保持 Green，不得触发重新排版"
         );
         assert_eq!(
-            wm.window(win_a).unwrap().body_park().total_dispatched(),
+            wm.window_total_dispatched(win_a),
             dispatched_before_gc,
             "Early Cutoff 截断后不得产生任何 Rayon 块派发"
         );
@@ -2509,7 +2481,7 @@ mod tests {
         let in_1_new = WindowEvalInput::capture_from_buffer(
             frame_id,
             buf,
-            wm.window(win_1).unwrap().body_park().applied_lsn(),
+            wm.window(win_1).unwrap().applied_lsn(),
             ctx_1,
             vp_new,
         );
@@ -2521,12 +2493,13 @@ mod tests {
             Duration::from_millis(10),
         );
         assert!(matches!(deg, IncSignal::Degraded { in_flight: true, .. }));
-        assert!(wm.window(win_1).unwrap().body_park().in_flight_count() >= 1);
+        assert!(wm.window_in_flight_count(win_1) >= 1);
 
-        // 关窗只保留 win_2：win_1 应被 Drop 且不会影响 win_2。
+        // 关窗只保留 win_2：win_1 应被移除并立刻按 tag 取消全部在途作业，绝不影响 win_2。
         let reaped = wm.retain_live_windows(&[win_2]);
         assert_eq!(reaped, 1);
         assert!(wm.window(win_1).is_none());
+        assert_eq!(wm.window_in_flight_count(win_1), 0);
         assert!(wm.window(win_2).is_some());
         gate.open();
     }
@@ -2606,7 +2579,7 @@ mod tests {
             wm.reap_ready_chunks(win_id) >= 1,
             "主循环唤醒后非阻塞 reap_ready_chunks 应成功并入已完成块"
         );
-        assert_eq!(wm.window(win_id).unwrap().body_park().in_flight_count(), 0);
+        assert_eq!(wm.window_in_flight_count(win_id), 0);
     }
 
     /// 验证同一份 `window_pipeline` 可直接交由 `StaticExplain` 零副作用导出 DAG 结构。
@@ -2627,8 +2600,12 @@ mod tests {
         let dag = wm.explain_window_static(win_id, &FrameSharedInput::default(), &input);
         let rendered = format!("{dag:?}");
         assert!(
-            rendered.contains("Join") && rendered.contains("Memo") && rendered.contains("Ifte"),
-            "StaticExplain 应精确导出 window_pipeline 的 Join/Memo/Ifte 静态结构，实际: {rendered}"
+            rendered.contains("Join")
+                && rendered.contains("Memo")
+                && rendered.contains("Ifte")
+                && rendered.contains("Reify")
+                && rendered.contains("Reflect"),
+            "StaticExplain 应精确导出 window_pipeline 的 Join/Memo/Ifte/Reify/Reflect 静态结构，实际: {rendered}"
         );
     }
 }

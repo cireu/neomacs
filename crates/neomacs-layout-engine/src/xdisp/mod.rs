@@ -23,8 +23,8 @@ pub use async_pool::{
     AsyncLayoutPool, AsyncLayoutStats, AsyncLayoutStatsSnapshot, NeedLispEval, WindowLayoutJob,
 };
 pub use body_view::{
-    BlockSlot, BodyBlockModel, BodyByteDim, BodyFocusView, BodyHeightDim, BodyLayoutContext,
-    BodyParkSlot, BodyStyleEntry, BodyStylePalette, BodyView, BodyViewExt, BodyViewSlot,
+    BlockSlot, BodyBlockModel, BodyByteDim, BodyChunkWork, BodyFocusView, BodyHeightDim,
+    BodyLayoutContext, BodyStyleEntry, BodyStylePalette, BodyView, BodyViewExt, BodyViewSlot,
     BodyVisualLine, BodyWorkerScratch, ByteRangeSegments, ByteRangeStyle, InvisibleByteRange,
     LayoutSummary, LineNumberConfig, PointAffix, ResolvedDisplayItem, ResolvedImageRun,
     ResolvedSpaceSpec, RichSegment, SceneBlock, WindowRenderAssets, merge_body_style,

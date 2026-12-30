@@ -667,7 +667,7 @@ impl XdispSceneComposer {
 
             let since_lsn = wm
                 .window(wid)
-                .map_or(Lsn::default(), |w| w.body_park().applied_lsn());
+                .map_or(Lsn::default(), |w| w.applied_lsn());
 
             // 选中窗零节流实时出帧；非选中窗若有活跃进程输出则启用 16ms 合帧防刷屏抢核
             if is_selected {
@@ -832,7 +832,7 @@ impl XdispSceneComposer {
             if let Some(buf) = evaluator.edit.buffers.get(spec.buffer_id) {
                 let since_lsn = wm
                     .window(spec.window_id)
-                    .map_or(Lsn::default(), |w| w.body_park().applied_lsn());
+                    .map_or(Lsn::default(), |w| w.applied_lsn());
                 let retry_in = WindowEvalInput::capture_from_buffer(
                     frame_id,
                     buf,
