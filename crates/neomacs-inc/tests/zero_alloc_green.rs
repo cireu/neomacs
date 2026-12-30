@@ -4,7 +4,7 @@
 
 use neomacs_inc::{
     AtomicDepSource, AtomicDepToken, CoreExprExt, CoreOps, Inc, IncDerivedOps, IncError, IncOps,
-    IncSignal, IncSlot, PullDemandInterp, StabilizeRev, zst,
+    IncSignal, IncSlot, PullDemandInterp, RevClock, zst,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -69,7 +69,8 @@ fn c4_pull_demand_green_memo_join_map_is_strictly_zero_alloc_and_zero_calls() {
     let mut var_slot: IncSlot<u64, AtomicDepToken, u64> = IncSlot::new();
 
     // 1. 冷启动预热一次，使两个槽位进入 Green 态。
-    let mut interp = Pull::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = Pull::new(rev_clock.advance());
     let c = Inc::<Pull>::NEW;
     let init_res = interp.eval(
         c.join(
@@ -86,7 +87,7 @@ fn c4_pull_demand_green_memo_join_map_is_strictly_zero_alloc_and_zero_calls() {
     assert_eq!(init_res, IncSignal::Ready((1, 1, 4096, 42)));
 
     // 2. Green 命中路径：即使闭包内有昂贵 Vec 分配，必须 0 次闭包调用、0 次堆分配、0 字节！
-    interp.set_rev(StabilizeRev(2));
+    interp.set_rev_lease(rev_clock.advance());
     let face_calls = Cell::new(0usize);
     let var_calls = Cell::new(0usize);
 

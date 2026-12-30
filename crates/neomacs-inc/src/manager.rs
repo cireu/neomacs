@@ -4,9 +4,9 @@
 //! - 宿主自身**不实现 `ReflectAlgebra`**，不在内部堆砌 `enum Mode` 分支；
 //! - 将跨帧中间状态按 Emacs 真实归属域拆分为三桶（Frame / Buffer / Window），避免多分屏重复计算与
 //!   Rust `&mut` 双借用冲突；
-//! - 统一收口 `StabilizeRev` 递增、GC 弃根保截断与关窗/杀 Buffer RAII 自动取消。
+//! - 内嵌私有单调 [`RevClock`]，统一收口轮次推进、自动失效、GC 弃根保截断与关窗/杀 Buffer RAII 自动取消。
 
-use crate::contracts::StabilizeRev;
+use crate::contracts::{RevClock, RevId, RevLease};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -19,7 +19,7 @@ pub trait StaleRootDroppable {
 /// 泛型三桶增量运行时宿主（在编辑器主线中特化为 `WindowManager`）。
 #[derive(Debug)]
 pub struct IncrementalWindowManager<FId, BId, WId, FState, BState, WState> {
-    rev: StabilizeRev,
+    clock: RevClock,
     frames: HashMap<FId, FState>,
     buffers: HashMap<BId, BState>,
     windows: HashMap<WId, WState>,
@@ -38,23 +38,47 @@ impl<FId, BId, WId, FState, BState, WState>
 {
     pub fn new() -> Self {
         Self {
-            rev: StabilizeRev(0),
+            clock: RevClock::new(),
             frames: HashMap::new(),
             buffers: HashMap::new(),
             windows: HashMap::new(),
         }
     }
 
-    /// 分配下一个单调递增稳定化轮次（保证非零）。
+    /// 访问只读根单调时钟。
     #[inline]
-    pub fn next_rev(&mut self) -> StabilizeRev {
-        self.rev.bump()
+    pub fn clock(&self) -> &RevClock {
+        &self.clock
     }
 
-    /// 读取当前最新稳定化轮次。
+    /// 访问可变根单调时钟（仅供宿主推进门禁调用）。
     #[inline]
-    pub fn current_rev(&self) -> StabilizeRev {
-        self.rev
+    pub fn clock_mut(&mut self) -> &mut RevClock {
+        &mut self.clock
+    }
+
+    /// 推进到下一有效轮次并自动令全部历史 [`RevLease`] 失效。
+    #[inline]
+    pub fn advance_rev(&mut self) -> RevLease {
+        self.clock.advance()
+    }
+
+    /// 立即令全部旧 [`RevLease`] 失效（不返回新租约，用于进入写阶段）。
+    #[inline]
+    pub fn invalidate_rev(&mut self) {
+        self.clock.invalidate();
+    }
+
+    /// 读取当前最新活跃轮次的租约。
+    #[inline]
+    pub fn current_rev_lease(&self) -> RevLease {
+        self.clock.current_lease()
+    }
+
+    /// 只读查看当前最新轮次序号。
+    #[inline]
+    pub fn current_rev_id(&self) -> RevId {
+        self.clock.current_rev_id()
     }
 
     #[inline]

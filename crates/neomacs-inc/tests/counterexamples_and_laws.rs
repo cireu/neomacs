@@ -11,7 +11,7 @@ use neomacs_inc::{
     CoreExprExt, CoreOps, ExplainNode, Expr, FastPathOnlyInterp, FlightScope, ImmediateInterp, Inc,
     IncAbort, IncDerivedOps, IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager,
     InlineChunkExecutor, ManualClock, MemoVal, NackReason, PullDemandInterp, ReflectAlgebra,
-    ReflectDerivedOps, ReflectExprDerivedExt, ReflectExprExt, ReflectOps, StabilizeRev,
+    ForceEntry, ReflectDerivedOps, ReflectExprDerivedExt, ReflectExprExt, ReflectOps, RevClock, RevLease,
     StaleRootDroppable, StaticExplain, SystemClock, ThreadChunkExecutor, TraceEvent, TraceExplain,
     WorkKey, WorkUnit, join_balanced, tagless_do,
 };
@@ -28,6 +28,10 @@ enum TestEffect {
 }
 
 type Pull = PullDemandInterp<AtomicDepToken, TestEffect, IncError>;
+
+fn fresh_lease() -> RevLease {
+    RevClock::new().current_lease()
+}
 type StaticExp = StaticExplain<AtomicDepToken, TestEffect, IncError>;
 type CachedExp = CachedExplain<AtomicDepToken, TestEffect, IncError>;
 
@@ -527,7 +531,7 @@ fn c1_explain_static_cached_trace_honest_boundaries_and_ifte_reflect_specializat
     );
 
     // 2. TraceExplain<PullDemandInterp>：记录 IfteFallback + ReifyEntered + ReflectHit。
-    let mut tracer = TraceExplain::new(Pull::new(StabilizeRev(1)));
+    let mut tracer = TraceExplain::new(Pull::new(fresh_lease()));
     let res = tracer.eval(pipeline(
         &mut slot,
         dep_src.token(),
@@ -574,7 +578,7 @@ fn c2_join_abort_cancels_sibling_flight_and_effect_penetrates_ifte_and_reflect()
     let refl_pend_called = Arc::new(AtomicBool::new(false));
 
     let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         exec.clone(),
         &mut flight,
         clock,
@@ -640,7 +644,8 @@ fn c3_diamond_glitch_free_and_prefix_track_dep_propagation_without_memo() {
     let mut body_slot: IncSlot<(usize, usize), AtomicDepToken, (usize, usize)> = IncSlot::new();
 
     // 1. Buffer@r10 时先完成 Faces。
-    let mut interp = Pull::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = Pull::new(rev_clock.advance());
     let c = interp.dsl();
     let f_out = interp.eval(c.memo(&mut faces_slot, |v| Some(*v), || {
         let v = buffer_ver.load(Ordering::SeqCst);
@@ -656,7 +661,7 @@ fn c3_diamond_glitch_free_and_prefix_track_dep_propagation_without_memo() {
     );
 
     // 2. 菱形撕裂测试：Faces Green 命中 r10 后，中途写入推至 r11，Syntax 在 r11 计算 -> fail-closed 拒提交！
-    interp.set_rev(StabilizeRev(2));
+    interp.set_rev_lease(rev_clock.advance());
     let buf_dep_f = buffer_dep.clone();
     let buf_ver_f = Arc::clone(&buffer_ver);
     let buf_dep_s = buffer_dep.clone();
@@ -697,7 +702,7 @@ fn c3_diamond_glitch_free_and_prefix_track_dep_propagation_without_memo() {
     let mut flight = FlightScope::new();
     let dep_for_thread = dep_live.clone();
     let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(3),
+        fresh_lease(),
         exec,
         &mut flight,
         clock,
@@ -751,7 +756,8 @@ fn c5_compound_window_epoch_avoids_xor_collision() {
     let mut slot_b: IncSlot<u64, AtomicDepToken, u64> = IncSlot::new();
     let mut agg_slot: IncSlot<WindowEpoch, AtomicDepToken, WindowEpoch> = IncSlot::new();
 
-    let mut interp = Pull::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = Pull::new(rev_clock.advance());
     let c = interp.dsl();
 
     let run_once = |interp: &mut Pull,
@@ -782,7 +788,7 @@ fn c5_compound_window_epoch_avoids_xor_collision() {
 
     dep_a.bump();
     dep_b.bump();
-    interp.set_rev(StabilizeRev(2));
+    interp.set_rev_lease(rev_clock.advance());
     let r2 = run_once(&mut interp, &mut slot_a, &mut slot_b, &mut agg_slot, 11, 21);
     assert_eq!(
         r2,
@@ -799,7 +805,8 @@ fn c6_gc_drop_value_keeps_cutoff_key_for_early_cutoff() {
     let dep = AtomicDepSource::new();
     let mut face_slot: IncSlot<Arc<String>, AtomicDepToken, u128> = IncSlot::new();
 
-    let mut interp = Pull::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = Pull::new(rev_clock.advance());
     let c = interp.dsl();
     let digest = |s: &Arc<String>| Some(s.len() as u128 ^ 0xDEAD_BEEF);
 
@@ -821,7 +828,7 @@ fn c6_gc_drop_value_keeps_cutoff_key_for_early_cutoff() {
     assert!(face_slot.peek_value().is_none(), "GC 强根应已释放");
     assert!(face_slot.peek_cutoff_key().is_some(), "cutoff_key 必须保留");
 
-    interp.set_rev(StabilizeRev(2));
+    interp.set_rev_lease(rev_clock.advance());
     let r2 = interp.eval(c.memo(&mut face_slot, digest, || {
         c.track(dep.token(), || Arc::new("face-map-v2".to_owned()))
     }));
@@ -858,7 +865,7 @@ fn c7_budgeted_reflect_partial_degraded_never_commits_memo_then_immediate_takeov
     let seed1 = RopeView::new_unmeasured(4, Arc::clone(&hooks));
     let tok1 = dep.token();
     let mut budgeted = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         Instant::now() + Duration::from_millis(20),
         exec.clone(),
         &mut flight,
@@ -898,7 +905,7 @@ fn c7_budgeted_reflect_partial_degraded_never_commits_memo_then_immediate_takeov
     });
     let tok2 = dep.token();
     let mut immediate = ImmediateInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(2),
+        fresh_lease(),
         exec,
         &mut flight,
         clock,
@@ -961,7 +968,7 @@ fn c8_p0_upstream_dirty_beats_p3_budget_same_tick_and_bypasses_reflect() {
         TestEffect,
         IncError,
         SameTickContentionClock,
-    >::new(StabilizeRev(1), 10, exec, &mut flight, clock, None);
+    >::new(fresh_lease(), 10, exec, &mut flight, clock, None);
     let c = budgeted.dsl();
 
     let tok = dep.token();
@@ -1011,14 +1018,14 @@ fn c9_multi_round_effect_retry_inside_ifte_zero_borrow_conflict_and_flight_cache
     // 第 1 轮：块 0 算完落入 FlightScope completed_cache，块 1 触发 NeedFontify；
     // 第 2 轮：块 0 直接命中 FlightScope 同 rev 缓存（0 重算！），块 1 算完落入缓存，块 2 触发 NeedEvalDisplay；
     // 第 3 轮：块 0 & 1 均命中缓存（0 重算！），块 2 算完，全视口幂等收敛！
-    let run_round = |rev: u64,
+    let run_round = |rev_lease: RevLease,
                      cache: &mut IncSlot<RopeView, AtomicDepToken, u64>,
                      flight: &mut FlightScope,
                      c1_eff: Option<TestEffect>,
                      c2_eff: Option<TestEffect>| {
         let mut imm =
             ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-                StabilizeRev(rev),
+                rev_lease,
                 exec.clone(),
                 flight,
                 clock.clone(),
@@ -1079,8 +1086,10 @@ fn c9_multi_round_effect_retry_inside_ifte_zero_borrow_conflict_and_flight_cache
         }))
     };
 
+    let mut c9_clock = RevClock::new();
+    let rev1 = c9_clock.advance();
     let out1 = run_round(
-        1,
+        rev1.clone(),
         &mut cache_slot,
         &mut flight,
         Some(TestEffect::NeedFontify(1)),
@@ -1096,7 +1105,7 @@ fn c9_multi_round_effect_retry_inside_ifte_zero_borrow_conflict_and_flight_cache
 
     // 同 rev=1 重试：不得触发误环检测，且块 0 命中缓存 0 重算！
     let out2 = run_round(
-        1,
+        rev1,
         &mut cache_slot,
         &mut flight,
         None,
@@ -1111,7 +1120,7 @@ fn c9_multi_round_effect_retry_inside_ifte_zero_borrow_conflict_and_flight_cache
     assert_eq!(wal_applied_count.load(Ordering::SeqCst), 1);
 
     // 第 3 轮收敛：块 0/1 全命中缓存 0 重算，块 2 算完，全视口 Ready！
-    let out3 = run_round(2, &mut cache_slot, &mut flight, None, None);
+    let out3 = run_round(c9_clock.advance(), &mut cache_slot, &mut flight, None, None);
     match out3 {
         IncSignal::Ready(mv) => {
             assert!(mv.changed);
@@ -1140,7 +1149,7 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
     let clock = Arc::new(SystemClock);
     let mut flight = FlightScope::new();
     let mut budgeted = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         Instant::now() + Duration::from_millis(25),
         exec.clone(),
         &mut flight,
@@ -1191,7 +1200,7 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
 
     let (g1_b, f2_b) = make_waves(Arc::clone(&wave1_gate), Arc::clone(&wave2_started))();
     let mut bud2 = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(2),
+        fresh_lease(),
         Instant::now() + Duration::from_millis(15),
         exec.clone(),
         &mut wave_flight,
@@ -1227,7 +1236,7 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
     );
     // 同步验证 Church encoding 还原回数据版 `reflect_result()` 的语义等价性！
     let mut bud_res = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(2),
+        fresh_lease(),
         Instant::now() + Duration::from_millis(10),
         exec.clone(),
         &mut wave_flight,
@@ -1266,7 +1275,7 @@ fn c10_join_concurrent_launch_partial_merge_and_speculative_multi_wave_reflect()
     let g1_i = Arc::clone(&wave1_gate);
     let f2_i = Arc::clone(&wave2_started);
     let mut imm2 = ImmediateInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(3),
+        fresh_lease(),
         exec,
         &mut wave_flight,
         clock,
@@ -1309,7 +1318,7 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
     // 1. 完成初始视口 [0..2]。
     let init_view = RopeView::new_unmeasured(60, Arc::clone(&hooks));
     let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         exec.clone(),
         &mut flight,
         clock.clone(),
@@ -1327,7 +1336,7 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
 
     // 2. 发起旧视口 [2..4] 后台停泊任务（被门栓阻塞停泊于 FlightScope）。
     let mut bud = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(2),
+        fresh_lease(),
         Instant::now() + Duration::from_millis(12),
         exec.clone(),
         &mut flight,
@@ -1345,7 +1354,7 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
     //    FlightScope 帧末 mark-and-sweep 自动取消未再触及的离屏块 2/3（无需业务手写 retains_in_flight！）
     let spliced = v1.splice_dirty_range(20, 21, 9);
     let mut imm2 = ImmediateInterp::<AtomicDepToken, TestEffect, IncError>::new(
-        StabilizeRev(3),
+        fresh_lease(),
         exec,
         &mut flight,
         clock,
@@ -1394,7 +1403,8 @@ fn c11_viewport_hot_switch_flight_scope_mark_and_sweep_and_chunk_early_cutoff() 
 
 #[test]
 fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
-    let mut interp = Pull::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = Pull::new(rev_clock.advance());
     let c = interp.dsl();
 
     // (L-Fun) 恒等律与复合律
@@ -1477,13 +1487,13 @@ fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
 
     // (L-Memo #4) 运行期环检测
     let mut cycle_slot: IncSlot<i32, AtomicDepToken, i32> = IncSlot::new();
-    assert!(cycle_slot.enter_compute(StabilizeRev(1)).is_ok());
+    assert!(cycle_slot.test_enter_blackhole(interp.rev_lease()).is_ok());
     let cyc_res = interp.eval(c.memo(&mut cycle_slot, |v| Some(*v), || c.pure(1)));
     assert_eq!(
         cyc_res,
         IncSignal::Abort(IncAbort::Backend(IncError::CycleDetected))
     );
-    cycle_slot.leave_compute();
+    cycle_slot.test_leave_blackhole();
 
     // ★ FastPathOnlyInterp 特化 ifte：快路径返 None 时拒绝进慢路径，外层 memo 自动走旧缓存 SWR！
     let mut swr_slot: IncSlot<u32, AtomicDepToken, u32> = IncSlot::new();
@@ -1496,7 +1506,7 @@ fn law_core_inc_reflect_algebraic_contracts_and_fast_path_only() {
     let slow_ref = Arc::clone(&slow_entered);
     let mut flight = FlightScope::new();
     let mut fast_only = FastPathOnlyInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        StabilizeRev(2),
+        fresh_lease(),
         Arc::new(InlineChunkExecutor),
         &mut flight,
         Arc::new(ManualClock::new(0)),
@@ -1563,7 +1573,7 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let clock = Arc::new(ManualClock::new(0));
 
     let mut s1 = IncSlot::new();
-    let out_pull = Pull::new(StabilizeRev(1)).eval(sample_program::<Pull>(
+    let out_pull = Pull::new(fresh_lease()).eval(sample_program::<Pull>(
         &mut s1,
         dep.token(),
         Arc::new(RopeHooks::default()),
@@ -1572,7 +1582,7 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let mut s2 = IncSlot::new();
     let mut f2 = FlightScope::new();
     let out_imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         exec.clone(),
         &mut f2,
         clock.clone(),
@@ -1587,7 +1597,7 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let mut s3 = IncSlot::new();
     let mut f3 = FlightScope::new();
     let out_bud = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         100,
         exec.clone(),
         &mut f3,
@@ -1604,7 +1614,7 @@ fn meta_law_strategy_confluence_across_all_four_executors() {
     let mut f4 = FlightScope::new();
     let input_flag = Arc::new(AtomicBool::new(false));
     let out_bg = CoalescedBgInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        StabilizeRev(1),
+        fresh_lease(),
         Some(100),
         input_flag,
         exec,
@@ -1664,7 +1674,7 @@ fn coalesced_bg_fair_quantum_join_and_p1_user_input_preemption() {
         IncError,
         PreemptAfterTicksClock,
     >::new(
-        StabilizeRev(1),
+        fresh_lease(),
         None,
         Arc::clone(&input_preempt),
         exec.clone(),
@@ -1754,7 +1764,7 @@ fn e2e_window_manager_three_buckets_flight_scope_and_raii_cleanup() {
     let buf_dep = AtomicDepSource::new();
 
     // 1. 共享 Frame / Buffer 桶求值
-    let rev1 = mgr.next_rev();
+    let rev1 = mgr.advance_rev();
     let mut pull = Pull::new(rev1);
     let cp = pull.dsl();
     let face_mv = match pull.eval(cp.memo(
@@ -1780,7 +1790,7 @@ fn e2e_window_manager_three_buckets_flight_scope_and_raii_cleanup() {
     let exec = ManualExecutor::new();
     let clock = Arc::new(ManualClock::new(0));
     let hooks_a = Arc::new(RopeHooks::default());
-    let rev2 = mgr.next_rev();
+    let rev2 = mgr.advance_rev();
     {
         let w100 = mgr.window_mut(&100).unwrap();
         let mut bud = BudgetedFrameInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
@@ -1819,10 +1829,11 @@ fn e2e_window_manager_three_buckets_flight_scope_and_raii_cleanup() {
 fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
     let dep_src = AtomicDepSource::new();
     let mut slot: IncSlot<u32, AtomicDepToken, u32> = IncSlot::new();
-    let rev = StabilizeRev(7);
+    let mut clock = RevClock::new();
+    let rev = clock.advance();
 
-    // 1. 同 rev 首次求值并提交（verified_rev = 7, deps = [gen=0]）
-    let mut pull1 = Pull::new(rev);
+    // 1. 同 rev 首次求值并提交
+    let mut pull1 = Pull::new(rev.clone());
     let c1 = pull1.dsl();
     let d1 = dep_src.token();
     let sig1 = pull1.eval(c1.memo(&mut slot, |v| Some(*v), move || {
@@ -1835,12 +1846,12 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
 
     // try_green(rev) 绝不可因 verified_rev == rev 而无视已失效的 DepToken 返回旧缓存！
     assert!(
-        slot.try_green(rev).is_none(),
+        slot.try_green().is_none(),
         "依赖已失效时，即使 verified_rev == rev，try_green 也必须未命中"
     );
 
     // 3. 同一 rev 下再次用 PullDemandInterp 求值必须干净重算返回 Ready(20)，绝不可报 Cancelled！
-    let mut pull2 = Pull::new(rev);
+    let mut pull2 = Pull::new(rev.clone());
     let c2 = pull2.dsl();
     let d2 = dep_src.token();
     let sig2 = pull2.eval(c2.memo(&mut slot, |v| Some(*v), move || {
@@ -1857,7 +1868,7 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
     let mut flight = FlightScope::new();
     let clock = Arc::new(ManualClock::new(0));
     let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
-        rev,
+        rev.clone(),
         exec,
         &mut flight,
         clock,
@@ -1872,4 +1883,103 @@ fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
         matches!(sig3, IncSignal::Ready(ref m) if m.value == 30 && m.changed),
         "同 rev 依赖失效后 ImmediateInterp 应重算返回 Ready(30)，实际: {sig3:?}"
     );
+}
+
+
+#[test]
+fn rev_clock_advance_auto_invalidates_old_lease_blackhole_and_aborts_stale_commit() {
+    let mut rev_clock = RevClock::new();
+    let lease1 = rev_clock.advance();
+    assert!(lease1.is_live());
+
+    // 1. 在 lease1 上开启 ForceGuard（进入 Blackhole）并验证同轮次重入直接报 Cycle
+    let dep = AtomicDepSource::new();
+    let mut slot: IncSlot<u32, AtomicDepToken, u32> = IncSlot::new();
+    let _ = slot.force_sync(dep.token(), |v| Some(*v), || 100u32);
+    dep.bump();
+
+    // 模拟外部 Blackhole：同 lease1 活跃时 begin_force 必报 Cycle
+    assert!(slot.test_enter_blackhole(&lease1).is_ok());
+    assert!(matches!(slot.begin_force(&lease1), ForceEntry::Cycle));
+
+    // 2. 推进 RevClock -> 旧 lease1 自动失效，旧 Blackhole 自动解封且不丢 previous！
+    let lease2 = rev_clock.advance();
+    assert!(!lease1.is_live(), "推进 RevClock 后旧 RevLease 必须自动失效");
+    assert!(lease2.is_live());
+
+    // 持旧 lease1 的解释器立即被短路中止（Abort(Preempted(Cancelled))）
+    let mut stale_pull = Pull::new(lease1.clone());
+    let cs = stale_pull.dsl();
+    assert_eq!(
+        stale_pull.eval(cs.pure(1u32)),
+        IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled))
+    );
+
+    // 持新 lease2 调用 begin_force：自动接管已失效 Blackhole 并保全原 previous（100）
+    let ForceEntry::Force(guard2) = slot.begin_force(&lease2) else {
+        panic!("旧 lease1 失效后，新 lease2 必须自动接管而非永久 Cycle");
+    };
+    assert_eq!(guard2.peek_previous_value(), Some(&100));
+
+    // 3. 若在持有 guard2 期间时钟再次推进，try_commit 必须自动拒交并无损还原 previous！
+    let lease3 = rev_clock.advance();
+    assert!(!lease2.is_live());
+    let mut deps = smallvec::SmallVec::new();
+    deps.push(dep.token());
+    assert!(guard2.try_commit(deps, 200u32, Some(200)).is_err());
+    // Drop 自动零拷贝还原了旧值 100 与旧 cutoff_key 100！
+    assert_eq!(slot.peek_value(), Some(&100));
+    assert_eq!(slot.peek_cutoff_key(), Some(&100));
+
+    // 4. 在最新 lease3 下可干净提交新值并触发 Early Cutoff（100 == 100 不推 epoch）
+    let mut pull3 = Pull::new(lease3);
+    let c3 = pull3.dsl();
+    let tok = dep.token();
+    let sig = pull3.eval(c3.memo(&mut slot, |v| Some(*v), move || {
+        c3.depend(tok).map(|()| 100u32)
+    }));
+    assert!(matches!(sig, IncSignal::Ready(ref m) if m.value == 100 && !m.changed && m.epoch == 1));
+}
+
+#[test]
+fn force_guard_drop_restores_previous_swr_value_and_cutoff_key_zero_leak() {
+    let mut rev_clock = RevClock::new();
+    let lease = rev_clock.advance();
+    let dep = AtomicDepSource::new();
+    let mut slot: IncSlot<u64, AtomicDepToken, u64> = IncSlot::new();
+
+    // 初次同步 force 提交 777
+    let (m0, recomputed0) = slot.force_sync(dep.token(), |v| Some(*v), || 777u64);
+    assert!(recomputed0 && m0.changed && m0.value == 777 && m0.epoch == 1);
+    // 再次调用应命中 Green，零重算
+    let (m1, recomputed1) = slot.force_sync(dep.token(), |v| Some(*v), || 999u64);
+    assert!(!recomputed1 && !m1.changed && m1.value == 777 && m1.epoch == 1);
+
+    // 标脏后进入 Forcing，中途不调 commit/abort 直接 Drop ForceGuard（模拟早退或 unwind）
+    dep.bump();
+    {
+        let ForceEntry::Force(guard) = slot.begin_force(&lease) else {
+            panic!("预期进入 Force 态");
+        };
+        assert_eq!(guard.peek_previous_value(), Some(&777));
+        // 直接离开作用域触发 Drop
+    }
+
+    // Drop 后绝不残留 Blackhole：再次用同一 lease 可立即重新进入，且旧值 777 与 cutoff_key 完整保留！
+    assert_eq!(slot.peek_value(), Some(&777));
+    assert_eq!(slot.peek_cutoff_key(), Some(&777));
+    let ForceEntry::Force(guard2) = slot.begin_force(&lease) else {
+        panic!("ForceGuard Drop 必须自动退出 Blackhole，绝不残留 Cycle");
+    };
+    let (swr, epoch) = guard2.degrade();
+    assert_eq!(swr, Some(777));
+    assert_eq!(epoch, 1);
+
+    // Rank-2 generativity advance_with 签发独立名义能力 RevCap<'id>
+    let rev_raw = rev_clock.advance_with(|cap| {
+        assert!(cap.is_live());
+        let _l = cap.lease();
+        cap.rev_id().raw()
+    });
+    assert!(rev_raw > 0);
 }

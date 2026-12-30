@@ -4,9 +4,10 @@
 
 use crate::algebra::{CoreAlgebra, Inc, IncAlgebra, ReflectAlgebra};
 use crate::contracts::{
-    CompositeCancelCheck, DepToken, FromCycleError, IncAbort, IncSignal, NackReason, StabilizeRev,
+    CompositeCancelCheck, DepToken, FromCycleError, IncAbort, IncSignal, NackReason, RevClock,
+    RevLease,
 };
-use crate::slot::{IncSlot, MemoVal};
+use crate::slot::{ForceEntry, IncSlot, MemoVal};
 use crate::work::WorkUnit;
 use core::marker::PhantomData;
 use neomacs_tagless::{Expr, TaglessBase};
@@ -36,7 +37,7 @@ pub enum PullRepr<'a, D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycl
 
 /// 纯同步按需增量求值解释器（不依赖 CML / Rayon，Green 命中 0 堆分配）。
 pub struct PullDemandInterp<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> {
-    rev: StabilizeRev,
+    rev_lease: RevLease,
     /// 活跃依赖栈（嵌套 `memo` 与 `bind`/`reflect` 前缀依赖均压栈，保障 C3 跨节点防 Glitch 与无 `memo` 取消传递）。
     dep_stack: SmallVec<[SmallVec<[D; 4]>; 4]>,
     _marker: PhantomData<(H, E)>,
@@ -46,14 +47,14 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> Default
     for PullDemandInterp<D, H, E>
 {
     fn default() -> Self {
-        Self::new(StabilizeRev(1))
+        Self::new(RevClock::new().current_lease())
     }
 }
 
 impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> PullDemandInterp<D, H, E> {
-    pub fn new(rev: StabilizeRev) -> Self {
+    pub fn new(rev_lease: RevLease) -> Self {
         Self {
-            rev,
+            rev_lease,
             dep_stack: SmallVec::new(),
             _marker: PhantomData,
         }
@@ -66,13 +67,13 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> PullDeman
     }
 
     #[inline]
-    pub fn rev(&self) -> StabilizeRev {
-        self.rev
+    pub fn rev_lease(&self) -> &RevLease {
+        &self.rev_lease
     }
 
     #[inline]
-    pub fn set_rev(&mut self, rev: StabilizeRev) {
-        self.rev = rev;
+    pub fn set_rev_lease(&mut self, rev_lease: RevLease) {
+        self.rev_lease = rev_lease;
     }
 
     #[inline]
@@ -90,18 +91,25 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> PullDeman
         }
     }
 
-    /// 顶层求值入口：Green 快路径严格零堆分配直返。
+    /// 顶层求值入口：Green 快路径严格零堆分配直返；若轮次租约已失效则立刻短路中止。
     pub fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> IncSignal<T, H, E> {
+        if !self.rev_lease.is_live() {
+            return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
+        }
         match expr.into_repr() {
             PullRepr::Immediate { signal, deps } => {
-                if signal.is_ready() && !deps.iter().all(DepToken::is_valid) {
+                if signal.is_ready()
+                    && (!self.rev_lease.is_live() || !deps.iter().all(DepToken::is_valid))
+                {
                     return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
                 }
                 signal
             }
             PullRepr::Thunk(f) => {
                 let out = f(self);
-                if out.signal.is_ready() && !out.deps.iter().all(DepToken::is_valid) {
+                if out.signal.is_ready()
+                    && (!self.rev_lease.is_live() || !out.deps.iter().all(DepToken::is_valid))
+                {
                     return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
                 }
                 out.signal
@@ -356,29 +364,29 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> IncAlgebr
         }
 
         PullRepr::Thunk(Box::new(move |interp| {
-            let rev = interp.rev;
-            if let Some((val, epoch, dep_slice)) = slot.try_green(rev) {
-                let mut deps = SmallVec::new();
-                for d in dep_slice {
-                    deps.push(d.clone());
+            let guard = match slot.begin_force(&interp.rev_lease) {
+                ForceEntry::Green { value, epoch, deps } => {
+                    let mut out_deps = SmallVec::new();
+                    for d in deps {
+                        out_deps.push(d.clone());
+                    }
+                    return PullEval {
+                        signal: IncSignal::Ready(MemoVal {
+                            value: value.clone(),
+                            changed: false,
+                            epoch,
+                        }),
+                        deps: out_deps,
+                    };
                 }
-                return PullEval {
-                    signal: IncSignal::Ready(MemoVal {
-                        value: val.clone(),
-                        changed: false,
-                        epoch,
-                    }),
-                    deps,
-                };
-            }
-
-            // 无环守卫检查（同 rev 重入同一 IncSlot -> CycleDetected）。
-            if slot.enter_compute(rev).is_err() {
-                return PullEval {
-                    signal: IncSignal::Abort(IncAbort::Backend(E::cycle_detected())),
-                    deps: SmallVec::new(),
-                };
-            }
+                ForceEntry::Cycle => {
+                    return PullEval {
+                        signal: IncSignal::Abort(IncAbort::Backend(E::cycle_detected())),
+                        deps: SmallVec::new(),
+                    };
+                }
+                ForceEntry::Force(guard) => guard,
+            };
 
             interp.dep_stack.push(SmallVec::new());
             let body_repr = make_compute();
@@ -388,35 +396,27 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> IncAlgebr
 
             match out.signal {
                 IncSignal::Ready(new_val) => {
-                    // 提交前统一重验全部已记录依赖（防 C3 跨 revision 菱形撕裂，fail-closed）。
-                    if !recorded.iter().all(DepToken::is_valid) {
-                        slot.leave_compute();
-                        return PullEval {
+                    let new_key = key_fn(&new_val);
+                    match guard.try_commit(recorded, new_val, new_key) {
+                        Ok((memo, committed_deps)) => {
+                            if let Some(parent) = interp.dep_stack.last_mut() {
+                                parent.extend(committed_deps.iter().cloned());
+                            }
+                            PullEval {
+                                signal: IncSignal::Ready(memo),
+                                deps: committed_deps,
+                            }
+                        }
+                        Err(_) => PullEval {
                             signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
                             deps: SmallVec::new(),
-                        };
-                    }
-                    let new_key = key_fn(&new_val);
-                    let (stored, changed, epoch) =
-                        slot.commit_with_cutoff(rev, recorded.clone(), new_val, new_key);
-                    let val_cloned = stored.clone();
-                    if let Some(parent) = interp.dep_stack.last_mut() {
-                        parent.extend(recorded.iter().cloned());
-                    }
-                    PullEval {
-                        signal: IncSignal::Ready(MemoVal {
-                            value: val_cloned,
-                            changed,
-                            epoch,
-                        }),
-                        deps: recorded,
+                        },
                     }
                 }
                 IncSignal::Degraded { value, in_flight } => {
-                    // Degraded 绝不提交为 Green，优先透传半物化值，否则默认 SWR 回落旧值。
-                    slot.leave_compute();
-                    let epoch = slot.changed_epoch();
-                    let fallback = value.or_else(|| slot.peek_value().cloned());
+                    // Degraded 绝不提交为 Forced，由 ForceGuard 零拷贝还原 previous，优先透传半物化值或 SWR 旧值。
+                    let (old_val, epoch) = guard.degrade();
+                    let fallback = value.or(old_val);
                     PullEval {
                         signal: IncSignal::Degraded {
                             value: fallback.map(|v| MemoVal {
@@ -430,7 +430,7 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError> IncAlgebr
                     }
                 }
                 IncSignal::Abort(a) => {
-                    slot.leave_compute();
+                    guard.abort();
                     PullEval {
                         signal: IncSignal::Abort(a),
                         deps: SmallVec::new(),

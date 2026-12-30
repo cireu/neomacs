@@ -37,8 +37,8 @@ pub use conc::{
 };
 pub use contracts::{
     AtomicDepSource, AtomicDepToken, CancelCheck, Cancelled, CompositeCancelCheck, DepScope,
-    DepToken, FromCycleError, IncAbort, IncError, IncSignal, NackReason, NeverCancel,
-    SimpleDepScope, StabilizeRev, WakeNotifier, WorkKey, zst,
+    DepToken, FromCycleError, IncAbort, IncError, IncSignal, InvariantBrand, NackReason,
+    NeverCancel, RevCap, RevClock, RevId, RevLease, SimpleDepScope, WakeNotifier, WorkKey, zst,
 };
 pub use explain::{
     CachedExplain, CachedRepr, ExplainNode, StaticExplain, StaticRepr, TraceEvent, TraceExplain,
@@ -47,6 +47,6 @@ pub use explain::{
 pub use flight::{ChunkExecutor, FlightScope, InlineChunkExecutor, ThreadChunkExecutor};
 pub use manager::{IncrementalWindowManager, StaleRootDroppable};
 pub use pull::{PullDemandInterp, PullEval, PullRepr};
-pub use slot::{CycleDetected, IncSlot, MemoVal, SlotRunState};
+pub use slot::{CycleDetected, ForceEntry, ForceGuard, IncSlot, MemoVal};
 pub use work::{FnWork, WorkUnit};
 pub use neomacs_tagless::{Dsl, Expr, TaglessBase, tagless_do};

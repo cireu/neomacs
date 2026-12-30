@@ -1,25 +1,189 @@
 //! 增量计算底层无关契约、三态控制通道、精确作业键与基础取消/依赖原语。
 
 use core::fmt;
+use core::marker::PhantomData;
 use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use neomacs_cml::{NackReason, WakeNotifier};
 
-/// 稳定化轮次号（单调递增，0 保留为“未验证”哨兵）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StabilizeRev(pub u64);
+/// 零大小不变名义品牌（`generativity` 核心机制，0 字节、0 `unsafe`）：
+/// `fn(&'id ()) -> &'id ()` 使 `'id` 严格不变（invariant），
+/// 编译器绝不允许缩短、延长或合并两个不同稳定化轮次的品牌。
+#[derive(Clone, Copy, Debug)]
+pub struct InvariantBrand<'id>(PhantomData<fn(&'id ()) -> &'id ()>);
 
-impl StabilizeRev {
-    /// 推进到下一有效稳定化轮次（跳过 0）。
+/// 内部只读轮次序号（私有构造，禁止外部伪造 `RevId(42)`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevId(u64);
+
+impl RevId {
+    /// 只读导出序号（仅供 `WorkKey` 去重与遥测展示，不可反向伪造能力）。
     #[inline]
-    pub fn bump(&mut self) -> Self {
-        self.0 = self.0.wrapping_add(1);
-        if self.0 == 0 {
-            self.0 = 1;
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+/// 跨帧/跨线程自失效轮次租约（不可伪造；推进 [`RevClock`] 后自动 `!is_live()`）。
+///
+/// 天然实现 [`DepToken`]，推进后所有历史租约瞬间自动失效，无需手工传递并比对 `verified_rev`。
+#[derive(Clone, Debug)]
+pub struct RevLease {
+    epoch: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl RevLease {
+    /// O(1) 原子检查该轮次是否仍为当前最新活跃轮次；时钟一旦推进即自动返回 `false`。
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected
+    }
+
+    /// 获取该租约绑定的只读轮次序号。
+    #[inline]
+    pub const fn rev_id(&self) -> RevId {
+        RevId(self.expected)
+    }
+}
+
+impl DepToken for RevLease {
+    #[inline]
+    fn is_valid(&self) -> bool {
+        self.is_live()
+    }
+}
+
+/// 不可伪造、不可复制的线性名义轮次能力（Unforgeable Affine Nominal Capability）：
+/// - 仅能由 [`RevClock::advance_with`] 或 [`RevClock::advance_with_state`] 在 Rank-2 `for<'id>` 作用域内签发；
+/// - 不可 `Copy` / `Clone`，无法逃逸出作用域，且 `'id` 严格不变，跨轮绝不可混用。
+#[derive(Debug)]
+pub struct RevCap<'id> {
+    lease: RevLease,
+    _brand: InvariantBrand<'id>,
+}
+
+impl<'id> RevCap<'id> {
+    /// 铸造绑定到本轮次的自失效租约（`Arc::clone`，零堆分配）。
+    #[inline]
+    pub fn lease(&self) -> RevLease {
+        self.lease.clone()
+    }
+
+    /// 获取当前只读轮次序号。
+    #[inline]
+    pub const fn rev_id(&self) -> RevId {
+        self.lease.rev_id()
+    }
+
+    /// 取出本轮次的零大小不变品牌见证。
+    #[inline]
+    pub const fn brand(&self) -> InvariantBrand<'id> {
+        self._brand
+    }
+
+    /// 当前能力是否仍为最新活跃轮次。
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        self.lease.is_live()
+    }
+}
+
+/// 根单调名义时钟（由宿主独占）：
+/// - 只允许单调推进（跳过 0），绝不允许回退或外部指定数值；
+/// - 每次推进自动令所有历史 [`RevLease`] 原子失效。
+#[derive(Debug)]
+pub struct RevClock {
+    epoch: Arc<AtomicU64>,
+}
+
+impl Default for RevClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RevClock {
+    /// 创建初始根时钟（起始轮次 1）。
+    pub fn new() -> Self {
+        Self {
+            epoch: Arc::new(AtomicU64::new(1)),
         }
-        *self
+    }
+
+    /// 单调递增内部代际（立即令全部历史 [`RevLease`] 自动失效）。
+    #[inline]
+    fn bump_epoch(&mut self) -> u64 {
+        let mut next = self.epoch.load(Ordering::Relaxed).wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.epoch.store(next, Ordering::Release);
+        next
+    }
+
+    /// 推进到下一轮次并立即令全部旧 [`RevLease`] 自动失效，返回新轮次租约（零堆分配）。
+    #[inline]
+    pub fn advance(&mut self) -> RevLease {
+        let expected = self.bump_epoch();
+        RevLease {
+            epoch: Arc::clone(&self.epoch),
+            expected,
+        }
+    }
+
+    /// 立即推进时钟以令全部旧 [`RevLease`] 失效（常用于进入写阶段时撤销上一轮只读租约）。
+    #[inline]
+    pub fn invalidate(&mut self) {
+        let _ = self.bump_epoch();
+    }
+
+    /// 读取当前活跃轮次的租约（不推进时钟，零堆分配）。
+    #[inline]
+    pub fn current_lease(&self) -> RevLease {
+        let expected = self.epoch.load(Ordering::Acquire);
+        RevLease {
+            epoch: Arc::clone(&self.epoch),
+            expected,
+        }
+    }
+
+    /// 只读查看当前轮次序号（供遥测与断言使用）。
+    #[inline]
+    pub fn current_rev_id(&self) -> RevId {
+        RevId(self.epoch.load(Ordering::Acquire))
+    }
+
+    /// Rank-2 `generativity` 推进入口（0 `unsafe`）：
+    /// 推进时钟失效所有旧租约，并在 `for<'id>` 作用域内签发全新不可逃逸的名义能力 [`RevCap<'id>`]。
+    #[inline]
+    pub fn advance_with<R>(&mut self, f: impl for<'id> FnOnce(RevCap<'id>) -> R) -> R {
+        let lease = self.advance();
+        f(RevCap {
+            lease,
+            _brand: InvariantBrand(PhantomData),
+        })
+    }
+
+    /// 宿主内嵌时钟的 Rank-2 `generativity` 推进入口（0 `unsafe`、零借用冲突）：
+    /// 先经 `clock_of(&mut state)` 推进宿主内部时钟并释放 `&mut RevClock` 借用，
+    /// 再将完整 `state` 连同全新不变名义品牌 [`RevCap<'id>`] 移入 `for<'id>` 闭包。
+    #[inline]
+    pub fn advance_with_state<S, R>(
+        mut state: S,
+        clock_of: impl FnOnce(&mut S) -> &mut RevClock,
+        f: impl for<'id> FnOnce(S, RevCap<'id>) -> R,
+    ) -> R {
+        let lease = clock_of(&mut state).advance();
+        f(
+            state,
+            RevCap {
+                lease,
+                _brand: InvariantBrand(PhantomData),
+            },
+        )
     }
 }
 
