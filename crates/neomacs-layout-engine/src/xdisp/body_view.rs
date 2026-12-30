@@ -27,12 +27,13 @@ use neomacs_display_protocol::scene_ir::{
 use neomacs_display_protocol::types::{Color, DisplayWindowId, FaceId, ImageId, Rect};
 use neomacs_display_protocol::{ImageGlyphPresentation, ImageSourceRect};
 use neovm_core::buffer::{
-    BufferSnapshot, EmacsBytePos, EmacsByteRange, OvlDomainMask, PropDomainMask, WalInterest,
+    BufferChange, BufferSnapshot, DisplayVarMask, EmacsBytePos, EmacsByteRange, OvlDomainMask,
+    PropDomainMask, WalEntry, WalInterest,
 };
 use neovm_core::define_soa_summary;
 use neovm_core::mv::{
-    ComputePriority, HostEffectReq, MvSlot, MvStep, SmallVec, SumTreeView, TreeBlockModel,
-    TreeChunkWork, TreeFocusView,
+    ComputePriority, ContextChange, HostEffectReq, MvSlot, MvStep, SmallVec, SumTreeView,
+    TreeBlockModel, TreeChunkWork, TreeFocusView,
 };
 use neovm_core::sum_tree::{Bias, Dimension, TreeItem};
 use rustc_hash::{FxHashMap, FxHasher};
@@ -140,7 +141,7 @@ pub struct ResolvedSpaceSpec {
 }
 
 /// 富文本片段：供 `before-string`、`after-string`、`display` 字符串、`line-prefix`、`wrap-prefix` 与 chrome 行共用。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RichSegment {
     Text {
         text: Box<str>,
@@ -154,7 +155,7 @@ pub enum RichSegment {
 }
 
 /// 已解析的单个 `'display` 属性结果（零 GC 根）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ResolvedDisplayItem {
     Image(ResolvedImageRun),
     Space(ResolvedSpaceSpec),
@@ -170,7 +171,7 @@ pub enum ResolvedDisplayItem {
 }
 
 /// 锚定在字节偏移处的虚拟前后缀（按 `(byte_pos, phase)` 有序排列，支持零宽 Overlay）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PointAffix {
     pub byte_pos: usize,
     /// GNU 发射顺序：
@@ -183,7 +184,7 @@ pub struct PointAffix {
 }
 
 /// 经 `buffer-invisibility-spec` 精确计算后的不可见字节区间。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvisibleByteRange {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -192,7 +193,7 @@ pub struct InvisibleByteRange {
 }
 
 /// 附加字节区间样式（用于 `font-lock-face` 回退或 `category` 继承的 face）。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ByteRangeStyle {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -203,7 +204,7 @@ pub struct ByteRangeStyle {
 }
 
 /// 字节区间前缀段（用于 `line-prefix` / `wrap-prefix`，保留显式 `""` 空串覆盖与 GNU 优先级）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ByteRangeSegments {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -221,6 +222,11 @@ pub struct LineNumberConfig {
     pub width_px: f32,
     /// 1-based 当前光标逻辑行号。
     pub current_line: usize,
+    /// 整个 Buffer 的总逻辑行数（用于在绝对行号模式下精准检测换行增删是否影响后续行号）。
+    pub total_lines: usize,
+    /// 当前光标逻辑行起止字节 `[start, end)`（绝对行号模式移动光标时仅标脏新旧 2 行）。
+    pub current_line_byte_start: usize,
+    pub current_line_byte_end: usize,
     pub normal_style: BodyStyleEntry,
     pub current_style: BodyStyleEntry,
 }
@@ -229,6 +235,16 @@ pub struct LineNumberConfig {
 #[derive(Clone, Debug, Default)]
 pub struct WindowRenderAssets {
     pub semantic_hash: u64,
+    /// 主线程资产采集覆盖的字节扫描窗口 `[scan_start_byte, scan_end_byte)`；
+    /// `(0, 0)` 表示单测手工构造的合成资产（无扫描边界元数据）。
+    pub scan_start_byte: usize,
+    pub scan_end_byte: usize,
+    /// `buffer-invisibility-spec` 的有界值哈希（规则变化时触发全局重置）。
+    pub invisibility_spec_hash: u64,
+    /// 视口内已查询的 `category` 符号 plist 渲染属性哈希表（`sym_bits -> plist_hash`）。
+    pub category_plists: FxHashMap<u64, u64>,
+    /// 跨帧观测到的 `displays`/`extra_faces`/`category_plists` 值语义变化纪元（如异步图片尺寸就绪）。
+    pub display_value_epoch: u64,
     /// 匿名 plist / 列表 / 重映射 Face 解析表（`Value::bits() -> BodyStyleEntry`）。
     pub extra_faces: FxHashMap<u64, BodyStyleEntry>,
     /// 文本属性与 Overlay 的 `'display` 属性解析表（`display_bits -> ResolvedDisplayItem`）。
@@ -944,7 +960,12 @@ impl Default for BodyLayoutContext {
 impl BodyLayoutContext {
     #[inline]
     pub fn text_area_width_px(&self) -> f32 {
-        f32::from_bits(self.text_area_width_px_bits).max(16.0)
+        let w = f32::from_bits(self.text_area_width_px_bits);
+        if w.is_finite() && w > 0.0 {
+            w
+        } else {
+            1.0
+        }
     }
 
     #[inline]
@@ -975,6 +996,683 @@ pub struct BodyWorkerScratch {
     overlay_faces_buf: Vec<u64>,
 }
 
+/// 按 `wal_entries` 中的顺序 `TextEdit` 将编辑前字节坐标投影到编辑后快照坐标系。
+#[inline]
+fn project_byte_pos_through_edits(
+    pos: usize,
+    is_end: bool,
+    edits: &[(usize, usize, usize)],
+    total_bytes: usize,
+) -> usize {
+    let mut p = pos;
+    for &(r0, r1, new_len) in edits {
+        if p <= r0 {
+            // 位于编辑点之前，坐标不变
+        } else if p >= r1 {
+            p = r0.saturating_add(new_len).saturating_add(p - r1);
+        } else if is_end {
+            p = r0.saturating_add(new_len);
+        } else {
+            p = r0;
+        }
+    }
+    p.min(total_bytes)
+}
+
+/// 计算本批 `TextEdit` 影响的最早编辑起始字节（投影至最终快照坐标系）。
+#[inline]
+fn earliest_text_edit_byte(edits: &[(usize, usize, usize)], total_bytes: usize) -> usize {
+    let mut earliest: Option<usize> = None;
+    for &(r0, r1, new_len) in edits {
+        let next_earliest = match earliest {
+            None => r0,
+            Some(prev) => {
+                let shifted = if prev <= r0 {
+                    prev
+                } else if prev >= r1 {
+                    r0.saturating_add(new_len).saturating_add(prev - r1)
+                } else {
+                    r0
+                };
+                shifted.min(r0)
+            }
+        };
+        earliest = Some(next_earliest);
+    }
+    earliest.unwrap_or(0).min(total_bytes)
+}
+
+#[inline]
+fn push_clamped_dirty_range(
+    out: &mut SmallVec<[EmacsByteRange; 4]>,
+    start: usize,
+    end: usize,
+    total_bytes: usize,
+) {
+    let s = start.min(total_bytes);
+    let e = end.min(total_bytes).max(s);
+    out.push(EmacsByteRange::new(EmacsBytePos::new(s), EmacsBytePos::new(e)));
+}
+
+#[inline]
+fn body_ctx_structural_eq(a: &BodyLayoutContext, b: &BodyLayoutContext) -> bool {
+    a.window_id == b.window_id
+        && a.window_bits == b.window_bits
+        && a.text_area_width_px_bits == b.text_area_width_px_bits
+        && a.char_width_px_bits == b.char_width_px_bits
+        && a.line_height_px_bits == b.line_height_px_bits
+        && a.wrap_mode == b.wrap_mode
+        && a.word_wrap_by_category == b.word_wrap_by_category
+        && a.tab_width == b.tab_width
+        && a.font_epoch == b.font_epoch
+        && a.display_vars_hash == b.display_vars_hash
+        && a.require_fontified == b.require_fontified
+        && a.palette.as_ref().map(|p| p.semantic_hash)
+            == b.palette.as_ref().map(|p| p.semantic_hash)
+}
+
+fn maps_have_conflicting_overlap<K, V>(
+    old_map: &FxHashMap<K, V>,
+    new_map: &FxHashMap<K, V>,
+    mut eq_val: impl FnMut(&V, &V) -> bool,
+) -> bool
+where
+    K: Eq + Hash,
+{
+    let (smaller, larger, swapped) = if old_map.len() <= new_map.len() {
+        (old_map, new_map, false)
+    } else {
+        (new_map, old_map, true)
+    };
+    for (k, v1) in smaller {
+        if let Some(v2) = larger.get(k) {
+            let same = if swapped { eq_val(v2, v1) } else { eq_val(v1, v2) };
+            if !same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn ascii_table_bits_eq(a: &[f32; 128], b: &[f32; 128]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn diff_point_affixes_in_overlap(
+    old_affixes: &[PointAffix],
+    new_affixes: &[PointAffix],
+    ov_lo: usize,
+    ov_hi: usize,
+    edits: &[(usize, usize, usize)],
+    total_bytes: usize,
+    dirty: &mut SmallVec<[EmacsByteRange; 4]>,
+) {
+    if old_affixes.is_empty() && new_affixes.is_empty() {
+        return;
+    }
+    let mut old_view: Vec<(usize, u8, &[RichSegment])> = old_affixes
+        .iter()
+        .filter_map(|a| {
+            let p = project_byte_pos_through_edits(a.byte_pos, false, edits, total_bytes);
+            (p >= ov_lo && p <= ov_hi).then_some((p, a.phase, a.segments.as_ref()))
+        })
+        .collect();
+    if !edits.is_empty() && old_view.len() > 1 {
+        old_view.sort_by_key(|&(p, ph, _)| (p, ph));
+    }
+    let new_view: Vec<(usize, u8, &[RichSegment])> = new_affixes
+        .iter()
+        .filter_map(|a| {
+            let p = a.byte_pos.min(total_bytes);
+            (p >= ov_lo && p <= ov_hi).then_some((p, a.phase, a.segments.as_ref()))
+        })
+        .collect();
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_view.len() && j < new_view.len() {
+        let o = old_view[i];
+        let n = new_view[j];
+        match (o.0, o.1).cmp(&(n.0, n.1)) {
+            std::cmp::Ordering::Equal => {
+                if o.2 != n.2 {
+                    push_clamped_dirty_range(dirty, n.0, n.0.saturating_add(1), total_bytes);
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                push_clamped_dirty_range(dirty, o.0, o.0.saturating_add(1), total_bytes);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                push_clamped_dirty_range(dirty, n.0, n.0.saturating_add(1), total_bytes);
+                j += 1;
+            }
+        }
+    }
+    for &(p, _, _) in &old_view[i..] {
+        push_clamped_dirty_range(dirty, p, p.saturating_add(1), total_bytes);
+    }
+    for &(p, _, _) in &new_view[j..] {
+        push_clamped_dirty_range(dirty, p, p.saturating_add(1), total_bytes);
+    }
+}
+
+fn diff_invisible_ranges_in_overlap(
+    old_ranges: &[InvisibleByteRange],
+    new_ranges: &[InvisibleByteRange],
+    ov_lo: usize,
+    ov_hi: usize,
+    edits: &[(usize, usize, usize)],
+    total_bytes: usize,
+    dirty: &mut SmallVec<[EmacsByteRange; 4]>,
+) {
+    if ov_lo >= ov_hi || (old_ranges.is_empty() && new_ranges.is_empty()) {
+        return;
+    }
+    let mut old_clipped: Vec<(usize, usize, Option<&str>)> = Vec::new();
+    for r in old_ranges {
+        let s = project_byte_pos_through_edits(r.start_byte, false, edits, total_bytes).max(ov_lo);
+        let e = project_byte_pos_through_edits(r.end_byte, true, edits, total_bytes).min(ov_hi);
+        if s < e {
+            old_clipped.push((s, e, r.ellipsis.as_deref()));
+        }
+    }
+    if old_clipped.len() > 1 {
+        old_clipped.sort_by_key(|&(s, e, _)| (s, e));
+        let mut merged: Vec<(usize, usize, Option<&str>)> = Vec::with_capacity(old_clipped.len());
+        for item in old_clipped {
+            if let Some(last) = merged.last_mut()
+                && item.0 <= last.1
+            {
+                last.1 = last.1.max(item.1);
+                if last.2.is_none() && item.2.is_some() {
+                    last.2 = item.2;
+                }
+                continue;
+            }
+            merged.push(item);
+        }
+        old_clipped = merged;
+    }
+
+    let mut new_clipped: Vec<(usize, usize, Option<&str>)> = Vec::new();
+    for r in new_ranges {
+        let s = r.start_byte.min(total_bytes).max(ov_lo);
+        let e = r.end_byte.min(total_bytes).min(ov_hi);
+        if s < e {
+            new_clipped.push((s, e, r.ellipsis.as_deref()));
+        }
+    }
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_clipped.len() && j < new_clipped.len() {
+        let o = old_clipped[i];
+        let n = new_clipped[j];
+        if o == n {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        if o.1 <= n.0 {
+            push_clamped_dirty_range(dirty, o.0, o.1, total_bytes);
+            i += 1;
+        } else if n.1 <= o.0 {
+            push_clamped_dirty_range(dirty, n.0, n.1, total_bytes);
+            j += 1;
+        } else {
+            push_clamped_dirty_range(dirty, o.0.min(n.0), o.1.max(n.1), total_bytes);
+            if o.1 <= n.1 {
+                i += 1;
+            }
+            if n.1 <= o.1 {
+                j += 1;
+            }
+        }
+    }
+    for &(s, e, _) in &old_clipped[i..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+    for &(s, e, _) in &new_clipped[j..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+}
+
+fn diff_byte_range_styles_in_overlap(
+    old_items: &[ByteRangeStyle],
+    new_items: &[ByteRangeStyle],
+    ov_lo: usize,
+    ov_hi: usize,
+    edits: &[(usize, usize, usize)],
+    total_bytes: usize,
+    dirty: &mut SmallVec<[EmacsByteRange; 4]>,
+) {
+    if ov_lo >= ov_hi || (old_items.is_empty() && new_items.is_empty()) {
+        return;
+    }
+    // 排序时保留 `order` 维持同优先级的相对叠放顺序，比对时忽略绝对 `order` 编号
+    // （滚动出视口顶部 overlay 会令剩余 overlay 的绝对序号平移，但不影响相对叠放语义）。
+    let mut old_v: Vec<(usize, usize, bool, (i64, i64), u32, BodyStyleEntry)> = old_items
+        .iter()
+        .filter_map(|r| {
+            let s =
+                project_byte_pos_through_edits(r.start_byte, false, edits, total_bytes).max(ov_lo);
+            let e = project_byte_pos_through_edits(r.end_byte, true, edits, total_bytes).min(ov_hi);
+            (s < e).then_some((s, e, r.is_overlay, r.priority, r.order, r.style))
+        })
+        .collect();
+    old_v.sort_by_key(|&(s, e, ov, prio, ord, _)| (s, e, ov, prio, ord));
+
+    let mut new_v: Vec<(usize, usize, bool, (i64, i64), u32, BodyStyleEntry)> = new_items
+        .iter()
+        .filter_map(|r| {
+            let s = r.start_byte.min(total_bytes).max(ov_lo);
+            let e = r.end_byte.min(total_bytes).min(ov_hi);
+            (s < e).then_some((s, e, r.is_overlay, r.priority, r.order, r.style))
+        })
+        .collect();
+    new_v.sort_by_key(|&(s, e, ov, prio, ord, _)| (s, e, ov, prio, ord));
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_v.len() && j < new_v.len() {
+        let o = old_v[i];
+        let n = new_v[j];
+        match (o.0, o.1, o.2, o.3).cmp(&(n.0, n.1, n.2, n.3)) {
+            std::cmp::Ordering::Equal => {
+                if o.5 != n.5 {
+                    push_clamped_dirty_range(dirty, n.0, n.1, total_bytes);
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                push_clamped_dirty_range(dirty, o.0, o.1, total_bytes);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                push_clamped_dirty_range(dirty, n.0, n.1, total_bytes);
+                j += 1;
+            }
+        }
+    }
+    for &(s, e, ..) in &old_v[i..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+    for &(s, e, ..) in &new_v[j..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+}
+
+fn diff_byte_range_segments_in_overlap(
+    old_items: &[ByteRangeSegments],
+    new_items: &[ByteRangeSegments],
+    ov_lo: usize,
+    ov_hi: usize,
+    edits: &[(usize, usize, usize)],
+    total_bytes: usize,
+    dirty: &mut SmallVec<[EmacsByteRange; 4]>,
+) {
+    if ov_lo >= ov_hi || (old_items.is_empty() && new_items.is_empty()) {
+        return;
+    }
+    let mut old_v: Vec<(usize, usize, bool, (i64, i64), u32, &[RichSegment])> = old_items
+        .iter()
+        .filter_map(|r| {
+            let s =
+                project_byte_pos_through_edits(r.start_byte, false, edits, total_bytes).max(ov_lo);
+            let e = project_byte_pos_through_edits(r.end_byte, true, edits, total_bytes).min(ov_hi);
+            (s < e).then_some((s, e, r.is_overlay, r.priority, r.order, r.segments.as_ref()))
+        })
+        .collect();
+    old_v.sort_by_key(|&(s, e, ov, prio, ord, _)| (s, e, ov, prio, ord));
+
+    let mut new_v: Vec<(usize, usize, bool, (i64, i64), u32, &[RichSegment])> = new_items
+        .iter()
+        .filter_map(|r| {
+            let s = r.start_byte.min(total_bytes).max(ov_lo);
+            let e = r.end_byte.min(total_bytes).min(ov_hi);
+            (s < e).then_some((s, e, r.is_overlay, r.priority, r.order, r.segments.as_ref()))
+        })
+        .collect();
+    new_v.sort_by_key(|&(s, e, ov, prio, ord, _)| (s, e, ov, prio, ord));
+
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old_v.len() && j < new_v.len() {
+        let o = old_v[i];
+        let n = new_v[j];
+        match (o.0, o.1, o.2, o.3).cmp(&(n.0, n.1, n.2, n.3)) {
+            std::cmp::Ordering::Equal => {
+                if o.5 != n.5 {
+                    push_clamped_dirty_range(dirty, n.0, n.1, total_bytes);
+                }
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                push_clamped_dirty_range(dirty, o.0, o.1, total_bytes);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                push_clamped_dirty_range(dirty, n.0, n.1, total_bytes);
+                j += 1;
+            }
+        }
+    }
+    for &(s, e, ..) in &old_v[i..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+    for &(s, e, ..) in &new_v[j..] {
+        push_clamped_dirty_range(dirty, s, e, total_bytes);
+    }
+}
+
+fn coalesce_dirty_ranges(dirty: &mut SmallVec<[EmacsByteRange; 4]>) {
+    if dirty.len() <= 1 {
+        return;
+    }
+    dirty.sort_by_key(|r| (r.start().get(), r.end().get()));
+    let mut write = 0usize;
+    for read in 1..dirty.len() {
+        let prev = dirty[write];
+        let cur = dirty[read];
+        if cur.start().get() <= prev.end().get() {
+            let merged_end = prev.end().get().max(cur.end().get());
+            dirty[write] = EmacsByteRange::new(prev.start(), EmacsBytePos::new(merged_end));
+        } else {
+            write += 1;
+            dirty[write] = cur;
+        }
+    }
+    dirty.truncate(write + 1);
+}
+
+/// 精细判别两个 [`BodyLayoutContext`] 之间的上下文变更级别：
+/// - 几何/字体/折行/调色板/全局规则变化 -> [`ContextChange::FullReset`]；
+/// - 仅视口扫描窗口平移或局部 Overlay/行号当前行变化 -> [`ContextChange::LocalDirty`]，
+///   仅将重叠窗口内真正变更的精确字节区间标脏，100% 保留未触碰已测 `Arc<SceneBlock>`！
+fn classify_body_context_change(
+    old_ctx: &BodyLayoutContext,
+    new_ctx: &BodyLayoutContext,
+    new_snap: &BufferSnapshot,
+    wal_entries: &[WalEntry],
+) -> ContextChange {
+    if !body_ctx_structural_eq(old_ctx, new_ctx) {
+        return ContextChange::FullReset;
+    }
+
+    let total_bytes = new_snap.total_bytes();
+    let mut edits: SmallVec<[(usize, usize, usize); 4]> = SmallVec::new();
+    for entry in wal_entries {
+        if let BufferChange::TextEdit {
+            old_bytes,
+            new_byte_len,
+            ..
+        } = entry.change
+        {
+            edits.push((old_bytes.start().get(), old_bytes.end().get(), new_byte_len));
+        }
+    }
+
+    let old_a = old_ctx.assets.as_deref();
+    let new_a = new_ctx.assets.as_deref();
+
+    // 快路径：`assets` 语义哈希完全一致；但若开启了行号且本批含 >=2 处文本编辑
+    //（如前插换行后删换行导致总行数不变但中间行号平移），仍需标脏首编辑点至文末。
+    let same_assets_hash = match (old_a, new_a) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.semantic_hash == b.semantic_hash,
+        _ => false,
+    };
+    if same_assets_hash {
+        if let Some(nl) = new_a.and_then(|a| a.line_numbers)
+            && edits.len() >= 2
+            && total_bytes > 0
+        {
+            if nl.mode == 2 || nl.mode == 3 {
+                return ContextChange::FullReset;
+            }
+            let earliest = earliest_text_edit_byte(&edits, total_bytes);
+            let mut dirty = SmallVec::new();
+            push_clamped_dirty_range(&mut dirty, earliest, total_bytes, total_bytes);
+            return ContextChange::LocalDirty {
+                dirty_ranges: dirty,
+            };
+        }
+        return ContextChange::Unchanged;
+    }
+
+    let mut dirty_ranges: SmallVec<[EmacsByteRange; 4]> = SmallVec::new();
+
+    // 1. 行号配置差分：开关切换、宽度/样式变更、相对/视觉行号光标移动均重置；
+    // 绝对行号模式移动光标仅精确标脏新旧当前行（2 行）！
+    match (
+        old_a.and_then(|a| a.line_numbers),
+        new_a.and_then(|a| a.line_numbers),
+    ) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => return ContextChange::FullReset,
+        (Some(ol), Some(nl)) => {
+            if ol.mode != nl.mode
+                || ol.width_px.to_bits() != nl.width_px.to_bits()
+                || ol.normal_style != nl.normal_style
+                || ol.current_style != nl.current_style
+            {
+                return ContextChange::FullReset;
+            }
+            if ol.mode == 2 || ol.mode == 3 {
+                if ol.current_line != nl.current_line
+                    || ol.total_lines != nl.total_lines
+                    || !edits.is_empty()
+                {
+                    return ContextChange::FullReset;
+                }
+            } else {
+                if (ol.total_lines != nl.total_lines || edits.len() >= 2) && total_bytes > 0 {
+                    let earliest = earliest_text_edit_byte(&edits, total_bytes);
+                    push_clamped_dirty_range(&mut dirty_ranges, earliest, total_bytes, total_bytes);
+                }
+                if ol.current_line != nl.current_line {
+                    if ol.current_line_byte_start == 0
+                        && ol.current_line_byte_end == 0
+                        && nl.current_line_byte_start == 0
+                        && nl.current_line_byte_end == 0
+                        && total_bytes > 0
+                    {
+                        return ContextChange::FullReset;
+                    }
+                    let old_s =
+                        project_byte_pos_through_edits(ol.current_line_byte_start, false, &edits, total_bytes);
+                    let old_e =
+                        project_byte_pos_through_edits(ol.current_line_byte_end, true, &edits, total_bytes);
+                    push_clamped_dirty_range(&mut dirty_ranges, old_s, old_e, total_bytes);
+                    push_clamped_dirty_range(
+                        &mut dirty_ranges,
+                        nl.current_line_byte_start,
+                        nl.current_line_byte_end,
+                        total_bytes,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. 查表域与全局规则一致性校验（`invisibility_spec_hash` / `display_value_epoch` / 重叠键冲突）
+    let is_synthetic = |a: &WindowRenderAssets| a.scan_start_byte == 0 && a.scan_end_byte == 0;
+    let has_lookup_maps = |a: &WindowRenderAssets| {
+        !a.displays.is_empty()
+            || !a.extra_faces.is_empty()
+            || !a.category_plists.is_empty()
+            || !a.char_advances.is_empty()
+            || !a.char_verticals.is_empty()
+            || !a.face_ascii_advances.is_empty()
+    };
+
+    match (old_a, new_a) {
+        (Some(a), Some(b)) => {
+            if a.invisibility_spec_hash != b.invisibility_spec_hash
+                || a.display_value_epoch != b.display_value_epoch
+            {
+                return ContextChange::FullReset;
+            }
+            if (is_synthetic(a) || is_synthetic(b)) && total_bytes > 0 {
+                let tables_differ = a.displays != b.displays
+                    || a.extra_faces != b.extra_faces
+                    || a.category_plists != b.category_plists
+                    || a.char_advances.len() != b.char_advances.len()
+                    || maps_have_conflicting_overlap(&a.char_advances, &b.char_advances, |x, y| {
+                        x.to_bits() == y.to_bits()
+                    })
+                    || a.char_verticals.len() != b.char_verticals.len()
+                    || maps_have_conflicting_overlap(
+                        &a.char_verticals,
+                        &b.char_verticals,
+                        |x, y| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits(),
+                    )
+                    || a.face_ascii_advances.len() != b.face_ascii_advances.len()
+                    || maps_have_conflicting_overlap(
+                        &a.face_ascii_advances,
+                        &b.face_ascii_advances,
+                        ascii_table_bits_eq,
+                    );
+                if tables_differ {
+                    return ContextChange::FullReset;
+                }
+            } else {
+                // 正常扫描资产：仅当同一键的解析值发生变化时重置；滚动新进入视口的增量键绝不触发重置！
+                if maps_have_conflicting_overlap(&a.displays, &b.displays, |x, y| x == y)
+                    || maps_have_conflicting_overlap(&a.extra_faces, &b.extra_faces, |x, y| x == y)
+                    || maps_have_conflicting_overlap(&a.category_plists, &b.category_plists, |x, y| {
+                        x == y
+                    })
+                    || maps_have_conflicting_overlap(&a.char_advances, &b.char_advances, |x, y| {
+                        x.to_bits() == y.to_bits()
+                    })
+                    || maps_have_conflicting_overlap(
+                        &a.char_verticals,
+                        &b.char_verticals,
+                        |x, y| x.0.to_bits() == y.0.to_bits() && x.1.to_bits() == y.1.to_bits(),
+                    )
+                    || maps_have_conflicting_overlap(
+                        &a.face_ascii_advances,
+                        &b.face_ascii_advances,
+                        ascii_table_bits_eq,
+                    )
+                {
+                    return ContextChange::FullReset;
+                }
+            }
+        }
+        (None, Some(b)) => {
+            if is_synthetic(b) && total_bytes > 0 && has_lookup_maps(b) {
+                return ContextChange::FullReset;
+            }
+        }
+        (Some(a), None) => {
+            if is_synthetic(a) && total_bytes > 0 && has_lookup_maps(a) {
+                return ContextChange::FullReset;
+            }
+        }
+        (None, None) => return ContextChange::Unchanged,
+    }
+
+    // 3. 对重叠扫描窗内的 5 张字节区间表做精确差分
+    let diff_window: Option<(usize, usize)> = match (old_a, new_a) {
+        (Some(a), Some(b)) => {
+            let (old_s, old_e) = if is_synthetic(a) {
+                (0, total_bytes)
+            } else {
+                (
+                    project_byte_pos_through_edits(a.scan_start_byte, false, &edits, total_bytes),
+                    project_byte_pos_through_edits(a.scan_end_byte, true, &edits, total_bytes),
+                )
+            };
+            let (new_s, new_e) = if is_synthetic(b) {
+                (0, total_bytes)
+            } else {
+                (
+                    b.scan_start_byte.min(total_bytes),
+                    b.scan_end_byte.min(total_bytes),
+                )
+            };
+            let ov_lo = old_s.max(new_s);
+            let ov_hi = old_e.min(new_e);
+            (ov_lo <= ov_hi).then_some((ov_lo, ov_hi))
+        }
+        (None, Some(b)) => {
+            let (new_s, new_e) = if is_synthetic(b) {
+                (0, total_bytes)
+            } else {
+                (
+                    b.scan_start_byte.min(total_bytes),
+                    b.scan_end_byte.min(total_bytes),
+                )
+            };
+            Some((new_s, new_e))
+        }
+        // `Some(real_scanned) -> None` 常见于滚动到纯 ASCII 区域（所有真实的 overlay/prop 删除
+        // 均已由 WAL 精准标脏），切勿误把离屏旧扫描区全部标脏。
+        (Some(a), None) => is_synthetic(a).then_some((0, total_bytes)),
+        (None, None) => None,
+    };
+
+    if let Some((ov_lo, ov_hi)) = diff_window {
+        let empty_aff: &[PointAffix] = &[];
+        let empty_inv: &[InvisibleByteRange] = &[];
+        let empty_sty: &[ByteRangeStyle] = &[];
+        let empty_seg: &[ByteRangeSegments] = &[];
+        diff_point_affixes_in_overlap(
+            old_a.map_or(empty_aff, |a| a.point_affixes.as_slice()),
+            new_a.map_or(empty_aff, |b| b.point_affixes.as_slice()),
+            ov_lo,
+            ov_hi,
+            &edits,
+            total_bytes,
+            &mut dirty_ranges,
+        );
+        diff_invisible_ranges_in_overlap(
+            old_a.map_or(empty_inv, |a| a.invisible_ranges.as_slice()),
+            new_a.map_or(empty_inv, |b| b.invisible_ranges.as_slice()),
+            ov_lo,
+            ov_hi,
+            &edits,
+            total_bytes,
+            &mut dirty_ranges,
+        );
+        diff_byte_range_styles_in_overlap(
+            old_a.map_or(empty_sty, |a| a.extra_byte_faces.as_slice()),
+            new_a.map_or(empty_sty, |b| b.extra_byte_faces.as_slice()),
+            ov_lo,
+            ov_hi,
+            &edits,
+            total_bytes,
+            &mut dirty_ranges,
+        );
+        diff_byte_range_segments_in_overlap(
+            old_a.map_or(empty_seg, |a| a.line_prefixes.as_slice()),
+            new_a.map_or(empty_seg, |b| b.line_prefixes.as_slice()),
+            ov_lo,
+            ov_hi,
+            &edits,
+            total_bytes,
+            &mut dirty_ranges,
+        );
+        diff_byte_range_segments_in_overlap(
+            old_a.map_or(empty_seg, |a| a.wrap_prefixes.as_slice()),
+            new_a.map_or(empty_seg, |b| b.wrap_prefixes.as_slice()),
+            ov_lo,
+            ov_hi,
+            &edits,
+            total_bytes,
+            &mut dirty_ranges,
+        );
+    }
+
+    coalesce_dirty_ranges(&mut dirty_ranges);
+    ContextChange::LocalDirty { dirty_ranges }
+}
+
 /// `BodyView` 的声明式块模型（接入泛型 `SumTreeView<BodyBlockModel>` 自动获得多核并行与子树复用）。
 #[derive(Clone, Debug, Default)]
 pub struct BodyBlockModel;
@@ -986,17 +1684,39 @@ impl TreeBlockModel for BodyBlockModel {
     type ByteDim = BodyByteDim;
     type WorkerScratch = BodyWorkerScratch;
 
+    // 正文排版仅关心文本、渲染属性、渲染 Overlay 及显示变量，忽略纯元数据属性（`PROP_OTHER`）。
     const INTEREST: WalInterest = WalInterest::TEXT
         .union(WalInterest::PROP_DISPLAY)
-        .union(WalInterest::PROP_OTHER)
         .union(WalInterest::OVERLAY)
         .union(WalInterest::DISPLAY_VARS);
+    // `TAB_WIDTH` / `TRUNCATE_LINES` / `WORD_WRAP` 由 `BodyLayoutContext` 精确比对，
+    // 这里仅对未直接放入 `BodyLayoutContext` 标量字段的全局正文变量触发 `NeedsRebuild`。
+    const VARS_REBUILD_MASK: DisplayVarMask = DisplayVarMask::LINE_SPACING
+        .union(DisplayVarMask::INVISIBILITY_SPEC)
+        .union(DisplayVarMask::FACE_REMAP)
+        .union(DisplayVarMask::BIDI)
+        .union(DisplayVarMask::DISPLAY_TABLE)
+        .union(DisplayVarMask::SELECTIVE_DISPLAY);
     const PRIORITY: ComputePriority = ComputePriority::Urgent;
     /// 视口内脏块数 >= 4 自动交由专用 Rayon `MvComputePool` 多核并行排版。
     const PAR_THRESHOLD_BLOCKS: usize = 4;
     /// 虚拟化壳开关：推倒/全局变宽时 O(1) 折叠回单占位叶，50 万行大文件秒开。
     const LAZY_VIRTUALIZED: bool = true;
     const CHUNK_BYTES: usize = 2048;
+
+    #[inline]
+    fn accepts_overlay_window(ctx: &Self::Context, window_only: Option<u64>) -> bool {
+        window_only.is_none_or(|w| ctx.window_bits == Some(w))
+    }
+
+    fn classify_context_change(
+        old_ctx: &Self::Context,
+        new_ctx: &Self::Context,
+        new_snap: &Self::Snapshot,
+        wal_entries: &[WalEntry],
+    ) -> ContextChange {
+        classify_body_context_change(old_ctx, new_ctx, new_snap, wal_entries)
+    }
 
     #[inline]
     fn snapshot_byte_len(snap: &Self::Snapshot) -> usize {
@@ -1095,8 +1815,13 @@ impl TreeBlockModel for BodyBlockModel {
         _ctx: &Self::Context,
     ) -> EmacsByteRange {
         let total = snap.total_bytes();
-        let lo = range.start().get().min(total);
+        let mut lo = range.start().get().min(total);
         let hi = range.end().get().min(total).max(lo);
+        // 零宽 Overlay（如 EOB `before-string` 旋转提示条）或 EOB 末空行行号可能落在 `total`；
+        // 回退 1 字节以确保 `prev_newline` 跨过末尾 `\n` 纳入包含 EOB 附着点的末块。
+        if lo == total && total > 0 {
+            lo = total - 1;
+        }
         let line_start = snap.text.prev_newline(lo, 0).map_or(0, |nl| nl + 1);
         let line_end = snap.text.next_newline(hi, total).map_or(total, |nl| nl + 1);
         EmacsByteRange::new(EmacsBytePos::new(line_start), EmacsBytePos::new(line_end))
@@ -1230,8 +1955,8 @@ impl TreeBlockModel for BodyBlockModel {
         let wrap_w = ctx.text_area_width_px();
         let char_w = palette.char_width.max(1.0);
         let base_line_h = palette.line_height.max(1.0);
-        let base_ascent = palette.ascent.max(1.0);
-        let base_descent = (base_line_h - base_ascent).max(1.0);
+        let base_ascent = palette.ascent.min(base_line_h).max(0.0);
+        let base_descent = (base_line_h - base_ascent).max(0.0);
         let tab_w = (ctx.tab_width.max(1) as f32) * char_w;
         let default_bg = palette.default_style.bg;
         let assets = ctx.assets.as_deref();
@@ -1574,7 +2299,7 @@ impl TreeBlockModel for BodyBlockModel {
                 record_anchor: bool,
             ) {
                 let (eff_fsize, mut eff_asc, mut eff_lh) = effective_style_metrics(style, palette);
-                let mut eff_desc = (eff_lh - eff_asc).max(1.0);
+                let mut eff_desc = (eff_lh - eff_asc).max(0.0);
                 if let Some((fb_asc, fb_desc)) =
                     lookup_char_vertical_metrics(assets, style.face_id, ch)
                 {
@@ -1628,9 +2353,11 @@ impl TreeBlockModel for BodyBlockModel {
                     });
                     (ch as u32).hash(&mut self.hasher);
                     gx.to_bits().hash(&mut self.hasher);
+                    adv.to_bits().hash(&mut self.hasher);
                     style.face_id.get().hash(&mut self.hasher);
                     eff_fsize.to_bits().hash(&mut self.hasher);
                     style.bold.hash(&mut self.hasher);
+                    style.italic.hash(&mut self.hasher);
                     raise.to_bits().hash(&mut self.hasher);
                     style.fg.r.to_bits().hash(&mut self.hasher);
                     style.fg.g.to_bits().hash(&mut self.hasher);
@@ -1670,7 +2397,7 @@ impl TreeBlockModel for BodyBlockModel {
                 }
 
                 let (_, eff_asc, eff_lh) = effective_style_metrics(style, palette);
-                let eff_desc = (eff_lh - eff_asc).max(1.0);
+                let eff_desc = (eff_lh - eff_asc).max(0.0);
                 if let Some(sh) = spec.height_px {
                     self.has_explicit_stretch_height = true;
                     let sh_c = sh.max(0.0);
@@ -1876,14 +2603,17 @@ impl TreeBlockModel for BodyBlockModel {
             }
         }
 
-        // 严禁将整窗级 `assets.semantic_hash` 混入行基础哈希：
-        // 行内所有实际绘制的图元（字形/行号/Overlay/图片/颜色/边框/行高）均已逐项哈希，
-        // 剥离整窗哈希后，移动光标（更新行号当前行）或滚动进入新字符/新 Overlay 时，
-        // 未变动行的 `content_hash` 100% 保持不变，渲染端 `node_cache` 零重编译直通命中！
+        // 严禁将整窗级 `assets.semantic_hash`、全局 `ctx.font_epoch` 或整帧 `palette.semantic_hash`
+        // 混入行基础哈希：行内实际绘制的字形/行号/Overlay/图片/颜色/斜体/字宽/边框/行高均已逐项哈希，
+        // 且字体族变化时由 `build_frame_palette` 为变更的 Face 分配新 `FaceId`；
+        // 剥离整帧与整窗哈希后，移动光标、滚动或定义无关新 Face 时，未变动行的 `content_hash`
+        // 100% 保持不变，渲染端 `node_cache` 零重编译直通命中！
         let base_row_hash = {
             let mut h = FxHasher::default();
-            ctx.font_epoch.hash(&mut h);
-            palette.semantic_hash.hash(&mut h);
+            palette.font_size.to_bits().hash(&mut h);
+            palette.char_width.to_bits().hash(&mut h);
+            palette.line_height.to_bits().hash(&mut h);
+            palette.ascent.to_bits().hash(&mut h);
             wrap_w.to_bits().hash(&mut h);
             ctx.wrap_mode_code().hash(&mut h);
             ctx.word_wrap_by_category.hash(&mut h);
@@ -2698,7 +3428,14 @@ impl TreeBlockModel for BodyBlockModel {
             word_buf: Vec::new(),
             word_buf_width: 0.0,
         };
-        layouter.init_row_prefix(start_b, false, false, false);
+        let starts_mid_logical_line =
+            start_b > 0 && snap.text.byte_at(start_b - 1) != Some(b'\n');
+        layouter.init_row_prefix(
+            start_b,
+            starts_mid_logical_line,
+            starts_mid_logical_line,
+            false,
+        );
 
         let mut buf_chars = 0usize;
         let mut last_byte = start_b;
@@ -3310,6 +4047,32 @@ impl TreeBlockModel for BodyBlockModel {
         out.push(BlockSlot::Measured(block));
         MvStep::Ready(out)
     }
+}
+
+/// 无状态同步排版指定字节区间 `[range.start, range.end)`，供 `query_window` 离屏/行中/重入查询复用。
+///
+/// 直接复用 [`BodyBlockModel::compute_chunk`] 与线程局部无锁 [`BodyWorkerScratch`]，保证与主渲染路径
+/// 100% 同一套折行、截断、overlay、`'display`、不可见区与字符锚点语义，且零污染 [`WindowManager`] 主缓存。
+pub(crate) fn layout_byte_range_blocks(
+    snap: &BufferSnapshot,
+    ctx: &BodyLayoutContext,
+    range: EmacsByteRange,
+) -> MvStep<Vec<Arc<SceneBlock>>> {
+    BodyBlockModel::with_worker_scratch(|scratch| {
+        match BodyBlockModel::compute_chunk(snap, ctx, range, scratch) {
+            MvStep::Ready(slots) => {
+                let mut blocks = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    if let BlockSlot::Measured(blk) = slot {
+                        blocks.push(blk);
+                    }
+                }
+                MvStep::Ready(blocks)
+            }
+            MvStep::NeedHostEffect(req) => MvStep::NeedHostEffect(req),
+            MvStep::Cancelled => MvStep::Cancelled,
+        }
+    })
 }
 
 /// 窗口主文本区持久化增量物化视图类型。
@@ -4507,6 +5270,9 @@ mod tests {
                 mode: 1,
                 width_px: 32.0,
                 current_line: 2,
+                total_lines: 3,
+                current_line_byte_start: 11,
+                current_line_byte_end: 17,
                 normal_style: BodyStyleEntry::default(),
                 current_style: BodyStyleEntry {
                     bold: true,
@@ -4590,6 +5356,9 @@ mod tests {
                     mode: 1,
                     width_px: 32.0,
                     current_line: cur_line,
+                    total_lines: 5,
+                    current_line_byte_start: 0,
+                    current_line_byte_end: 0,
                     normal_style: BodyStyleEntry::default(),
                     current_style: BodyStyleEntry {
                         bold: true,
@@ -4913,6 +5682,709 @@ mod tests {
             view.total_visual_rows(),
             3,
             "120 行折叠块不得产出幽灵空行或重复省略号"
+        );
+    }
+
+    #[test]
+    fn body_view_dired_scroll_and_non_display_props_zero_reset() {
+        use neovm_core::mv::WalSyncOutcome;
+
+        let mut text = String::new();
+        for i in 0..180 {
+            if i % 3 == 0 {
+                text.push_str(&format!(
+                    "  drwxr-xr-x 2 user staff 4096 12-30 10:00 目录_{:03}_中文文件名.txt\n",
+                    i
+                ));
+            } else {
+                text.push_str(&format!(
+                    "  -rw-r--r-- 1 user staff 1234 12-30 10:00 file_{:03}_payload.rs\n",
+                    i
+                ));
+            }
+        }
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let pool = MvComputePool::with_threads(2);
+        let cancel = CancelToken::never();
+
+        let total_b = eval.edit.buffers.get(buf_id).unwrap().total_emacs_byte_end_pos().get();
+        let make_scanned_assets = |scan_s: usize, scan_e: usize, extra_ch: Option<char>, hash: u64| {
+            let mut assets = WindowRenderAssets {
+                semantic_hash: hash,
+                scan_start_byte: scan_s,
+                scan_end_byte: scan_e,
+                invisibility_spec_hash: 0xAA01,
+                has_invisibility_rules: true,
+                ..WindowRenderAssets::default()
+            };
+            // 模拟 dired-hide-details 贯穿权限列的折叠区间与文件名样式区间（跨视口不裁切）
+            assets.invisible_ranges.push(InvisibleByteRange {
+                start_byte: 2,
+                end_byte: 42,
+                ellipsis: None,
+            });
+            assets.extra_byte_faces.push(ByteRangeStyle {
+                start_byte: 42,
+                end_byte: 64,
+                is_overlay: false,
+                priority: (i64::MIN, i64::MIN),
+                order: 0,
+                style: BodyStyleEntry {
+                    bold: true,
+                    ..BodyStyleEntry::default()
+                },
+            });
+            if let Some(ch) = extra_ch {
+                assets
+                    .char_advances
+                    .insert((FaceId::new(0), ch), 16.0);
+            }
+            Arc::new(assets)
+        };
+
+        let ctx1 = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_scanned_assets(0, 4096.min(total_b), Some('目'), 0x1001)),
+            ..BodyLayoutContext::default()
+        };
+        let snap1 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut focus = BodyFocusView::unmeasured_full(snap1.clone(), snap1.lsn, ctx1.clone());
+        let vp1 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(4096.min(total_b)),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp1, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let before_ids: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert!(before_ids.len() >= 2, "视口应已物化至少 2 个块");
+
+        // 1) 写入非渲染文本属性（dired-filename / agent-shell-ui-state / read-only）+ chrome 变量
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(32)),
+                Value::symbol("dired-filename"),
+                Value::T,
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(32), EmacsBytePos::new(64)),
+                Value::symbol("agent-shell-ui-state"),
+                Value::symbol("collapsed"),
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(64)),
+                Value::symbol("read-only"),
+                Value::T,
+            );
+            let chrome_mask = neovm_core::buffer::buffer::display_var_mask_for_sym_id(
+                neovm_core::emacs_core::intern::intern("header-line-format"),
+            );
+            assert!(chrome_mask.is_empty(), "header-line-format 不得触发正文 VarsChanged");
+            buf.bump_display_var_write_epoch_with_mask(chrome_mask);
+        }
+        let (snap2, wal2) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (next_focus, outcome) = focus.apply_wal_slice(snap2.clone(), snap2.lsn, wal2, ctx1);
+        assert_eq!(
+            outcome,
+            WalSyncOutcome::FastForwarded,
+            "纯非渲染属性与 chrome 变量不得标脏或重置任何正文块"
+        );
+        let after_non_disp_ids: Vec<u64> = next_focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(before_ids, after_non_disp_ids);
+        focus = next_focus;
+
+        // 2) 向下滚动 1 行并新扫到新中文字符 `'文'`（`assets.semantic_hash` 改变）-> 必须 FastForwarded，零重置！
+        let ctx_scroll = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_scanned_assets(80, 4200.min(total_b), Some('文'), 0x2002)),
+            ..BodyLayoutContext::default()
+        };
+        let (scrolled_focus, scroll_outcome) = focus.apply_wal_slice(
+            snap2.clone(),
+            snap2.lsn,
+            neovm_core::buffer::OwnedWalSlice::UpToDate,
+            ctx_scroll,
+        );
+        assert_eq!(
+            scroll_outcome,
+            WalSyncOutcome::FastForwarded,
+            "dired 滚动扫入新字符不得触发 ResetVirtualized"
+        );
+        let after_scroll_ids: Vec<u64> = scrolled_focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(
+            before_ids, after_scroll_ids,
+            "滚动后既有已测块的 block_id 必须 100% 零拷贝保留"
+        );
+    }
+
+    #[test]
+    fn body_view_agent_shell_spinner_tick_and_eob_append_localized() {
+        use neovm_core::mv::WalSyncOutcome;
+
+        let mut text = String::new();
+        for i in 0..45 {
+            text.push_str(&format!(
+                "  turn header line {:03}: agent response paragraph payload 0123456789\n",
+                i
+            ));
+        }
+        let fold_start = text.len();
+        for i in 0..60 {
+            text.push_str(&format!("  hidden tool log line {:03}: verbose json output\n", i));
+        }
+        let fold_end = text.len();
+        for i in 0..45 {
+            text.push_str(&format!(
+                "  stream tail line {:03}: incremental markdown output text\n",
+                i
+            ));
+        }
+
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let pool = MvComputePool::with_threads(2);
+        let cancel = CancelToken::never();
+        let init_total = eval.edit.buffers.get(buf_id).unwrap().total_emacs_byte_end_pos().get();
+
+        let make_assets = |total: usize, spinner: &str, hash: u64| {
+            let mut assets = WindowRenderAssets {
+                semantic_hash: hash,
+                scan_start_byte: 0,
+                scan_end_byte: total,
+                invisibility_spec_hash: 0xCC01,
+                has_invisibility_rules: true,
+                ..WindowRenderAssets::default()
+            };
+            assets.invisible_ranges.push(InvisibleByteRange {
+                start_byte: fold_start,
+                end_byte: fold_end,
+                ellipsis: Some(Box::from("...")),
+            });
+            assets.line_prefixes.push(ByteRangeSegments {
+                start_byte: 0,
+                end_byte: total,
+                is_overlay: true,
+                priority: (0, 0),
+                order: 0,
+                segments: Arc::from(vec![RichSegment::Text {
+                    text: Box::from("  "),
+                    style: None,
+                }]),
+            });
+            assets.point_affixes.push(PointAffix {
+                byte_pos: total,
+                phase: 1,
+                segments: Arc::from(vec![RichSegment::Text {
+                    text: Box::from(spinner),
+                    style: None,
+                }]),
+            });
+            Arc::new(assets)
+        };
+
+        let ctx1 = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_assets(init_total, "⠋ Thinking...", 0xA001)),
+            ..BodyLayoutContext::default()
+        };
+        let snap1 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut focus = BodyFocusView::unmeasured_full(snap1.clone(), snap1.lsn, ctx1);
+        let vp_all = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(init_total),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_all, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let initial_blocks: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert!(initial_blocks.len() >= 3, "agent-shell 缓冲应切分为 >=3 块");
+        let first_block_id = initial_blocks[0];
+        let last_block_id = *initial_blocks.last().unwrap();
+
+        // 1) Spinner 旋转提示心跳（仅 EOB 零宽 before-string 变化）：
+        // 绝不 ResetVirtualized，且仅末块重排，前驱块（含折叠块）100% 复用！
+        let ctx_spin = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_assets(init_total, "⠙ Thinking...", 0xA002)),
+            ..BodyLayoutContext::default()
+        };
+        let (mut focus, spin_outcome) = focus.apply_wal_slice(
+            snap1.clone(),
+            snap1.lsn,
+            neovm_core::buffer::OwnedWalSlice::UpToDate,
+            ctx_spin,
+        );
+        assert_eq!(
+            spin_outcome,
+            WalSyncOutcome::IncrementalSpliced,
+            "EOB spinner 心跳只应局部标脏，绝不得触发全量重置"
+        );
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_all, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let after_spin_blocks: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(
+            after_spin_blocks[0], first_block_id,
+            "spinner 心跳时前驱块必须 100% 零拷贝复用"
+        );
+        assert_ne!(
+            *after_spin_blocks.last().unwrap(),
+            last_block_id,
+            "锚定 EOB 的末块必须因 spinner 变化而刷新"
+        );
+        let spin_last_id = *after_spin_blocks.last().unwrap();
+
+        // 2) EOB 流式追加文本：同样只标脏末块，前驱块（含折叠块）零重排！
+        let new_total = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            let end_b = buf.total_emacs_byte_end_pos();
+            buf.goto_emacs_byte_pos(end_b);
+            buf.insert("  streamed token delta chunk!\n");
+            buf.total_emacs_byte_end_pos().get()
+        };
+        let (snap2, wal2) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let ctx_append = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_assets(new_total, "⠙ Thinking...", 0xA003)),
+            ..BodyLayoutContext::default()
+        };
+        let (mut focus, append_outcome) =
+            focus.apply_wal_slice(snap2.clone(), snap2.lsn, wal2, ctx_append);
+        assert_eq!(
+            append_outcome,
+            WalSyncOutcome::IncrementalSpliced,
+            "EOB 流式追加只应局部标脏末块，绝不得全量重置"
+        );
+        let vp_new = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(new_total),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_new, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let after_append_blocks: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(
+            after_append_blocks[0], first_block_id,
+            "EOB 追加时首块必须 100% 零拷贝复用"
+        );
+        assert_ne!(*after_append_blocks.last().unwrap(), spin_last_id);
+        // 严校验：EOB 追加 1 行且移动 EOB 零宽 spinner 后，视觉总行数必须恰好只 +1（绝无旧末叶残留幽灵 spinner 行）！
+        let rows_after_1 = focus.view.total_visual_rows();
+        let new_total_2 = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            let end_b = buf.total_emacs_byte_end_pos();
+            buf.goto_emacs_byte_pos(end_b);
+            buf.insert("  streamed token delta chunk 2!\n");
+            buf.total_emacs_byte_end_pos().get()
+        };
+        let (snap3, wal3) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let ctx_append_2 = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(make_assets(new_total_2, "⠙ Thinking...", 0xA004)),
+            ..BodyLayoutContext::default()
+        };
+        let (mut focus, append_out_2) =
+            focus.apply_wal_slice(snap3.clone(), snap3.lsn, wal3, ctx_append_2);
+        assert_eq!(append_out_2, WalSyncOutcome::IncrementalSpliced);
+        let vp_new_2 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(new_total_2),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_new_2, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        assert_eq!(
+            focus.view.total_visual_rows(),
+            rows_after_1 + 1,
+            "EOB 追加 1 行并移动 EOB spinner，总视觉行数必须严格 +1，绝不得在旧末叶残留幽灵 spinner 行"
+        );
+        // 再验证真实 Elisp `(setq-local header-line-format ...)` 不得触发正文 ResetVirtualized
+        eval.buffer_manager_mut().set_current(buf_id);
+        eval.eval_str("(progn (make-local-variable 'header-line-format) (setq header-line-format \"Agent tick 1\") (make-local-variable 'header-line-format) (setq header-line-format \"Agent tick 2\"))")
+            .unwrap();
+        let (snap4, wal4) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (_, hdr_out) = focus.apply_wal_slice(snap4.clone(), snap4.lsn, wal4, focus.ctx.clone());
+        assert_ne!(
+            hdr_out,
+            WalSyncOutcome::ResetVirtualized,
+            "重复 (setq-local header-line-format ...) 绝不得通过 set_slot_local_flag 触发 ResetVirtualized"
+        );
+    }
+
+    #[test]
+    fn body_view_line_numbers_absolute_cursor_move_and_invalidation_soundness() {
+        use neovm_core::mv::WalSyncOutcome;
+
+        let mut text = String::new();
+        for i in 0..160 {
+            text.push_str(&format!(
+                "line {:03}: display-line-numbers incremental soundness payload abcdef\n",
+                i + 1
+            ));
+        }
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let pool = MvComputePool::with_threads(2);
+        let cancel = CancelToken::never();
+        let line_len = text.find('\n').unwrap() + 1;
+        let snap1 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let total_b = snap1.total_bytes();
+
+        let make_lnum_ctx = |cur_line: usize, total_lines: usize, s: usize, e: usize, hash: u64| {
+            let assets = WindowRenderAssets {
+                semantic_hash: hash,
+                scan_start_byte: 0,
+                scan_end_byte: total_b,
+                invisibility_spec_hash: 0xDD01,
+                line_numbers: Some(LineNumberConfig {
+                    mode: 1,
+                    width_px: 40.0,
+                    current_line: cur_line,
+                    total_lines,
+                    current_line_byte_start: s,
+                    current_line_byte_end: e,
+                    normal_style: BodyStyleEntry::default(),
+                    current_style: BodyStyleEntry {
+                        bold: true,
+                        ..BodyStyleEntry::default()
+                    },
+                }),
+                ..WindowRenderAssets::default()
+            };
+            BodyLayoutContext {
+                text_area_width_px_bits: 1600.0f32.to_bits(),
+                assets: Some(Arc::new(assets)),
+                ..BodyLayoutContext::default()
+            }
+        };
+
+        let ctx1 = make_lnum_ctx(1, 161, 0, line_len, 0xB001);
+        let mut focus = BodyFocusView::unmeasured_full(snap1.clone(), snap1.lsn, ctx1);
+        let vp_all = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(total_b),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_all, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids1: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert!(ids1.len() >= 3);
+
+        // 1) 绝对行号模式光标从第 1 行移到第 2 行：仅第 0 块标脏，后续块 100% 复用！
+        let ctx2 = make_lnum_ctx(2, 161, line_len, line_len * 2, 0xB002);
+        let (mut focus, move_out) = focus.apply_wal_slice(
+            snap1.clone(),
+            snap1.lsn,
+            neovm_core::buffer::OwnedWalSlice::UpToDate,
+            ctx2,
+        );
+        assert_eq!(move_out, WalSyncOutcome::IncrementalSpliced);
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp_all, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids2: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_ne!(ids2[0], ids1[0], "包含新旧当前行的首块必须刷新");
+        assert_eq!(
+            ids2[ids2.len() - 1],
+            ids1[ids1.len() - 1],
+            "绝对行号模式移动光标不得重排后续未触碰块"
+        );
+
+        // 2) 在第 2 行插入换行符（总行数 +1）：后续块行号必须同步刷新（无陈旧行号）！
+        let new_total = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.goto_emacs_byte_pos(EmacsBytePos::new(line_len));
+            buf.insert("inserted newline\n");
+            buf.total_emacs_byte_end_pos().get()
+        };
+        let (snap3, wal3) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let ctx3 = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            assets: Some(Arc::new(WindowRenderAssets {
+                semantic_hash: 0xB003,
+                scan_start_byte: 0,
+                scan_end_byte: new_total,
+                invisibility_spec_hash: 0xDD01,
+                line_numbers: Some(LineNumberConfig {
+                    mode: 1,
+                    width_px: 40.0,
+                    current_line: 3,
+                    total_lines: 162,
+                    current_line_byte_start: line_len + 17,
+                    current_line_byte_end: line_len * 2 + 17,
+                    normal_style: BodyStyleEntry::default(),
+                    current_style: BodyStyleEntry {
+                        bold: true,
+                        ..BodyStyleEntry::default()
+                    },
+                }),
+                ..WindowRenderAssets::default()
+            })),
+            ..BodyLayoutContext::default()
+        };
+        let (mut focus, nl_out) = focus.apply_wal_slice(snap3.clone(), snap3.lsn, wal3, ctx3);
+        assert_eq!(nl_out, WalSyncOutcome::IncrementalSpliced);
+        let vp3 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(new_total),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp3, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids3: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_ne!(
+            ids3[ids3.len() - 1],
+            ids2[ids2.len() - 1],
+            "插入换行后，后续块行号均 +1，必须刷新尾块杜绝陈旧行号"
+        );
+
+        // 3) `invisibility_spec_hash` / `display_value_epoch` / `category_plists` 变化必须强制重置！
+        let mut ctx_invis = focus.ctx.clone();
+        let mut a_invis = (**ctx_invis.assets.as_ref().unwrap()).clone();
+        a_invis.invisibility_spec_hash = 0xDEAD;
+        a_invis.semantic_hash = 0xB004;
+        ctx_invis.assets = Some(Arc::new(a_invis));
+        let (_, inv_out) = focus.apply_wal_slice(
+            snap3.clone(),
+            snap3.lsn,
+            neovm_core::buffer::OwnedWalSlice::UpToDate,
+            ctx_invis,
+        );
+        assert_eq!(
+            inv_out,
+            WalSyncOutcome::ResetVirtualized,
+            "buffer-invisibility-spec 规则变更必须全量重置"
+        );
+
+        let mut ctx_epoch = focus.ctx.clone();
+        let mut a_epoch = (**ctx_epoch.assets.as_ref().unwrap()).clone();
+        a_epoch.display_value_epoch = 1;
+        a_epoch.semantic_hash = 0xB005;
+        ctx_epoch.assets = Some(Arc::new(a_epoch));
+        let (_, ep_out) = focus.apply_wal_slice(
+            snap3,
+            focus.lsn,
+            neovm_core::buffer::OwnedWalSlice::UpToDate,
+            ctx_epoch,
+        );
+        assert_eq!(
+            ep_out,
+            WalSyncOutcome::ResetVirtualized,
+            "display_value_epoch（如异步图片尺寸就绪）递增必须全量重置"
+        );
+    }
+
+    #[test]
+    fn body_view_mid_insert_disjoint_move_overlay_and_200_prop_batch_stay_incremental() {
+        use neovm_core::mv::WalSyncOutcome;
+
+        let mut text = String::new();
+        for i in 0..220 {
+            text.push_str(&format!(
+                "row {:03}: incremental wal precision test line abcdefghijklmnop\n",
+                i
+            ));
+        }
+        let (mut eval, buf_id) = make_context_with_buffer(&text);
+        let pool = MvComputePool::with_threads(2);
+        let cancel = CancelToken::never();
+        let snap0 = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let total0 = snap0.total_bytes();
+        let ctx = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            ..BodyLayoutContext::default()
+        };
+        let mut focus = BodyFocusView::unmeasured_full(snap0.clone(), snap0.lsn, ctx.clone());
+        let vp0 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(total0),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp0, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids0: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert!(ids0.len() >= 5, "14KB 缓冲应切分为 >=5 块");
+
+        // 1) 中段插入文本（以前 merge_adjacent_equal 会误标脏 [0, EOF]）：前后块必须零重排复用！
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.goto_emacs_byte_pos(EmacsBytePos::new(total0 / 2));
+            buf.insert("XYZ");
+        }
+        let (snap1, wal1) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (mut focus, ins_out) = focus.apply_wal_slice(snap1.clone(), snap1.lsn, wal1, ctx.clone());
+        assert_eq!(ins_out, WalSyncOutcome::IncrementalSpliced);
+        let vp1 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(snap1.total_bytes()),
+        ));
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp1, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids1: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(ids1[0], ids0[0], "中段 insert 不得污染首块");
+        assert_eq!(
+            ids1[ids1.len() - 1],
+            ids0[ids0.len() - 1],
+            "中段 insert 不得污染尾块（验证 merge_adjacent_equal 已不再标脏 [0, EOF]）"
+        );
+
+        // 2) 不相交 move-overlay（从第 1 行跳到末行）：中间未触碰块必须 100% 复用！
+        eval.buffer_manager_mut().set_current(buf_id);
+        eval.eval_str(
+            "(progn (setq test-ov (make-overlay 1 10)) (overlay-put test-ov 'face 'bold))",
+        )
+        .unwrap();
+        let (snap_ov1, wal_ov1) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (mut focus, _) = focus.apply_wal_slice(snap_ov1.clone(), snap_ov1.lsn, wal_ov1, ctx.clone());
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp1, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids_before_move: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        let mid_idx = ids_before_move.len() / 2;
+        let mid_id = ids_before_move[mid_idx];
+
+        let total_chars = eval.edit.buffers.get(buf_id).unwrap().total_char_end_pos().get();
+        eval.eval_str(&format!(
+            "(move-overlay test-ov {} {})",
+            total_chars - 20,
+            total_chars - 5
+        ))
+        .unwrap();
+        let (snap_ov2, wal_ov2) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (mut focus, mv_out) =
+            focus.apply_wal_slice(snap_ov2.clone(), snap_ov2.lsn, wal_ov2, ctx.clone());
+        assert_eq!(mv_out, WalSyncOutcome::IncrementalSpliced);
+        assert_eq!(
+            focus.view.materialize(&focus.snap, &focus.ctx, &vp1, &pool, &cancel),
+            MvStep::Ready(())
+        );
+        let ids_after_move: Vec<u64> = focus
+            .view
+            .tree
+            .iter()
+            .filter_map(|s| s.measured_block().map(|b| b.block_id))
+            .collect();
+        assert_eq!(
+            ids_after_move[mid_idx], mid_id,
+            "不相交 move-overlay 不得合并大区间污染中间未触碰块"
+        );
+
+        // 3) 单批 200 次文本属性写入（以前 64 槽 RingWal 会溢出 ResetRequired）：必须保持增量不重置！
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            for i in 0..200 {
+                let s = (i * 4) % 400;
+                buf.text_props_put_property_in_emacs_byte_range(
+                    EmacsByteRange::new(EmacsBytePos::new(s), EmacsBytePos::new(s + 3)),
+                    Value::symbol("face"),
+                    Value::symbol("bold"),
+                );
+            }
+        }
+        let (snap_batch, wal_batch) = {
+            let buf = eval.edit.buffers.get(buf_id).unwrap();
+            (buf.capture_snapshot(), buf.wal_slice_since(focus.lsn))
+        };
+        let (_, batch_out) = focus.apply_wal_slice(snap_batch.clone(), snap_batch.lsn, wal_batch, ctx);
+        assert_eq!(
+            batch_out,
+            WalSyncOutcome::IncrementalSpliced,
+            "200 批属性写入在 512 槽 RingWal 下绝不得溢出触发 ResetVirtualized"
         );
     }
 }

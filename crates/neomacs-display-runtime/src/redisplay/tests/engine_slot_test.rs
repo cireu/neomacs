@@ -195,3 +195,69 @@ fn release_observation_certificates_preserves_reentrant_query_engine_and_reports
         );
     }
 }
+
+/// 验证新直出 Scene IR 管线的 `query_window_inc_scene_ir` 在空闲与 `InPass` 重入两种状态下
+/// 均能无借用冲突地返回完全一致的几何与末端位置，且绝不触碰或破坏外层 `InPass` 租约。
+#[test]
+fn query_window_inc_scene_ir_works_idle_and_reentrant_in_pass() {
+    use neovm_core::buffer::LispCharPos1;
+    use neovm_core::emacs_core::Value;
+    use neovm_core::window::{DisplayFrameManagerExt, WindowLayoutQueryScope};
+
+    let runtime = RedisplayRuntime::new_without_font_metrics();
+    let mut eval = neovm_core::emacs_core::eval_hook_installers::new_context();
+    let buf = eval.buffer_manager().current_buffer().unwrap().id();
+    eval.buffer_manager_mut()
+        .get_mut(buf)
+        .unwrap()
+        .insert("hello\nworld\nneomacs\n");
+    let frame = eval
+        .frame_manager_mut()
+        .create_frame("inc-query-reentry", 320, 160, buf);
+    {
+        let f = eval.frame_manager_mut().get_mut(frame).unwrap();
+        f.char_width = 8.0;
+        f.char_height = 16.0;
+        f.font_pixel_size = 16.0;
+        f.set_window_system(Some(Value::symbol("neomacs")));
+    }
+    let window = eval.frame_manager().get(frame).unwrap().selected_window;
+
+    // 1. 空闲态直出查询
+    let idle_out = runtime.query_window_inc_scene_ir(
+        &mut eval,
+        frame,
+        window,
+        WindowLayoutQueryScope::Viewport,
+        true,
+    );
+    let WindowLayoutQueryOutcome::Ready(idle_q) = idle_out else {
+        panic!("expected Ready from idle inc query, got {idle_out:?}");
+    };
+    let idle_snap = idle_q.geometry().expect("idle snapshot");
+    assert_eq!(idle_q.end(), LispCharPos1::new(21));
+    assert!(idle_snap.rows.len() >= 3);
+    assert!(idle_snap.point_for_buffer_pos(LispCharPos1::new(7)).is_some());
+
+    // 2. 外层持有 EngineSlot::InPass 时的重入查询（模拟 mode-line Lisp 回调中调 window-end）
+    let reentrant_out = runtime
+        .with_engine(|_| {
+            assert!(runtime.redisplaying_p());
+            runtime.query_window_inc_scene_ir(
+                &mut eval,
+                frame,
+                window,
+                WindowLayoutQueryScope::Viewport,
+                true,
+            )
+        })
+        .expect("outer pass ran");
+    let WindowLayoutQueryOutcome::Ready(re_q) = reentrant_out else {
+        panic!("expected Ready from InPass reentrant inc query, got {reentrant_out:?}");
+    };
+    let re_snap = re_q.geometry().expect("reentrant snapshot");
+    assert_eq!(re_q.end(), idle_q.end());
+    assert_eq!(re_snap.rows, idle_snap.rows);
+    assert_eq!(re_snap.points, idle_snap.points);
+    assert!(!runtime.redisplaying_p());
+}

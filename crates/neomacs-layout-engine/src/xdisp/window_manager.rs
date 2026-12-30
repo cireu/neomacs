@@ -475,6 +475,12 @@ pub struct WindowIncStats {
     pub bg_prewarms: u64,
     pub host_effects_emitted: u64,
     pub reaped_chunks: u64,
+    /// `apply_wal_slice` 触发虚拟化全量重置（`ResetVirtualized`）的次数。
+    pub resets: u64,
+    /// `apply_wal_slice` 仅局部标脏（`IncrementalSpliced`）的次数。
+    pub incremental_splices: u64,
+    /// `apply_wal_slice` 零标脏无缝快进（`FastForwarded`）的次数。
+    pub fast_forwards: u64,
 }
 
 /// 受门控的后台完成唤醒适配器：
@@ -628,15 +634,35 @@ impl WindowIncState {
         flight: &mut FlightScope,
     ) -> (BodyFocusView, Option<BodyFocusView>) {
         let tag = self.work_tag();
+        let prev_work_rev = self.working_body.work_rev();
         let (updated, wal_outcome) = self.working_body.apply_wal_slice(
             input.snap.clone(),
             input.snap.lsn,
             input.wal_slice.clone(),
             input.ctx.clone(),
         );
-        if wal_outcome != WalSyncOutcome::Unchanged {
-            flight.cancel_tag(tag, NackReason::Cancelled);
-            self.working_body = updated;
+        match wal_outcome {
+            WalSyncOutcome::Unchanged => {}
+            WalSyncOutcome::FastForwarded => {
+                self.stats.fast_forwards += 1;
+                // 纯滚动无缝换入新 `ctx` 时 `work_rev` 不变，严禁误取消在途重叠块！
+                if updated.work_rev() != prev_work_rev {
+                    flight.cancel_tag(tag, NackReason::Cancelled);
+                }
+                self.working_body = updated;
+            }
+            WalSyncOutcome::IncrementalSpliced => {
+                self.stats.incremental_splices += 1;
+                if updated.work_rev() != prev_work_rev {
+                    flight.cancel_tag(tag, NackReason::Cancelled);
+                }
+                self.working_body = updated;
+            }
+            WalSyncOutcome::ResetVirtualized => {
+                self.stats.resets += 1;
+                flight.cancel_tag(tag, NackReason::Cancelled);
+                self.working_body = updated;
+            }
         }
         let demand_changed = input.demand != self.last_demand;
         let in_flight = flight.in_flight_count_for_tag(tag) > 0;
@@ -2580,6 +2606,93 @@ mod tests {
             "主循环唤醒后非阻塞 reap_ready_chunks 应成功并入已完成块"
         );
         assert_eq!(wm.window_in_flight_count(win_id), 0);
+    }
+
+    /// 验证纯滚动换入仅扫描窗不同的 `WindowRenderAssets` 时，`WindowManager` 不取消在途重叠块，
+    /// 且 `WindowIncStats` 如实记录 `resets == 0` 与 `fast_forwards >= 1`。
+    #[test]
+    fn window_manager_pure_scroll_preserves_in_flight_chunks_and_tracks_reset_stats() {
+        use super::super::body_view::WindowRenderAssets;
+
+        let line = "fn scroll_preserves_in_flight_overlap_chunks_0123456789abcdef\n";
+        let (ctx, buf_id, _) = make_context_with_two_buffers(&line.repeat(240), "z\n");
+        let buf = ctx.edit.buffers.get(buf_id).unwrap();
+        let total_b = buf.total_emacs_byte_end_pos().get();
+
+        let exec = Arc::new(GatedMvExecutor::new(2));
+        let gate_block1 = TestGate::new();
+        exec.gate_dispatch(1, Arc::clone(&gate_block1));
+
+        let mut wm = WindowManager::with_executor(exec.clone(), None);
+        let frame_id = FrameId(1);
+        let win_id = WindowId(88);
+
+        let assets1 = Arc::new(WindowRenderAssets {
+            semantic_hash: 0x1010,
+            scan_start_byte: 0,
+            scan_end_byte: 4096.min(total_b),
+            invisibility_spec_hash: 1,
+            ..WindowRenderAssets::default()
+        });
+        let ctx1 = BodyLayoutContext {
+            window_id: win_id.0,
+            assets: Some(assets1),
+            ..BodyLayoutContext::default()
+        };
+        let vp1 = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(4096.min(total_b)),
+        ));
+        let in1 = WindowEvalInput::capture_from_buffer(frame_id, buf, Lsn::default(), ctx1, vp1);
+        let deg1 = wm.eval_window_budgeted(
+            win_id,
+            &FrameSharedInput::default(),
+            &in1,
+            Instant::now(),
+            Duration::from_millis(15),
+        );
+        assert!(matches!(deg1, IncSignal::Degraded { in_flight: true, .. }));
+        let dispatches_before = exec.dispatch_count();
+        let resets_before = wm.window(win_id).unwrap().stats.resets;
+
+        // 模拟 1 行滚动：仅 `scan_start_byte`/`scan_end_byte` 与 `semantic_hash` 平移，
+        // `work_rev` 保持恒定，不得取消块 1 的在途任务，也不得触发 ResetVirtualized！
+        let assets2 = Arc::new(WindowRenderAssets {
+            semantic_hash: 0x2020,
+            scan_start_byte: 62,
+            scan_end_byte: 4160.min(total_b),
+            invisibility_spec_hash: 1,
+            ..WindowRenderAssets::default()
+        });
+        let ctx2 = BodyLayoutContext {
+            window_id: win_id.0,
+            assets: Some(assets2),
+            ..BodyLayoutContext::default()
+        };
+        let in2 = WindowEvalInput::capture_from_buffer(
+            frame_id,
+            buf,
+            wm.window(win_id).unwrap().applied_lsn(),
+            ctx2,
+            vp1,
+        );
+        let deg2 = wm.eval_window_budgeted(
+            win_id,
+            &FrameSharedInput::default(),
+            &in2,
+            Instant::now(),
+            Duration::from_millis(10),
+        );
+        assert!(matches!(deg2, IncSignal::Degraded { in_flight: true, .. }));
+        let st = wm.window(win_id).unwrap().stats;
+        assert_eq!(st.resets, resets_before, "纯滚动资产平移绝不得触发 ResetVirtualized");
+        assert!(st.fast_forwards >= 1, "纯滚动应走 FastForwarded");
+        assert_eq!(
+            exec.dispatch_count(),
+            dispatches_before,
+            "纯滚动 FastForwarded（work_rev 不变）不得取消或重复派发在途块"
+        );
+        gate_block1.open();
     }
 
     /// 验证同一份 `window_pipeline` 可直接交由 `StaticExplain` 零副作用导出 DAG 结构。

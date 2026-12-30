@@ -23,7 +23,6 @@ use neomacs_display_protocol::FrameRect;
 use neomacs_display_protocol::glyph_matrix::{
     CursorItem, CursorItemRole, FrameDisplayState, FringeBitmapTable,
 };
-use neomacs_display_protocol::posn_object_extent::PosnPointRole;
 use neomacs_display_protocol::presentation_origin::BufferModiff;
 use neomacs_display_protocol::presented_frame::{ParentFrameRect, PresentedFramePlacement};
 use neomacs_display_protocol::presented_pointer::{
@@ -49,9 +48,9 @@ use neovm_core::mv::TreeDemand;
 use neovm_core::sum_tree::Bias;
 use neovm_core::window::display::WindowDisplayContextExt;
 use neovm_core::window::{
-    DisplayFrameExt, DisplayFrameManagerExt, DisplayPointSnapshot, DisplayRowSnapshot, FrameId,
-    LogicalCursorDimensions, PresentedBodyRowSnapshot, WindowCursorKind, WindowCursorPos,
-    WindowCursorSnapshot, WindowDisplaySnapshot, WindowId, WindowPresentationSnapshot,
+    DisplayFrameExt, DisplayFrameManagerExt, FrameId, LogicalCursorDimensions, MatrixRow0,
+    WindowCursorKind, WindowCursorPos, WindowCursorSnapshot, WindowDisplaySnapshot,
+    WindowEndRecord, WindowId, WindowPresentationSnapshot,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
@@ -70,15 +69,17 @@ use crate::types::SharedImageCatalog;
 
 use super::body_view::{
     BlockSlot, BodyByteDim, BodyLayoutContext, BodyStyleEntry, BodyStylePalette, RichSegment,
-    merge_body_style,
+    WindowRenderAssets, merge_body_style,
 };
 use super::iterator::LineWrapMode;
+use super::query::SnapshotRowBuilder;
 use super::scene_assets::{
     DisplayResolveEnv, FrameFaceRegistry, collect_window_render_assets,
-    flatten_lisp_string_to_segments,
+    compute_assets_semantic_hash, flatten_lisp_string_to_segments, hash_body_style_entry,
+    hash_resolved_display_item,
 };
 use super::window_manager::{
-    FrameSharedInput, WindowEvalInput, WindowEvalOutput, WindowManager,
+    FrameSharedInput, WindowEvalInput, WindowEvalOutput, WindowIncStats, WindowManager,
 };
 
 /// 单帧直出 Scene IR 制备结果（供 [`RedisplayRuntime::prepare_frame`] 包装为 `PreparedFrameDisplay`）。
@@ -89,38 +90,39 @@ pub struct PreparedSceneFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PaletteCacheKey {
-    face_change_count: u64,
-    font_catalog_gen: FontCatalogGeneration,
-    font_pixel_size_bits: u32,
-    char_width_bits: u32,
-    char_height_bits: u32,
-    default_bg: u32,
-    default_fg: u32,
+pub(super) struct PaletteCacheKey {
+    pub(super) face_change_count: u64,
+    pub(super) font_catalog_gen: FontCatalogGeneration,
+    pub(super) font_pixel_size_bits: u32,
+    pub(super) char_width_bits: u32,
+    pub(super) char_height_bits: u32,
+    pub(super) default_bg: u32,
+    pub(super) default_fg: u32,
+    pub(super) has_font_metrics: bool,
 }
 
 /// 每 Frame 跨帧共享的字体、Face 映射与只读调色板缓存（仅在主题/字号/字体目录变更时重建）。
-struct CachedFramePalette {
-    key: PaletteCacheKey,
-    registry: FrameFaceRegistry,
-    default_bg: Color,
-    default_fg: Color,
-    fringe_bg: Color,
-    cursor_bg: Color,
-    cursor_fg: Color,
-    mode_line_active_style: BodyStyleEntry,
-    mode_line_inactive_style: BodyStyleEntry,
-    mode_line_active_resolved: ResolvedFace,
-    mode_line_inactive_resolved: ResolvedFace,
-    header_line_active_style: BodyStyleEntry,
-    header_line_inactive_style: BodyStyleEntry,
-    header_line_active_resolved: ResolvedFace,
-    header_line_inactive_resolved: ResolvedFace,
-    tab_line_style: BodyStyleEntry,
-    tab_line_resolved: ResolvedFace,
-    line_number_style: BodyStyleEntry,
-    line_number_current_style: BodyStyleEntry,
-    border_color: Color,
+pub(super) struct CachedFramePalette {
+    pub(super) key: PaletteCacheKey,
+    pub(super) registry: FrameFaceRegistry,
+    pub(super) default_bg: Color,
+    pub(super) default_fg: Color,
+    pub(super) fringe_bg: Color,
+    pub(super) cursor_bg: Color,
+    pub(super) cursor_fg: Color,
+    pub(super) mode_line_active_style: BodyStyleEntry,
+    pub(super) mode_line_inactive_style: BodyStyleEntry,
+    pub(super) mode_line_active_resolved: ResolvedFace,
+    pub(super) mode_line_inactive_resolved: ResolvedFace,
+    pub(super) header_line_active_style: BodyStyleEntry,
+    pub(super) header_line_inactive_style: BodyStyleEntry,
+    pub(super) header_line_active_resolved: ResolvedFace,
+    pub(super) header_line_inactive_resolved: ResolvedFace,
+    pub(super) tab_line_style: BodyStyleEntry,
+    pub(super) tab_line_resolved: ResolvedFace,
+    pub(super) line_number_style: BodyStyleEntry,
+    pub(super) line_number_current_style: BodyStyleEntry,
+    pub(super) border_color: Color,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,13 +136,31 @@ struct ChromeCacheKey {
     palette_hash: u64,
 }
 
+/// 跨帧记录单个窗口曾观测到的 `display` / 匿名 `face` / `category` 语义值指纹，
+/// 防止同一 `Value::bits()` 对应的异步图片尺寸或符号 plist 变化时旧块残留过期渲染结果。
+#[derive(Default)]
+struct WindowAssetEpochState {
+    buffer_id: Option<BufferId>,
+    palette_hash: u64,
+    display_value_epoch: u64,
+    seen_displays: FxHashMap<u64, u64>,
+    seen_extra_faces: FxHashMap<u64, u64>,
+    seen_categories: FxHashMap<u64, u64>,
+}
+
 /// 直出 Scene IR 帧组装器（由 `RedisplayRuntime` 独占持有，跨帧复用调色板、字体表与 Chrome 缓存）。
 pub struct XdispSceneComposer {
-    palette_cache: FxHashMap<FrameId, CachedFramePalette>,
+    pub(super) palette_cache: FxHashMap<FrameId, CachedFramePalette>,
     chrome_row_cache: FxHashMap<ChromeCacheKey, Arc<RowSceneNode>>,
-    /// 按窗口记忆已扩张后的视口结束字节 `(buffer_id, start_byte, modiff, demand_end_byte)`，
-    /// 避免含大段折叠 `invisible` 块的缓冲区在每次移动光标时反复重置 `BodyLayoutContext`。
-    last_viewport_end: FxHashMap<WindowId, (BufferId, usize, u64, usize)>,
+    /// 按窗口记忆已扩张后的视口结束字节 `(buffer_id, start_byte, zv_byte, demand_end_byte)`，
+    /// 跨 `buf_modiff` 递增稳定保持折叠视口跨度，避免流式追加时反复塌缩并触发 Step 4.5 级联重排。
+    last_viewport_end: FxHashMap<WindowId, (BufferId, usize, usize, usize)>,
+    /// 按窗口记忆跨帧异步 `display` / 匿名 `face` / `category` 值变化纪元。
+    window_asset_epochs: FxHashMap<WindowId, WindowAssetEpochState>,
+    /// 按窗口记忆上一帧已见可见 `SceneBlock::block_id`，如实区分复用行与重排行。
+    last_window_block_ids: FxHashMap<WindowId, FxHashSet<u64>>,
+    /// 按窗口记忆上一帧实际展示的 `start_byte`（用于如实归类 `scroll_windows` 与 `cursor_only_windows`）。
+    last_window_start: FxHashMap<WindowId, usize>,
     last_layout_stats: LayoutStats,
     frame_seq: u64,
 }
@@ -157,6 +177,9 @@ impl XdispSceneComposer {
             palette_cache: FxHashMap::default(),
             chrome_row_cache: FxHashMap::default(),
             last_viewport_end: FxHashMap::default(),
+            window_asset_epochs: FxHashMap::default(),
+            last_window_block_ids: FxHashMap::default(),
+            last_window_start: FxHashMap::default(),
             last_layout_stats: LayoutStats::default(),
             frame_seq: 0,
         }
@@ -167,6 +190,70 @@ impl XdispSceneComposer {
         &self.last_layout_stats
     }
 
+    /// 校验并盖章单窗跨帧 `display` / 匿名 `face` / `category` 值变化纪元：
+    /// 仅当相同键的历史观测值发生实质变化（如异步图片解码就绪尺寸改变）时才递增 `display_value_epoch`。
+    fn stamp_window_asset_epoch(
+        &mut self,
+        wid: WindowId,
+        buffer_id: BufferId,
+        palette_hash: u64,
+        assets: &mut Option<Arc<WindowRenderAssets>>,
+    ) {
+        let state = self.window_asset_epochs.entry(wid).or_default();
+        if state.buffer_id != Some(buffer_id) || state.palette_hash != palette_hash {
+            state.buffer_id = Some(buffer_id);
+            state.palette_hash = palette_hash;
+            state.display_value_epoch = 0;
+            state.seen_displays.clear();
+            state.seen_extra_faces.clear();
+            state.seen_categories.clear();
+        }
+        let Some(a_arc) = assets.as_mut() else {
+            return;
+        };
+        if state.seen_displays.len() > 4096
+            || state.seen_extra_faces.len() > 4096
+            || state.seen_categories.len() > 4096
+        {
+            state.seen_displays.clear();
+            state.seen_extra_faces.clear();
+            state.seen_categories.clear();
+            state.display_value_epoch = state.display_value_epoch.wrapping_add(1).max(1);
+        }
+        let mut bumped = false;
+        for (&k, item) in &a_arc.displays {
+            let h = hash_resolved_display_item(item);
+            if let Some(prev) = state.seen_displays.insert(k, h)
+                && prev != h
+            {
+                bumped = true;
+            }
+        }
+        for (&k, st) in &a_arc.extra_faces {
+            let h = hash_body_style_entry(st);
+            if let Some(prev) = state.seen_extra_faces.insert(k, h)
+                && prev != h
+            {
+                bumped = true;
+            }
+        }
+        for (&k, &h) in &a_arc.category_plists {
+            if let Some(prev) = state.seen_categories.insert(k, h)
+                && prev != h
+            {
+                bumped = true;
+            }
+        }
+        if bumped {
+            state.display_value_epoch = state.display_value_epoch.wrapping_add(1).max(1);
+        }
+        if state.display_value_epoch != 0 && a_arc.display_value_epoch != state.display_value_epoch {
+            let a_mut = Arc::make_mut(a_arc);
+            a_mut.display_value_epoch = state.display_value_epoch;
+            a_mut.semantic_hash = compute_assets_semantic_hash(a_mut);
+        }
+    }
+
     /// 清理已关闭 Frame 的调色板与 Chrome 行缓存。
     pub fn retain_live_frames(&mut self, live_frames: &[FrameId]) {
         self.palette_cache.retain(|fid, _| live_frames.contains(fid));
@@ -175,6 +262,15 @@ impl XdispSceneComposer {
         }
         if self.last_viewport_end.len() > 256 {
             self.last_viewport_end.clear();
+        }
+        if self.window_asset_epochs.len() > 256 {
+            self.window_asset_epochs.clear();
+        }
+        if self.last_window_block_ids.len() > 256 {
+            self.last_window_block_ids.clear();
+        }
+        if self.last_window_start.len() > 256 {
+            self.last_window_start.clear();
         }
     }
 
@@ -231,8 +327,8 @@ impl XdispSceneComposer {
             }
         };
 
-        // 2. 构建或复用该 Frame 的字体度量与只读 Face 调色板
-        let face_change_count = evaluator.face_change_count();
+        // 2. 构建或复用该 Frame 的字体度量与只读 Face 调色板（按帧隔离 face_change_count）
+        let face_change_count = evaluator.frame_face_change_count(frame_id);
         let font_catalog_gen = font_metrics.font_catalog_generation();
         let palette_key = PaletteCacheKey {
             face_change_count,
@@ -242,6 +338,7 @@ impl XdispSceneComposer {
             char_height_bits: frame_snapshot.char_height.to_bits(),
             default_bg: frame_snapshot.default_bg_pixel,
             default_fg: frame_snapshot.default_fg_pixel,
+            has_font_metrics: true,
         };
         let need_rebuild_palette = self
             .palette_cache
@@ -250,10 +347,11 @@ impl XdispSceneComposer {
         if need_rebuild_palette {
             let built = build_frame_palette(
                 evaluator,
-                font_metrics,
+                Some(font_metrics),
                 font_sizing,
                 &frame_snapshot,
                 palette_key,
+                self.palette_cache.get(&frame_id),
             );
             self.palette_cache.insert(frame_id, built);
         }
@@ -639,16 +737,28 @@ impl XdispSceneComposer {
             let demand = match base_demand {
                 TreeDemand::ByteRange(rng) => {
                     let mut end_b = rng.end().get().clamp(start_byte, zv_byte);
-                    // 若上一帧因折叠块扩张过视口，同 (buffer, start_byte, modiff) 直接复用已扩张终点，
-                    // 确保稳态移动光标时 `assets.semantic_hash` 100% 不变、零重排！
-                    if let Some(&(prev_bid, prev_start, prev_modiff, prev_end)) =
+                    // 若上一帧因折叠块扩张过视口，同 (buffer, start_byte) 跨 `buf_modiff` 稳定复用已扩张终点
+                    // （并在 EOB 流式追加时顺势延展至新尾端），避免流式输出每次改写都塌缩重走 Step 4.5！
+                    if let Some(&(prev_bid, prev_start, prev_zv, prev_end)) =
                         self.last_viewport_end.get(&wid)
                         && prev_bid == buf_id
                         && prev_start == start_byte
-                        && prev_modiff == buf_modiff
                         && prev_end > end_b
                     {
-                        end_b = prev_end.min(zv_byte);
+                        let carried = if prev_end >= prev_zv && zv_byte > prev_zv {
+                            zv_byte.min(prev_end.saturating_add(16 * 1024))
+                        } else {
+                            prev_end.min(zv_byte)
+                        };
+                        let aligned = if carried >= zv_byte {
+                            zv_byte
+                        } else {
+                            snap_preview
+                                .text
+                                .next_newline(carried, zv_byte)
+                                .map_or(zv_byte, |nl| nl + 1)
+                        };
+                        end_b = aligned.clamp(end_b, zv_byte);
                     }
                     TreeDemand::ByteRange(EmacsByteRange::new(
                         EmacsBytePos::new(start_byte),
@@ -714,7 +824,7 @@ impl XdispSceneComposer {
                     .get()
                     .clamp(begv_byte, snap_for_assets.total_bytes())
             };
-            let demand = if did_fontify {
+            let mut demand = if did_fontify {
                 compute_viewport_demand(
                     &snap_for_assets,
                     start_byte.min(zv_byte),
@@ -724,19 +834,19 @@ impl XdispSceneComposer {
             } else {
                 demand
             };
-            let demand_end_byte = match demand {
+            let mut demand_end_byte = match demand {
                 TreeDemand::ByteRange(rng) => rng.end().get().min(zv_byte),
                 _ => zv_byte,
             };
 
             // 采集当前视口内的富渲染资产（Overlay 前后缀、图片/切片/动图、(space :align-to ...)、
             // 匿名 Face、非 ASCII 与异字体精确字宽、行号槽）；纯 ASCII 代码窗走零分配快路径返回 None。
-            let win_assets = {
+            let mut win_assets = {
                 let cached = self.palette_cache.get_mut(&frame_id)?;
                 collect_window_render_assets(
                     evaluator,
                     &mut cached.registry,
-                    font_metrics,
+                    Some(font_metrics),
                     wid,
                     buf_id,
                     &snap_for_assets,
@@ -759,6 +869,75 @@ impl XdispSceneComposer {
                     line_number_current_style,
                 )
             };
+
+            // 折叠 `invisible` 块前瞻预扩张：若初始估算窗口内已探到超长折叠区间，
+            // 直接在 Step 4 派发前一次性跨过折叠终点并预留尾行，消除 Step 4.5 二次重采与取消重排！
+            if !is_echo_display
+                && demand_end_byte < zv_byte
+                && let Some(a_ref) = win_assets.as_deref()
+                && !a_ref.invisible_ranges.is_empty()
+            {
+                let mut hidden_bytes = 0usize;
+                let mut max_inv_end = demand_end_byte;
+                for r in &a_ref.invisible_ranges {
+                    if r.end_byte <= start_byte {
+                        continue;
+                    }
+                    if r.start_byte >= demand_end_byte {
+                        break;
+                    }
+                    let ov_s = r.start_byte.max(start_byte);
+                    let ov_e = r.end_byte.min(zv_byte);
+                    hidden_bytes = hidden_bytes.saturating_add(ov_e.saturating_sub(ov_s));
+                    if ov_e > max_inv_end {
+                        max_inv_end = ov_e;
+                    }
+                }
+                let span_len = demand_end_byte.saturating_sub(start_byte);
+                if max_inv_end > demand_end_byte || (span_len > 0 && hidden_bytes * 2 >= span_len) {
+                    let pre_end = expand_viewport_end_aligned(
+                        &snap_for_assets,
+                        max_inv_end.max(demand_end_byte),
+                        hidden_bytes.clamp(8192, 65536),
+                        zv_byte,
+                    );
+                    if pre_end > demand_end_byte {
+                        demand_end_byte = pre_end;
+                        demand = TreeDemand::ByteRange(EmacsByteRange::new(
+                            EmacsBytePos::new(start_byte),
+                            EmacsBytePos::new(demand_end_byte),
+                        ));
+                        let cached = self.palette_cache.get_mut(&frame_id)?;
+                        win_assets = collect_window_render_assets(
+                            evaluator,
+                            &mut cached.registry,
+                            Some(font_metrics),
+                            wid,
+                            buf_id,
+                            &snap_for_assets,
+                            begv_byte,
+                            zv_byte,
+                            start_byte,
+                            demand_end_byte,
+                            text_body,
+                            lf_w,
+                            rf_w,
+                            lm_w,
+                            rm_w,
+                            fringes_outside_margins,
+                            point_byte,
+                            frame_snapshot.image_scale_environment,
+                            frame_snapshot.window_system.clone(),
+                            font_sizing,
+                            frame_snapshot.near_same_threshold,
+                            line_number_style,
+                            line_number_current_style,
+                        );
+                    }
+                }
+            }
+            self.stamp_window_asset_epoch(wid, buf_id, palette_hash, &mut win_assets);
+
             let line_number_width_px = win_assets
                 .as_ref()
                 .and_then(|a| a.line_numbers)
@@ -773,7 +952,8 @@ impl XdispSceneComposer {
                 wrap_mode,
                 word_wrap_by_category,
                 tab_width,
-                font_epoch: face_change_count,
+                // 以语义调色板哈希作为 `font_epoch`：无关帧或无实质属性变化的 `face_change_count` 递增零重置！
+                font_epoch: palette_hash,
                 display_vars_hash: palette_hash,
                 require_fontified: false,
                 palette: Some(Arc::clone(&palette_arc)),
@@ -784,7 +964,9 @@ impl XdispSceneComposer {
                 .window(wid)
                 .map_or(Lsn::default(), |w| w.applied_lsn());
 
-            // 选中窗零节流实时出帧；非选中窗若有活跃进程输出则启用 16ms 合帧防刷屏抢核
+            // 选中窗零节流实时出帧；非选中窗若有活跃进程输出则启用 16ms 合帧防刷屏抢核；
+            // 交互窗口同步快路径放宽至 4 块，使单行滚动/2 行行号更新/小范围流式输出 0 Rayon 往返直出。
+            wm.set_window_fast_path_max_blocks(wid, 4);
             if is_selected {
                 wm.set_window_coalesce_interval(wid, None);
             } else {
@@ -855,8 +1037,12 @@ impl XdispSceneComposer {
         let snap_us = t_snap0.elapsed().as_micros() as u64;
 
         // 4. 由 WindowManager 批量求值全部活体窗口（1ms 预算 + Rayon 多核）
+        let prev_win_stats: Vec<Option<WindowIncStats>> = win_specs
+            .iter()
+            .map(|spec| wm.window(spec.window_id).map(|w| w.stats))
+            .collect();
         let frame_input = FrameSharedInput {
-            active_faces_hash: palette_hash ^ face_change_count,
+            active_faces_hash: palette_hash,
             active_face_count: self
                 .palette_cache
                 .get(&frame_id)
@@ -878,28 +1064,26 @@ impl XdispSceneComposer {
         );
         let eval_us = t_eval0.elapsed().as_micros() as u64;
 
-        // 将求值结果映射到窗口索引，缺失时安全回退上次快照（永不闪屏）
+        // 新建窗口也在首帧后补设交互快路径上限（4 块），确保第 2 帧起即可走零 Rayon 往返直出
+        for spec in &win_specs {
+            wm.set_window_fast_path_max_blocks(spec.window_id, 4);
+        }
+
+        // 将求值结果映射到窗口索引，缺失时安全回退上次快照（永不闪屏），并记录是否发生预算降级
         let mut window_outputs: Vec<Option<WindowEvalOutput>> = Vec::with_capacity(win_specs.len());
+        let mut window_was_degraded: Vec<bool> = Vec::with_capacity(win_specs.len());
         for (idx, (_, sig)) in eval_results.into_iter().enumerate() {
             let wid = win_specs[idx].window_id;
-            let out = match sig {
-                IncSignal::Ready(o) => {
-                    if o.body.value.used_fast_path {
-                        stats.edit_windows += 1;
-                    } else {
-                        stats.full_windows += 1;
-                    }
-                    Some(o)
-                }
-                IncSignal::Degraded { value: Some(o), .. } => {
-                    stats.full_windows += 1;
-                    Some(o)
-                }
-                IncSignal::Degraded { value: None, .. } | IncSignal::Abort(_) => {
-                    wm.window(wid).and_then(|w| w.peek_last_output().cloned())
-                }
+            let (out, degraded) = match sig {
+                IncSignal::Ready(o) => (Some(o), false),
+                IncSignal::Degraded { value: Some(o), .. } => (Some(o), true),
+                IncSignal::Degraded { value: None, .. } | IncSignal::Abort(_) => (
+                    wm.window(wid).and_then(|w| w.peek_last_output().cloned()),
+                    true,
+                ),
             };
             window_outputs.push(out);
+            window_was_degraded.push(degraded);
         }
 
         // 4.5 折叠 `invisible` 块自适应视口填满：
@@ -915,7 +1099,11 @@ impl XdispSceneComposer {
             usize::MAX,
         ];
         for idx in 0..win_specs.len() {
-            if win_specs[idx].is_echo_display || win_specs[idx].text_body.height < line_h {
+            // 若 Step 4 因 1ms 预算降级（仍有在途 Rayon 块），绝不误判为折叠块而继续扩张取消在途任务！
+            if window_was_degraded[idx]
+                || win_specs[idx].is_echo_display
+                || win_specs[idx].text_body.height < line_h
+            {
                 continue;
             }
             for &step in &EXPAND_STEPS {
@@ -924,9 +1112,12 @@ impl XdispSceneComposer {
                 };
                 let (filled_h, frontier_b, hit_unmeasured) =
                     measure_viewport_coverage(&win_specs[idx], out);
+                // 仅当前沿已抵达当前 `demand_end_byte` 仍未填满视口时才扩张；
+                // 若 `frontier_b < demand_end_byte` 说明当前需求区间尚未算完，立即止步防雪崩。
                 if filled_h >= win_specs[idx].text_body.height
                     || !hit_unmeasured
                     || frontier_b >= win_specs[idx].zv_byte
+                    || frontier_b < win_specs[idx].demand_end_byte
                 {
                     break;
                 }
@@ -943,12 +1134,12 @@ impl XdispSceneComposer {
                     EmacsBytePos::new(win_specs[idx].start_byte),
                     EmacsBytePos::new(next_end),
                 ));
-                let refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
+                let mut refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
                     let spec = &win_specs[idx];
                     collect_window_render_assets(
                         evaluator,
                         &mut cached.registry,
-                        font_metrics,
+                        Some(font_metrics),
                         spec.window_id,
                         spec.buffer_id,
                         &spec.snap,
@@ -971,6 +1162,12 @@ impl XdispSceneComposer {
                         line_number_current_style,
                     )
                 });
+                self.stamp_window_asset_epoch(
+                    win_specs[idx].window_id,
+                    win_specs[idx].buffer_id,
+                    palette_hash,
+                    &mut refreshed_assets,
+                );
                 let mut exp_ctx = win_specs[idx].ctx.clone();
                 exp_ctx.assets = refreshed_assets;
                 if let Some(buf) = evaluator.edit.buffers.get(win_specs[idx].buffer_id) {
@@ -991,15 +1188,25 @@ impl XdispSceneComposer {
                         Instant::now(),
                         Duration::from_millis(4),
                     );
-                    if let IncSignal::Ready(o) | IncSignal::Degraded { value: Some(o), .. } =
-                        exp_sig
-                    {
-                        window_outputs[idx] = Some(o);
-                        win_specs[idx].demand_end_byte = next_end;
-                        win_specs[idx].snap = exp_in.snap;
-                        win_specs[idx].ctx = exp_ctx;
-                    } else {
-                        break;
+                    match exp_sig {
+                        IncSignal::Ready(o) => {
+                            window_outputs[idx] = Some(o);
+                            win_specs[idx].demand_end_byte = next_end;
+                            win_specs[idx].snap = exp_in.snap;
+                            win_specs[idx].ctx = exp_ctx;
+                        }
+                        IncSignal::Degraded { value: Some(o), .. } => {
+                            window_outputs[idx] = Some(o);
+                            win_specs[idx].demand_end_byte = next_end;
+                            win_specs[idx].snap = exp_in.snap;
+                            win_specs[idx].ctx = exp_ctx;
+                            window_was_degraded[idx] = true;
+                            break;
+                        }
+                        IncSignal::Degraded { value: None, .. } | IncSignal::Abort(_) => {
+                            window_was_degraded[idx] = true;
+                            break;
+                        }
                     }
                 } else {
                     break;
@@ -1016,6 +1223,11 @@ impl XdispSceneComposer {
                 continue;
             };
             let spec = &win_specs[idx];
+            // 若当前窗因预算降级仍有块未算完，且光标位于已请求的 `demand_end_byte` 之内，
+            // 绝不因未测占位而误跳 `window-start`！
+            if window_was_degraded[idx] && spec.point_byte <= spec.demand_end_byte {
+                continue;
+            }
             if !point_is_below_viewport(spec, out, line_h) {
                 continue;
             }
@@ -1057,11 +1269,11 @@ impl XdispSceneComposer {
                 EmacsBytePos::new(new_start_byte),
                 EmacsBytePos::new(new_demand_end_byte),
             ));
-            let refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
+            let mut refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
                 collect_window_render_assets(
                     evaluator,
                     &mut cached.registry,
-                    font_metrics,
+                    Some(font_metrics),
                     spec.window_id,
                     spec.buffer_id,
                     &spec.snap,
@@ -1084,6 +1296,12 @@ impl XdispSceneComposer {
                     line_number_current_style,
                 )
             });
+            self.stamp_window_asset_epoch(
+                spec.window_id,
+                spec.buffer_id,
+                palette_hash,
+                &mut refreshed_assets,
+            );
             let mut retry_ctx = spec.ctx.clone();
             retry_ctx.assets = refreshed_assets;
             if let Some(buf) = evaluator.edit.buffers.get(spec.buffer_id) {
@@ -1125,7 +1343,7 @@ impl XdispSceneComposer {
                     (
                         spec.buffer_id,
                         spec.start_byte,
-                        spec.buf_modiff,
+                        spec.zv_byte,
                         spec.demand_end_byte,
                     ),
                 );
@@ -1156,6 +1374,7 @@ impl XdispSceneComposer {
         let mut active_animated_images: Vec<ImageId> = Vec::new();
         let mut total_rows_scene = 0u32;
         let mut reused_rows_scene = 0u32;
+        let mut relaid_body_rows_scene = 0u32;
         let mut selected_window_chrome_generated = false;
 
         let t_walk0 = Instant::now();
@@ -1183,11 +1402,14 @@ impl XdispSceneComposer {
                 ));
             }
 
-            // 挂载 BodyView 行（零 SubScene 重建！）并同步记录轻量语义快照供 posn-at-point / window-cursor-info
+            // 挂载 BodyView 行（零 SubScene 重建！）并经共享 SnapshotRowBuilder 导出完整逐字符语义快照
             let mut body_rows: Vec<Arc<RowSceneNode>> = Vec::new();
-            let mut snap_rows: Vec<DisplayRowSnapshot> = Vec::new();
-            let mut snap_body_rows: Vec<PresentedBodyRowSnapshot> = Vec::new();
-            let mut snap_points: Vec<DisplayPointSnapshot> = Vec::new();
+            let mut snap_builder = SnapshotRowBuilder::new(
+                spec.outer_bounds.y,
+                spec.text_body.y,
+                char_w,
+                true,
+            );
             let mut cur_y = spec.text_body.y;
             let body_bottom = spec.text_body.y + spec.text_body.height;
             let mut last_visible_char = spec.start_char;
@@ -1195,8 +1417,11 @@ impl XdispSceneComposer {
             let mut found_cursor: Option<(f32, f32, f32, f32, f32, u32, u16)> = None; // (x, y, w, h, ascent, row_slot, col)
             let mut last_row_ended_with_nl = false;
             let mut last_row_char_end = spec.start_char;
+            let mut cur_win_block_ids: FxHashSet<u64> = FxHashSet::default();
+            let mut win_relaid_rows = 0u32;
 
             if let Some(out) = window_outputs[idx].as_ref() {
+                let prev_block_ids = self.last_window_block_ids.get(&spec.window_id);
                 let tree = &out.body.value.focus.view.tree;
                 if let Some((start_leaf_idx, prefix, _)) = seek_start_leaf(tree, spec.start_byte) {
                     let mut block_abs_byte = prefix.buf_bytes;
@@ -1213,6 +1438,9 @@ impl XdispSceneComposer {
                         };
                         match leaf {
                             BlockSlot::Measured(block) => {
+                                let block_reused =
+                                    prev_block_ids.is_some_and(|set| set.contains(&block.block_id));
+                                cur_win_block_ids.insert(block.block_id);
                                 for line in &block.lines {
                                     let rel_b0 = line.byte_start.saturating_sub(block.base_byte);
                                     let rel_b1 = line.byte_end.saturating_sub(block.base_byte);
@@ -1281,42 +1509,24 @@ impl XdispSceneComposer {
                                         );
                                     }
 
-                                    let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
-                                    let row_h_i64 = row_h.round() as i64;
-                                    let end_x_i64 = line.width_px.round() as i64;
-                                    let end_col_i64 = (line.width_px / char_w).round() as i64;
-                                    let start_lisp = LispCharPos1::from_one_based_usize(line_abs_c0 + 1);
-                                    let end_lisp = LispCharPos1::from_one_based_usize(
-                                        line_abs_c1.min(spec.total_chars) + 1,
+                                    snap_builder.push_visual_line(
+                                        row_slot,
+                                        cur_y,
+                                        row_h,
+                                        line,
+                                        line_abs_c0,
+                                        line_abs_c1,
+                                        spec.zv_char,
+                                        None,
                                     );
-                                    snap_body_rows.push(PresentedBodyRowSnapshot {
-                                        output_row: row_slot as i64,
-                                        body_row: row_slot as i64,
-                                        body_y: rel_y_px,
-                                    });
-                                    snap_rows.push(DisplayRowSnapshot {
-                                        row: row_slot as i64,
-                                        y: (cur_y - spec.outer_bounds.y).round() as i64,
-                                        height: row_h_i64,
-                                        extra_line_spacing: 0,
-                                        start_x: 0,
-                                        start_col: 0,
-                                        end_x: end_x_i64,
-                                        end_col: end_col_i64,
-                                        start_buffer_pos: Some(start_lisp),
-                                        end_buffer_pos: Some(end_lisp),
-                                        truncated_end_buffer_pos: line.truncated.then_some(end_lisp),
-                                        ..DisplayRowSnapshot::default()
-                                    });
 
-                                    // 检查光标是否落在本视觉行内，并记录精确 DisplayPointSnapshot
+                                    // 检查光标是否落在本视觉行内
                                     // 跳过由零宽 `before-string` 拆出的纯虚拟前导行，确保光标落在真正的缓冲正文行上。
                                     let is_pure_virtual_leading_row = line_abs_c0 == line_abs_c1
                                         && line_abs_b0 == line_abs_b1
                                         && !line.ends_at_newline
                                         && line.char_anchors.is_empty()
                                         && line_abs_c1 < spec.zv_char;
-                                    let mut cursor_on_this_row = false;
                                     if !spec.is_echo_display
                                         && !is_pure_virtual_leading_row
                                         && found_cursor.is_none()
@@ -1349,46 +1559,17 @@ impl XdispSceneComposer {
                                                 row_slot,
                                                 col,
                                             ));
-                                            cursor_on_this_row = true;
                                         }
-                                    }
-
-                                    // 仅对光标行记录完整锚点，或为普通行记录首点，保持零额外分配同时支持 posn-at-point
-                                    if cursor_on_this_row {
-                                        let pt_lisp = LispCharPos1::from_one_based_usize(
-                                            spec.point_char + 1,
-                                        );
-                                        if let Some((cx, _, cw, _, _, _, col)) = found_cursor {
-                                            snap_points.push(DisplayPointSnapshot {
-                                                buffer_pos: pt_lisp,
-                                                role: PosnPointRole::Glyph,
-                                                x: (cx - spec.text_body.x).round() as i64,
-                                                y: rel_y_px,
-                                                width: cw.round().max(1.0) as i64,
-                                                height: row_h_i64,
-                                                row: row_slot as i64,
-                                                col: col as i64,
-                                            });
-                                        }
-                                    } else if snap_points
-                                        .last()
-                                        .is_none_or(|p| p.buffer_pos < start_lisp)
-                                    {
-                                        snap_points.push(DisplayPointSnapshot {
-                                            buffer_pos: start_lisp,
-                                            role: PosnPointRole::Glyph,
-                                            x: 0,
-                                            y: rel_y_px,
-                                            width: char_w.round().max(1.0) as i64,
-                                            height: row_h_i64,
-                                            row: row_slot as i64,
-                                            col: 0,
-                                        });
                                     }
 
                                     body_rows.push(Arc::new(row_node));
                                     total_rows_scene += 1;
-                                    reused_rows_scene += 1;
+                                    if block_reused {
+                                        reused_rows_scene += 1;
+                                    } else {
+                                        relaid_body_rows_scene += 1;
+                                        win_relaid_rows += 1;
+                                    }
                                     cur_y += row_h;
                                     last_visible_char = line_abs_c1;
                                     last_visible_byte = line_abs_b1;
@@ -1437,28 +1618,13 @@ impl XdispSceneComposer {
                             &mut seen_new_non_ascii,
                         );
                     }
-                    let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
-                    let row_h_i64 = row_h.round().max(1.0) as i64;
-                    let pt_lisp = LispCharPos1::from_one_based_usize(1);
-                    snap_body_rows.push(PresentedBodyRowSnapshot {
-                        output_row: row_slot as i64,
-                        body_row: row_slot as i64,
-                        body_y: rel_y_px,
-                    });
-                    snap_rows.push(DisplayRowSnapshot {
-                        row: row_slot as i64,
-                        y: (cur_y - spec.outer_bounds.y).round() as i64,
-                        height: row_h_i64,
-                        extra_line_spacing: 0,
-                        start_x: 0,
-                        start_col: 0,
-                        end_x: row_w.round() as i64,
-                        end_col: (row_w / char_w).round() as i64,
-                        start_buffer_pos: Some(pt_lisp),
-                        end_buffer_pos: Some(pt_lisp),
-                        truncated_end_buffer_pos: None,
-                        ..DisplayRowSnapshot::default()
-                    });
+                    snap_builder.push_virtual_affix_row(
+                        row_slot,
+                        cur_y,
+                        row_h,
+                        row_w,
+                        LispCharPos1::from_one_based_usize(1),
+                    );
                     if found_cursor.is_none() && !spec.is_echo_display {
                         found_cursor = Some((
                             spec.text_body.x + spec.line_number_width_px,
@@ -1486,42 +1652,16 @@ impl XdispSceneComposer {
             {
                 let row_slot = body_rows.len() as u32;
                 let ch = line_h.min((body_bottom - cur_y).max(1.0));
-                let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
-                let ch_i64 = ch.round().max(1.0) as i64;
                 let pt_lisp = LispCharPos1::from_one_based_usize(spec.point_char + 1);
                 let cursor_x = spec.text_body.x + spec.line_number_width_px;
                 found_cursor = Some((cursor_x, cur_y, char_w, ch, ascent, row_slot, 0));
-                snap_body_rows.push(PresentedBodyRowSnapshot {
-                    output_row: row_slot as i64,
-                    body_row: row_slot as i64,
-                    body_y: rel_y_px,
-                });
-                snap_rows.push(DisplayRowSnapshot {
-                    row: row_slot as i64,
-                    y: (cur_y - spec.outer_bounds.y).round() as i64,
-                    height: ch_i64,
-                    extra_line_spacing: 0,
-                    start_x: 0,
-                    start_col: 0,
-                    end_x: spec.line_number_width_px.round() as i64,
-                    end_col: 0,
-                    start_buffer_pos: Some(pt_lisp),
-                    end_buffer_pos: Some(pt_lisp),
-                    truncated_end_buffer_pos: None,
-                    ..DisplayRowSnapshot::default()
-                });
-                if snap_points.last().is_none_or(|p| p.buffer_pos < pt_lisp) {
-                    snap_points.push(DisplayPointSnapshot {
-                        buffer_pos: pt_lisp,
-                        role: PosnPointRole::InsertionBoundary,
-                        x: spec.line_number_width_px.round() as i64,
-                        y: rel_y_px,
-                        width: char_w.round().max(1.0) as i64,
-                        height: ch_i64,
-                        row: row_slot as i64,
-                        col: 0,
-                    });
-                }
+                snap_builder.push_eob_empty_row(
+                    row_slot,
+                    cur_y,
+                    ch,
+                    spec.line_number_width_px,
+                    pt_lisp,
+                );
             }
 
             // 发射光标（严格遵循 `cursor-type` 与 `cursor-in-non-selected-windows`）并同步填写入 WindowDisplaySnapshot
@@ -1756,14 +1896,14 @@ impl XdispSceneComposer {
                         rendered_val,
                         &env,
                         &mut cached.registry,
-                        font_metrics,
+                        Some(font_metrics),
                         &base_resolved,
                         &mut newly_registered,
                         true,
                         0,
                     );
                     if newly_registered {
-                        cached.registry.flush_new_primary_fonts(font_metrics);
+                        cached.registry.flush_new_primary_fonts(Some(font_metrics));
                     }
                     segs
                 };
@@ -1965,6 +2105,27 @@ impl XdispSceneComposer {
                 modified: spec.buf_modified,
             });
 
+            let line_number_cols = if spec.line_number_width_px > 0.0 {
+                (spec.line_number_width_px / char_w).round().max(0.0) as i64
+            } else {
+                0
+            };
+            let end_char_clamped = last_visible_char.min(spec.zv_char);
+            let end_byte_clamped = last_visible_byte.min(spec.zv_byte);
+            let end_lisp = LispCharPos1::from_one_based_usize(end_char_clamped + 1);
+            let z_lisp = LispCharPos1::from_one_based_usize(spec.zv_char + 1);
+            let last_matrix_row = snap_builder.rows.len().saturating_sub(1);
+            let row_capacity = snap_builder.rows.len() as i64;
+            let layout_freshness = (!spec.is_echo_display)
+                .then(|| {
+                    evaluator.window_display_snapshot_freshness(
+                        frame_id,
+                        spec.window_id,
+                        spec.buffer_id,
+                    )
+                })
+                .flatten();
+
             window_snapshots.push(WindowPresentationSnapshot::live(WindowDisplaySnapshot {
                 window_id: spec.window_id,
                 cell_origin: neovm_core::window::geometry::CellOrigin::new(
@@ -1973,7 +2134,7 @@ impl XdispSceneComposer {
                 ),
                 regions,
                 regions_materialized: true,
-                body_rows: snap_body_rows,
+                body_rows: snap_builder.body_rows,
                 text_area_left_offset: (spec.text_body.x - spec.outer_bounds.x).round() as i64,
                 mode_line_height: spec.mode_line_rect.map_or(0, |r| r.height.round() as i64),
                 header_line_height: spec.header_line_rect.map_or(0, |r| r.height.round() as i64),
@@ -1981,8 +2142,20 @@ impl XdispSceneComposer {
                 logical_cursor: snap_logical_cursor,
                 logical_cursor_dimensions: snap_logical_dims,
                 phys_cursor: snap_phys_cursor,
-                points: snap_points,
-                rows: snap_rows,
+                points: snap_builder.points,
+                rows: snap_builder.rows,
+                trailing_newline_ascent: snap_builder.trailing_newline_ascent,
+                line_number_cols,
+                line_number_row_capacity: row_capacity,
+                buffer_modiff: Some(spec.buf_modiff as i64),
+                layout_freshness,
+                window_end_record: Some(WindowEndRecord::from_positions(
+                    z_lisp,
+                    EmacsBytePos::new(spec.zv_byte),
+                    end_lisp,
+                    EmacsBytePos::new(end_byte_clamped),
+                    MatrixRow0::new(last_matrix_row),
+                )),
                 ..WindowDisplaySnapshot::default()
             }));
             accepted_window_ids.push(spec.window_id);
@@ -1999,10 +2172,37 @@ impl XdispSceneComposer {
                 layer_effect: None,
             });
 
+            // 按 WindowIncStats 增量与可见块复用情况如实统计窗口分类（杜绝绿命中误计为 full）
+            let prev_start_b = self.last_window_start.insert(spec.window_id, spec.start_byte);
+            self.last_window_block_ids
+                .insert(spec.window_id, cur_win_block_ids);
+            let cur_w_stats = wm.window(spec.window_id).map(|w| w.stats).unwrap_or_default();
+            match prev_win_stats[idx] {
+                None => stats.full_windows += 1,
+                Some(prev) if cur_w_stats.resets > prev.resets => stats.full_windows += 1,
+                Some(_) if win_relaid_rows == 0 => {
+                    if prev_start_b != Some(spec.start_byte) {
+                        stats.scroll_windows += 1;
+                    } else {
+                        stats.cursor_only_windows += 1;
+                    }
+                }
+                Some(prev) if cur_w_stats.incremental_splices > prev.incremental_splices => {
+                    stats.edit_windows += 1;
+                }
+                Some(_) if prev_start_b != Some(spec.start_byte) => {
+                    stats.scroll_windows += 1;
+                }
+                Some(_) => {
+                    stats.edit_windows += 1;
+                }
+            }
+
             stats.prepared_windows += 1;
         }
         let walk_us = t_walk0.elapsed().as_micros() as u64;
         stats.reused_rows = reused_rows_scene as usize;
+        stats.relaid_body_rows = relaid_body_rows_scene as usize;
 
         // 7. 增量补齐本帧新出现的 ASCII / CJK / Emoji 精确字体表项（稳态帧 0 开销）
         let (resources, faces_clone, fonts_clone, char_fonts_clone) = {
@@ -2216,23 +2416,23 @@ impl XdispSceneComposer {
     }
 }
 
-struct FrameMetaSnapshot {
-    width_px: f32,
-    height_px: f32,
-    char_width: f32,
-    char_height: f32,
-    font_pixel_size: f32,
-    selected_window: WindowId,
-    window_system: Option<String>,
-    parent_frame: Option<DisplayFrameId>,
-    left_pos: f32,
-    top_pos: f32,
-    z_order: i32,
-    default_bg_pixel: u32,
-    default_fg_pixel: u32,
-    vertical_border_fg: u32,
-    near_same_threshold: i64,
-    image_scale_environment: ImageScaleEnvironment,
+pub(super) struct FrameMetaSnapshot {
+    pub(super) width_px: f32,
+    pub(super) height_px: f32,
+    pub(super) char_width: f32,
+    pub(super) char_height: f32,
+    pub(super) font_pixel_size: f32,
+    pub(super) selected_window: WindowId,
+    pub(super) window_system: Option<String>,
+    pub(super) parent_frame: Option<DisplayFrameId>,
+    pub(super) left_pos: f32,
+    pub(super) top_pos: f32,
+    pub(super) z_order: i32,
+    pub(super) default_bg_pixel: u32,
+    pub(super) default_fg_pixel: u32,
+    pub(super) vertical_border_fg: u32,
+    pub(super) near_same_threshold: i64,
+    pub(super) image_scale_environment: ImageScaleEnvironment,
 }
 
 struct WindowSpec {
@@ -2286,12 +2486,15 @@ fn pixel_to_color(pixel: u32) -> Color {
 }
 
 /// 一次性解析当前帧的全部命名 Face 与基础字体度量，构造零 GC 根、跨线程共享的 [`CachedFramePalette`]。
-fn build_frame_palette(
+/// 传入 `prev_palette` 时，对字体族/字重/斜体/字号未变的命名 Face 复用原 `FaceId`，
+/// 确保定义无关新 Face 时已渲染行的 `content_hash` 保持稳定，不污染 GPU `node_cache`。
+pub(super) fn build_frame_palette(
     evaluator: &Context,
-    font_metrics: &mut FontMetricsService,
+    mut font_metrics: Option<&mut FontMetricsService>,
     font_sizing: FontSizing,
     frame: &FrameMetaSnapshot,
     key: PaletteCacheKey,
+    prev_palette: Option<&CachedFramePalette>,
 ) -> CachedFramePalette {
     let face_table = evaluator.face_table();
     let resolver = FaceResolver::new_with_font_sizing_and_threshold(
@@ -2309,44 +2512,85 @@ fn build_frame_palette(
     } else {
         default_resolved.font_family.as_ref()
     };
-    let font_size = default_resolved.font_size.max(frame.font_pixel_size).max(6.0);
-    let default_metrics = font_metrics.font_metrics(
-        primary_family,
-        default_resolved.font_weight,
-        default_resolved.font_slant.is_italic(),
-        font_size,
-    );
-    let mut ascii_advances = font_metrics.fill_ascii_widths(
-        primary_family,
-        default_resolved.font_weight,
-        default_resolved.font_slant.is_italic(),
-        font_size,
-    );
-    let char_width = default_metrics.char_width.max(frame.char_width).max(1.0);
-    for w in &mut ascii_advances {
-        if !w.is_finite() || *w <= 0.0 {
-            *w = char_width;
-        }
-    }
-    let wide_raw = font_metrics.char_width(
-        '中',
-        primary_family,
-        default_resolved.font_weight,
-        default_resolved.font_slant.is_italic(),
-        font_size,
-    );
-    let wide_char_advance = if wide_raw.is_finite() && wide_raw > char_width * 0.8 {
-        wide_raw
-    } else {
-        char_width * 2.0
-    };
-    let line_height = frame.char_height.max(default_metrics.line_height).max(1.0);
-    let ascent = if default_metrics.ascent > 1.0 && default_metrics.ascent < line_height {
-        default_metrics.ascent
-    } else {
-        (line_height * 0.78).max(1.0)
-    };
-    let descent = (line_height - ascent).max(1.0);
+    let (font_size, default_metrics, mut ascii_advances, char_width, wide_char_advance, line_height, ascent, descent) =
+        if let Some(fm) = font_metrics.as_deref_mut() {
+            let font_size = default_resolved.font_size.max(frame.font_pixel_size).max(6.0);
+            let default_metrics = fm.font_metrics(
+                primary_family,
+                default_resolved.font_weight,
+                default_resolved.font_slant.is_italic(),
+                font_size,
+            );
+            let mut ascii_advances = fm.fill_ascii_widths(
+                primary_family,
+                default_resolved.font_weight,
+                default_resolved.font_slant.is_italic(),
+                font_size,
+            );
+            let char_width = default_metrics.char_width.max(frame.char_width).max(1.0);
+            for w in &mut ascii_advances {
+                if !w.is_finite() || *w <= 0.0 {
+                    *w = char_width;
+                }
+            }
+            let wide_raw = fm.char_width(
+                '中',
+                primary_family,
+                default_resolved.font_weight,
+                default_resolved.font_slant.is_italic(),
+                font_size,
+            );
+            let wide_char_advance = if wide_raw.is_finite() && wide_raw > char_width * 0.8 {
+                wide_raw
+            } else {
+                char_width * 2.0
+            };
+            let line_height = frame.char_height.max(default_metrics.line_height).max(1.0);
+            let ascent = if default_metrics.ascent > 1.0 && default_metrics.ascent < line_height {
+                default_metrics.ascent
+            } else {
+                (line_height * 0.78).max(1.0)
+            };
+            let descent = (line_height - ascent).max(1.0);
+            (
+                font_size,
+                default_metrics,
+                ascii_advances,
+                char_width,
+                wide_char_advance,
+                line_height,
+                ascent,
+                descent,
+            )
+        } else {
+            let char_width = frame.char_width.max(1.0);
+            let line_height = frame.char_height.max(1.0);
+            let font_size = frame.font_pixel_size.max(1.0);
+            let ascent = if line_height <= 1.0 {
+                line_height
+            } else {
+                (line_height * 0.78).clamp(1.0, line_height)
+            };
+            let descent = (line_height - ascent).max(0.0);
+            let default_metrics = crate::font::metrics::FontMetrics {
+                char_width,
+                line_height,
+                ascent,
+                descent,
+                space_width: char_width,
+            };
+            (
+                font_size,
+                default_metrics,
+                [char_width; 128],
+                char_width,
+                char_width * 2.0,
+                line_height,
+                ascent,
+                descent,
+            )
+        };
+    let _ = &mut ascii_advances;
 
     let default_style = BodyStyleEntry {
         face_id: FaceId::from(BasicFaceId::Default),
@@ -2375,12 +2619,34 @@ fn build_frame_palette(
     };
 
     let mut semantic_hasher = FxHasher::default();
-    key.face_change_count.hash(&mut semantic_hasher);
+    key.font_catalog_gen.hash(&mut semantic_hasher);
     font_size.to_bits().hash(&mut semantic_hasher);
     char_width.to_bits().hash(&mut semantic_hasher);
     line_height.to_bits().hash(&mut semantic_hasher);
+    ascent.to_bits().hash(&mut semantic_hasher);
+    descent.to_bits().hash(&mut semantic_hasher);
     default_resolved.fg.hash(&mut semantic_hasher);
     default_resolved.bg.hash(&mut semantic_hasher);
+    default_resolved.font_family.as_ref().hash(&mut semantic_hasher);
+    default_resolved.font_weight.hash(&mut semantic_hasher);
+    (default_resolved.font_slant as u8).hash(&mut semantic_hasher);
+    default_resolved.underline_style.hash(&mut semantic_hasher);
+    default_resolved.underline_color.hash(&mut semantic_hasher);
+    default_resolved.strike_through.hash(&mut semantic_hasher);
+    default_resolved.overline.hash(&mut semantic_hasher);
+    default_resolved.extend.hash(&mut semantic_hasher);
+
+    let can_reuse_fids = prev_palette.is_some_and(|prev| {
+        prev.key.font_catalog_gen == key.font_catalog_gen
+            && prev.registry.next_dynamic_face_id <= 0x00FF_0000
+    });
+    let initial_next_dynamic_face_id = if can_reuse_fids {
+        prev_palette
+            .map_or(BasicFaceId::SENTINEL, |p| p.registry.next_dynamic_face_id)
+            .max(BasicFaceId::SENTINEL)
+    } else {
+        BasicFaceId::SENTINEL
+    };
 
     let mut faces = FrameFaceMap::default();
     let default_proto_face = resolved_display_row_face(
@@ -2411,7 +2677,7 @@ fn build_frame_palette(
         default_resolved: default_resolved.clone(),
         default_metrics,
         default_image_font: None,
-        next_dynamic_face_id: BasicFaceId::SENTINEL,
+        next_dynamic_face_id: initial_next_dynamic_face_id,
         extra_face_cache: FxHashMap::default(),
         dynamic_style_dedup: FxHashMap::default(),
         face_font_specs: FxHashMap::default(),
@@ -2427,7 +2693,7 @@ fn build_frame_palette(
     let mut register_basic = |basic: BasicFaceId,
                               name: &'static str,
                               reg: &mut FrameFaceRegistry,
-                              fm: &mut FontMetricsService|
+                              fm: Option<&mut FontMetricsService>|
      -> (BodyStyleEntry, ResolvedFace) {
         let sym = Value::symbol(name);
         let fid = FaceId::from(basic);
@@ -2436,6 +2702,9 @@ fn build_frame_palette(
             .unwrap_or_else(|| default_resolved.clone());
         let entry = reg.build_style_entry(fid, &resolved, true, true, fm);
         by_face_bits.insert(sym.bits() as u64, entry);
+        (sym.bits() as u64).hash(&mut semantic_hasher);
+        hash_body_style_entry(&entry).hash(&mut semantic_hasher);
+        resolved.font_family.as_ref().hash(&mut semantic_hasher);
         (entry, resolved)
     };
 
@@ -2443,41 +2712,49 @@ fn build_frame_palette(
         BasicFaceId::ModeLineActive,
         "mode-line-active",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
     let (mode_line_inactive_style, mode_line_inactive_resolved) = register_basic(
         BasicFaceId::ModeLineInactive,
         "mode-line-inactive",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
-    let (fringe_style, _) =
-        register_basic(BasicFaceId::Fringe, "fringe", &mut registry, font_metrics);
+    let (fringe_style, _) = register_basic(
+        BasicFaceId::Fringe,
+        "fringe",
+        &mut registry,
+        font_metrics.as_deref_mut(),
+    );
     let (header_line_active_style, header_line_active_resolved) = register_basic(
         BasicFaceId::HeaderLineActive,
         "header-line-active",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
     let (header_line_inactive_style, header_line_inactive_resolved) = register_basic(
         BasicFaceId::HeaderLineInactive,
         "header-line-inactive",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
-    let (cursor_style, _) =
-        register_basic(BasicFaceId::Cursor, "cursor", &mut registry, font_metrics);
+    let (cursor_style, _) = register_basic(
+        BasicFaceId::Cursor,
+        "cursor",
+        &mut registry,
+        font_metrics.as_deref_mut(),
+    );
     let _ = register_basic(
         BasicFaceId::VerticalBorder,
         "vertical-border",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
     let _ = register_basic(
         BasicFaceId::WindowDivider,
         "window-divider",
         &mut registry,
-        font_metrics,
+        font_metrics.as_deref_mut(),
     );
 
     // 2. 遍历 FaceTable 中所有命名 Face，稳定排序后分配动态 FaceId（异字体/缩放 Face 自动实测真实度量）
@@ -2503,14 +2780,57 @@ fn build_frame_palette(
         let Some(resolved) = resolver.resolve_face_from_value(&sym_val) else {
             continue;
         };
-        let fid = FaceId::new(registry.next_dynamic_face_id);
-        registry.next_dynamic_face_id = registry.next_dynamic_face_id.saturating_add(1);
-        let entry = registry.build_style_entry(fid, &resolved, explicit_fg, explicit_bg, font_metrics);
+        let resolved_family = if resolved.font_family.is_empty() {
+            primary_family
+        } else {
+            resolved.font_family.as_ref()
+        };
+        let resolved_fsize = if resolved.font_size.is_finite() && resolved.font_size > 0.0 {
+            if font_metrics.is_some() {
+                resolved.font_size.max(6.0)
+            } else {
+                resolved.font_size.max(1.0)
+            }
+        } else {
+            font_size
+        };
+        // 字体族/字重/斜体/字号未变的已有命名 Face 沿用旧 `FaceId`，
+        // 字体发生实质变化的 Face 分配新 `FaceId`（自动令引用它的行哈希失配，防 GPU 字形缓存陈旧）。
+        let reused_fid = if can_reuse_fids {
+            prev_palette.and_then(|prev| {
+                let prev_entry = prev.registry.palette.by_face_bits.get(&bits)?;
+                if prev_entry.face_id.get() < BasicFaceId::SENTINEL {
+                    return None;
+                }
+                let prev_spec = prev.registry.face_font_specs.get(&prev_entry.face_id)?;
+                let same_font = prev_spec.family.as_ref() == resolved_family
+                    && prev_spec.weight == resolved.font_weight
+                    && prev_spec.italic == resolved.font_slant.is_italic()
+                    && (prev_spec.font_size - resolved_fsize).abs() <= 0.25;
+                same_font.then_some(prev_entry.face_id)
+            })
+        } else {
+            None
+        };
+        let fid = match reused_fid {
+            Some(old_fid) => old_fid,
+            None => {
+                let f = FaceId::new(registry.next_dynamic_face_id);
+                registry.next_dynamic_face_id = registry.next_dynamic_face_id.saturating_add(1);
+                f
+            }
+        };
+        let entry = registry.build_style_entry(
+            fid,
+            &resolved,
+            explicit_fg,
+            explicit_bg,
+            font_metrics.as_deref_mut(),
+        );
         by_face_bits.insert(bits, entry);
         bits.hash(&mut semantic_hasher);
-        resolved.fg.hash(&mut semantic_hasher);
-        resolved.bg.hash(&mut semantic_hasher);
-        resolved.font_size.to_bits().hash(&mut semantic_hasher);
+        hash_body_style_entry(&entry).hash(&mut semantic_hasher);
+        resolved_family.hash(&mut semantic_hasher);
     }
 
     // 读取 tab-line / line-number / line-number-current-line 样式（若主题未定义则优雅回退）
@@ -2535,7 +2855,9 @@ fn build_frame_palette(
         .unwrap_or(line_number_style);
 
     // 3. 一次性解析所有已登记 Face 的主字体到 ResolvedFontTable
-    realize_face_map_primary_fonts(&mut registry.faces, &mut registry.fonts, font_metrics);
+    if let Some(fm) = font_metrics.as_deref_mut() {
+        realize_face_map_primary_fonts(&mut registry.faces, &mut registry.fonts, fm);
+    }
 
     let default_bg = pixel_to_color(default_resolved.bg);
     let default_fg = pixel_to_color(default_resolved.fg);
@@ -2632,7 +2954,7 @@ fn compute_viewport_demand(
 }
 
 /// 扩张视口终点字节并严格对齐至 `\n + 1` 或 `zv_byte`。
-fn expand_viewport_end_aligned(
+pub(super) fn expand_viewport_end_aligned(
     snap: &BufferSnapshot,
     from_byte: usize,
     step_bytes: usize,
@@ -2840,7 +3162,7 @@ fn rewind_lines_from_byte_visible(
 /// 优先使用 `Bias::Right` 避免落在前驱 `Unmeasured` 块的右边界上导致早退，
 /// 当 `start_byte == total_bytes` 时安全回退 `Bias::Left`。
 #[inline]
-fn seek_start_leaf(
+pub(super) fn seek_start_leaf(
     tree: &neovm_core::sum_tree::SumTree<BlockSlot>,
     start_byte: usize,
 ) -> Option<(usize, super::body_view::LayoutSummary, &BlockSlot)> {
@@ -2996,7 +3318,7 @@ fn hash_chrome_segments(segments: &[RichSegment], base_style: &BodyStyleEntry) -
 
 /// 渲染空缓冲（`total_bytes == 0`）上挂接在字节 0 处的零宽 Overlay `before-string`/`after-string`。
 #[allow(clippy::too_many_arguments)]
-fn build_empty_buffer_affix_rows(
+pub(super) fn build_empty_buffer_affix_rows(
     window_id: DisplayWindowId,
     text_body: Rect,
     start_y: f32,
@@ -3287,7 +3609,7 @@ fn build_rich_chrome_row_node(
                     if ch == '\n' || ch == '\r' {
                         continue;
                     }
-                    let adv = registry.measure_char_advance(eff.face_id, ch, font_metrics);
+                    let adv = registry.measure_char_advance(eff.face_id, ch, Some(font_metrics));
                     if x + adv > max_x && x > 0.0 {
                         break;
                     }
@@ -3582,6 +3904,138 @@ fn append_scene_layout_stats(
             eval_us,
             walk_us,
             total_us,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xdisp::body_view::{BodyBlockModel, BodyWorkerScratch};
+    use neovm_core::mv::{MvStep, TreeBlockModel};
+
+    fn dummy_frame_meta() -> FrameMetaSnapshot {
+        FrameMetaSnapshot {
+            width_px: 800.0,
+            height_px: 600.0,
+            char_width: 8.0,
+            char_height: 16.0,
+            font_pixel_size: 14.0,
+            selected_window: WindowId(1),
+            window_system: Some("w32".to_owned()),
+            parent_frame: None,
+            left_pos: 0.0,
+            top_pos: 0.0,
+            z_order: 0,
+            default_bg_pixel: 0x00FF_FFFF,
+            default_fg_pixel: 0x0000_0000,
+            vertical_border_fg: 0x0080_8080,
+            near_same_threshold: 0,
+            image_scale_environment: ImageScaleEnvironment::default(),
+        }
+    }
+
+    #[test]
+    fn build_frame_palette_preserves_face_ids_and_row_hash_across_unrelated_defface_and_noop_bump() {
+        let mut eval = Context::new(
+            neovm_core::emacs_core::eval_hook_installers::install_eval_hooks(),
+        );
+        let sym_stable = Value::symbol("my-stable-face");
+        {
+            let mut f = neovm_core::face::Face::new("my-stable-face");
+            f.foreground = Some(neovm_core::face::Color::rgb(0x11, 0x22, 0x33));
+            std::rc::Rc::make_mut(&mut eval.face_table_mut().faces)
+                .map
+                .insert(sym_stable, f);
+        }
+        let meta = dummy_frame_meta();
+        let key1 = PaletteCacheKey {
+            face_change_count: 1,
+            font_catalog_gen: FontCatalogGeneration::default(),
+            font_pixel_size_bits: meta.font_pixel_size.to_bits(),
+            char_width_bits: meta.char_width.to_bits(),
+            char_height_bits: meta.char_height.to_bits(),
+            default_bg: meta.default_bg_pixel,
+            default_fg: meta.default_fg_pixel,
+            has_font_metrics: false,
+        };
+        let p1 = build_frame_palette(&eval, None, FontSizing::native_gui(), &meta, key1, None);
+        let fid1 = p1.registry.palette.by_face_bits[&(sym_stable.bits() as u64)].face_id;
+
+        // 1) 无实质变化的 face_change_count 递增：semantic_hash 必须保持严格一致！
+        let key_noop = PaletteCacheKey {
+            face_change_count: 2,
+            ..key1
+        };
+        let p_noop =
+            build_frame_palette(&eval, None, FontSizing::native_gui(), &meta, key_noop, Some(&p1));
+        assert_eq!(
+            p1.registry.palette.semantic_hash, p_noop.registry.palette.semantic_hash,
+            "仅 face_change_count 递增但无任何 Face 属性变化时，palette.semantic_hash 必须恒定"
+        );
+        assert_eq!(
+            p_noop.registry.palette.by_face_bits[&(sym_stable.bits() as u64)].face_id,
+            fid1
+        );
+
+        // 2) 定义一个全新的无关 Face：已有 Face 的 FaceId 与未引用新 Face 的行 content_hash 保持完全稳定！
+        {
+            let sym_new = Value::symbol("my-unrelated-new-face");
+            let mut f = neovm_core::face::Face::new("my-unrelated-new-face");
+            f.foreground = Some(neovm_core::face::Color::rgb(0x44, 0x55, 0x66));
+            std::rc::Rc::make_mut(&mut eval.face_table_mut().faces)
+                .map
+                .insert(sym_new, f);
+        }
+        let key2 = PaletteCacheKey {
+            face_change_count: 3,
+            ..key1
+        };
+        let p2 = build_frame_palette(&eval, None, FontSizing::native_gui(), &meta, key2, Some(&p1));
+        let fid2 = p2.registry.palette.by_face_bits[&(sym_stable.bits() as u64)].face_id;
+        assert_eq!(
+            fid1, fid2,
+            "定义无关新 Face 后，既有 Face 的 FaceId 不得发生整体漂移"
+        );
+
+        // 验证使用 my-stable-face 的正文行 content_hash 在 p1 与 p2 之间 100% 一致
+        let buf_id = eval.buffer_manager_mut().create_buffer("*palette-hash*");
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.insert("hello stable face\n");
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(17)),
+                Value::symbol("face"),
+                sym_stable,
+            );
+        }
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let rng = EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes()));
+        let mut scratch = BodyWorkerScratch::default();
+        let ctx1 = BodyLayoutContext {
+            font_epoch: p1.registry.palette.semantic_hash,
+            display_vars_hash: p1.registry.palette.semantic_hash,
+            palette: Some(Arc::clone(&p1.registry.palette)),
+            ..BodyLayoutContext::default()
+        };
+        let ctx2 = BodyLayoutContext {
+            font_epoch: p2.registry.palette.semantic_hash,
+            display_vars_hash: p2.registry.palette.semantic_hash,
+            palette: Some(Arc::clone(&p2.registry.palette)),
+            ..BodyLayoutContext::default()
+        };
+        let MvStep::Ready(s1) = BodyBlockModel::compute_chunk(&snap, &ctx1, rng, &mut scratch)
+        else {
+            panic!("expected Ready");
+        };
+        let MvStep::Ready(s2) = BodyBlockModel::compute_chunk(&snap, &ctx2, rng, &mut scratch)
+        else {
+            panic!("expected Ready");
+        };
+        assert_eq!(
+            s1[0].measured_block().unwrap().lines[0].content_hash,
+            s2[0].measured_block().unwrap().lines[0].content_hash,
+            "新增无关 defface 后，未受影响行的 content_hash 必须 100% 稳定以直通 GPU node_cache"
         );
     }
 }

@@ -11,6 +11,7 @@ pub mod async_pool;
 pub mod body_view;
 pub mod iterator;
 pub mod line_cache;
+mod query;
 pub mod row_builder;
 pub(crate) mod scene_assets;
 pub mod scene_composer;

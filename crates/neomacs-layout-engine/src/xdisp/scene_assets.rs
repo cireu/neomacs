@@ -102,14 +102,14 @@ impl FrameFaceRegistry {
         Color::from_pixel(pixel)
     }
 
-    /// 构造单个 [`BodyStyleEntry`]，并为异字体/异字号 Face 实测其真实 [`FontMetrics`]。
+    /// 构造单个 [`BodyStyleEntry`]，并为异字体/异字号 Face 实测其真实 [`FontMetrics`]（无字体服务时等比缩放回退）。
     pub(crate) fn build_style_entry(
         &mut self,
         fid: FaceId,
         resolved: &ResolvedFace,
         explicit_fg: bool,
         explicit_bg: bool,
-        font_metrics: &mut FontMetricsService,
+        font_metrics: Option<&mut FontMetricsService>,
     ) -> BodyStyleEntry {
         let def_family = if self.default_resolved.font_family.is_empty() {
             "monospace"
@@ -123,9 +123,17 @@ impl FrameFaceRegistry {
         };
         let weight = resolved.font_weight;
         let italic = resolved.font_slant.is_italic();
-        let def_size = self.palette.font_size.max(6.0);
+        let def_size = if font_metrics.is_some() {
+            self.palette.font_size.max(6.0)
+        } else {
+            self.palette.font_size.max(1.0)
+        };
         let fsize = if resolved.font_size.is_finite() && resolved.font_size > 0.0 {
-            resolved.font_size.max(6.0)
+            if font_metrics.is_some() {
+                resolved.font_size.max(6.0)
+            } else {
+                resolved.font_size.max(1.0)
+            }
         } else {
             def_size
         };
@@ -134,8 +142,19 @@ impl FrameFaceRegistry {
             || italic != self.default_resolved.font_slant.is_italic()
             || (fsize - def_size).abs() > 0.25;
 
+        let mut font_metrics = font_metrics;
         let metrics = if differs {
-            font_metrics.font_metrics(family, weight, italic, fsize)
+            if let Some(fm) = font_metrics.as_deref_mut() {
+                fm.font_metrics(family, weight, italic, fsize)
+            } else {
+                let scale = (fsize / def_size.max(1.0)).max(0.1);
+                let mut m = self.default_metrics;
+                m.char_width = (self.palette.char_width * scale).max(1.0);
+                m.line_height = (self.palette.line_height * scale).max(1.0);
+                m.ascent = (self.palette.ascent * scale).clamp(0.0, m.line_height);
+                m.descent = (m.line_height - m.ascent).max(0.0);
+                m
+            }
         } else {
             self.default_metrics
         };
@@ -173,7 +192,11 @@ impl FrameFaceRegistry {
             },
         );
         if differs && !self.face_ascii_advances.contains_key(&fid) {
-            let mut tbl = font_metrics.fill_ascii_widths(family, weight, italic, fsize);
+            let mut tbl = if let Some(fm) = font_metrics.as_deref_mut() {
+                fm.fill_ascii_widths(family, weight, italic, fsize)
+            } else {
+                [cw; 128]
+            };
             for w in &mut tbl {
                 if !w.is_finite() || *w <= 0.0 {
                     *w = cw;
@@ -233,7 +256,7 @@ impl FrameFaceRegistry {
         face_val: Value,
         base_face: &ResolvedFace,
         resolver: &FaceResolver,
-        font_metrics: &mut FontMetricsService,
+        font_metrics: Option<&mut FontMetricsService>,
         newly_registered: &mut bool,
     ) -> Option<BodyStyleEntry> {
         if face_val.is_nil() {
@@ -279,7 +302,7 @@ impl FrameFaceRegistry {
         &mut self,
         face_id: FaceId,
         ch: char,
-        font_metrics: &mut FontMetricsService,
+        font_metrics: Option<&mut FontMetricsService>,
     ) -> f32 {
         let cp = ch as u32;
         if cp < 128 {
@@ -317,7 +340,9 @@ impl FrameFaceRegistry {
                     self.palette.char_width,
                 )
             });
-        let raw = font_metrics.char_width(ch, &family, weight, italic, fsize);
+        let raw = font_metrics
+            .map(|fm| fm.char_width(ch, &family, weight, italic, fsize))
+            .unwrap_or(0.0);
         let adv = if raw.is_finite() && raw > 0.0 {
             raw
         } else {
@@ -332,11 +357,12 @@ impl FrameFaceRegistry {
         &mut self,
         face_id: FaceId,
         ch: char,
-        font_metrics: &mut FontMetricsService,
+        font_metrics: Option<&mut FontMetricsService>,
     ) -> Option<(f32, f32)> {
         if (ch as u32) < 128 {
             return None;
         }
+        let font_metrics = font_metrics?;
         if let Some(&hit) = self.measured_char_verticals.get(&(face_id, ch)) {
             return hit;
         }
@@ -387,17 +413,19 @@ impl FrameFaceRegistry {
     }
 
     /// 当有新动态 Face 注册时，增量补齐主字体到 `ResolvedFontTable`。
-    pub(crate) fn flush_new_primary_fonts(&mut self, font_metrics: &mut FontMetricsService) {
-        realize_face_map_primary_fonts(&mut self.faces, &mut self.fonts, font_metrics);
+    pub(crate) fn flush_new_primary_fonts(&mut self, font_metrics: Option<&mut FontMetricsService>) {
+        if let Some(fm) = font_metrics {
+            realize_face_map_primary_fonts(&mut self.faces, &mut self.fonts, fm);
+        }
     }
 
     pub(crate) fn ensure_default_image_font(
         &mut self,
-        font_metrics: &mut FontMetricsService,
+        font_metrics: Option<&mut FontMetricsService>,
     ) -> Option<ImageFaceFont> {
         if self.default_image_font.is_none() {
             self.default_image_font =
-                image_font_for_face(Some(font_metrics), &self.default_resolved).ok();
+                image_font_for_face(font_metrics, &self.default_resolved).ok();
         }
         self.default_image_font.clone()
     }
@@ -447,7 +475,7 @@ pub(crate) struct DisplayResolveEnv<'a> {
 pub(crate) fn collect_window_render_assets(
     evaluator: &Context,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    mut font_metrics: Option<&mut FontMetricsService>,
     window_id: WindowId,
     buffer_id: BufferId,
     snap: &BufferSnapshot,
@@ -487,21 +515,57 @@ pub(crate) fn collect_window_render_assets(
         })
         .unwrap_or(0u8);
     let line_numbers_cfg = if lnum_mode_code != 0 {
-        let total_lines = snap.text.count_newlines(begv_b, zv_b) + 1;
-        let digits = decimal_digits(total_lines).max(2);
+        let visible_lines = snap.text.count_newlines(begv_b, zv_b) + 1;
+        let buf_total_lines = if begv_b == 0 && zv_b == total_bytes {
+            visible_lines
+        } else {
+            snap.text.count_newlines(0, total_bytes) + 1
+        };
+        // 对齐 GNU Emacs 31.1 `src/xdisp.c:25574-25606` (`maybe_produce_line_number`)：
+        // 默认以视口底行号 `this_line + window_rows - 1` 计算位数，仅当 `display-line-numbers-width-start`
+        // 非 nil 时才按全缓冲行数（或指定阈值）预留宽度；再加上左右各 1 个空格（`+ 2`）。
+        let width_start = visible_display_value(
+            evaluator,
+            buffer_id,
+            intern("display-line-numbers-width-start"),
+        )
+        .filter(|v| !v.is_nil());
+        let win_rows = (text_body.height / registry.palette.line_height.max(1.0))
+            .ceil()
+            .max(1.0) as usize;
+        let start_line_0based = snap.text.count_newlines(begv_b, start_b);
+        let max_lnum = if let Some(ws) = width_start {
+            if let Some(n) = ws.as_fixnum() {
+                (n.max(1) as usize).max(start_line_0based + win_rows.saturating_sub(1))
+            } else {
+                visible_lines
+            }
+        } else {
+            (start_line_0based + win_rows.saturating_sub(1)).max(1)
+        };
+        let digits = decimal_digits(max_lnum);
         let min_width =
             visible_display_value(evaluator, buffer_id, intern("display-line-numbers-width"))
                 .and_then(|v| v.as_fixnum())
                 .map(|n| n.max(0) as usize)
                 .unwrap_or(0);
-        let cols = (digits.max(min_width) + 2).max(4);
+        let cols = digits.max(min_width) + 2;
         let char_w = registry.palette.char_width.max(1.0);
         let width_px = (cols as f32) * char_w;
-        let current_line = snap.text.count_newlines(0, point_byte.min(zv_b)) + 1;
+        let pt_b = point_byte.min(zv_b);
+        let current_line = snap.text.count_newlines(0, pt_b) + 1;
+        let current_line_byte_start = snap.text.prev_newline(pt_b, 0).map_or(0, |nl| nl + 1);
+        let current_line_byte_end = snap
+            .text
+            .next_newline(pt_b, total_bytes)
+            .map_or(total_bytes, |nl| nl + 1);
         Some(LineNumberConfig {
             mode: lnum_mode_code,
             width_px,
             current_line,
+            total_lines: buf_total_lines,
+            current_line_byte_start,
+            current_line_byte_end,
             normal_style: line_number_style,
             current_style: line_number_current_style,
         })
@@ -710,7 +774,15 @@ pub(crate) fn collect_window_render_assets(
         default_font_size: registry.palette.font_size,
     };
 
+    // 读取 buffer-invisibility-spec 并计算有界结构哈希
+    let invis_spec = visible_display_value(evaluator, buffer_id, intern("buffer-invisibility-spec"))
+        .unwrap_or(Value::T);
+    let invisibility_spec_hash = hash_lisp_value_bounded(invis_spec);
+
     let mut assets = WindowRenderAssets {
+        scan_start_byte: start_b,
+        scan_end_byte: end_b,
+        invisibility_spec_hash,
         line_numbers: line_numbers_cfg,
         ..WindowRenderAssets::default()
     };
@@ -724,7 +796,7 @@ pub(crate) fn collect_window_render_assets(
             fv,
             &default_face_clone,
             &resolver,
-            font_metrics,
+            font_metrics.as_deref_mut(),
             &mut newly_registered_faces,
         ) {
             if registry
@@ -738,9 +810,6 @@ pub(crate) fn collect_window_render_assets(
         }
     }
 
-    // 读取 buffer-invisibility-spec
-    let invis_spec = visible_display_value(evaluator, buffer_id, intern("buffer-invisibility-spec"))
-        .unwrap_or(Value::T);
     let mut raw_invisible_ranges: Vec<InvisibleByteRange> = Vec::new();
 
     // 4. 处理全部可见 Overlay（排序遵循 GNU 优先级；支持 category 继承与零宽 overlay）
@@ -765,6 +834,16 @@ pub(crate) fn collect_window_render_assets(
         for (ov_order, (ov, ov_start, ov_end, prio)) in sorted_ovs.into_iter().enumerate() {
             let ov_order = ov_order as u32;
             let is_zero_width = ov_start == ov_end;
+            // 若 overlay 使用了 `category` 符号，记录该符号 plist 的有界哈希供跨帧变更检测
+            if let Some(cat) = buf.overlays().overlay_get_named(ov, sym_category)
+                && let Some(sym_name) = cat.as_bare_symbol_name()
+            {
+                let cat_bits = cat.bits() as u64;
+                assets.category_plists.entry(cat_bits).or_insert_with(|| {
+                    let plist = evaluator.obarray().symbol_plist_id(intern(sym_name));
+                    hash_lisp_value_bounded(plist)
+                });
+            }
             let direct_face = buf.overlays().overlay_get_named(ov, sym_face);
             let cat_face = if direct_face.is_none_or(|v| v.is_nil()) {
                 overlay_category_prop(evaluator, buf, ov, sym_face, sym_category)
@@ -780,7 +859,7 @@ pub(crate) fn collect_window_render_assets(
                         fv,
                         &default_face_clone,
                         &resolver,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &mut newly_registered_faces,
                     ) {
                         if registry
@@ -801,18 +880,21 @@ pub(crate) fn collect_window_render_assets(
                     viewport_non_default_fids.insert(st.face_id);
                 }
             } else if let Some(fv) = cat_face.filter(|v| !v.is_nil()) {
+                let r_start = ov_start.clamp(begv_b, zv_b);
+                let r_end = ov_end.clamp(begv_b, zv_b);
                 if !is_zero_width
+                    && r_start < r_end
                     && let Some(st) = registry.resolve_or_register_face(
                         fv,
                         &default_face_clone,
                         &resolver,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &mut newly_registered_faces,
                     )
                 {
                     assets.extra_byte_faces.push(ByteRangeStyle {
-                        start_byte: ov_start.max(start_b),
-                        end_byte: ov_end.min(end_b),
+                        start_byte: r_start,
+                        end_byte: r_end,
                         is_overlay: true,
                         priority: prio,
                         order: ov_order,
@@ -832,7 +914,7 @@ pub(crate) fn collect_window_render_assets(
                         DisplayPropertyObject::Buffer,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                         0,
@@ -851,7 +933,7 @@ pub(crate) fn collect_window_render_assets(
                         bs,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                         true,
@@ -876,7 +958,7 @@ pub(crate) fn collect_window_render_assets(
                         as_val,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                         true,
@@ -896,6 +978,8 @@ pub(crate) fn collect_window_render_assets(
                 // 注意：显式空串 `""` 也必须入表（`segments` 为空），以允许高优先级 overlay
                 //（如 `agent-shell-chat-mode` priority=100 `me-label` 的 `line-prefix ""`）
                 // 正确屏蔽外层低优先级 overlay 的 `"  "` 缩进！
+                // 区间端点统一仅夹紧到 `[begv_b, zv_b]`（不截断到当前扫描窗 `[start_b, end_b]`），
+                // 使滚动视口时同一跨界 Overlay 保持完全一致的起止字节坐标。
                 if let Some(lp) =
                     overlay_prop_with_category(evaluator, buf, ov, sym_line_prefix, sym_category)
                         .filter(|v| !v.is_nil())
@@ -904,12 +988,12 @@ pub(crate) fn collect_window_render_assets(
                         lp,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    let r_start = ov_start.max(start_b);
-                    let r_end = ov_end.min(end_b);
+                    let r_start = ov_start.clamp(begv_b, zv_b);
+                    let r_end = ov_end.clamp(begv_b, zv_b);
                     if r_start < r_end && (!segs.is_empty() || lp.is_string()) {
                         assets.line_prefixes.push(ByteRangeSegments {
                             start_byte: r_start,
@@ -929,12 +1013,12 @@ pub(crate) fn collect_window_render_assets(
                         wp,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    let r_start = ov_start.max(start_b);
-                    let r_end = ov_end.min(end_b);
+                    let r_start = ov_start.clamp(begv_b, zv_b);
+                    let r_end = ov_end.clamp(begv_b, zv_b);
                     if r_start < r_end && (!segs.is_empty() || wp.is_string()) {
                         assets.wrap_prefixes.push(ByteRangeSegments {
                             start_byte: r_start,
@@ -951,21 +1035,25 @@ pub(crate) fn collect_window_render_assets(
                         .filter(|v| !v.is_nil())
                 {
                     assets.has_invisibility_rules = true;
-                    match text_prop_means_invisible(inv_val, invis_spec) {
-                        Invisibility::Visible => {}
-                        Invisibility::Hidden => {
-                            raw_invisible_ranges.push(InvisibleByteRange {
-                                start_byte: ov_start.max(start_b),
-                                end_byte: ov_end.min(end_b),
-                                ellipsis: None,
-                            });
-                        }
-                        Invisibility::HiddenWithEllipsis => {
-                            raw_invisible_ranges.push(InvisibleByteRange {
-                                start_byte: ov_start.max(start_b),
-                                end_byte: ov_end.min(end_b),
-                                ellipsis: Some(Box::from("...")),
-                            });
+                    let r_start = ov_start.clamp(begv_b, zv_b);
+                    let r_end = ov_end.clamp(begv_b, zv_b);
+                    if r_start < r_end {
+                        match text_prop_means_invisible(inv_val, invis_spec) {
+                            Invisibility::Visible => {}
+                            Invisibility::Hidden => {
+                                raw_invisible_ranges.push(InvisibleByteRange {
+                                    start_byte: r_start,
+                                    end_byte: r_end,
+                                    ellipsis: None,
+                                });
+                            }
+                            Invisibility::HiddenWithEllipsis => {
+                                raw_invisible_ranges.push(InvisibleByteRange {
+                                    start_byte: r_start,
+                                    end_byte: r_end,
+                                    ellipsis: Some(Box::from("...")),
+                                });
+                            }
                         }
                     }
                 }
@@ -981,6 +1069,16 @@ pub(crate) fn collect_window_render_assets(
             } else {
                 snap.text.char_to_byte(cpos).min(total_bytes)
             }
+        };
+        let begv_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+            begv_b
+        } else {
+            snap.text.byte_to_char(begv_b)
+        };
+        let zv_c = if snap.is_all_ascii() || !snap.is_multibyte() {
+            zv_b
+        } else {
+            snap.text.byte_to_char(zv_b)
         };
 
         if has_display_prop {
@@ -998,7 +1096,7 @@ pub(crate) fn collect_window_render_assets(
                             DisplayPropertyObject::Buffer,
                             &env,
                             registry,
-                            font_metrics,
+                            font_metrics.as_deref_mut(),
                             &default_face_clone,
                             &mut newly_registered_faces,
                             0,
@@ -1018,51 +1116,56 @@ pub(crate) fn collect_window_render_assets(
         if has_invis_prop {
             let mut c = start_c;
             while c < end_c {
-                let (val_opt, _, run_end) =
+                let (val_opt, run_start, run_end) =
                     buf.get_property_run_at_char_pos(CharPos0::new(c), sym_invisible);
-                let r_end = run_end.get().min(end_c);
+                let full_start = run_start.get().max(begv_c);
+                let full_end = run_end.get().min(zv_c);
                 if let Some(inv_val) = val_opt
                     && !inv_val.is_nil()
+                    && full_start < full_end
                 {
                     assets.has_invisibility_rules = true;
                     match text_prop_means_invisible(inv_val, invis_spec) {
                         Invisibility::Visible => {}
                         Invisibility::Hidden => {
                             raw_invisible_ranges.push(InvisibleByteRange {
-                                start_byte: char_to_byte(c),
-                                end_byte: char_to_byte(r_end),
+                                start_byte: char_to_byte(full_start),
+                                end_byte: char_to_byte(full_end),
                                 ellipsis: None,
                             });
                         }
                         Invisibility::HiddenWithEllipsis => {
                             raw_invisible_ranges.push(InvisibleByteRange {
-                                start_byte: char_to_byte(c),
-                                end_byte: char_to_byte(r_end),
+                                start_byte: char_to_byte(full_start),
+                                end_byte: char_to_byte(full_end),
                                 ellipsis: Some(Box::from("...")),
                             });
                         }
                     }
                 }
-                if r_end <= c {
+                let next_c = full_end;
+                if next_c <= c {
                     break;
                 }
-                c = r_end;
+                c = next_c;
             }
         }
 
         if has_fl_face_prop {
             let mut c = start_c;
             while c < end_c {
-                let (val_opt, _, run_end) =
+                let (val_opt, run_start, run_end) =
                     buf.get_property_run_at_char_pos(CharPos0::new(c), sym_font_lock_face);
-                let r_end = run_end.get().min(end_c);
+                let full_start = run_start.get().max(begv_c);
+                let full_end = run_end.get().min(zv_c);
                 if let Some(fv) = val_opt
                     && !fv.is_nil()
+                    && full_start < full_end
                     && let Some(st) = registry.resolve_or_register_face(
                         fv,
                         &default_face_clone,
                         &resolver,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &mut newly_registered_faces,
                     )
                 {
@@ -1074,42 +1177,45 @@ pub(crate) fn collect_window_render_assets(
                         viewport_non_default_fids.insert(st.face_id);
                     }
                     assets.extra_byte_faces.push(ByteRangeStyle {
-                        start_byte: char_to_byte(c),
-                        end_byte: char_to_byte(r_end),
+                        start_byte: char_to_byte(full_start),
+                        end_byte: char_to_byte(full_end),
                         is_overlay: false,
                         priority: (i64::MIN, i64::MIN),
                         order: 0,
                         style: st,
                     });
                 }
-                if r_end <= c {
+                let next_c = full_end;
+                if next_c <= c {
                     break;
                 }
-                c = r_end;
+                c = next_c;
             }
         }
 
         if has_line_prefix_prop {
             let mut c = start_c;
             while c < end_c {
-                let (val_opt, _, run_end) =
+                let (val_opt, run_start, run_end) =
                     buf.get_property_run_at_char_pos(CharPos0::new(c), sym_line_prefix);
-                let r_end = run_end.get().min(end_c);
+                let full_start = run_start.get().max(begv_c);
+                let full_end = run_end.get().min(zv_c);
                 if let Some(lp) = val_opt
                     && !lp.is_nil()
+                    && full_start < full_end
                 {
                     let segs = prefix_value_to_segments(
                         lp,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
                     if !segs.is_empty() || lp.is_string() {
                         assets.line_prefixes.push(ByteRangeSegments {
-                            start_byte: char_to_byte(c),
-                            end_byte: char_to_byte(r_end),
+                            start_byte: char_to_byte(full_start),
+                            end_byte: char_to_byte(full_end),
                             is_overlay: false,
                             priority: (i64::MIN, i64::MIN),
                             order: 0,
@@ -1117,34 +1223,37 @@ pub(crate) fn collect_window_render_assets(
                         });
                     }
                 }
-                if r_end <= c {
+                let next_c = full_end;
+                if next_c <= c {
                     break;
                 }
-                c = r_end;
+                c = next_c;
             }
         }
 
         if has_wrap_prefix_prop {
             let mut c = start_c;
             while c < end_c {
-                let (val_opt, _, run_end) =
+                let (val_opt, run_start, run_end) =
                     buf.get_property_run_at_char_pos(CharPos0::new(c), sym_wrap_prefix);
-                let r_end = run_end.get().min(end_c);
+                let full_start = run_start.get().max(begv_c);
+                let full_end = run_end.get().min(zv_c);
                 if let Some(wp) = val_opt
                     && !wp.is_nil()
+                    && full_start < full_end
                 {
                     let segs = prefix_value_to_segments(
                         wp,
                         &env,
                         registry,
-                        font_metrics,
+                        font_metrics.as_deref_mut(),
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
                     if !segs.is_empty() || wp.is_string() {
                         assets.wrap_prefixes.push(ByteRangeSegments {
-                            start_byte: char_to_byte(c),
-                            end_byte: char_to_byte(r_end),
+                            start_byte: char_to_byte(full_start),
+                            end_byte: char_to_byte(full_end),
                             is_overlay: false,
                             priority: (i64::MIN, i64::MIN),
                             order: 0,
@@ -1152,37 +1261,44 @@ pub(crate) fn collect_window_render_assets(
                         });
                     }
                 }
-                if r_end <= c {
+                let next_c = full_end;
+                if next_c <= c {
                     break;
                 }
-                c = r_end;
+                c = next_c;
             }
         }
 
         if has_category_prop {
             let mut c = start_c;
             while c < end_c {
-                let (val_opt, _, run_end) =
+                let (val_opt, run_start, run_end) =
                     buf.get_property_run_at_char_pos(CharPos0::new(c), sym_category);
-                let r_end = run_end.get().min(end_c);
+                let full_start = run_start.get().max(begv_c);
+                let full_end = run_end.get().min(zv_c);
                 if let Some(cat_sym) = val_opt
                     && let Some(sym_name) = cat_sym.as_bare_symbol_name()
+                    && full_start < full_end
                 {
                     let sym_id = intern(sym_name);
                     let plist = evaluator.obarray().symbol_plist_id(sym_id);
+                    assets
+                        .category_plists
+                        .entry(cat_sym.bits() as u64)
+                        .or_insert_with(|| hash_lisp_value_bounded(plist));
                     if !plist.is_nil() {
                         if let Some(fv) = plist_get(plist, &sym_face).filter(|v| !v.is_nil())
                             && let Some(st) = registry.resolve_or_register_face(
                                 fv,
                                 &default_face_clone,
                                 &resolver,
-                                font_metrics,
+                                font_metrics.as_deref_mut(),
                                 &mut newly_registered_faces,
                             )
                         {
                             assets.extra_byte_faces.push(ByteRangeStyle {
-                                start_byte: char_to_byte(c),
-                                end_byte: char_to_byte(r_end),
+                                start_byte: char_to_byte(full_start),
+                                end_byte: char_to_byte(full_end),
                                 is_overlay: false,
                                 priority: (i64::MIN, i64::MIN),
                                 order: 0,
@@ -1196,15 +1312,15 @@ pub(crate) fn collect_window_render_assets(
                                 Invisibility::Visible => {}
                                 Invisibility::Hidden => {
                                     raw_invisible_ranges.push(InvisibleByteRange {
-                                        start_byte: char_to_byte(c),
-                                        end_byte: char_to_byte(r_end),
+                                        start_byte: char_to_byte(full_start),
+                                        end_byte: char_to_byte(full_end),
                                         ellipsis: None,
                                     });
                                 }
                                 Invisibility::HiddenWithEllipsis => {
                                     raw_invisible_ranges.push(InvisibleByteRange {
-                                        start_byte: char_to_byte(c),
-                                        end_byte: char_to_byte(r_end),
+                                        start_byte: char_to_byte(full_start),
+                                        end_byte: char_to_byte(full_end),
                                         ellipsis: Some(Box::from("...")),
                                     });
                                 }
@@ -1212,10 +1328,11 @@ pub(crate) fn collect_window_render_assets(
                         }
                     }
                 }
-                if r_end <= c {
+                let next_c = full_end;
+                if next_c <= c {
                     break;
                 }
-                c = r_end;
+                c = next_c;
             }
         }
     }
@@ -1353,13 +1470,13 @@ pub(crate) fn collect_window_render_assets(
     }
 
     if newly_registered_faces {
-        registry.flush_new_primary_fonts(font_metrics);
+        registry.flush_new_primary_fonts(font_metrics.as_deref_mut());
     }
 
     for &(fid, ch) in &needed_char_pairs {
-        let adv = registry.measure_char_advance(fid, ch, font_metrics);
+        let adv = registry.measure_char_advance(fid, ch, font_metrics.as_deref_mut());
         assets.char_advances.insert((fid, ch), adv);
-        if let Some(vert) = registry.measure_char_vertical(fid, ch, font_metrics) {
+        if let Some(vert) = registry.measure_char_vertical(fid, ch, font_metrics.as_deref_mut()) {
             assets.char_verticals.insert((fid, ch), vert);
         }
     }
@@ -1396,7 +1513,7 @@ pub(crate) fn flatten_lisp_string_to_segments(
     str_val: Value,
     env: &DisplayResolveEnv<'_>,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    mut font_metrics: Option<&mut FontMetricsService>,
     base_face: &ResolvedFace,
     newly_registered: &mut bool,
     allow_replacing_display: bool,
@@ -1455,7 +1572,13 @@ pub(crate) fn flatten_lisp_string_to_segments(
         let run_resolved_face = run_face_val
             .and_then(|fv| env.resolver.resolve_face_value_over(base_face, &fv));
         let mut run_style = run_face_val.and_then(|fv| {
-            registry.resolve_or_register_face(fv, base_face, env.resolver, font_metrics, newly_registered)
+            registry.resolve_or_register_face(
+                fv,
+                base_face,
+                env.resolver,
+                font_metrics.as_deref_mut(),
+                newly_registered,
+            )
         });
         let effective_face_for_display = run_resolved_face.as_ref().unwrap_or(base_face);
 
@@ -1471,7 +1594,7 @@ pub(crate) fn flatten_lisp_string_to_segments(
                     DisplayPropertyObject::LispString,
                     env,
                     registry,
-                    font_metrics,
+                    font_metrics.as_deref_mut(),
                     effective_face_for_display,
                     newly_registered,
                     depth,
@@ -1551,7 +1674,7 @@ fn prefix_value_to_segments(
     val: Value,
     env: &DisplayResolveEnv<'_>,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    font_metrics: Option<&mut FontMetricsService>,
     base_face: &ResolvedFace,
     newly_registered: &mut bool,
 ) -> Vec<RichSegment> {
@@ -1594,7 +1717,7 @@ pub(crate) fn resolve_display_value(
     object: DisplayPropertyObject,
     env: &DisplayResolveEnv<'_>,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    font_metrics: Option<&mut FontMetricsService>,
     face: &ResolvedFace,
     newly_registered: &mut bool,
     depth: u8,
@@ -1681,25 +1804,31 @@ fn resolve_parsed_space(
     raw_spec: Value,
     env: &DisplayResolveEnv<'_>,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    mut font_metrics: Option<&mut FontMetricsService>,
     face: &ResolvedFace,
 ) -> ResolvedSpaceSpec {
     let mut pctx = env.base_pctx.clone();
     // 补充当前 face 的字体宽高
     let face_cw = if face.font_size.is_finite() && face.font_size > 0.0 {
-        let fam = if face.font_family.is_empty() {
-            "monospace"
+        if let Some(font_metrics) = font_metrics.as_deref_mut() {
+            let fam = if face.font_family.is_empty() {
+                "monospace"
+            } else {
+                face.font_family.as_ref()
+            };
+            let fm = font_metrics.font_metrics_for_selection(RealizedFaceFontSelection::new(
+                fam,
+                face.font_weight,
+                face.font_slant.is_italic(),
+                face.font_size,
+            ));
+            pctx.face_font_height = fm.line_height.max(1.0) as f64;
+            fm.char_width.max(1.0) as f64
         } else {
-            face.font_family.as_ref()
-        };
-        let fm = font_metrics.font_metrics_for_selection(RealizedFaceFontSelection::new(
-            fam,
-            face.font_weight,
-            face.font_slant.is_italic(),
-            face.font_size,
-        ));
-        pctx.face_font_height = fm.line_height.max(1.0) as f64;
-        fm.char_width.max(1.0) as f64
+            let scale = (face.font_size / env.default_font_size.max(1.0)).max(0.1);
+            pctx.face_font_height = (env.default_line_h * scale).max(1.0) as f64;
+            (env.default_char_w * scale).max(1.0) as f64
+        }
     } else {
         env.default_char_w as f64
     };
@@ -1710,7 +1839,7 @@ fn resolve_parsed_space(
 
     // 若 `(space ...)` 内嵌 `(image ...)` 操作数，预解析图片尺寸
     if PixelCalcImageSizes::contains_image_operand(&raw_spec)
-        && let Some(img_font) = registry.ensure_default_image_font(font_metrics)
+        && let Some(img_font) = registry.ensure_default_image_font(font_metrics.as_deref_mut())
     {
         let inputs = PixelCalcImageInputs {
             catalog: env.catalog.clone(),
@@ -1815,7 +1944,7 @@ fn resolve_image_run_direct(
     image_slice: Option<DisplayImageSliceSpec>,
     env: &DisplayResolveEnv<'_>,
     registry: &mut FrameFaceRegistry,
-    font_metrics: &mut FontMetricsService,
+    mut font_metrics: Option<&mut FontMetricsService>,
     face: &ResolvedFace,
 ) -> Option<ResolvedDisplayItem> {
     let catalog = env.catalog.as_ref()?;
@@ -1827,9 +1956,9 @@ fn resolve_image_run_direct(
         env.frame_bg,
         &env.platform_colors,
     )?;
-    let font = image_font_for_face(Some(font_metrics), face)
+    let font = image_font_for_face(font_metrics.as_deref_mut(), face)
         .ok()
-        .or_else(|| registry.ensure_default_image_font(font_metrics))?;
+        .or_else(|| registry.ensure_default_image_font(font_metrics.as_deref_mut()))?;
     let ascent_policy = spec.ascent;
     let margin = spec.margin;
     let dims = DisplayImageDimensionEnvironment::new(
@@ -2051,21 +2180,151 @@ fn decimal_digits(mut n: usize) -> usize {
     d
 }
 
+/// 对任意 Lisp `Value` 做有界结构哈希（防环、零堆分配），用于 `buffer-invisibility-spec` 与 `category` plist 变更检测。
+fn hash_lisp_value_bounded(val: Value) -> u64 {
+    fn rec(v: Value, depth: u8, budget: &mut usize, h: &mut FxHasher) {
+        if *budget == 0 || depth > 16 {
+            0xFFu8.hash(h);
+            return;
+        }
+        *budget -= 1;
+        if v.is_nil() {
+            0u8.hash(h);
+        } else if v.is_t() {
+            1u8.hash(h);
+        } else if let Some(n) = v.as_fixnum() {
+            2u8.hash(h);
+            n.hash(h);
+        } else if let Some(f) = v.as_float() {
+            3u8.hash(h);
+            f.to_bits().hash(h);
+        } else if let Some(name) = v.as_bare_symbol_name() {
+            4u8.hash(h);
+            name.hash(h);
+        } else if let Some(s) = v.as_runtime_string_owned() {
+            5u8.hash(h);
+            s.hash(h);
+        } else if v.is_cons() {
+            6u8.hash(h);
+            rec(v.cons_car(), depth + 1, budget, h);
+            rec(v.cons_cdr(), depth + 1, budget, h);
+        } else {
+            7u8.hash(h);
+            (v.bits() as u64).hash(h);
+        }
+    }
+    let mut h = FxHasher::default();
+    let mut budget = 128usize;
+    rec(val, 0, &mut budget, &mut h);
+    h.finish()
+}
+
 fn hash_style_entry(st: &BodyStyleEntry, h: &mut FxHasher) {
     st.face_id.get().hash(h);
     st.fg.r.to_bits().hash(h);
     st.fg.g.to_bits().hash(h);
     st.fg.b.to_bits().hash(h);
+    st.fg.a.to_bits().hash(h);
     st.bg.r.to_bits().hash(h);
     st.bg.g.to_bits().hash(h);
     st.bg.b.to_bits().hash(h);
+    st.bg.a.to_bits().hash(h);
+    st.has_fg.hash(h);
+    st.has_bg.hash(h);
     st.bold.hash(h);
     st.italic.hash(h);
+    st.underline.hash(h);
     st.underline_style.hash(h);
+    if let Some(uc) = st.underline_color {
+        1u8.hash(h);
+        uc.r.to_bits().hash(h);
+        uc.g.to_bits().hash(h);
+        uc.b.to_bits().hash(h);
+        uc.a.to_bits().hash(h);
+    } else {
+        0u8.hash(h);
+    }
+    st.strike_through.hash(h);
+    st.overline.hash(h);
     st.extend.hash(h);
+    if let Some(bc) = st.box_color {
+        1u8.hash(h);
+        bc.r.to_bits().hash(h);
+        bc.g.to_bits().hash(h);
+        bc.b.to_bits().hash(h);
+        bc.a.to_bits().hash(h);
+        st.box_width.to_bits().hash(h);
+    } else {
+        0u8.hash(h);
+    }
     st.font_size.to_bits().hash(h);
     st.line_height.to_bits().hash(h);
+    st.ascent.to_bits().hash(h);
+    st.char_width.to_bits().hash(h);
     st.raise_px.to_bits().hash(h);
+    st.space_width_factor.to_bits().hash(h);
+}
+
+#[inline]
+pub(super) fn hash_body_style_entry(st: &BodyStyleEntry) -> u64 {
+    let mut h = FxHasher::default();
+    hash_style_entry(st, &mut h);
+    h.finish()
+}
+
+fn hash_resolved_display_item_into(item: &ResolvedDisplayItem, h: &mut FxHasher) {
+    match item {
+        ResolvedDisplayItem::Image(img) => {
+            1u8.hash(h);
+            img.image_id.get().hash(h);
+            img.width.to_bits().hash(h);
+            img.height.to_bits().hash(h);
+            img.ascent.to_bits().hash(h);
+            img.h_margin.to_bits().hash(h);
+            img.v_margin.to_bits().hash(h);
+            img.source_rect.x().to_bits().hash(h);
+            img.source_rect.y().to_bits().hash(h);
+            img.source_rect.width().to_bits().hash(h);
+            img.source_rect.height().to_bits().hash(h);
+            img.fallback_bg.r.to_bits().hash(h);
+            img.fallback_bg.g.to_bits().hash(h);
+            img.fallback_bg.b.to_bits().hash(h);
+            img.fallback_bg.a.to_bits().hash(h);
+            (img.presentation as u8).hash(h);
+            img.animated.hash(h);
+        }
+        ResolvedDisplayItem::Space(spec) => {
+            2u8.hash(h);
+            spec.width_px.map(f32::to_bits).hash(h);
+            spec.align_to_px.map(f32::to_bits).hash(h);
+            spec.relative_width.map(f32::to_bits).hash(h);
+            spec.height_px.map(f32::to_bits).hash(h);
+            spec.ascent_px.map(f32::to_bits).hash(h);
+            spec.zero_width_ok.hash(h);
+        }
+        ResolvedDisplayItem::String(segs) => {
+            3u8.hash(h);
+            hash_rich_segments(segs, h);
+        }
+        ResolvedDisplayItem::Modifiers {
+            raise_factor,
+            height_factor,
+            space_width_factor,
+        } => {
+            4u8.hash(h);
+            raise_factor.map(f32::to_bits).hash(h);
+            height_factor.map(f32::to_bits).hash(h);
+            space_width_factor.map(f32::to_bits).hash(h);
+        }
+        ResolvedDisplayItem::Empty => 5u8.hash(h),
+    }
+}
+
+#[inline]
+pub(super) fn hash_resolved_display_item(item: &ResolvedDisplayItem) -> u64 {
+    let mut h = FxHasher::default();
+    hash_resolved_display_item_into(item, &mut h);
+    h.finish()
 }
 
 fn hash_rich_segments(segs: &[RichSegment], h: &mut FxHasher) {
@@ -2108,8 +2367,17 @@ fn hash_rich_segments(segs: &[RichSegment], h: &mut FxHasher) {
     }
 }
 
-fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
+pub(super) fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
     let mut h = FxHasher::default();
+    assets.invisibility_spec_hash.hash(&mut h);
+    assets.display_value_epoch.hash(&mut h);
+    let mut cat_keys: Vec<u64> = assets.category_plists.keys().copied().collect();
+    cat_keys.sort_unstable();
+    for k in cat_keys {
+        k.hash(&mut h);
+        assets.category_plists[&k].hash(&mut h);
+    }
+
     let mut extra_face_keys: Vec<u64> = assets.extra_faces.keys().copied().collect();
     extra_face_keys.sort_unstable();
     for k in extra_face_keys {
@@ -2121,45 +2389,7 @@ fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
     disp_keys.sort_unstable();
     for k in disp_keys {
         k.hash(&mut h);
-        match &assets.displays[&k] {
-            ResolvedDisplayItem::Image(img) => {
-                1u8.hash(&mut h);
-                img.image_id.get().hash(&mut h);
-                img.width.to_bits().hash(&mut h);
-                img.height.to_bits().hash(&mut h);
-                img.ascent.to_bits().hash(&mut h);
-                img.source_rect.x().to_bits().hash(&mut h);
-                img.source_rect.y().to_bits().hash(&mut h);
-                img.source_rect.width().to_bits().hash(&mut h);
-                img.source_rect.height().to_bits().hash(&mut h);
-                (img.presentation as u8).hash(&mut h);
-                img.animated.hash(&mut h);
-            }
-            ResolvedDisplayItem::Space(spec) => {
-                2u8.hash(&mut h);
-                spec.width_px.map(f32::to_bits).hash(&mut h);
-                spec.align_to_px.map(f32::to_bits).hash(&mut h);
-                spec.relative_width.map(f32::to_bits).hash(&mut h);
-                spec.height_px.map(f32::to_bits).hash(&mut h);
-                spec.ascent_px.map(f32::to_bits).hash(&mut h);
-                spec.zero_width_ok.hash(&mut h);
-            }
-            ResolvedDisplayItem::String(segs) => {
-                3u8.hash(&mut h);
-                hash_rich_segments(segs, &mut h);
-            }
-            ResolvedDisplayItem::Modifiers {
-                raise_factor,
-                height_factor,
-                space_width_factor,
-            } => {
-                4u8.hash(&mut h);
-                raise_factor.map(f32::to_bits).hash(&mut h);
-                height_factor.map(f32::to_bits).hash(&mut h);
-                space_width_factor.map(f32::to_bits).hash(&mut h);
-            }
-            ResolvedDisplayItem::Empty => 5u8.hash(&mut h),
-        }
+        hash_resolved_display_item_into(&assets.displays[&k], &mut h);
     }
 
     for aff in &assets.point_affixes {
@@ -2217,6 +2447,7 @@ fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
         lnum.mode.hash(&mut h);
         lnum.width_px.to_bits().hash(&mut h);
         lnum.current_line.hash(&mut h);
+        lnum.total_lines.hash(&mut h);
         hash_style_entry(&lnum.normal_style, &mut h);
         hash_style_entry(&lnum.current_style, &mut h);
     }

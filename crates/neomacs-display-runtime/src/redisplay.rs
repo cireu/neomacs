@@ -1124,6 +1124,116 @@ impl RedisplayRuntime {
         )
     }
 
+    /// 新一代直出 Scene IR 管线的同步单窗几何查询路径（彻底绕过旧 `LayoutEngine` / `WindowLayoutQueryEngine`）。
+    ///
+    /// - 当引擎空闲且 `inc_scene_composer` 可用时，借出 `engine.font_metrics`（如已启用）并复用热调色板与
+    ///   `WindowManager` 中只读的已提交 `BodyView` 块缓存（零副作用、不修改 `window_start` / `demand`）；
+    /// - 当外层正处于 `InPass`（例如 `mode-line` Lisp 回调重入调用 `window-end`）或由另一 owner 经
+    ///   `query_window_committed` 调用时，自动走无状态 `query_window_layout_stateless`，绝不触发借用冲突或回退旧引擎。
+    fn query_window_inc_scene_ir(
+        &self,
+        evaluator: &mut Context,
+        frame_id: FrameId,
+        window_id: WindowId,
+        scope: neovm_core::window::WindowLayoutQueryScope,
+        allow_idle_host: bool,
+    ) -> WindowLayoutQueryOutcome {
+        if allow_idle_host
+            && let Some(mut engine_lease) = self.take_engine()
+        {
+            struct IncQueryHostsLease<'a> {
+                runtime: &'a RedisplayRuntime,
+                wm: Option<neomacs_layout_engine::xdisp::WindowManager>,
+                composer: Option<neomacs_layout_engine::xdisp::XdispSceneComposer>,
+            }
+            impl Drop for IncQueryHostsLease<'_> {
+                fn drop(&mut self) {
+                    if let Some(wm) = self.wm.take() {
+                        *self.runtime.inc_window_manager.borrow_mut() = Some(wm);
+                    }
+                    if let Some(composer) = self.composer.take() {
+                        *self.runtime.inc_scene_composer.borrow_mut() = Some(composer);
+                    }
+                }
+            }
+
+            let wm = self
+                .inc_window_manager
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut s| s.take());
+            let composer = self
+                .inc_scene_composer
+                .try_borrow_mut()
+                .ok()
+                .map(|mut s| s.take().unwrap_or_default());
+
+            let outcome = if let Some(composer) = composer {
+                let mut hosts = IncQueryHostsLease {
+                    runtime: self,
+                    wm,
+                    composer: Some(composer),
+                };
+                let engine = engine_lease
+                    .engine
+                    .as_mut()
+                    .expect("the lease owns the taken engine");
+                match hosts.composer.as_mut().unwrap().query_window_layout(
+                    evaluator,
+                    hosts.wm.as_ref(),
+                    engine.font_metrics.as_mut(),
+                    self.font_sizing.get(),
+                    frame_id,
+                    window_id,
+                    scope,
+                ) {
+                    Ok(query) => WindowLayoutQueryOutcome::Ready(query),
+                    Err(failure) => WindowLayoutQueryOutcome::Failed(failure),
+                }
+            } else {
+                // `inc_scene_composer` 正在被借用，放回 wm 并走无状态查询
+                if let Some(wm) = wm {
+                    *self.inc_window_manager.borrow_mut() = Some(wm);
+                }
+                let engine = engine_lease
+                    .engine
+                    .as_mut()
+                    .expect("the lease owns the taken engine");
+                match neomacs_layout_engine::xdisp::XdispSceneComposer::query_window_layout_stateless(
+                    evaluator,
+                    engine.font_metrics.as_mut(),
+                    self.font_sizing.get(),
+                    frame_id,
+                    window_id,
+                    scope,
+                ) {
+                    Ok(query) => WindowLayoutQueryOutcome::Ready(query),
+                    Err(failure) => WindowLayoutQueryOutcome::Failed(failure),
+                }
+            };
+            drop(engine_lease);
+            return outcome;
+        }
+
+        // 重入 / InPass / committed 只读路径：使用独立 `shaping_metrics`（如已启用 cosmic）跑无状态查询
+        let mut shaping_guard = self
+            .cosmic_metrics_enabled
+            .get()
+            .then(|| self.shaping_metrics.try_borrow_mut().ok())
+            .flatten();
+        match neomacs_layout_engine::xdisp::XdispSceneComposer::query_window_layout_stateless(
+            evaluator,
+            shaping_guard.as_deref_mut(),
+            self.font_sizing.get(),
+            frame_id,
+            window_id,
+            scope,
+        ) {
+            Ok(query) => WindowLayoutQueryOutcome::Ready(query),
+            Err(failure) => WindowLayoutQueryOutcome::Failed(failure),
+        }
+    }
+
     /// A query from an owner while ANOTHER owner's redisplay is in progress:
     /// answered from the disjoint committed engine only, never the
     /// presentation engine, so the redisplaying owner's next pass (possibly a
@@ -1135,6 +1245,14 @@ impl RedisplayRuntime {
         window_id: WindowId,
         scope: neovm_core::window::WindowLayoutQueryScope,
     ) -> WindowLayoutQueryOutcome {
+        if Self::inc_window_manager_enabled()
+            && evaluator
+                .frame_manager()
+                .get(frame_id)
+                .is_some_and(|f| f.effective_window_system().is_some())
+        {
+            return self.query_window_inc_scene_ir(evaluator, frame_id, window_id, scope, false);
+        }
         let Some(mut query_engine) = self.synced_reentrant_query_engine() else {
             return WindowLayoutQueryOutcome::LayoutBusy;
         };
@@ -1154,6 +1272,14 @@ impl RedisplayRuntime {
         scope: neovm_core::window::WindowLayoutQueryScope,
         policy: &neomacs_layout_engine::RowsQueryPolicy,
     ) -> WindowLayoutQueryOutcome {
+        if Self::inc_window_manager_enabled()
+            && evaluator
+                .frame_manager()
+                .get(frame_id)
+                .is_some_and(|f| f.effective_window_system().is_some())
+        {
+            return self.query_window_inc_scene_ir(evaluator, frame_id, window_id, scope, true);
+        }
         // The common path reuses the warm presentation engine while it is
         // idle. A nested callback, or another owner during InPass, takes the
         // explicitly disjoint committed path below.
