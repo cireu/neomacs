@@ -646,6 +646,19 @@ pub trait TreeBlockModel: Clone + Send + Sync + 'static {
         range
     }
 
+    /// 将切块终点 `target_end` 对齐到模型安全边界（如换行符、UTF-8 字符与折叠区间边界），
+    /// 返回值必须满足 `start < aligned <= limit`。默认按 `target_end.min(limit)` 切分。
+    #[inline]
+    fn align_chunk_end(
+        _snap: &Self::Snapshot,
+        _ctx: &Self::Context,
+        _start: usize,
+        target_end: usize,
+        limit: usize,
+    ) -> usize {
+        target_end.min(limit)
+    }
+
     /// 借用当前工作线程的持久化暂存（默认按次新建；具体模型可覆写为 `thread_local!` 跨块跨帧零锁复用）。
     #[inline]
     fn with_worker_scratch<R>(f: impl FnOnce(&mut Self::WorkerScratch) -> R) -> R {
@@ -921,7 +934,8 @@ where
         let mut ranges = Vec::with_capacity(total.div_ceil(chunk));
         let mut pos = 0usize;
         while pos < total {
-            let end = (pos + chunk).min(total);
+            let end = M::align_chunk_end(snap, ctx, pos, pos.saturating_add(chunk), total)
+                .clamp(pos + 1, total);
             ranges.push(EmacsByteRange::new(
                 EmacsBytePos::new(pos),
                 EmacsBytePos::new(end),
@@ -986,7 +1000,8 @@ where
                 let mut sub_ranges = SmallVec::new();
                 let mut cur = active_lo;
                 while cur < active_hi {
-                    let end = (cur + chunk).min(active_hi);
+                    let end = M::align_chunk_end(snap, ctx, cur, cur.saturating_add(chunk), active_hi)
+                        .clamp(cur + 1, active_hi);
                     let r = EmacsByteRange::new(EmacsBytePos::new(cur), EmacsBytePos::new(end));
                     sub_ranges.push(r);
                     flat_ranges.push(r);
@@ -1377,7 +1392,14 @@ where
                 let active_hi = leaf_end.min(want_hi);
                 let mut cur = active_lo;
                 while cur < active_hi {
-                    let end = (cur + chunk).min(active_hi);
+                    let end = M::align_chunk_end(
+                        &self.snap,
+                        &self.ctx,
+                        cur,
+                        cur.saturating_add(chunk),
+                        active_hi,
+                    )
+                    .clamp(cur + 1, active_hi);
                     let range = EmacsByteRange::new(EmacsBytePos::new(cur), EmacsBytePos::new(end));
                     // O(log N) 外层秒检宿主副作用（如 `all_fontified` 未着色），零后台线程开销。
                     if let Some(req) = M::precheck_host_effect(&self.snap, &self.ctx, range) {
