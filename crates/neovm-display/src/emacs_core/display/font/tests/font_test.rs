@@ -100,20 +100,29 @@ impl FontDriver for StubFontDriver {
 
 #[test]
 fn cached_font_name_spelling_preserves_bytes_and_drops_intervals() {
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    eval.setup_thread_locals();
     let cases = [
         LispString::from_utf8("font-字-é"),
         LispString::from_unibyte(vec![0xff, b'A']),
         LispString::from_utf8("font-ascii"),
         LispString::from_unibyte(b"font-ascii".to_vec()),
     ];
-    for mut original in cases {
-        let _ = original.intervals_mut();
-        assert!(original.has_intervals());
-        let spelling = FontNameSpelling::from(&original);
+    for original in cases {
+        let original_val = Value::heap_string(original);
+        let _ = neovm_value::tagged::mutate::with_string_text_props_mut(original_val, |_| {});
+        assert!(neovm_value::value::string_has_text_property_interval_tree(
+            original_val
+        ));
+        let original_ref = original_val.as_lisp_string().unwrap();
+        let spelling = FontNameSpelling::from(original_ref);
         let reconstructed = spelling.to_lisp_string();
-        assert_eq!(reconstructed.as_bytes(), original.as_bytes());
-        assert_eq!(reconstructed.is_multibyte(), original.is_multibyte());
-        assert!(!reconstructed.has_intervals());
+        assert_eq!(reconstructed.as_bytes(), original_ref.as_bytes());
+        assert_eq!(reconstructed.is_multibyte(), original_ref.is_multibyte());
+        let reconstructed_val = Value::heap_string(reconstructed);
+        assert!(!neovm_value::value::string_has_text_property_interval_tree(
+            reconstructed_val
+        ));
     }
 
     assert_ne!(

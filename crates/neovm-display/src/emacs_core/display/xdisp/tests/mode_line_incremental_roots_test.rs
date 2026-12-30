@@ -24,10 +24,7 @@ fn gc_mode_line_rehomed_predecessor_plist_survives_eval() {
         .expect("collecting mode-line");
     assert_eq!(save_scratch_gc_roots(), before_roots);
     assert_eq!(rendered.as_utf8_str(), Some("ABC"));
-    let runs = rendered
-        .as_lisp_string()
-        .unwrap()
-        .intervals()
+    let runs = neovm_value::value::string_text_properties_ref_for_value(rendered)
         .object_interval_plist_runs_for_char_len(CharLen::new(3));
     for (run, expected) in runs.iter().take(2).zip([73, 74]) {
         let plist = run.plist();

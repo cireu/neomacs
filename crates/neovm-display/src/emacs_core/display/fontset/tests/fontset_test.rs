@@ -783,15 +783,17 @@ fn registry_spellings_preserve_non_ascii_and_string_byte_modes() {
         );
     }
     let aliases = list_to_vec(&registry.alias_alist_value());
-    let alias = aliases
+    let alias_val = aliases
         .iter()
         .find(|pair| pair.cons_car().as_lisp_string() == Some(&unicode.to_lisp_string()))
         .unwrap()
         .cons_cdr();
-    let alias = alias.as_lisp_string().unwrap();
+    let alias = alias_val.as_lisp_string().unwrap();
     assert_eq!(alias.as_bytes(), &[0xff, b'A']);
     assert!(!alias.is_multibyte());
-    assert!(!alias.has_intervals());
+    assert!(!neovm_value::value::string_has_text_property_interval_tree(
+        alias_val
+    ));
 }
 
 #[test]

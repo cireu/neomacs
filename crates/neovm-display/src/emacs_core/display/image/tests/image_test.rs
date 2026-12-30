@@ -33,23 +33,29 @@ fn image_source_spellings_preserve_bytes_mode_and_decoder_input() {
         state.finish()
     }
 
-    for mut uri in [
+    let mut eval = Context::new(crate::test_utils::unit_runtime());
+    eval.setup_thread_locals();
+    for uri in [
         LispString::from_utf8("/images/字-é/"),
         LispString::from_unibyte(vec![0xff, b'/']),
         LispString::from_emacs_bytes(vec![0xc0, 0xbf, b'/']),
         LispString::from_utf8("/images/"),
         LispString::from_unibyte(b"/images/".to_vec()),
     ] {
-        let _ = uri.intervals_mut();
-        assert!(uri.has_intervals());
-        let snapshot = ImageBaseUri::from(&uri);
+        let uri_val = Value::heap_string(uri);
+        let _ = neovm_value::tagged::mutate::with_string_text_props_mut(uri_val, |_| {});
+        assert!(neovm_value::value::string_has_text_property_interval_tree(
+            uri_val
+        ));
+        let uri = uri_val.as_lisp_string().unwrap();
+        let snapshot = ImageBaseUri::from(uri);
         assert_eq!(snapshot.as_bytes(), uri.as_bytes());
         assert_eq!(snapshot.as_utf8_str(), uri.as_utf8_str());
-        assert_eq!(hash(&snapshot), hash(&uri));
-        let filename = ImageFileName::from(&uri);
+        assert_eq!(hash(&snapshot), hash(uri));
+        let filename = ImageFileName::from(uri);
         assert_eq!(filename.as_bytes(), uri.as_bytes());
         assert_eq!(filename.as_utf8_str(), uri.as_utf8_str());
-        assert_eq!(hash(&filename), hash(&uri));
+        assert_eq!(hash(&filename), hash(uri));
     }
 
     assert_ne!(
@@ -72,14 +78,14 @@ fn image_source_materializes_base_uri_without_lisp_properties() {
 
     let mut eval = Context::new(crate::test_utils::unit_runtime());
     eval.setup_thread_locals();
-    let mut uri = LispString::from_utf8("/images/字/");
-    let _ = uri.intervals_mut();
+    let uri_val = Value::heap_string(LispString::from_utf8("/images/字/"));
+    let _ = neovm_value::tagged::mutate::with_string_text_props_mut(uri_val, |_| {});
     let items = [
         Value::symbol("image"),
         Value::keyword("data"),
         Value::heap_string(LispString::from_unibyte(vec![0xff, 0x00, 0x80])),
         Value::keyword("base-uri"),
-        Value::heap_string(uri),
+        uri_val,
     ];
     let Some(ImageResolveSource::Data(ImageDataSource::WithBaseUri { data, base_uri })) =
         image_resolve_source_from_items(&items)
@@ -88,19 +94,23 @@ fn image_source_materializes_base_uri_without_lisp_properties() {
     };
     assert_eq!(&*data, &[0xff, 0x00, 0x80]);
     assert_eq!(base_uri.as_utf8_str(), Some("/images/字/"));
-    assert!(items[4].as_lisp_string().unwrap().has_intervals());
+    assert!(neovm_value::value::string_has_text_property_interval_tree(
+        items[4]
+    ));
 
-    let mut filename = LispString::from_unibyte(vec![0xff, b'.', b'p', b'n', b'g']);
-    let _ = filename.intervals_mut();
+    let filename_val = Value::heap_string(LispString::from_unibyte(vec![0xff, b'.', b'p', b'n', b'g']));
+    let _ = neovm_value::tagged::mutate::with_string_text_props_mut(filename_val, |_| {});
     let mut file_items = items.to_vec();
-    file_items.extend([Value::keyword("file"), Value::heap_string(filename)]);
+    file_items.extend([Value::keyword("file"), filename_val]);
     let Some(ImageResolveSource::File(filename)) = image_resolve_source_from_items(&file_items)
     else {
         panic!("an explicit file must retain precedence over data and base URI");
     };
     assert_eq!(filename.as_bytes(), &[0xff, b'.', b'p', b'n', b'g']);
     assert_eq!(filename.as_utf8_str(), None);
-    assert!(file_items[6].as_lisp_string().unwrap().has_intervals());
+    assert!(neovm_value::value::string_has_text_property_interval_tree(
+        file_items[6]
+    ));
 }
 
 #[derive(Default)]

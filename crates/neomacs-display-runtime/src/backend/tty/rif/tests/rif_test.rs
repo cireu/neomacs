@@ -206,7 +206,7 @@ fn resolve_attrs_uses_face_table() {
 
     let mut faces = rustc_hash::FxHashMap::default();
     faces.insert(FaceId::new(1), face);
-    rif.set_faces(faces);
+    rif.set_faces(faces.into());
 
     let attrs = rif.resolve_attrs(FaceId::new(1));
     assert_eq!(attrs.fg, Some(TerminalColor::Indexed(9)));
@@ -239,7 +239,7 @@ fn resolve_attrs_preserves_terminal_default_face_colors() {
 
     let mut faces = rustc_hash::FxHashMap::default();
     faces.insert(FaceId::new(0), face);
-    rif.set_faces(faces);
+    rif.set_faces(faces.into());
 
     let attrs = rif.resolve_attrs(FaceId::new(0));
     assert_eq!(attrs.fg, None);
@@ -5222,7 +5222,7 @@ fn resolve_attrs_carries_the_realized_underline_color() {
     face.terminal_underline_color = Some(TerminalColor::Indexed(1));
     let mut faces = rustc_hash::FxHashMap::default();
     faces.insert(FaceId::new(7), face);
-    rif.set_faces(faces);
+    rif.set_faces(faces.into());
 
     let attrs = rif.resolve_attrs(FaceId::new(7));
     assert_eq!(attrs.underline_color, Some(TerminalColor::Indexed(1)));

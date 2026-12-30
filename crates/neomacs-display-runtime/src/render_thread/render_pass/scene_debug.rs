@@ -519,12 +519,11 @@ mod tests {
     use neomacs_display_protocol::frame_glyphs::{
         CursorStyle, DisplaySlotId, GlyphRowRole, WindowCursor,
     };
-    use neomacs_display_protocol::glyph_matrix::Px;
     use neomacs_display_protocol::scene_ir::{
         ActiveDynamicSurfaces, FrameSceneResources, RowPrimitives, SceneBuildStats, WindowSceneNode,
     };
     use neomacs_display_protocol::types::{
-        Color, DisplayFrameId, DisplayWindowId, Point, Size,
+        Color, DisplayFrameId, DisplayWindowId, Point, Px, Size,
     };
     use neomacs_renderer_wgpu::{RowDamageInfo, WindowRowDamage};
     use std::collections::HashMap;
@@ -535,17 +534,17 @@ mod tests {
         let body_clip = Rect::new(0.0, 0.0, 400.0, 300.0);
         let body_rows = (0..row_count)
             .map(|r| {
-                Arc::new(RowSceneNode {
-                    id: RowSceneId {
+                Arc::new(RowSceneNode::new(
+                    RowSceneId {
                         window_id: win_id,
                         role: GlyphRowRole::Text,
                         row_slot: r,
                     },
-                    content_hash: u64::from(r) + 1,
-                    bounds: Rect::new(0.0, r as f32 * 20.0, 400.0, 20.0),
-                    clip_rect: Some(body_clip),
-                    primitives: RowPrimitives::default(),
-                })
+                    u64::from(r) + 1,
+                    Rect::new(0.0, r as f32 * 20.0, 400.0, 20.0),
+                    Some(body_clip),
+                    RowPrimitives::default(),
+                ))
             })
             .collect();
 
