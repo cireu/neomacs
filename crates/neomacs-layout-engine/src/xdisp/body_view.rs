@@ -4337,7 +4337,7 @@ mod tests {
     #[test]
     fn body_view_c7_budgeted_park_then_immediate_takeover_zero_double_dispatch() {
         use neomacs_inc::{
-            BudgetedFrameInterp, FlightScope, ImmediateInterp, IncError, IncSignal, StabilizeRev,
+            BudgetedFrameInterp, FlightScope, ImmediateInterp, IncError, IncSignal, RevClock,
             SystemClock,
         };
         use neovm_core::mv::tree_demand_expr;
@@ -4365,7 +4365,7 @@ mod tests {
         let frame_sig = {
             let mut budgeted =
                 BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                    StabilizeRev(1),
+                    RevClock::new().current_lease(),
                     Instant::now() + Duration::from_millis(15),
                     exec.clone(),
                     &mut flight,
@@ -4398,7 +4398,7 @@ mod tests {
         });
         let exact_sig = {
             let mut immediate = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(2),
+                RevClock::new().current_lease(),
                 exec,
                 &mut flight,
                 clock,
@@ -4429,7 +4429,7 @@ mod tests {
         use neomacs_cml::WaitStatus;
         use neomacs_inc::{
             BudgetedFrameInterp, ConcClock, CondvarWakeNotifier, CoreExprExt, FlightScope, Inc,
-            IncAbort, IncDerivedOps, IncError, IncSignal, NackReason, StabilizeRev,
+            IncAbort, IncDerivedOps, IncError, IncSignal, NackReason, RevClock,
         };
         use neovm_core::mv::tree_demand_expr;
         use neovm_core::tagged::watch::{DepGuard, WatchSignal};
@@ -4484,7 +4484,7 @@ mod tests {
                 HostEffectReq,
                 IncError<()>,
                 SameTickWatchClock,
-            >::new(StabilizeRev(1), 10, exec, &mut flight, clock, None);
+            >::new(RevClock::new().current_lease(), 10, exec, &mut flight, clock, None);
             let c = Inc::<
                 BudgetedFrameInterp<DepGuard, HostEffectReq, IncError<()>, SameTickWatchClock>,
             >::NEW;
@@ -4512,7 +4512,7 @@ mod tests {
     #[test]
     fn body_view_c9_multi_round_need_fontify_retry_preserves_measured_chunks() {
         use neomacs_inc::{
-            FlightScope, ImmediateInterp, IncAbort, IncError, IncSignal, StabilizeRev, SystemClock,
+            FlightScope, ImmediateInterp, IncAbort, IncError, IncSignal, RevClock, SystemClock,
         };
         use neovm_core::mv::tree_demand_expr;
         use neovm_core::tagged::watch::DepGuard;
@@ -4542,7 +4542,7 @@ mod tests {
         // Round 1：两块均未着色，外层 plan_dirty_chunks 立即秒检 NeedFontify([0..2048))（零后台派发）。
         let r1 = {
             let mut imm1 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(1),
+                RevClock::new().current_lease(),
                 pool.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4574,7 +4574,7 @@ mod tests {
         let demand0 = TreeDemand::ByteRange(range0);
         let r2a = {
             let mut imm2a = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(2),
+                RevClock::new().current_lease(),
                 pool.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4597,7 +4597,7 @@ mod tests {
 
         let r2b = {
             let mut imm2b = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(3),
+                RevClock::new().current_lease(),
                 pool.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4627,7 +4627,7 @@ mod tests {
         // Round 3：一次性 Ready，且块 0 保持原 block_id 零重排！
         let r3 = {
             let mut imm3 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(4),
+                RevClock::new().current_lease(),
                 pool,
                 &mut flight,
                 clock,
@@ -4653,7 +4653,7 @@ mod tests {
     fn body_view_c10_join_launches_both_windows_concurrently_and_degrades_half_materialized() {
         use neomacs_inc::{
             BudgetedFrameInterp, CoreOps, FlightScope, ImmediateInterp, Inc, IncError, IncSignal,
-            StabilizeRev, SystemClock,
+            RevClock, SystemClock,
         };
         use neovm_core::mv::tree_demand_expr;
         use neovm_core::tagged::watch::DepGuard;
@@ -4696,7 +4696,7 @@ mod tests {
         let sig = {
             let mut budgeted =
                 BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                    StabilizeRev(1),
+                    RevClock::new().current_lease(),
                     Instant::now() + Duration::from_millis(20),
                     exec.clone(),
                     &mut flight,
@@ -4731,7 +4731,7 @@ mod tests {
         gate_b1.open();
         let sig2 = {
             let mut imm = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(2),
+                RevClock::new().current_lease(),
                 exec,
                 &mut flight,
                 clock,
@@ -4758,7 +4758,7 @@ mod tests {
     fn body_view_c11_viewport_switch_wal_splice_block_id_and_early_cutoff() {
         use neomacs_inc::{
             BudgetedFrameInterp, CoalescedBgInterp, FlightScope, ImmediateInterp, IncAbort,
-            IncError, IncSignal, NackReason, NeverCancel, StabilizeRev, SystemClock, WorkUnit,
+            IncError, IncSignal, NackReason, NeverCancel, RevClock, SystemClock, WorkUnit,
         };
         use neovm_core::mv::tree_demand_expr;
         use neovm_core::tagged::watch::DepGuard;
@@ -4794,7 +4794,7 @@ mod tests {
         ));
         let r_vp1 = {
             let mut bud1 = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(1),
+                RevClock::new().current_lease(),
                 Instant::now() + Duration::from_millis(12),
                 exec.clone(),
                 &mut flight,
@@ -4815,7 +4815,7 @@ mod tests {
         gate_overlap.open();
         let r_vp2 = {
             let mut imm_vp2 = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(2),
+                RevClock::new().current_lease(),
                 exec.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4843,7 +4843,7 @@ mod tests {
         ));
         let full_head = {
             let mut imm_head = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(3),
+                RevClock::new().current_lease(),
                 pool.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4877,7 +4877,7 @@ mod tests {
         };
         let edited_focus = {
             let mut imm_after_edit = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(4),
+                RevClock::new().current_lease(),
                 pool.clone(),
                 &mut flight,
                 clock.clone(),
@@ -4941,7 +4941,7 @@ mod tests {
         let snap2_total = snap2.total_bytes();
         let bg_res = {
             let mut bg = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                StabilizeRev(5),
+                RevClock::new().current_lease(),
                 None,
                 input_preempt,
                 bg_exec,

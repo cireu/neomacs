@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use neomacs_inc::{IncError, IncSignal, MemoVal, PullDemandInterp, StabilizeRev};
+use neomacs_inc::{IncError, IncSignal, MemoVal, PullDemandInterp, RevClock};
 use neovm_value::tagged::watch::{DepGuard, DepRegistrar, DerivedQuery, DerivedSlot, WatchSignal};
 
 struct CountingAllocator;
@@ -84,7 +84,8 @@ fn derived_slot_green_fast_paths_allocate_zero_bytes() {
     let sig = WatchSignal::new();
     let calls = Cell::new(0);
     let mut slot = DerivedSlot::<ParityQuery>::new();
-    let mut interp = PullDemandInterp::<DepGuard, (), IncError<()>>::new(StabilizeRev(1));
+    let mut rev_clock = RevClock::new();
+    let mut interp = PullDemandInterp::<DepGuard, (), IncError<()>>::new(rev_clock.advance());
 
     // 冷启动计算一次。
     let first = slot
@@ -184,7 +185,7 @@ fn derived_slot_green_fast_paths_allocate_zero_bytes() {
     assert!(slot.peek_value().is_none());
     assert_eq!(slot.peek_cutoff_key(), Some(&0));
 
-    interp.set_rev(StabilizeRev(2));
+    interp.set_rev_lease(rev_clock.advance());
     let res_cutoff = slot.eval_pull(
         &mut interp,
         ParityInput {

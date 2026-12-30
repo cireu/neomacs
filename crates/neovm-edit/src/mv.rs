@@ -2107,7 +2107,7 @@ mod tests {
     fn tree_focus_view_out_of_order_merge_block_cutoff_and_flight_cml_flow() {
         use neomacs_inc::{
             BudgetedFrameInterp, FlightScope, ImmediateInterp, IncSignal, NeverCancel,
-            PullDemandInterp, StabilizeRev, SystemClock,
+            PullDemandInterp, RevClock, SystemClock,
         };
         use neovm_value::define_soa_summary;
         use neovm_value::tagged::watch::DepGuard;
@@ -2289,7 +2289,10 @@ mod tests {
             EmacsBytePos::new(48),
         ));
 
-        let mut pull = PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(StabilizeRev(1));
+        let rev_clock = RevClock::new();
+        let rev_lease = rev_clock.current_lease();
+        let mut pull =
+            PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(rev_lease.clone());
         let r_pull = pull.eval(tree_demand_expr(v0.clone(), 1, demand));
         let IncSignal::Ready(view_pull) = r_pull else {
             panic!("pull must converge, got {r_pull:?}");
@@ -2297,7 +2300,7 @@ mod tests {
 
         let mut flight_imm = FlightScope::new();
         let mut imm = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-            StabilizeRev(1),
+            rev_lease.clone(),
             pool.clone(),
             &mut flight_imm,
             clock.clone(),
@@ -2310,7 +2313,7 @@ mod tests {
 
         let mut flight_bud = FlightScope::new();
         let mut bud = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-            StabilizeRev(1),
+            rev_lease,
             Instant::now() + Duration::from_secs(2),
             pool,
             &mut flight_bud,

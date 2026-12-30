@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use neomacs_inc::{
     CancelCheck, CoreExprExt, DepScope, DepToken, Inc, IncAbort, IncDerivedOps, IncError, IncOps,
-    IncSignal, IncSlot, MemoVal, NackReason, PullDemandInterp, StabilizeRev,
+    IncSignal, IncSlot, MemoVal, NackReason, PullDemandInterp,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -479,7 +479,6 @@ pub struct DerivedOutcome<T> {
 pub struct DerivedSlot<Q: DerivedQuery> {
     slot: IncSlot<Q::Output, DepGuard, Q::CutoffKey>,
     downstream: WatchSignal,
-    rev: StabilizeRev,
 }
 
 impl<Q: DerivedQuery> Default for DerivedSlot<Q> {
@@ -495,7 +494,6 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
         Self {
             slot: IncSlot::new(),
             downstream: WatchSignal::new(),
-            rev: StabilizeRev(0),
         }
     }
 
@@ -611,14 +609,17 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
         }
 
         let new_key = Q::cutoff_key(&computed);
-        let rev = self.rev.bump();
-        let (stored, changed, epoch) =
+        let Ok((changed, epoch)) =
             self.slot
-                .commit_with_cutoff(rev, smallvec![new_dep], computed, new_key);
+                .commit_verified(smallvec![new_dep], computed, new_key)
+        else {
+            self.slot.drop_value_keep_cutoff();
+            return None;
+        };
         if changed {
             self.downstream.bump();
         }
-        Some((stored, epoch))
+        Some((self.slot.peek_value().unwrap(), epoch))
     }
 
     /// 所有权降级安全入口（适合撕裂时仍需向调用方返回本次算得结果的生产查询）：
@@ -682,15 +683,26 @@ impl<Q: DerivedQuery> DerivedSlot<Q> {
         }
 
         let new_key = Q::cutoff_key(&computed);
-        let rev = self.rev.bump();
-        let (stored, changed, epoch) =
-            self.slot
-                .commit_with_cutoff(rev, smallvec![new_dep], computed, new_key);
+        let (changed, epoch) = match self
+            .slot
+            .commit_verified(smallvec![new_dep], computed, new_key)
+        {
+            Ok(ok) => ok,
+            Err(value) => {
+                self.slot.drop_value_keep_cutoff();
+                return Some(DerivedOutcome {
+                    value,
+                    epoch: self.slot.changed_epoch(),
+                    cached: false,
+                    changed: false,
+                });
+            }
+        };
         if changed {
             self.downstream.bump();
         }
         Some(DerivedOutcome {
-            value: stored.clone(),
+            value: self.slot.peek_value().unwrap().clone(),
             epoch,
             cached: true,
             changed,
@@ -1044,7 +1056,8 @@ mod tests {
 
         let calls = Cell::new(0);
         let mut slot = DerivedSlot::<StaticQuery>::new();
-        let mut interp = PullDemandInterp::<DepGuard, (), IncError<()>>::new(StabilizeRev(1));
+        let mut rev_clock = neomacs_inc::RevClock::new();
+        let mut interp = PullDemandInterp::<DepGuard, (), IncError<()>>::new(rev_clock.advance());
 
         let sig1 = slot.eval_pull(&mut interp, &calls);
         assert_eq!(
@@ -1082,7 +1095,7 @@ mod tests {
         assert_eq!(still_valid, (true, false));
 
         // 回到主线程，推进 rev 后重算。
-        interp.set_rev(StabilizeRev(2));
+        interp.set_rev_lease(rev_clock.advance());
         let sig3 = slot.eval_pull(&mut interp, &calls);
         assert_eq!(
             sig3,

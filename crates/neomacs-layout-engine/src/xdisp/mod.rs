@@ -32,10 +32,10 @@ pub use body_view::{
 };
 pub use scene_composer::{PreparedSceneFrame, XdispSceneComposer};
 pub use window_manager::{
-    BufferIncState, BufferSyntaxSummary, FrameDisplayVars, FrameFaceSummary, FrameIncState,
-    FrameSharedInput, SharedWindowDeps, WindowBodyOutput, WindowChromeSnapshot, WindowEvalInput,
-    WindowEvalOutput, WindowIncState, WindowIncStats, WindowManager, WindowPipelineArgs,
-    window_pipeline,
+    BrandedSharedDeps, BufferIncState, BufferSyntaxSummary, FrameDisplayVars, FrameFaceSummary,
+    FrameIncState, FrameSharedInput, ReadCap, SharedWindowDeps, WindowBodyOutput,
+    WindowChromeSnapshot, WindowEvalInput, WindowEvalOutput, WindowIncState, WindowIncStats,
+    WindowManager, WindowPipelineArgs, WriteCap, window_pipeline,
 };
 pub use line_cache::{
     CacheStats, CachedGlyphAdvance, CachedLineMetrics, GlyphWidthKind, LONG_LINE_SPLIT_THRESHOLD,

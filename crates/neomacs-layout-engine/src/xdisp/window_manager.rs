@@ -2,10 +2,10 @@
 //!
 //! 严格贯彻三元正交分层：
 //! `WindowManager [三桶状态宿主 + FlightScope + 策略路由]` × `window_pipeline [无状态纯 IncDSL]` × `Interpreter [按次短命策略解释器]`：
-//! 1. **`WindowManager` 绝不自己 `impl ReflectAlgebra`**：内部不堆砌 `enum Mode` 策略分支，而是按调用入口
-//!    动态分配单调递增的 [`StabilizeRev`]，先在 Frame / Buffer 共享桶用 [`PullDemandInterp`] 收敛
-//!    只读共享摘要，再借出窗口槽位与 [`FlightScope`] 当场实例化 [`BudgetedFrameInterp`] / [`ImmediateInterp`] /
-//!    [`CoalescedBgInterp`] / [`StaticExplain`] 执行同一份 [`window_pipeline`]；
+//! 1. **`WindowManager` 绝不自己 `impl ReflectAlgebra`**：内部不堆砌 `enum Mode` 策略分支，而是通过
+//!    [`WriteCap`] / [`ReadCap`] 读写能力状态机推进不可伪造 [`RevClock`] 租约，先在 Frame / Buffer 共享桶用全同步
+//!    `IncSlot::force_sync` 收敛只读共享摘要，再借出窗口槽位与 [`FlightScope`] 当场实例化 [`BudgetedFrameInterp`] /
+//!    [`ImmediateInterp`] / [`CoalescedBgInterp`] / [`StaticExplain`] 执行同一份 [`window_pipeline`]；
 //! 2. **三桶归属域拆分**：
 //!    - 桶 1 [`FrameIncState`]（按 `FrameId`）：托管 `FrameFaceSummary`（带无 GC 根 `cutoff_key` 截断）与 `FrameDisplayVars`；
 //!    - 桶 2 [`BufferIncState`]（按 `BufferId`）：托管跨多分屏共享的 `BufferSyntaxSummary`（同一 Buffer 多窗打开仅算 1 份）；
@@ -27,8 +27,9 @@ use neomacs_cml::WakeNotifier;
 use neomacs_inc::{
     BudgetedFrameInterp, CancelCheck, ChunkExecutor, CoalescedBgInterp, ConcClock, CoreExprExt,
     CoreOps, ExplainNode, Expr, FlightScope, ImmediateInterp, Inc, IncAbort, IncDerivedOps,
-    IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager, MemoVal, NackReason,
-    PullDemandInterp, ReflectAlgebra, StabilizeRev, StaleRootDroppable, StaticExplain, SystemClock,
+    IncError, IncOps, IncSignal, IncSlot, IncrementalWindowManager, InvariantBrand, MemoVal,
+    NackReason, ReflectAlgebra, RevCap, RevClock, RevId, RevLease, StaleRootDroppable,
+    StaticExplain, SystemClock,
 };
 use neovm_core::buffer::{
     Buffer, BufferId, BufferSnapshot, EmacsBytePos, Lsn, OwnedWalSlice,
@@ -40,7 +41,7 @@ use neovm_core::mv::{
 use neovm_core::mv_pool::MvComputePool;
 use neovm_core::tagged::watch::{DepGuard, WatchSignal};
 use neovm_core::window::{FrameId, WindowId};
-use rustc_hash::FxHasher;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use super::body_view::{BodyBlockModel, BodyFocusView, BodyLayoutContext, BodyView};
 
@@ -112,16 +113,45 @@ impl Default for FrameSharedInput {
     }
 }
 
+/// 私有写阶段证明（仅可由 [`WriteCap`] 或独占 `&mut` 写入口构造，禁止在 [`ReadCap`] 读阶段调用 `advance`）。
+struct WriteProof(());
+
+/// 受写相位保护的局部输入单调时钟（与全局 [`RevClock`] 同构）：
+/// 仅持有 [`WriteProof`] 的写阶段才能推进并自动失效旧 [`DepGuard`] 租约。
+#[derive(Debug)]
+struct PhasedInputClock {
+    signal: WatchSignal,
+}
+
+impl PhasedInputClock {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            signal: WatchSignal::new(),
+        }
+    }
+
+    #[inline]
+    fn advance(&self, _proof: &WriteProof) {
+        self.signal.bump();
+    }
+
+    #[inline]
+    fn lease(&self) -> DepGuard {
+        DepGuard::from_signal(self.signal.clone())
+    }
+}
+
 /// 桶 1：Frame 级共享增量状态（托管 `FrameFaceStore` 与 `DisplayVarFingerprint`）。
 #[derive(Debug)]
 pub struct FrameIncState {
     pub frame_id: FrameId,
-    face_input_watch: WatchSignal,
+    face_input_clock: PhasedInputClock,
     face_downstream_watch: WatchSignal,
-    /// 活跃渲染 face 紧急抢占信号：当在途后台块依赖的活跃 face 变化时推脏，供 `P0 Critical` 立即取消陈旧后台。
+    /// 活跃渲染 face 紧急抢占信号（正交异步通道）：当在途后台块依赖的活跃 face 变化时推脏，供 `P0 Critical` 立即取消陈旧后台。
     active_face_preempt_watch: WatchSignal,
     face_slot: IncSlot<Arc<FrameFaceSummary>, DepGuard, u64>,
-    vars_input_watch: WatchSignal,
+    vars_input_clock: PhasedInputClock,
     vars_downstream_watch: WatchSignal,
     vars_slot: IncSlot<Arc<FrameDisplayVars>, DepGuard, u64>,
     pub face_recomputes: u64,
@@ -133,11 +163,11 @@ impl FrameIncState {
     pub fn new(frame_id: FrameId) -> Self {
         Self {
             frame_id,
-            face_input_watch: WatchSignal::new(),
+            face_input_clock: PhasedInputClock::new(),
             face_downstream_watch: WatchSignal::new(),
             active_face_preempt_watch: WatchSignal::new(),
             face_slot: IncSlot::new(),
-            vars_input_watch: WatchSignal::new(),
+            vars_input_clock: PhasedInputClock::new(),
             vars_downstream_watch: WatchSignal::new(),
             vars_slot: IncSlot::new(),
             face_recomputes: 0,
@@ -146,23 +176,41 @@ impl FrameIncState {
         }
     }
 
+    #[inline]
+    fn mark_face_input_dirty_with_proof(&self, proof: &WriteProof) {
+        self.face_input_clock.advance(proof);
+    }
+
+    #[inline]
+    fn preempt_active_faces_with_proof(&self, proof: &WriteProof) {
+        self.face_input_clock.advance(proof);
+        self.active_face_preempt_watch.bump();
+    }
+
+    #[inline]
+    fn mark_display_vars_dirty_with_proof(&self, proof: &WriteProof) {
+        self.vars_input_clock.advance(proof);
+    }
+
     /// 通知 Frame 侧有任意 face 定义写入（包括注释/未启用属性，先令输入信号失效，交由 Early Cutoff 决定是否扩散）。
     #[inline]
-    pub fn mark_face_input_dirty(&self) {
-        self.face_input_watch.bump();
+    pub fn mark_face_input_dirty(&mut self) {
+        let proof = WriteProof(());
+        self.mark_face_input_dirty_with_proof(&proof);
     }
 
     /// 通知 Frame 侧活跃渲染 face 变化并立即触发 `P0` 抢占，取消全部基于旧 face 的在途后台块。
     #[inline]
-    pub fn preempt_active_faces(&self) {
-        self.face_input_watch.bump();
-        self.active_face_preempt_watch.bump();
+    pub fn preempt_active_faces(&mut self) {
+        let proof = WriteProof(());
+        self.preempt_active_faces_with_proof(&proof);
     }
 
     /// 通知 Frame 级显示变量变化。
     #[inline]
-    pub fn mark_display_vars_dirty(&self) {
-        self.vars_input_watch.bump();
+    pub fn mark_display_vars_dirty(&mut self) {
+        let proof = WriteProof(());
+        self.mark_display_vars_dirty_with_proof(&proof);
     }
 
     #[inline]
@@ -190,76 +238,21 @@ impl FrameIncState {
         self.vars_downstream_watch.clone()
     }
 
-    /// 在 `PullDemandInterp` 下按需收敛 Frame 共享槽；仅当绕过 Early Cutoff 时才递增下游通知信号。
+    /// 读阶段纯同步收敛 Frame 共享槽（`IncSlot::force_sync` 零堆分配、类型上不可中止）；
+    /// 仅当绕过 Early Cutoff 时才递增下游通知信号。
     pub fn eval_shared(
         &mut self,
-        rev: StabilizeRev,
         input: &FrameSharedInput,
     ) -> (MemoVal<Arc<FrameFaceSummary>>, MemoVal<Arc<FrameDisplayVars>>) {
-        let face_dep = DepGuard::from_signal(self.face_input_watch.clone());
-        let vars_dep = DepGuard::from_signal(self.vars_input_watch.clone());
-        let mut pull = PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(rev);
-        let c = Inc::<PullDemandInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
-
-        let face_recomputed = AtomicBool::new(false);
-        let face_recomputed_ref = &face_recomputed;
         let active_hash = input.active_faces_hash;
         let active_count = input.active_face_count;
         let total_entries = input.total_face_entries;
-        let face_sig = pull.eval(c.memo(
-            &mut self.face_slot,
+        let (face_memo, face_recomputed) = self.face_slot.force_sync(
+            self.face_input_clock.lease(),
             |s: &Arc<FrameFaceSummary>| Some(s.active_faces_hash),
-            move || {
-                c.depend(face_dep).map(move |()| {
-                    face_recomputed_ref.store(true, Ordering::Relaxed);
-                    Arc::new(FrameFaceSummary::new(
-                        active_hash,
-                        active_count,
-                        total_entries,
-                    ))
-                })
-            },
-        ));
-        let face_memo = match face_sig {
-            IncSignal::Ready(m) => m,
-            other => {
-                // 防御性兜底：即使并发 bump 了依赖信号，也绝不在不可展开的求值路径中 panic 中止进程。
-                tracing::warn!(
-                    "FrameFaceSummary 同步求值意外中止，清理槽位并重试: {other:?}"
-                );
-                self.face_slot.drop_value_keep_cutoff();
-                let retry_dep = DepGuard::from_signal(self.face_input_watch.clone());
-                match pull.eval(c.memo(
-                    &mut self.face_slot,
-                    |s: &Arc<FrameFaceSummary>| Some(s.active_faces_hash),
-                    move || {
-                        c.depend(retry_dep).map(move |()| {
-                            face_recomputed_ref.store(true, Ordering::Relaxed);
-                            Arc::new(FrameFaceSummary::new(
-                                active_hash,
-                                active_count,
-                                total_entries,
-                            ))
-                        })
-                    },
-                )) {
-                    IncSignal::Ready(m) => m,
-                    _ => {
-                        face_recomputed.store(true, Ordering::Relaxed);
-                        MemoVal {
-                            value: Arc::new(FrameFaceSummary::new(
-                                active_hash,
-                                active_count,
-                                total_entries,
-                            )),
-                            changed: true,
-                            epoch: self.face_slot.changed_epoch(),
-                        }
-                    }
-                }
-            }
-        };
-        if face_recomputed.load(Ordering::Relaxed) {
+            || Arc::new(FrameFaceSummary::new(active_hash, active_count, total_entries)),
+        );
+        if face_recomputed {
             self.face_recomputes += 1;
             if face_memo.changed {
                 self.face_downstream_watch.bump();
@@ -268,56 +261,17 @@ impl FrameIncState {
             }
         }
 
-        let vars_recomputed = AtomicBool::new(false);
-        let vars_recomputed_ref = &vars_recomputed;
         let vars_hash = input.display_vars_hash;
-        let vars_sig = pull.eval(c.memo(
-            &mut self.vars_slot,
+        let (vars_memo, vars_recomputed) = self.vars_slot.force_sync(
+            self.vars_input_clock.lease(),
             |v: &Arc<FrameDisplayVars>| Some(v.display_vars_hash),
-            move || {
-                c.depend(vars_dep).map(move |()| {
-                    vars_recomputed_ref.store(true, Ordering::Relaxed);
-                    Arc::new(FrameDisplayVars {
-                        display_vars_hash: vars_hash,
-                    })
+            || {
+                Arc::new(FrameDisplayVars {
+                    display_vars_hash: vars_hash,
                 })
             },
-        ));
-        let vars_memo = match vars_sig {
-            IncSignal::Ready(m) => m,
-            other => {
-                tracing::warn!(
-                    "FrameDisplayVars 同步求值意外中止，清理槽位并重试: {other:?}"
-                );
-                self.vars_slot.drop_value_keep_cutoff();
-                let retry_dep = DepGuard::from_signal(self.vars_input_watch.clone());
-                match pull.eval(c.memo(
-                    &mut self.vars_slot,
-                    |v: &Arc<FrameDisplayVars>| Some(v.display_vars_hash),
-                    move || {
-                        c.depend(retry_dep).map(move |()| {
-                            vars_recomputed_ref.store(true, Ordering::Relaxed);
-                            Arc::new(FrameDisplayVars {
-                                display_vars_hash: vars_hash,
-                            })
-                        })
-                    },
-                )) {
-                    IncSignal::Ready(m) => m,
-                    _ => {
-                        vars_recomputed.store(true, Ordering::Relaxed);
-                        MemoVal {
-                            value: Arc::new(FrameDisplayVars {
-                                display_vars_hash: vars_hash,
-                            }),
-                            changed: true,
-                            epoch: self.vars_slot.changed_epoch(),
-                        }
-                    }
-                }
-            }
-        };
-        if vars_recomputed.load(Ordering::Relaxed) {
+        );
+        if vars_recomputed {
             self.vars_recomputes += 1;
             if vars_memo.changed {
                 self.vars_downstream_watch.bump();
@@ -355,7 +309,7 @@ pub struct BufferSyntaxSummary {
 #[derive(Debug)]
 pub struct BufferIncState {
     pub buffer_id: BufferId,
-    input_watch: WatchSignal,
+    input_clock: PhasedInputClock,
     downstream_watch: WatchSignal,
     syntax_slot: IncSlot<Arc<BufferSyntaxSummary>, DepGuard, u64>,
     last_lsn: Lsn,
@@ -367,7 +321,7 @@ impl BufferIncState {
     pub fn new(buffer_id: BufferId) -> Self {
         Self {
             buffer_id,
-            input_watch: WatchSignal::new(),
+            input_clock: PhasedInputClock::new(),
             downstream_watch: WatchSignal::new(),
             syntax_slot: IncSlot::new(),
             last_lsn: Lsn::default(),
@@ -386,101 +340,41 @@ impl BufferIncState {
         &self.syntax_slot
     }
 
-    /// 在 `StabilizeRev` 下收敛 Buffer 级共享摘要；同一 `rev` 内多个分屏窗口命中 `try_green(rev)` 直接零重算共享。
-    pub fn eval_shared(
-        &mut self,
-        rev: StabilizeRev,
-        snap: &BufferSnapshot,
-    ) -> MemoVal<Arc<BufferSyntaxSummary>> {
-        if snap.lsn != self.last_lsn {
-            self.last_lsn = snap.lsn;
-            self.input_watch.bump();
+    /// 写阶段提交归并后的 Buffer 最新 LSN：仅此唯一位置允许推进 `input_clock`。
+    #[inline]
+    fn commit_ingested_lsn(&mut self, lsn: Lsn, proof: &WriteProof) {
+        if lsn != self.last_lsn {
+            self.last_lsn = lsn;
+            self.input_clock.advance(proof);
         }
-        let dep = DepGuard::from_signal(self.input_watch.clone());
-        let mut pull = PullDemandInterp::<DepGuard, HostEffectReq, IncError<()>>::new(rev);
-        let c = Inc::<PullDemandInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+    }
 
-        let recomputed = AtomicBool::new(false);
-        let recomputed_ref = &recomputed;
+    /// 读阶段纯同步收敛 Buffer 级共享摘要（绝不在此推进任何输入时钟）；
+    /// 同一冻结轮次内多个分屏窗口命中 Green 直接零重算共享。
+    pub fn eval_shared(&mut self, snap: &BufferSnapshot) -> MemoVal<Arc<BufferSyntaxSummary>> {
         let buf_id = self.buffer_id;
         let lsn = snap.lsn;
         let total_bytes = snap.total_bytes();
         let total_chars = snap.total_chars();
-        let sig = pull.eval(c.memo(
-            &mut self.syntax_slot,
+        let (memo, recomputed) = self.syntax_slot.force_sync(
+            self.input_clock.lease(),
             |s: &Arc<BufferSyntaxSummary>| Some(s.content_digest),
-            move || {
-                c.depend(dep).map(move |()| {
-                    recomputed_ref.store(true, Ordering::Relaxed);
-                    let mut h = FxHasher::default();
-                    buf_id.0.hash(&mut h);
-                    lsn.get().hash(&mut h);
-                    total_bytes.hash(&mut h);
-                    total_chars.hash(&mut h);
-                    Arc::new(BufferSyntaxSummary {
-                        buffer_id: buf_id,
-                        lsn,
-                        total_bytes,
-                        total_chars,
-                        content_digest: h.finish(),
-                    })
+            || {
+                let mut h = FxHasher::default();
+                buf_id.0.hash(&mut h);
+                lsn.get().hash(&mut h);
+                total_bytes.hash(&mut h);
+                total_chars.hash(&mut h);
+                Arc::new(BufferSyntaxSummary {
+                    buffer_id: buf_id,
+                    lsn,
+                    total_bytes,
+                    total_chars,
+                    content_digest: h.finish(),
                 })
             },
-        ));
-        let memo = match sig {
-            IncSignal::Ready(m) => m,
-            other => {
-                // 防御性兜底：即使同 rev 内输入并发变化，也绝不在不可展开的求值线程内 panic 导致进程中止。
-                tracing::warn!(
-                    "BufferSyntaxSummary 同步求值意外中止，清理槽位并重试: {other:?}"
-                );
-                self.syntax_slot.drop_value_keep_cutoff();
-                let retry_dep = DepGuard::from_signal(self.input_watch.clone());
-                match pull.eval(c.memo(
-                    &mut self.syntax_slot,
-                    |s: &Arc<BufferSyntaxSummary>| Some(s.content_digest),
-                    move || {
-                        c.depend(retry_dep).map(move |()| {
-                            recomputed_ref.store(true, Ordering::Relaxed);
-                            let mut h = FxHasher::default();
-                            buf_id.0.hash(&mut h);
-                            lsn.get().hash(&mut h);
-                            total_bytes.hash(&mut h);
-                            total_chars.hash(&mut h);
-                            Arc::new(BufferSyntaxSummary {
-                                buffer_id: buf_id,
-                                lsn,
-                                total_bytes,
-                                total_chars,
-                                content_digest: h.finish(),
-                            })
-                        })
-                    },
-                )) {
-                    IncSignal::Ready(m) => m,
-                    _ => {
-                        recomputed.store(true, Ordering::Relaxed);
-                        let mut h = FxHasher::default();
-                        buf_id.0.hash(&mut h);
-                        lsn.get().hash(&mut h);
-                        total_bytes.hash(&mut h);
-                        total_chars.hash(&mut h);
-                        MemoVal {
-                            value: Arc::new(BufferSyntaxSummary {
-                                buffer_id: buf_id,
-                                lsn,
-                                total_bytes,
-                                total_chars,
-                                content_digest: h.finish(),
-                            }),
-                            changed: true,
-                            epoch: self.syntax_slot.changed_epoch(),
-                        }
-                    }
-                }
-            }
-        };
-        if recomputed.load(Ordering::Relaxed) {
+        );
+        if recomputed {
             self.recomputes += 1;
             if memo.changed {
                 self.downstream_watch.bump();
@@ -1043,10 +937,238 @@ where
 // 3. 顶层宿主 `WindowManager`（三桶托管 × 策略路由 × 主循环信箱桥接）
 // ============================================================================
 
+/// 绑定到唯一名义轮次品牌 `'id` 的共享桶依赖包：
+/// 编译器保证它只能喂给同一 `'id` 的 [`ReadCap<'wm, 'id>`]，绝不能跨轮次混用或逃逸出稳定化作用域。
+#[derive(Clone, Debug)]
+pub struct BrandedSharedDeps<'id> {
+    inner: SharedWindowDeps,
+    _brand: InvariantBrand<'id>,
+}
+
+impl<'id> BrandedSharedDeps<'id> {
+    #[inline]
+    pub fn deps(&self) -> &SharedWindowDeps {
+        &self.inner
+    }
+}
+
+/// 阶段 1：不可伪造、不可复制的独占写阶段能力（Affine Write Capability）。
+///
+/// 不变量：
+/// 1. 仅此态允许登记窗口快照与推进局部 [`PhasedInputClock`]；
+/// 2. 同帧多个窗口若指向同一 Buffer 且携带不同 LSN，自动按最高 LSN 归并；
+/// 3. 禁止在写阶段执行任何增量求值，必须通过 [`Self::advance_with`] 按值消费并推进进入 [`ReadCap`]。
+pub struct WriteCap<'wm> {
+    wm: &'wm mut WindowManager,
+    frame_input: FrameSharedInput,
+    staged_windows: Vec<(WindowId, WindowEvalInput)>,
+    staged_buffers: FxHashMap<BufferId, BufferSnapshot>,
+}
+
+impl<'wm> WriteCap<'wm> {
+    /// 登记一个窗口的本帧输入快照，同时按 `BufferId` 预归并到最高 LSN。
+    pub fn ingest_window(&mut self, wid: WindowId, input: WindowEvalInput) {
+        self.staged_buffers
+            .entry(input.buffer_id)
+            .and_modify(|prev| {
+                if input.snap.lsn > prev.lsn {
+                    *prev = input.snap.clone();
+                }
+            })
+            .or_insert_with(|| input.snap.clone());
+        self.staged_windows.push((wid, input));
+    }
+
+    /// 写阶段标脏 Frame 级 face 输入。
+    #[inline]
+    pub fn notify_frame_face_changed(&mut self, frame_id: FrameId) {
+        let proof = WriteProof(());
+        self.wm
+            .ensure_frame(frame_id)
+            .mark_face_input_dirty_with_proof(&proof);
+    }
+
+    /// 写阶段触发活跃 face `P0` 抢占。
+    #[inline]
+    pub fn notify_frame_active_face_preempt(&mut self, frame_id: FrameId) {
+        let proof = WriteProof(());
+        self.wm
+            .ensure_frame(frame_id)
+            .preempt_active_faces_with_proof(&proof);
+    }
+
+    /// 写阶段标脏 Frame 级显示变量输入。
+    #[inline]
+    pub fn notify_frame_display_vars_changed(&mut self, frame_id: FrameId) {
+        let proof = WriteProof(());
+        self.wm
+            .ensure_frame(frame_id)
+            .mark_display_vars_dirty_with_proof(&proof);
+    }
+
+    /// 唯一推进门禁（消费 `self`）：
+    /// 1. 在写证明保护下一次性提交全部变更 Buffer 的最高 LSN；
+    /// 2. 单调推进根 [`RevClock`]（立即自动失效所有历史 [`RevLease`]）；
+    /// 3. 通过 Rank-2 `generativity`（`for<'id>`）签发全新不可逃逸的名义能力 [`ReadCap<'wm, 'id>`]。
+    pub fn advance_with<R>(self, f: impl for<'id> FnOnce(ReadCap<'wm, 'id>) -> R) -> R {
+        let proof = WriteProof(());
+        for (&bid, snap) in &self.staged_buffers {
+            self.wm
+                .ensure_buffer(bid)
+                .commit_ingested_lsn(snap.lsn, &proof);
+        }
+        let Self {
+            wm,
+            frame_input,
+            staged_windows,
+            staged_buffers,
+        } = self;
+        RevClock::advance_with_state(
+            wm,
+            |wm| wm.inner.clock_mut(),
+            move |wm, rev_cap| {
+                f(ReadCap {
+                    wm,
+                    rev_cap,
+                    frame_input,
+                    staged_windows,
+                    staged_buffers,
+                })
+            },
+        )
+    }
+}
+
+/// 阶段 2：不可伪造、不可复制的只读稳定化能力（Affine Nominal Read Capability）。
+///
+/// 不变量：
+/// 1. 存活期间所有同步冻结输入已锁定，不再暴露任何 `bump` / `ingest` 方法；
+/// 2. 携带严格不变的名义品牌 `'id`，签发的 [`BrandedSharedDeps<'id>`] 绝不可跨轮次串台；
+/// 3. 调用 [`Self::unlock_write`] 按值消费自身后，旧 `'id` 在编译期立即死亡，且全局时钟推进令所有旧 [`RevLease`] 运行期自动失效。
+pub struct ReadCap<'wm, 'id> {
+    wm: &'wm mut WindowManager,
+    rev_cap: RevCap<'id>,
+    frame_input: FrameSharedInput,
+    staged_windows: Vec<(WindowId, WindowEvalInput)>,
+    staged_buffers: FxHashMap<BufferId, BufferSnapshot>,
+}
+
+impl<'wm, 'id> ReadCap<'wm, 'id> {
+    /// 铸造绑定到当前轮次的自失效租约（推进后自动 `!is_live()`）。
+    #[inline]
+    pub fn lease(&self) -> RevLease {
+        self.rev_cap.lease()
+    }
+
+    /// 当前只读轮次序号。
+    #[inline]
+    pub fn rev_id(&self) -> RevId {
+        self.rev_cap.rev_id()
+    }
+
+    /// 当前名义品牌见证。
+    #[inline]
+    pub fn brand(&self) -> InvariantBrand<'id> {
+        self.rev_cap.brand()
+    }
+
+    /// 按值消费当前 [`ReadCap<'wm, 'id>`] 交回写权：
+    /// 旧 `'id` 能力在编译期立刻死亡，同时推进全局时钟令全部已派发出的 `'id` 租约原子失效！
+    pub fn unlock_write(self) -> WriteCap<'wm> {
+        self.wm.inner.invalidate_rev();
+        WriteCap {
+            wm: self.wm,
+            frame_input: self.frame_input,
+            staged_windows: Vec::new(),
+            staged_buffers: FxHashMap::default(),
+        }
+    }
+
+    /// 在当前冻结轮次 `'id` 下收敛只读共享桶依赖（零 `bump`、零分配、永不中止）。
+    pub fn eval_shared(
+        &mut self,
+        frame_id: FrameId,
+        buffer_id: BufferId,
+        fallback_snap: &BufferSnapshot,
+    ) -> BrandedSharedDeps<'id> {
+        let snap = self
+            .staged_buffers
+            .get(&buffer_id)
+            .unwrap_or(fallback_snap);
+        let inner = self
+            .wm
+            .eval_shared_deps_frozen(frame_id, &self.frame_input, buffer_id, snap);
+        BrandedSharedDeps {
+            inner,
+            _brand: self.rev_cap.brand(),
+        }
+    }
+
+    /// 在冻结轮次 `'id` 下以可插拔时钟求值单个预算窗口（要求传入同品牌 [`BrandedSharedDeps<'id>`]）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_window_budgeted_with_clock<C: ConcClock>(
+        &mut self,
+        window_id: WindowId,
+        input: &WindowEvalInput,
+        shared: &BrandedSharedDeps<'id>,
+        wall_now: Instant,
+        budget_deadline: C::Time,
+        clock: Arc<C>,
+    ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
+        let rev_lease = self.rev_cap.lease();
+        self.wm.eval_window_budgeted_in_frozen_rev(
+            rev_lease,
+            window_id,
+            input,
+            &shared.inner,
+            wall_now,
+            budget_deadline,
+            clock,
+        )
+    }
+
+    /// 在冻结轮次 `'id` 下一次性收敛全部已登记窗口，返回无品牌纯业务结果。
+    pub fn eval_all(
+        mut self,
+        now: Instant,
+        budget: Duration,
+    ) -> Vec<(WindowId, IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>>)> {
+        let clock = Arc::new(SystemClock);
+        let deadline = now + budget;
+        let staged = core::mem::take(&mut self.staged_windows);
+        let mut out = Vec::with_capacity(staged.len());
+        for (wid, input) in staged {
+            let shared = self.eval_shared(input.frame_id, input.buffer_id, &input.snap);
+            let sig = self.eval_window_budgeted_with_clock(
+                wid,
+                &input,
+                &shared,
+                now,
+                deadline,
+                Arc::clone(&clock),
+            );
+            out.push((wid, sig));
+        }
+        out
+    }
+
+    /// 在冻结轮次 `'id` 下对单窗执行强同步查询（`ImmediateInterp`）。
+    pub fn query_window_sync(
+        &mut self,
+        window_id: WindowId,
+        input: &WindowEvalInput,
+        shared: &BrandedSharedDeps<'id>,
+    ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
+        let rev_lease = self.rev_cap.lease();
+        self.wm
+            .query_window_sync_in_frozen_rev(rev_lease, window_id, input, &shared.inner)
+    }
+}
+
 /// 顶层长生命周期增量窗口状态宿主（特化自 [`IncrementalWindowManager`]）。
 ///
 /// 职责边界：
-/// - 统一托管 Frame / Buffer / Window 三桶状态、解释器私有 [`FlightScope`]、单调 `StabilizeRev` 与后台 `ChunkExecutor`；
+/// - 统一托管 Frame / Buffer / Window 三桶状态、解释器私有 [`FlightScope`]、单调 [`RevClock`] 与后台 `ChunkExecutor`；
 /// - 自身**不实现 `ReflectAlgebra`**，按调用场景实例化不同策略解释器驱动同一份 [`window_pipeline`]；
 /// - 自动把后台 `ViewReady` 与 `IncAbort::Effect` 桥接到 Phase C3 的 [`IncrementalWaitMailbox`]。
 pub struct WindowManager {
@@ -1154,9 +1276,39 @@ impl WindowManager {
             .total_cancelled_for_tag(window_work_tag(window_id))
     }
 
+    /// 当前最新只读轮次序号。
     #[inline]
-    pub fn current_rev(&self) -> StabilizeRev {
-        self.inner.current_rev()
+    pub fn current_rev_id(&self) -> RevId {
+        self.inner.current_rev_id()
+    }
+
+    /// 读取当前最新活跃轮次的自失效租约。
+    #[inline]
+    pub fn current_rev_lease(&self) -> RevLease {
+        self.inner.current_rev_lease()
+    }
+
+    /// 进入独占写阶段（立即令所有上一轮 [`RevLease`] 原子失效），返回 [`WriteCap`]。
+    #[inline]
+    pub fn begin_write(&mut self, frame_input: FrameSharedInput) -> WriteCap<'_> {
+        self.inner.invalidate_rev();
+        WriteCap {
+            wm: self,
+            frame_input,
+            staged_windows: Vec::new(),
+            staged_buffers: FxHashMap::default(),
+        }
+    }
+
+    /// 便捷写-推-读闭包入口：进入写阶段并在推进后通过 Rank-2 名义能力执行稳定化求值。
+    #[inline]
+    pub fn with_write<R>(
+        &mut self,
+        frame_input: FrameSharedInput,
+        f: impl FnOnce(WriteCap<'_>) -> R,
+    ) -> R {
+        let cap = self.begin_write(frame_input);
+        f(cap)
     }
 
     /// 暴露 `P1 UserInput` 抢占原子标志（供主循环输入到达时置位，即刻中止低优 `CoalescedBgInterp` 预热）。
@@ -1318,10 +1470,9 @@ impl WindowManager {
         }
     }
 
-    /// 在给定 `rev` 下收敛指定 `(frame_id, buffer_id)` 共享桶，返回供多窗共享的只读 [`SharedWindowDeps`]。
-    pub fn eval_shared_deps(
+    /// 在冻结的稳定化读阶段收敛指定 `(frame_id, buffer_id)` 共享桶（绝不推进任何输入时钟）。
+    fn eval_shared_deps_frozen(
         &mut self,
-        rev: StabilizeRev,
         frame_id: FrameId,
         frame_input: &FrameSharedInput,
         buffer_id: BufferId,
@@ -1329,7 +1480,7 @@ impl WindowManager {
     ) -> SharedWindowDeps {
         let (face_summary, display_vars, face_dep, vars_dep, active_face_preempt_dep) = {
             let f = self.ensure_frame(frame_id);
-            let (fm, vm) = f.eval_shared(rev, frame_input);
+            let (fm, vm) = f.eval_shared(frame_input);
             (
                 fm,
                 vm,
@@ -1340,7 +1491,7 @@ impl WindowManager {
         };
         let (syntax_summary, buffer_dep) = {
             let b = self.ensure_buffer(buffer_id);
-            let sm = b.eval_shared(rev, snap);
+            let sm = b.eval_shared(snap);
             (sm, DepGuard::from_signal(b.downstream_signal()))
         };
         SharedWindowDeps {
@@ -1356,6 +1507,20 @@ impl WindowManager {
         }
     }
 
+    /// 便捷共享桶收敛入口（单次写-推-读收敛指定 `(frame_id, buffer_id)`，返回只读 [`SharedWindowDeps`]）。
+    pub fn eval_shared_deps(
+        &mut self,
+        frame_id: FrameId,
+        frame_input: &FrameSharedInput,
+        buffer_id: BufferId,
+        snap: &BufferSnapshot,
+    ) -> SharedWindowDeps {
+        let proof = WriteProof(());
+        self.ensure_buffer(buffer_id)
+            .commit_ingested_lsn(snap.lsn, &proof);
+        self.eval_shared_deps_frozen(frame_id, frame_input, buffer_id, snap)
+    }
+
     fn forward_host_effect_if_needed(
         &self,
         buffer_id: BufferId,
@@ -1368,11 +1533,7 @@ impl WindowManager {
         }
     }
 
-    /// 入口 1：交互渲染帧单窗求值（合帧门控 + `BudgetedFrameInterp`）。
-    ///
-    /// - 处于 16ms 合帧窗内的高频刷屏窗直接复读旧帧快照（0 重算、0 Rayon 派发）；
-    /// - 合帧到期或交互编辑窗当场挂载 [`BudgetedFrameInterp`] 求值 [`window_pipeline`]；
-    /// - 若产出 `NeedHostEffect` 自动透传至主循环 [`IncrementalWaitMailbox`]。
+    /// 入口 1：交互渲染帧单窗求值（经 `WriteCap → advance_with → ReadCap` 驱动合帧门控 + `BudgetedFrameInterp`）。
     pub fn eval_window_budgeted(
         &mut self,
         window_id: WindowId,
@@ -1381,9 +1542,7 @@ impl WindowManager {
         now: Instant,
         budget: Duration,
     ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
-        let rev = self.inner.next_rev();
-        self.eval_window_budgeted_with_rev_and_clock(
-            rev,
+        self.eval_window_budgeted_with_clock(
             window_id,
             frame_input,
             input,
@@ -1395,12 +1554,37 @@ impl WindowManager {
 
     /// 带可插拔时钟 [`ConcClock`] 的预算帧求值入口（便于确定性测试注入虚拟同拍竞争时钟，复用 100% 生产逻辑）。
     #[allow(clippy::too_many_arguments)]
-    pub fn eval_window_budgeted_with_rev_and_clock<C: ConcClock>(
+    pub fn eval_window_budgeted_with_clock<C: ConcClock>(
         &mut self,
-        rev: StabilizeRev,
         window_id: WindowId,
         frame_input: &FrameSharedInput,
         input: &WindowEvalInput,
+        wall_now: Instant,
+        budget_deadline: C::Time,
+        clock: Arc<C>,
+    ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
+        let mut write = self.begin_write(frame_input.clone());
+        write.ingest_window(window_id, input.clone());
+        write.advance_with(|mut read| {
+            let shared = read.eval_shared(input.frame_id, input.buffer_id, &input.snap);
+            read.eval_window_budgeted_with_clock(
+                window_id,
+                input,
+                &shared,
+                wall_now,
+                budget_deadline,
+                clock,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_window_budgeted_in_frozen_rev<C: ConcClock>(
+        &mut self,
+        rev_lease: RevLease,
+        window_id: WindowId,
+        input: &WindowEvalInput,
+        shared: &SharedWindowDeps,
         wall_now: Instant,
         budget_deadline: C::Time,
         clock: Arc<C>,
@@ -1425,26 +1609,16 @@ impl WindowManager {
             }
         }
 
-        // 2. 先在 Frame / Buffer 共享桶收敛只读共享摘要。
-        let shared = self.eval_shared_deps(
-            rev,
-            input.frame_id,
-            frame_input,
-            input.buffer_id,
-            &input.snap,
-        );
         let wake = self.wake_for_buffer(input.buffer_id);
         let exec = Arc::clone(&self.executor);
 
-        // 3. 当场实例化短命 `BudgetedFrameInterp` 求值同一份 `window_pipeline`。
-        // 同步试等期先关闭外部主循环唤醒，仅当超时退化为 `Degraded { in_flight: true }` 时才武装，
-        // 彻底避免 1ms 内已收敛 `Ready` 的帧触发多余 `IncrementalViewReady` 重绘，也消除双发唤醒。
+        // 2. 当场实例化短命 `BudgetedFrameInterp` 求值同一份 `window_pipeline`。
         let win_tag = window_work_tag(window_id);
         let win = self.inner.window_mut(&window_id).expect("window exists");
         win.bg_wake_armed.store(false, Ordering::SeqCst);
         win.stats.frame_evals += 1;
         let (working_seed, fast_candidate) = win.prepare_for_eval(input, &mut self.flight);
-        let was_green = win.body_slot.try_green(rev).is_some();
+        let was_green = win.body_slot.try_green().is_some();
         let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
         let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
         let max_blocks = win.sync_fast_path_max_blocks;
@@ -1452,7 +1626,7 @@ impl WindowManager {
         self.flight.restrict_next_scope_to(&[win_tag]);
         let sig = {
             let mut interp = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>, C>::new(
-                rev,
+                rev_lease,
                 budget_deadline,
                 exec,
                 &mut self.flight,
@@ -1463,7 +1637,7 @@ impl WindowManager {
                 &mut win.body_slot,
                 &mut win.chrome_slot,
                 WindowPipelineArgs {
-                    shared: &shared,
+                    shared,
                     work_tag: win_tag,
                     working_seed,
                     demand: input.demand,
@@ -1493,7 +1667,8 @@ impl WindowManager {
         sig
     }
 
-    /// 入口 1b：整帧多窗口批量求值（同一 `StabilizeRev` 下同 Buffer 多分屏自动共享 Buffer 桶，空间轴同帧异策略）。
+    /// 入口 1b：整帧多窗口批量求值（写阶段统一按 `BufferId` 归并最高 LSN 并一次性 `bump`，
+    /// 随后推进至冻结名义品牌 `ReadCap<'_, 'id>` 批量求值，彻底杜绝同轮次中途修改输入）。
     pub fn eval_frame(
         &mut self,
         frame_input: &FrameSharedInput,
@@ -1501,36 +1676,38 @@ impl WindowManager {
         now: Instant,
         budget: Duration,
     ) -> Vec<(WindowId, IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>>)> {
-        let rev = self.inner.next_rev();
-        let clock = Arc::new(SystemClock);
-        let deadline = now + budget;
-        let mut out = Vec::with_capacity(windows.len());
+        let mut write = self.begin_write(frame_input.clone());
         for (wid, input) in windows {
-            let sig = self.eval_window_budgeted_with_rev_and_clock(
-                rev,
-                *wid,
-                frame_input,
-                input,
-                now,
-                deadline,
-                Arc::clone(&clock),
-            );
-            out.push((*wid, sig));
+            write.ingest_window(*wid, input.clone());
         }
-        out
+        write.advance_with(|read| read.eval_all(now, budget))
     }
 
     /// 入口 2：突发 Elisp 强同步查询（`(posn-at-point)` / `(window-end)`）。
     ///
     /// - 无条件穿透 16ms 合帧窗；
-    /// - 当场挂载 [`ImmediateInterp`] 驱动同一份 [`window_pipeline`]，直接接管 `BodyParkSlot` 在途块（0 双发）。
+    /// - 经 `WriteCap → advance_with → ReadCap` 挂载 [`ImmediateInterp`] 驱动同一份 [`window_pipeline`]，直接接管在途块（0 双发）。
     pub fn query_window_sync(
         &mut self,
         window_id: WindowId,
         frame_input: &FrameSharedInput,
         input: &WindowEvalInput,
     ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
-        let rev = self.inner.next_rev();
+        let mut write = self.begin_write(frame_input.clone());
+        write.ingest_window(window_id, input.clone());
+        write.advance_with(|mut read| {
+            let shared = read.eval_shared(input.frame_id, input.buffer_id, &input.snap);
+            read.query_window_sync(window_id, input, &shared)
+        })
+    }
+
+    fn query_window_sync_in_frozen_rev(
+        &mut self,
+        rev_lease: RevLease,
+        window_id: WindowId,
+        input: &WindowEvalInput,
+        shared: &SharedWindowDeps,
+    ) -> IncSignal<WindowEvalOutput, HostEffectReq, IncError<()>> {
         self.ensure_window(
             window_id,
             input.frame_id,
@@ -1539,20 +1716,13 @@ impl WindowManager {
             input.ctx.clone(),
             input.demand,
         );
-        let shared = self.eval_shared_deps(
-            rev,
-            input.frame_id,
-            frame_input,
-            input.buffer_id,
-            &input.snap,
-        );
         let exec = Arc::clone(&self.executor);
         let win_tag = window_work_tag(window_id);
 
         let win = self.inner.window_mut(&window_id).expect("window exists");
         win.stats.sync_queries += 1;
         let (working_seed, fast_candidate) = win.prepare_for_eval(input, &mut self.flight);
-        let was_green = win.body_slot.try_green(rev).is_some();
+        let was_green = win.body_slot.try_green().is_some();
         let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
         let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
         let max_blocks = win.sync_fast_path_max_blocks;
@@ -1560,7 +1730,7 @@ impl WindowManager {
         self.flight.restrict_next_scope_to(&[win_tag]);
         let sig = {
             let mut interp = ImmediateInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                rev,
+                rev_lease,
                 exec,
                 &mut self.flight,
                 Arc::new(SystemClock),
@@ -1570,7 +1740,7 @@ impl WindowManager {
                 &mut win.body_slot,
                 &mut win.chrome_slot,
                 WindowPipelineArgs {
-                    shared: &shared,
+                    shared,
                     work_tag: win_tag,
                     working_seed,
                     demand: input.demand,
@@ -1590,10 +1760,7 @@ impl WindowManager {
         sig
     }
 
-    /// 入口 3：空闲多窗并行收割与预热（零 `RefCell` 借出互不相交的两个窗口，挂载 [`CoalescedBgInterp`]）。
-    ///
-    /// - 默认块量子 `quantum = 1` 公平轮转推进双窗，防止大文件 Window A 队头阻塞小窗 Window B；
-    /// - 监听 `input_preempt`（`P1 UserInput`）：用户敲键瞬间立刻 `Preempted(Cancelled)` 让核。
+    /// 入口 3：空闲多窗并行收割与预热（写阶段统一归并双窗 Buffer LSN，推进至冻结 [`ReadCap`] 后并行驱动 [`CoalescedBgInterp`]）。
     #[allow(clippy::too_many_arguments)]
     pub fn reap_and_prewarm_pair(
         &mut self,
@@ -1604,152 +1771,146 @@ impl WindowManager {
         frame_input: &FrameSharedInput,
         deadline: Option<Instant>,
     ) -> IncSignal<(WindowEvalOutput, WindowEvalOutput), HostEffectReq, IncError<()>> {
-        let rev = self.inner.next_rev();
-        self.ensure_window(
-            win_a_id,
-            input_a.frame_id,
-            input_a.buffer_id,
-            input_a.snap.clone(),
-            input_a.ctx.clone(),
-            input_a.demand,
-        );
-        self.ensure_window(
-            win_b_id,
-            input_b.frame_id,
-            input_b.buffer_id,
-            input_b.snap.clone(),
-            input_b.ctx.clone(),
-            input_b.demand,
-        );
-
-        let shared_a = self.eval_shared_deps(
-            rev,
-            input_a.frame_id,
-            frame_input,
-            input_a.buffer_id,
-            &input_a.snap,
-        );
-        let shared_b = self.eval_shared_deps(
-            rev,
-            input_b.frame_id,
-            frame_input,
-            input_b.buffer_id,
-            &input_b.snap,
-        );
-        let exec = Arc::clone(&self.executor);
-        let input_preempt = Arc::clone(&self.input_preempt);
-        let wake = self.wake_for_buffer(input_a.buffer_id);
-        let tag_a = window_work_tag(win_a_id);
-        let tag_b = window_work_tag(win_b_id);
-
-        let Some((win_a, win_b)) = self.inner.disjoint_windows_mut(&win_a_id, &win_b_id) else {
-            return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
-        };
-        win_a.stats.bg_prewarms += 1;
-        win_b.stats.bg_prewarms += 1;
-
-        let (seed_a, fast_a) = win_a.prepare_for_eval(input_a, &mut self.flight);
-        let was_green_a = win_a.body_slot.try_green(rev).is_some();
-        let body_dep_a = DepGuard::from_signal(win_a.body_input_watch.clone());
-        let chrome_dep_a = DepGuard::from_signal(win_a.chrome_input_watch.clone());
-        let max_a = win_a.sync_fast_path_max_blocks;
-
-        let (seed_b, fast_b) = win_b.prepare_for_eval(input_b, &mut self.flight);
-        let was_green_b = win_b.body_slot.try_green(rev).is_some();
-        let body_dep_b = DepGuard::from_signal(win_b.body_input_watch.clone());
-        let chrome_dep_b = DepGuard::from_signal(win_b.chrome_input_watch.clone());
-        let max_b = win_b.sync_fast_path_max_blocks;
-
-        self.flight.restrict_next_scope_to(&[tag_a, tag_b]);
-        let sig = {
-            let mut interp = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
-                rev,
-                deadline,
-                input_preempt,
-                exec,
-                &mut self.flight,
-                Arc::new(SystemClock),
-                wake,
+        let mut write = self.begin_write(frame_input.clone());
+        write.ingest_window(win_a_id, input_a.clone());
+        write.ingest_window(win_b_id, input_b.clone());
+        write.advance_with(|mut read| {
+            read.wm.ensure_window(
+                win_a_id,
+                input_a.frame_id,
+                input_a.buffer_id,
+                input_a.snap.clone(),
+                input_a.ctx.clone(),
+                input_a.demand,
             );
-            let c = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
-            let expr_a = window_pipeline(
-                &mut win_a.body_slot,
-                &mut win_a.chrome_slot,
-                WindowPipelineArgs {
-                    shared: &shared_a,
-                    work_tag: tag_a,
-                    working_seed: seed_a,
-                    demand: input_a.demand,
-                    point_byte: input_a.point_byte,
-                    point_line_1based: input_a.point_line_1based,
-                    modified: input_a.modified,
-                    fast_candidate: fast_a,
-                    sync_fast_path_max_blocks: max_a,
-                    body_input_dep: body_dep_a,
-                    chrome_input_dep: chrome_dep_a,
-                },
+            read.wm.ensure_window(
+                win_b_id,
+                input_b.frame_id,
+                input_b.buffer_id,
+                input_b.snap.clone(),
+                input_b.ctx.clone(),
+                input_b.demand,
             );
-            let expr_b = window_pipeline(
-                &mut win_b.body_slot,
-                &mut win_b.chrome_slot,
-                WindowPipelineArgs {
-                    shared: &shared_b,
-                    work_tag: tag_b,
-                    working_seed: seed_b,
-                    demand: input_b.demand,
-                    point_byte: input_b.point_byte,
-                    point_line_1based: input_b.point_line_1based,
-                    modified: input_b.modified,
-                    fast_candidate: fast_b,
-                    sync_fast_path_max_blocks: max_b,
-                    body_input_dep: body_dep_b,
-                    chrome_input_dep: chrome_dep_b,
-                },
-            );
-            interp.eval(c.join(expr_a, expr_b))
-        };
-        match &sig {
-            IncSignal::Ready((oa, ob)) => {
-                win_a.record_eval_signal(
-                    &IncSignal::Ready(oa.clone()),
-                    was_green_a,
-                    Some(Instant::now()),
+
+            let shared_a = read.eval_shared(input_a.frame_id, input_a.buffer_id, &input_a.snap);
+            let shared_b = read.eval_shared(input_b.frame_id, input_b.buffer_id, &input_b.snap);
+            let rev_lease = read.lease();
+            let wm = read.wm;
+            let exec = Arc::clone(&wm.executor);
+            let input_preempt = Arc::clone(&wm.input_preempt);
+            let wake = wm.wake_for_buffer(input_a.buffer_id);
+            let tag_a = window_work_tag(win_a_id);
+            let tag_b = window_work_tag(win_b_id);
+
+            let Some((win_a, win_b)) = wm.inner.disjoint_windows_mut(&win_a_id, &win_b_id) else {
+                return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
+            };
+            win_a.stats.bg_prewarms += 1;
+            win_b.stats.bg_prewarms += 1;
+
+            let (seed_a, fast_a) = win_a.prepare_for_eval(input_a, &mut wm.flight);
+            let was_green_a = win_a.body_slot.try_green().is_some();
+            let body_dep_a = DepGuard::from_signal(win_a.body_input_watch.clone());
+            let chrome_dep_a = DepGuard::from_signal(win_a.chrome_input_watch.clone());
+            let max_a = win_a.sync_fast_path_max_blocks;
+
+            let (seed_b, fast_b) = win_b.prepare_for_eval(input_b, &mut wm.flight);
+            let was_green_b = win_b.body_slot.try_green().is_some();
+            let body_dep_b = DepGuard::from_signal(win_b.body_input_watch.clone());
+            let chrome_dep_b = DepGuard::from_signal(win_b.chrome_input_watch.clone());
+            let max_b = win_b.sync_fast_path_max_blocks;
+
+            wm.flight.restrict_next_scope_to(&[tag_a, tag_b]);
+            let sig = {
+                let mut interp = CoalescedBgInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
+                    rev_lease,
+                    deadline,
+                    input_preempt,
+                    exec,
+                    &mut wm.flight,
+                    Arc::new(SystemClock),
+                    wake,
                 );
-                win_b.record_eval_signal(
-                    &IncSignal::Ready(ob.clone()),
-                    was_green_b,
-                    Some(Instant::now()),
-                );
-            }
-            IncSignal::Degraded {
-                value: Some((oa, ob)),
-                in_flight,
-            } => {
-                win_a.record_eval_signal(
-                    &IncSignal::Degraded {
-                        value: Some(oa.clone()),
-                        in_flight: *in_flight,
+                let c = Inc::<CoalescedBgInterp<DepGuard, HostEffectReq, IncError<()>>>::NEW;
+                let expr_a = window_pipeline(
+                    &mut win_a.body_slot,
+                    &mut win_a.chrome_slot,
+                    WindowPipelineArgs {
+                        shared: shared_a.deps(),
+                        work_tag: tag_a,
+                        working_seed: seed_a,
+                        demand: input_a.demand,
+                        point_byte: input_a.point_byte,
+                        point_line_1based: input_a.point_line_1based,
+                        modified: input_a.modified,
+                        fast_candidate: fast_a,
+                        sync_fast_path_max_blocks: max_a,
+                        body_input_dep: body_dep_a,
+                        chrome_input_dep: chrome_dep_a,
                     },
-                    was_green_a,
-                    Some(Instant::now()),
                 );
-                win_b.record_eval_signal(
-                    &IncSignal::Degraded {
-                        value: Some(ob.clone()),
-                        in_flight: *in_flight,
+                let expr_b = window_pipeline(
+                    &mut win_b.body_slot,
+                    &mut win_b.chrome_slot,
+                    WindowPipelineArgs {
+                        shared: shared_b.deps(),
+                        work_tag: tag_b,
+                        working_seed: seed_b,
+                        demand: input_b.demand,
+                        point_byte: input_b.point_byte,
+                        point_line_1based: input_b.point_line_1based,
+                        modified: input_b.modified,
+                        fast_candidate: fast_b,
+                        sync_fast_path_max_blocks: max_b,
+                        body_input_dep: body_dep_b,
+                        chrome_input_dep: chrome_dep_b,
                     },
-                    was_green_b,
-                    Some(Instant::now()),
                 );
-            }
-            IncSignal::Abort(IncAbort::Effect(req)) => {
-                if let Some(mb) = &self.mailbox {
-                    mb.push_host_effect(input_a.buffer_id, *req);
+                interp.eval(c.join(expr_a, expr_b))
+            };
+            match &sig {
+                IncSignal::Ready((oa, ob)) => {
+                    win_a.record_eval_signal(
+                        &IncSignal::Ready(oa.clone()),
+                        was_green_a,
+                        Some(Instant::now()),
+                    );
+                    win_b.record_eval_signal(
+                        &IncSignal::Ready(ob.clone()),
+                        was_green_b,
+                        Some(Instant::now()),
+                    );
                 }
+                IncSignal::Degraded {
+                    value: Some((oa, ob)),
+                    in_flight,
+                } => {
+                    win_a.record_eval_signal(
+                        &IncSignal::Degraded {
+                            value: Some(oa.clone()),
+                            in_flight: *in_flight,
+                        },
+                        was_green_a,
+                        Some(Instant::now()),
+                    );
+                    win_b.record_eval_signal(
+                        &IncSignal::Degraded {
+                            value: Some(ob.clone()),
+                            in_flight: *in_flight,
+                        },
+                        was_green_b,
+                        Some(Instant::now()),
+                    );
+                }
+                IncSignal::Abort(IncAbort::Effect(req)) => {
+                    if let Some(mb) = &wm.mailbox {
+                        mb.push_host_effect(input_a.buffer_id, *req);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        sig
+            sig
+        })
     }
 
     fn reap_window_from_flight(win: &mut WindowIncState, flight: &mut FlightScope) -> usize {
@@ -1805,46 +1966,43 @@ impl WindowManager {
         frame_input: &FrameSharedInput,
         input: &WindowEvalInput,
     ) -> ExplainNode {
-        let rev = self.inner.next_rev();
-        self.ensure_window(
-            window_id,
-            input.frame_id,
-            input.buffer_id,
-            input.snap.clone(),
-            input.ctx.clone(),
-            input.demand,
-        );
-        let shared = self.eval_shared_deps(
-            rev,
-            input.frame_id,
-            frame_input,
-            input.buffer_id,
-            &input.snap,
-        );
-        let win_tag = window_work_tag(window_id);
-        let win = self.inner.window_mut(&window_id).expect("window exists");
-        let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
-        let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
-        let max_blocks = win.sync_fast_path_max_blocks;
-        let working_seed = win.working_body.clone();
-        let expr = window_pipeline::<StaticExplain<DepGuard, HostEffectReq, IncError<()>>>(
-            &mut win.body_slot,
-            &mut win.chrome_slot,
-            WindowPipelineArgs {
-                shared: &shared,
-                work_tag: win_tag,
-                working_seed,
-                demand: input.demand,
-                point_byte: input.point_byte,
-                point_line_1based: input.point_line_1based,
-                modified: input.modified,
-                fast_candidate: None,
-                sync_fast_path_max_blocks: max_blocks,
-                body_input_dep,
-                chrome_input_dep,
-            },
-        );
-        StaticExplain::<DepGuard, HostEffectReq, IncError<()>>::explain(expr)
+        let mut write = self.begin_write(frame_input.clone());
+        write.ingest_window(window_id, input.clone());
+        write.advance_with(|mut read| {
+            read.wm.ensure_window(
+                window_id,
+                input.frame_id,
+                input.buffer_id,
+                input.snap.clone(),
+                input.ctx.clone(),
+                input.demand,
+            );
+            let shared = read.eval_shared(input.frame_id, input.buffer_id, &input.snap);
+            let win_tag = window_work_tag(window_id);
+            let win = read.wm.inner.window_mut(&window_id).expect("window exists");
+            let body_input_dep = DepGuard::from_signal(win.body_input_watch.clone());
+            let chrome_input_dep = DepGuard::from_signal(win.chrome_input_watch.clone());
+            let max_blocks = win.sync_fast_path_max_blocks;
+            let working_seed = win.working_body.clone();
+            let expr = window_pipeline::<StaticExplain<DepGuard, HostEffectReq, IncError<()>>>(
+                &mut win.body_slot,
+                &mut win.chrome_slot,
+                WindowPipelineArgs {
+                    shared: shared.deps(),
+                    work_tag: win_tag,
+                    working_seed,
+                    demand: input.demand,
+                    point_byte: input.point_byte,
+                    point_line_1based: input.point_line_1based,
+                    modified: input.modified,
+                    fast_candidate: None,
+                    sync_fast_path_max_blocks: max_blocks,
+                    body_input_dep,
+                    chrome_input_dep,
+                },
+            );
+            StaticExplain::<DepGuard, HostEffectReq, IncError<()>>::explain(expr)
+        })
     }
 
     /// 入口 4：GC 标记前一键弃根（遍历三桶全部槽位释放过期强引用，完整保留无 GC 根 `cutoff_key`）。
@@ -2421,9 +2579,7 @@ mod tests {
             base_ctx_a.clone(),
             vp_t5,
         );
-        let rev_t5 = wm_t5.inner.next_rev();
-        let sig_t5 = wm_t5.eval_window_budgeted_with_rev_and_clock(
-            rev_t5,
+        let sig_t5 = wm_t5.eval_window_budgeted_with_clock(
             win_a,
             &frame_input,
             &in_t5,
@@ -2604,7 +2760,7 @@ mod tests {
         assert_eq!(
             wm.buffer(buf_id).unwrap().recomputes,
             1,
-            "同一 Buffer 在两个分屏窗口中打开，同一 StabilizeRev 下 BufferIncState 必须仅算 1 次"
+            "同一 Buffer 在两个分屏窗口中打开，同一帧 RevLease 下 BufferIncState 必须仅算 1 次"
         );
 
         // 为 win_1 挂阻塞门栓并进入 Degraded（留下在途块），然后调用 retain_live_windows 关闭 win_1 -> 零泄漏！
@@ -2836,7 +2992,7 @@ mod tests {
         );
     }
 
-    /// 回归测试：同一帧（共享同一 `StabilizeRev`）内两个窗口指向同一 Buffer，
+    /// 回归测试：同一帧（共享同一 `RevLease`）内两个窗口指向同一 Buffer，
     /// 且第二个窗口快照在帧内钩子/fontify 修改缓冲后采集（`snap.lsn` 递增）时，
     /// `BufferIncState::eval_shared` 不得因 `try_green(rev)` 返回失效依赖而触发 `Abort(Preempted(Cancelled))` panic。
     #[test]
@@ -2889,25 +3045,60 @@ mod tests {
             "win2 在同 rev LSN 推进后应正常 Ready 而非 panic，实际: {:?}",
             results[1].1
         );
-
-        // 同时验证 FrameIncState 在同 rev 内 face/vars 被标脏后仍可安全重算不 panic
-        let same_rev = wm.current_rev();
-        wm.notify_frame_face_changed(frame_id);
-        wm.notify_frame_display_vars_changed(frame_id);
-        let snap_latest = ctx.edit.buffers.get(buf_id).unwrap().capture_snapshot();
-        let shared = wm.eval_shared_deps(
-            same_rev,
-            frame_id,
-            &FrameSharedInput {
-                active_faces_hash: 0xBEEF,
-                active_face_count: 2,
-                total_face_entries: 10,
-                display_vars_hash: 0xCAFE,
-            },
-            buf_id,
-            &snap_latest,
+        // WriteCap 预归并同一 Buffer 的两窗 LSN：BufferIncState 整帧仅重算 1 次而非 2 次！
+        assert_eq!(
+            wm.buffer(buf_id).unwrap().recomputes,
+            1,
+            "WriteCap 预归并应使同帧双窗共享 BufferIncState 仅重算 1 次"
         );
-        assert_eq!(shared.face_summary.value.active_faces_hash, 0xBEEF);
-        assert_eq!(shared.display_vars.value.display_vars_hash, 0xCAFE);
+
+        // 验证 WriteCap <-> ReadCap<'wm, 'id> 线性推进与 unlock_write 自动失效旧 RevLease
+        let snap_latest = ctx.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let (lease1_alive_before, lease1_alive_after, lease2_alive, shared2_face, shared2_vars) =
+            wm.with_write(FrameSharedInput::default(), |mut w1| {
+                w1.ingest_window(win1, WindowEvalInput::capture_from_buffer(
+                    frame_id,
+                    ctx.edit.buffers.get(buf_id).unwrap(),
+                    Lsn::default(),
+                    BodyLayoutContext {
+                        window_id: win1.0,
+                        ..BodyLayoutContext::default()
+                    },
+                    TreeDemand::Full,
+                ));
+                w1.advance_with(|r1| {
+                    let l1 = r1.lease();
+                    let alive_before = l1.is_live();
+                    // 按值消费 r1 -> 回到 WriteCap，旧 RevLease 立即自动失效！
+                    let mut w2 = r1.unlock_write();
+                    let alive_after = l1.is_live();
+                    w2.notify_frame_face_changed(frame_id);
+                    w2.notify_frame_display_vars_changed(frame_id);
+                    w2.advance_with(|mut r2| {
+                        let l2 = r2.lease();
+                        r2.wm
+                            .ensure_frame(frame_id)
+                            .eval_shared(&FrameSharedInput {
+                                active_faces_hash: 0xBEEF,
+                                active_face_count: 2,
+                                total_face_entries: 10,
+                                display_vars_hash: 0xCAFE,
+                            });
+                        let s = r2.eval_shared(frame_id, buf_id, &snap_latest);
+                        (
+                            alive_before,
+                            alive_after,
+                            l2.is_live(),
+                            s.deps().face_summary.value.active_faces_hash,
+                            s.deps().display_vars.value.display_vars_hash,
+                        )
+                    })
+                })
+            });
+        assert!(lease1_alive_before, "推进前 r1 租约应处于活体");
+        assert!(!lease1_alive_after, "unlock_write 后旧 r1 租约必须自动失效");
+        assert!(lease2_alive, "新 r2 租约应处于活体");
+        assert_eq!(shared2_face, 0xBEEF);
+        assert_eq!(shared2_vars, 0xCAFE);
     }
 }
