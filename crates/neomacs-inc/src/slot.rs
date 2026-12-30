@@ -64,14 +64,15 @@ impl<T, D: DepToken, K> IncSlot<T, D, K> {
         }
     }
 
-    /// 99% Green 快路径（带 `rev` 短路）：纯原子读、零分配、零闭包。
+    /// 99% Green 快路径（纯原子读、零分配、零闭包）。
+    ///
+    /// 注意：即使 `self.verified_rev == rev`，仍必须验证全部 `deps` 依然有效——
+    /// 同一 `StabilizeRev` 内上游依赖若已被 `bump`（如单帧内两窗先后拍到同一缓冲的新旧 LSN），
+    /// 绝不可跳过 `DepToken::is_valid()` 返回携带已失效依赖的旧缓存，否则会污染上层并触发误 `Cancelled`。
     #[inline]
-    pub fn try_green(&self, rev: StabilizeRev) -> Option<(&T, u64, &[D])> {
+    pub fn try_green(&self, _rev: StabilizeRev) -> Option<(&T, u64, &[D])> {
         let val = self.value.as_ref()?;
         let deps = self.deps.as_ref()?;
-        if self.verified_rev == rev && rev.0 != 0 {
-            return Some((val, self.changed_epoch, deps.as_slice()));
-        }
         if deps.iter().all(DepToken::is_valid) {
             return Some((val, self.changed_epoch, deps.as_slice()));
         }
@@ -87,6 +88,12 @@ impl<T, D: DepToken, K> IncSlot<T, D, K> {
             return Some((val, self.changed_epoch, deps.as_slice()));
         }
         None
+    }
+
+    /// 最近一次已验证或提交的稳定化轮次。
+    #[inline]
+    pub fn verified_rev(&self) -> StabilizeRev {
+        self.verified_rev
     }
 
     /// 只读查看当前缓存值（含已过期旧视图基准，供 `try_wal`、`Degraded` 降级帧或 `CachedExplain` 使用）。

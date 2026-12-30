@@ -1814,3 +1814,62 @@ fn e2e_window_manager_three_buckets_flight_scope_and_raii_cleanup() {
     assert_eq!(hooks_a.count(0), 0);
     assert_eq!(hooks_a.cancelled_in_worker.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn same_rev_dep_invalidation_recomputes_instead_of_returning_stale_cancelled() {
+    let dep_src = AtomicDepSource::new();
+    let mut slot: IncSlot<u32, AtomicDepToken, u32> = IncSlot::new();
+    let rev = StabilizeRev(7);
+
+    // 1. 同 rev 首次求值并提交（verified_rev = 7, deps = [gen=0]）
+    let mut pull1 = Pull::new(rev);
+    let c1 = pull1.dsl();
+    let d1 = dep_src.token();
+    let sig1 = pull1.eval(c1.memo(&mut slot, |v| Some(*v), move || {
+        c1.depend(d1).map(|()| 10u32)
+    }));
+    assert!(matches!(sig1, IncSignal::Ready(ref m) if m.value == 10 && m.changed));
+
+    // 2. 同一 StabilizeRev 内上游依赖发生 bump（模拟同帧多窗先后拍到同一 Buffer 的不同 LSN）
+    dep_src.bump();
+
+    // try_green(rev) 绝不可因 verified_rev == rev 而无视已失效的 DepToken 返回旧缓存！
+    assert!(
+        slot.try_green(rev).is_none(),
+        "依赖已失效时，即使 verified_rev == rev，try_green 也必须未命中"
+    );
+
+    // 3. 同一 rev 下再次用 PullDemandInterp 求值必须干净重算返回 Ready(20)，绝不可报 Cancelled！
+    let mut pull2 = Pull::new(rev);
+    let c2 = pull2.dsl();
+    let d2 = dep_src.token();
+    let sig2 = pull2.eval(c2.memo(&mut slot, |v| Some(*v), move || {
+        c2.depend(d2).map(|()| 20u32)
+    }));
+    assert!(
+        matches!(sig2, IncSignal::Ready(ref m) if m.value == 20 && m.changed),
+        "同 rev 依赖失效后 PullDemandInterp 应重算返回 Ready(20)，实际: {sig2:?}"
+    );
+
+    // 4. 同一 rev 下再次 bump 并经 ImmediateInterp（CmlStrategyInterp）求值，同样必须重算返回 Ready(30)
+    dep_src.bump();
+    let exec = ManualExecutor::new();
+    let mut flight = FlightScope::new();
+    let clock = Arc::new(ManualClock::new(0));
+    let mut imm = ImmediateInterp::<AtomicDepToken, TestEffect, IncError, ManualClock>::new(
+        rev,
+        exec,
+        &mut flight,
+        clock,
+        None,
+    );
+    let c3 = imm.dsl();
+    let d3 = dep_src.token();
+    let sig3 = imm.eval(c3.memo(&mut slot, |v| Some(*v), move || {
+        c3.depend(d3).map(|()| 30u32)
+    }));
+    assert!(
+        matches!(sig3, IncSignal::Ready(ref m) if m.value == 30 && m.changed),
+        "同 rev 依赖失效后 ImmediateInterp 应重算返回 Ready(30)，实际: {sig3:?}"
+    );
+}

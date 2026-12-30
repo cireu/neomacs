@@ -222,7 +222,42 @@ impl FrameIncState {
         ));
         let face_memo = match face_sig {
             IncSignal::Ready(m) => m,
-            other => panic!("FrameFaceSummary 同步求值不应中止: {other:?}"),
+            other => {
+                // 防御性兜底：即使并发 bump 了依赖信号，也绝不在不可展开的求值路径中 panic 中止进程。
+                tracing::warn!(
+                    "FrameFaceSummary 同步求值意外中止，清理槽位并重试: {other:?}"
+                );
+                self.face_slot.drop_value_keep_cutoff();
+                let retry_dep = DepGuard::from_signal(self.face_input_watch.clone());
+                match pull.eval(c.memo(
+                    &mut self.face_slot,
+                    |s: &Arc<FrameFaceSummary>| Some(s.active_faces_hash),
+                    move || {
+                        c.depend(retry_dep).map(move |()| {
+                            face_recomputed_ref.store(true, Ordering::Relaxed);
+                            Arc::new(FrameFaceSummary::new(
+                                active_hash,
+                                active_count,
+                                total_entries,
+                            ))
+                        })
+                    },
+                )) {
+                    IncSignal::Ready(m) => m,
+                    _ => {
+                        face_recomputed.store(true, Ordering::Relaxed);
+                        MemoVal {
+                            value: Arc::new(FrameFaceSummary::new(
+                                active_hash,
+                                active_count,
+                                total_entries,
+                            )),
+                            changed: true,
+                            epoch: self.face_slot.changed_epoch(),
+                        }
+                    }
+                }
+            }
         };
         if face_recomputed.load(Ordering::Relaxed) {
             self.face_recomputes += 1;
@@ -250,7 +285,37 @@ impl FrameIncState {
         ));
         let vars_memo = match vars_sig {
             IncSignal::Ready(m) => m,
-            other => panic!("FrameDisplayVars 同步求值不应中止: {other:?}"),
+            other => {
+                tracing::warn!(
+                    "FrameDisplayVars 同步求值意外中止，清理槽位并重试: {other:?}"
+                );
+                self.vars_slot.drop_value_keep_cutoff();
+                let retry_dep = DepGuard::from_signal(self.vars_input_watch.clone());
+                match pull.eval(c.memo(
+                    &mut self.vars_slot,
+                    |v: &Arc<FrameDisplayVars>| Some(v.display_vars_hash),
+                    move || {
+                        c.depend(retry_dep).map(move |()| {
+                            vars_recomputed_ref.store(true, Ordering::Relaxed);
+                            Arc::new(FrameDisplayVars {
+                                display_vars_hash: vars_hash,
+                            })
+                        })
+                    },
+                )) {
+                    IncSignal::Ready(m) => m,
+                    _ => {
+                        vars_recomputed.store(true, Ordering::Relaxed);
+                        MemoVal {
+                            value: Arc::new(FrameDisplayVars {
+                                display_vars_hash: vars_hash,
+                            }),
+                            changed: true,
+                            epoch: self.vars_slot.changed_epoch(),
+                        }
+                    }
+                }
+            }
         };
         if vars_recomputed.load(Ordering::Relaxed) {
             self.vars_recomputes += 1;
@@ -364,7 +429,56 @@ impl BufferIncState {
         ));
         let memo = match sig {
             IncSignal::Ready(m) => m,
-            other => panic!("BufferSyntaxSummary 同步求值不应中止: {other:?}"),
+            other => {
+                // 防御性兜底：即使同 rev 内输入并发变化，也绝不在不可展开的求值线程内 panic 导致进程中止。
+                tracing::warn!(
+                    "BufferSyntaxSummary 同步求值意外中止，清理槽位并重试: {other:?}"
+                );
+                self.syntax_slot.drop_value_keep_cutoff();
+                let retry_dep = DepGuard::from_signal(self.input_watch.clone());
+                match pull.eval(c.memo(
+                    &mut self.syntax_slot,
+                    |s: &Arc<BufferSyntaxSummary>| Some(s.content_digest),
+                    move || {
+                        c.depend(retry_dep).map(move |()| {
+                            recomputed_ref.store(true, Ordering::Relaxed);
+                            let mut h = FxHasher::default();
+                            buf_id.0.hash(&mut h);
+                            lsn.get().hash(&mut h);
+                            total_bytes.hash(&mut h);
+                            total_chars.hash(&mut h);
+                            Arc::new(BufferSyntaxSummary {
+                                buffer_id: buf_id,
+                                lsn,
+                                total_bytes,
+                                total_chars,
+                                content_digest: h.finish(),
+                            })
+                        })
+                    },
+                )) {
+                    IncSignal::Ready(m) => m,
+                    _ => {
+                        recomputed.store(true, Ordering::Relaxed);
+                        let mut h = FxHasher::default();
+                        buf_id.0.hash(&mut h);
+                        lsn.get().hash(&mut h);
+                        total_bytes.hash(&mut h);
+                        total_chars.hash(&mut h);
+                        MemoVal {
+                            value: Arc::new(BufferSyntaxSummary {
+                                buffer_id: buf_id,
+                                lsn,
+                                total_bytes,
+                                total_chars,
+                                content_digest: h.finish(),
+                            }),
+                            changed: true,
+                            epoch: self.syntax_slot.changed_epoch(),
+                        }
+                    }
+                }
+            }
         };
         if recomputed.load(Ordering::Relaxed) {
             self.recomputes += 1;
@@ -2720,5 +2834,80 @@ mod tests {
                 && rendered.contains("Reflect"),
             "StaticExplain 应精确导出 window_pipeline 的 Join/Memo/Ifte/Reify/Reflect 静态结构，实际: {rendered}"
         );
+    }
+
+    /// 回归测试：同一帧（共享同一 `StabilizeRev`）内两个窗口指向同一 Buffer，
+    /// 且第二个窗口快照在帧内钩子/fontify 修改缓冲后采集（`snap.lsn` 递增）时，
+    /// `BufferIncState::eval_shared` 不得因 `try_green(rev)` 返回失效依赖而触发 `Abort(Preempted(Cancelled))` panic。
+    #[test]
+    fn eval_frame_same_buffer_two_windows_with_advancing_lsn_does_not_panic() {
+        let (mut ctx, buf_id, _) = make_context_with_two_buffers("line 1\nline 2\n", "other\n");
+        let mut wm = WindowManager::new(None);
+        let frame_id = FrameId(1);
+        let win1 = WindowId(101);
+        let win2 = WindowId(102);
+
+        let in1 = WindowEvalInput::capture_from_buffer(
+            frame_id,
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            Lsn::default(),
+            BodyLayoutContext {
+                window_id: win1.0,
+                ..BodyLayoutContext::default()
+            },
+            TreeDemand::Full,
+        );
+
+        // 模拟帧内采集 win2 前 fontify/钩子修改了同一缓冲，推进其 LSN
+        ctx.edit.buffers.get_mut(buf_id).unwrap().insert("edited ");
+        let in2 = WindowEvalInput::capture_from_buffer(
+            frame_id,
+            ctx.edit.buffers.get(buf_id).unwrap(),
+            Lsn::default(),
+            BodyLayoutContext {
+                window_id: win2.0,
+                ..BodyLayoutContext::default()
+            },
+            TreeDemand::Full,
+        );
+        assert_ne!(in1.snap.lsn, in2.snap.lsn, "两窗快照应处于不同 LSN");
+
+        let results = wm.eval_frame(
+            &FrameSharedInput::default(),
+            &[(win1, in1), (win2, in2)],
+            Instant::now(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(results.len(), 2);
+        assert!(
+            matches!(results[0].1, IncSignal::Ready(_)),
+            "win1 应正常 Ready，实际: {:?}",
+            results[0].1
+        );
+        assert!(
+            matches!(results[1].1, IncSignal::Ready(_)),
+            "win2 在同 rev LSN 推进后应正常 Ready 而非 panic，实际: {:?}",
+            results[1].1
+        );
+
+        // 同时验证 FrameIncState 在同 rev 内 face/vars 被标脏后仍可安全重算不 panic
+        let same_rev = wm.current_rev();
+        wm.notify_frame_face_changed(frame_id);
+        wm.notify_frame_display_vars_changed(frame_id);
+        let snap_latest = ctx.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let shared = wm.eval_shared_deps(
+            same_rev,
+            frame_id,
+            &FrameSharedInput {
+                active_faces_hash: 0xBEEF,
+                active_face_count: 2,
+                total_face_entries: 10,
+                display_vars_hash: 0xCAFE,
+            },
+            buf_id,
+            &snap_latest,
+        );
+        assert_eq!(shared.face_summary.value.active_faces_hash, 0xBEEF);
+        assert_eq!(shared.display_vars.value.display_vars_hash, 0xCAFE);
     }
 }
