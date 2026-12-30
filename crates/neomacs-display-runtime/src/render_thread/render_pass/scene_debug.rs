@@ -157,6 +157,12 @@ impl SceneDebugOverlayState {
         self.last_present_us = us;
     }
 
+    /// 判断给定 `scene_generation` 是否尚未录入调试屏（用于按需在首次真实上屏时计算场景行差分）。
+    #[inline]
+    pub(in crate::render_thread) fn is_new_scene_generation(&self, scene_generation: u64) -> bool {
+        self.last_recorded_scene_generation != Some(scene_generation)
+    }
+
     /// 是否仍有未完全淡出的高亮块（用于 `lifecycle.rs` 决定是否继续请求 `DebugOverlay` 淡出帧）。
     pub(in crate::render_thread) fn has_active_flashes(
         &self,
@@ -258,17 +264,27 @@ impl SceneDebugOverlayState {
 
             // 2. 逐窗口正文行与窗口 Chrome 行（交叉核对 Layout RowDamage 与 GPU CompiledRowCache）
             for win in &scene.windows {
-                let row_groups: [(&[std::sync::Arc<RowSceneNode>], f32, Rect); 2] = [
-                    (&win.body_rows, win.scroll_offset_px.y, win.body_clip),
-                    (&win.chrome_rows, 0.0, win.outer_bounds),
+                let row_groups: [(&[std::sync::Arc<RowSceneNode>], f32, Rect, bool); 2] = [
+                    (&win.body_rows, win.scroll_offset_px.y, win.body_clip, false),
+                    (&win.chrome_rows, 0.0, win.outer_bounds, true),
                 ];
-                for (rows, scroll_y, clip) in row_groups {
-                    for row in rows {
+                for (rows, scroll_y, clip, is_chrome) in row_groups {
+                    for (local_idx, row) in rows.iter().enumerate() {
                         total_rows += 1;
                         let gpu_compiled = compiled_set.contains(&row.id);
                         let layout_dmg = row_damage
                             .and_then(|d| d.windows.get(&row.id.window_id.get()))
-                            .and_then(|w| w.rows.get(row.id.row_slot as usize))
+                            .and_then(|w| {
+                                let lookup_idx = if is_chrome
+                                    && row.id.row_slot == 0
+                                    && win.body_rows.len() + local_idx < w.rows.len()
+                                {
+                                    win.body_rows.len() + local_idx
+                                } else {
+                                    row.id.row_slot as usize
+                                };
+                                w.rows.get(lookup_idx)
+                            })
                             .map(|info| info.damage);
 
                         let kind_opt = match layout_dmg {

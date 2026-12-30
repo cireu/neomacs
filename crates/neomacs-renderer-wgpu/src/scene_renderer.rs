@@ -495,6 +495,7 @@ pub(crate) struct CompiledRowKey {
 
 pub(crate) struct CachedCompiledRow {
     pub(crate) key: CompiledRowKey,
+    pub(crate) row_font_bindings_hash: u64,
     pub(crate) chunk: CompiledRowChunk,
     pub(crate) last_used_frame: u64,
 }
@@ -512,8 +513,87 @@ pub(crate) struct CompiledNodeCacheKey {
 /// Scene Graph v3 `CacheNode` 零克隆缓存条目（内部持有 `Arc<CompiledRowChunk>`）。
 pub(crate) struct CachedCompiledNodeChunk {
     pub(crate) key: CompiledRowKey,
+    /// 本行所有字形实际引用的 `(face, font, char_font, shaped_cluster)` 局部绑定指纹。
+    ///
+    /// 当帧级 `FrameFontBindingsIdentity` 仅因其他行/Chrome 增量加入新字符而变化时，
+    /// 通过该按行局部指纹二次核验可避免无关行缓存被全局误击穿。
+    pub(crate) row_font_bindings_hash: u64,
     pub(crate) chunk: Arc<CompiledRowChunk>,
     pub(crate) last_used_frame: u64,
+}
+
+/// 将单批 `SceneTextGlyph` 实际引用的字体/Face/CharFont/ShapedCluster 绑定喂入哈希器。
+pub(crate) fn hash_glyph_slice_font_bindings(
+    text_glyphs: &[SceneTextGlyph],
+    resources: &neomacs_display_protocol::scene_ir::FrameSceneResources,
+    face_hash_cache: &mut FxHashMap<FaceId, u64>,
+    font_hash_cache: &mut FxHashMap<neomacs_display_protocol::font::ResolvedFontId, u64>,
+    hasher: &mut rustc_hash::FxHasher,
+) {
+    use std::hash::{Hash, Hasher};
+
+    let mut font_hash = |fid: neomacs_display_protocol::font::ResolvedFontId| -> u64 {
+        *font_hash_cache.entry(fid).or_insert_with(|| {
+            resources
+                .fonts
+                .get(&fid)
+                .map(crate::glyph_atlas::resolved_font_identity)
+                .unwrap_or(0)
+        })
+    };
+
+    for tg in text_glyphs {
+        tg.face_id.hash(hasher);
+        let f_hash = *face_hash_cache.entry(tg.face_id).or_insert_with(|| {
+            let mut fh = rustc_hash::FxHasher::default();
+            if let Some(face) = resources.faces.get(&tg.face_id) {
+                1u8.hash(&mut fh);
+                crate::glyph_atlas::glyph_font_identity(Some(face)).hash(&mut fh);
+                if let Some(def_fid) = face.default_resolved_font_id {
+                    def_fid.hash(&mut fh);
+                    font_hash(def_fid).hash(&mut fh);
+                }
+            } else {
+                0u8.hash(&mut fh);
+            }
+            fh.finish()
+        });
+        f_hash.hash(hasher);
+
+        if let Some(ref composed) = tg.composed {
+            1u8.hash(hasher);
+            composed.hash(hasher);
+            if let Some(stream) = resources
+                .shaped_clusters
+                .get(&tg.face_id)
+                .and_then(|by_text| by_text.get(composed.as_ref()))
+            {
+                1u8.hash(hasher);
+                crate::glyph_atlas::resolved_glyph_stream_identity(stream).hash(hasher);
+                for rg in stream {
+                    font_hash(rg.resolved_font_id).hash(hasher);
+                }
+            } else {
+                0u8.hash(hasher);
+            }
+        } else {
+            0u8.hash(hasher);
+            tg.ch.hash(hasher);
+            if let Some(rcg) = resources
+                .char_fonts
+                .get(&tg.face_id)
+                .and_then(|by_char| by_char.get(&tg.ch))
+            {
+                1u8.hash(hasher);
+                rcg.resolved_font_id.hash(hasher);
+                rcg.glyph_id.hash(hasher);
+                rcg.advance_px.to_bits().hash(hasher);
+                font_hash(rcg.resolved_font_id).hash(hasher);
+            } else {
+                0u8.hash(hasher);
+            }
+        }
+    }
 }
 
 /// 跨帧行级编译缓存（内容寻址，完全免疫跳帧雪崩；按帧号 LRU 清扫防长会话泄漏）。
@@ -1385,6 +1465,9 @@ impl WgpuRenderer {
         let font_bindings_id = glyph_atlas.frame_font_bindings_identity();
         let scale_bits = sf.to_bits();
         let mut face_id_cache: FxHashMap<FaceId, CachedFaceFontIdentity> = FxHashMap::default();
+        let mut face_binding_hashes: FxHashMap<FaceId, u64> = FxHashMap::default();
+        let mut font_binding_hashes: FxHashMap<neomacs_display_protocol::font::ResolvedFontId, u64> =
+            FxHashMap::default();
 
         glyph_atlas.begin_upload_batch();
         let current_frame = {
@@ -1396,6 +1479,7 @@ impl WgpuRenderer {
             let sr = self.scene_renderer.as_mut().unwrap();
             sr.last_compiled_rows.clear();
             let mut ensure_row_compiled = |row: &RowSceneNode| {
+                use std::hash::Hasher;
                 stats.total_rows += 1;
                 let expected = CompiledRowKey {
                     content_hash: row.content_hash,
@@ -1404,17 +1488,50 @@ impl WgpuRenderer {
                     scale_bits,
                     subpixel: enable_subpixel,
                 };
+                let mut computed_row_fb: Option<u64> = None;
                 if let Some(cached) = sr.row_cache.entries.get_mut(&row.id)
-                    && cached.key == expected
+                    && cached.key.content_hash == expected.content_hash
+                    && cached.key.atlas_eviction_gen == expected.atlas_eviction_gen
+                    && cached.key.scale_bits == expected.scale_bits
+                    && cached.key.subpixel == expected.subpixel
                 {
-                    cached.last_used_frame = current_frame;
-                    stats.cached_rows += 1;
-                    return;
+                    if cached.key.font_bindings_id == font_bindings_id {
+                        cached.last_used_frame = current_frame;
+                        stats.cached_rows += 1;
+                        return;
+                    }
+                    let mut h = rustc_hash::FxHasher::default();
+                    hash_glyph_slice_font_bindings(
+                        &row.primitives.text_glyphs,
+                        &scene.resources,
+                        &mut face_binding_hashes,
+                        &mut font_binding_hashes,
+                        &mut h,
+                    );
+                    let cur_row_fb = h.finish();
+                    if cur_row_fb == cached.row_font_bindings_hash {
+                        cached.key.font_bindings_id = font_bindings_id;
+                        cached.last_used_frame = current_frame;
+                        stats.cached_rows += 1;
+                        return;
+                    }
+                    computed_row_fb = Some(cur_row_fb);
                 }
                 stats.compiled_rows += 1;
                 if record_compiled {
                     sr.last_compiled_rows.push(row.id);
                 }
+                let row_font_bindings_hash = computed_row_fb.unwrap_or_else(|| {
+                    let mut h = rustc_hash::FxHasher::default();
+                    hash_glyph_slice_font_bindings(
+                        &row.primitives.text_glyphs,
+                        &scene.resources,
+                        &mut face_binding_hashes,
+                        &mut font_binding_hashes,
+                        &mut h,
+                    );
+                    h.finish()
+                });
                 let chunk = compile_row_node(
                     row,
                     &scene.resources.faces,
@@ -1435,6 +1552,7 @@ impl WgpuRenderer {
                             atlas_eviction_gen: final_gen,
                             ..expected
                         },
+                        row_font_bindings_hash,
                         chunk,
                         last_used_frame: current_frame,
                     },

@@ -493,6 +493,22 @@ fn collect_debug_overlay(
         .map(|entry| Rect::new(entry.abs_x, entry.abs_y, entry.frame.width, entry.frame.height))
         .collect();
     let now = renderer.frame_sample().frame_time();
+    if !scene_debug::is_debug_decay_only(frame_reasons)
+        && render
+            .overlays
+            .scene_debug
+            .is_new_scene_generation(render.compositor.current_scene_generation)
+    {
+        if render.compositor.current_row_damage.is_none() {
+            // 直出 `FrameScene` 严格在真正上屏时相对“上一实际渲染帧”计算逐行 New/Reused/ReusedShifted，
+            // 避免后台准备线程合批/跳过中间帧时拿未上屏帧当基线导致真实脏行与平移行被吞。
+            render.compositor.current_row_damage =
+                Some(render.compositor.scene_damage_tracker.diff_scene(scene));
+        } else {
+            // 旧路径已提供 `FrameRowDamage` 时同步推进基线，避免子帧动画收尾清空脏区后误判首帧全脏。
+            let _ = render.compositor.scene_damage_tracker.diff_scene(scene);
+        }
+    }
     render.overlays.scene_debug.record_scene_frame(
         dbg_cfg,
         now,

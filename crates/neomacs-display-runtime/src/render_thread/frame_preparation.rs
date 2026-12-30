@@ -14,7 +14,9 @@ pub(super) struct PreparedFrame {
     pub frame: FrameGlyphBuffer,
     /// `renderer-scene-ir` 开启时直接携带按行增量复用的不可变 `FrameScene`（零整帧 `materialize`）。
     pub scene: Option<Arc<FrameScene>>,
-    pub damage: neomacs_renderer_wgpu::FrameRowDamage,
+    /// 旧 `LayoutEngine` 路径由 `FrameDisplayState` 产出的行级脏区；
+    /// 直出 `FrameScene` 路径留空，交由渲染线程在真正上屏时相对“上一实际渲染帧”精确差分。
+    pub damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
     pub scroll: ScrollAnchorsByWindow,
     pub reflow: ReflowImprintsByWindow,
     pub received: neomacs_display_protocol::frame_time::EventTime,
@@ -25,9 +27,11 @@ impl PreparedFrame {
     /// presentation was skipped, conservatively rebuild every row instead of
     /// treating a delta against an unseen scene as a delta against the active one.
     pub(super) fn invalidate_row_reuse(&mut self) {
-        for window in self.damage.windows.values_mut() {
-            for row in &mut window.rows {
-                row.damage = neomacs_display_protocol::glyph_matrix::RowDamage::New;
+        if let Some(damage) = &mut self.damage {
+            for window in damage.windows.values_mut() {
+                for row in &mut window.rows {
+                    row.damage = neomacs_display_protocol::glyph_matrix::RowDamage::New;
+                }
             }
         }
     }
@@ -53,8 +57,12 @@ impl PreparedFrame {
         let dump_glyphs = super::frame_ingest::dump_frame_glyphs_mode().is_some();
         // Root Frame 与 Child Frame 统一构建不可变 `FrameScene`（供 15 节点 SceneGraph 单 Encoder 渲染）；
         // 仅当显式开启 `NEOMACS_DUMP_FRAME_GLYPHS` 调试日志时额外执行 `materialize()` 供文本 dump。
-        let (prepared, scene_build_us) =
-            Self::new_scene_ir_timed(queued.state, row_reuse, t0.is_some(), dump_glyphs);
+        let (prepared, scene_build_us) = Self::new_scene_ir_timed(
+            queued.state,
+            row_reuse,
+            t0.is_some(),
+            dump_glyphs,
+        );
         if let Some(t0) = t0 {
             let now = std::time::Instant::now();
             let (scene_rows, scene_reused_rows) = prepared
@@ -89,15 +97,13 @@ impl PreparedFrame {
         let reflow = super::frame_compositor::continuity::reflow::imprints_by_window(&state);
         let build_t0 = measure_build.then(std::time::Instant::now);
         let (scene, damage) = if let Some(prebuilt) = state.prebuilt_scene() {
-            // 新一代 Scene IR 引擎直出不可变 `Arc<FrameScene>`：零翻译、零重算哈希直通 GPU！
-            (
-                Arc::clone(prebuilt),
-                neomacs_renderer_wgpu::FrameRowDamage::from_scene(prebuilt),
-            )
+            // 新一代 Scene IR 引擎直出不可变 `Arc<FrameScene>`：零翻译直通 GPU；
+            // 行级脏区推迟到渲染线程在真正上屏时相对“上一已渲染帧”差分，防止合批丢帧吞掉 New/Shifted。
+            (Arc::clone(prebuilt), None)
         } else {
             let damage = neomacs_renderer_wgpu::FrameRowDamage::from_display_state(&state);
             let scene = state.state().to_scene(row_reuse);
-            (scene, damage)
+            (scene, Some(damage))
         };
         let scene_build_us = build_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
         let frame = if materialize_for_dump {
@@ -129,7 +135,7 @@ impl PreparedFrame {
             state,
             frame,
             scene: None,
-            damage,
+            damage: Some(damage),
             scroll,
             reflow,
             received,

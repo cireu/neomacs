@@ -27,7 +27,7 @@ use crate::scene_renderer::{
     BlurParamsUniform, CachedCompiledNodeChunk, CachedStaticFramePlan, CompiledNodeCacheKey,
     CompiledRowChunk, CompiledRowKey, GlyphInstance, QuadInstance, RowGlyphBucket,
     SceneRenderStats, SceneRendererState, StaticFramePlanKey, compile_glyph_slice_into_buckets,
-    rect_to_scissor,
+    hash_glyph_slice_font_bindings, rect_to_scissor,
 };
 use crate::vertex::GlyphVertex;
 use neomacs_display_protocol::frame_glyphs::{FringeBitmapKind, FringeSide, GlyphRowRole};
@@ -496,6 +496,29 @@ fn emit_mask1bit_quads(
     }
 }
 
+/// 计算单行 `SubScene` 所有 `GlyphRun` 实际引用的局部字体绑定指纹（零堆分配）。
+fn subscene_font_bindings_hash(
+    sub: &SubScene,
+    resources: &FrameSceneResources,
+    face_hash_cache: &mut FxHashMap<FaceId, u64>,
+    font_hash_cache: &mut FxHashMap<neomacs_display_protocol::font::ResolvedFontId, u64>,
+) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    for node in &sub.nodes {
+        if let SceneNode::GlyphRun(gr) = node {
+            hash_glyph_slice_font_bindings(
+                &gr.glyphs,
+                resources,
+                face_hash_cache,
+                font_hash_cache,
+                &mut hasher,
+            );
+        }
+    }
+    hasher.finish()
+}
+
 /// 将 `CacheNode` 持有的局部坐标 [`SubScene`] 编译为可跨帧零克隆复用的 `Arc<CompiledRowChunk>`。
 #[allow(clippy::too_many_arguments)]
 fn compile_subscene_chunk(
@@ -647,6 +670,10 @@ struct GraphCompileCtx<'a> {
     active_resource_scope: ResourceScopeId,
     /// 按资源作用域隔离的 `FaceId -> CachedFaceFontIdentity` 缓存，避免不同帧相同数字 `FaceId` 串台。
     face_id_caches: Vec<FxHashMap<FaceId, CachedFaceFontIdentity>>,
+    /// 按资源作用域隔离的 `FaceId -> 绑定指纹` 缓存，用于增量字表变化时的按行二次核验。
+    face_binding_hashes: Vec<FxHashMap<FaceId, u64>>,
+    /// 按资源作用域隔离的 `ResolvedFontId -> 字体指纹` 缓存，避免同帧重复哈希字体结构。
+    font_binding_hashes: Vec<FxHashMap<neomacs_display_protocol::font::ResolvedFontId, u64>>,
     /// 本帧待上传到 GPU `StorageBuffer` 的世界变换表（槽位 0..graph.transforms.len() 跨帧稳定，
     /// 局部离屏子 Pass 使用的相对变换追加在尾部）。
     frame_transforms: Vec<Transform2D>,
@@ -807,12 +834,44 @@ impl<'a> GraphCompileCtx<'a> {
                     content_hash: c.content_hash,
                     subpixel: subpx_ok,
                 };
-                let cached_arc = if let Some(entry) = self.sr.node_cache.get_mut(&lookup_key)
-                    && entry.key == expected
+                let resources = self.graph.resource_table(self.active_resource_scope);
+                let cache_idx =
+                    (self.active_resource_scope.0 as usize).min(self.face_id_caches.len() - 1);
+
+                let mut computed_row_fb: Option<u64> = None;
+                let mut hit_chunk: Option<Arc<CompiledRowChunk>> = None;
+                if let Some(entry) = self.sr.node_cache.get_mut(&lookup_key)
+                    && entry.key.content_hash == expected.content_hash
+                    && entry.key.atlas_eviction_gen == expected.atlas_eviction_gen
+                    && entry.key.scale_bits == expected.scale_bits
+                    && entry.key.subpixel == expected.subpixel
                 {
-                    entry.last_used_frame = self.current_frame;
-                    self.stats.cached_rows += 1;
-                    Arc::clone(&entry.chunk)
+                    if entry.key.font_bindings_id == font_bindings_id {
+                        entry.last_used_frame = self.current_frame;
+                        self.stats.cached_rows += 1;
+                        hit_chunk = Some(Arc::clone(&entry.chunk));
+                    } else {
+                        let cur_row_fb = subscene_font_bindings_hash(
+                            &c.payload,
+                            resources,
+                            &mut self.face_binding_hashes[cache_idx],
+                            &mut self.font_binding_hashes[cache_idx],
+                        );
+                        if cur_row_fb == entry.row_font_bindings_hash {
+                            // 仅其他行或 mode-line 增量加入新字符导致全局字表哈希变化，本行实际绑定完全未变：
+                            // 原地升级帧级快路径键，零重编译命中缓存。
+                            entry.key.font_bindings_id = font_bindings_id;
+                            entry.last_used_frame = self.current_frame;
+                            self.stats.cached_rows += 1;
+                            hit_chunk = Some(Arc::clone(&entry.chunk));
+                        } else {
+                            computed_row_fb = Some(cur_row_fb);
+                        }
+                    }
+                }
+
+                let cached_arc = if let Some(chunk) = hit_chunk {
+                    chunk
                 } else {
                     self.stats.compiled_rows += 1;
                     if self.record_compiled
@@ -820,9 +879,14 @@ impl<'a> GraphCompileCtx<'a> {
                     {
                         self.sr.last_compiled_rows.push(row_id);
                     }
-                    let resources = self.graph.resource_table(self.active_resource_scope);
-                    let cache_idx =
-                        (self.active_resource_scope.0 as usize).min(self.face_id_caches.len() - 1);
+                    let row_font_bindings_hash = computed_row_fb.unwrap_or_else(|| {
+                        subscene_font_bindings_hash(
+                            &c.payload,
+                            resources,
+                            &mut self.face_binding_hashes[cache_idx],
+                            &mut self.font_binding_hashes[cache_idx],
+                        )
+                    });
                     let chunk = compile_subscene_chunk(
                         resources,
                         &c.payload,
@@ -841,6 +905,7 @@ impl<'a> GraphCompileCtx<'a> {
                                 atlas_eviction_gen: final_gen,
                                 ..expected
                             },
+                            row_font_bindings_hash,
                             chunk: Arc::clone(&chunk),
                             last_used_frame: self.current_frame,
                         },
@@ -1768,6 +1833,8 @@ impl WgpuRenderer {
                 sr,
                 active_resource_scope: ResourceScopeId(0),
                 face_id_caches: vec![FxHashMap::default(); graph.resource_tables.len().max(1)],
+                face_binding_hashes: vec![FxHashMap::default(); graph.resource_tables.len().max(1)],
+                font_binding_hashes: vec![FxHashMap::default(); graph.resource_tables.len().max(1)],
                 frame_transforms,
                 sf,
                 device_scale,
@@ -3192,5 +3259,177 @@ mod tests {
             "child frame row cache must recompile when child font bindings change"
         );
         assert_eq!(atlas.fallback_shape_attempts_total(), 0);
+    }
+
+    #[test]
+    fn subscene_font_bindings_hash_ignores_unrelated_char_font_additions() {
+        use neomacs_display_protocol::face::Face;
+        use neomacs_display_protocol::font::{
+            CharFontTable, FaceCharFontMap, FontFileAsset, FontOutlineAsset, FontReplay,
+            FontSlantKind, ResolvedCharGlyph, ResolvedFont, ResolvedFontId, ResolvedFontIdentity,
+            ResolvedFontTable, ResolvedGlyphId, ShapedClusterTable,
+        };
+        use neomacs_display_protocol::frame_glyphs::DisplaySlotId;
+        use neomacs_display_protocol::glyph_matrix::FringeBitmapTable;
+        use neomacs_display_protocol::scene_ir::{
+            RowPrimitives, RowSceneId, RowSceneNode, SceneTextGlyph,
+        };
+        use neomacs_display_protocol::types::{DisplayWindowId, FaceId};
+
+        let font_path = neomacs_test_fonts::dejavu_2_37().sans_regular();
+        let make_font = |id: u32, family: &str| {
+            let identity = ResolvedFontIdentity::from_file(font_path.to_str().unwrap(), 0, None);
+            ResolvedFont {
+                id: ResolvedFontId(id),
+                replay: FontReplay::Swash {
+                    asset: FontOutlineAsset::File(FontFileAsset::from_identity(&identity).unwrap()),
+                },
+                identity,
+                family: family.into(),
+                full_name: None,
+                postscript_name: None,
+                weight: 400,
+                slant: FontSlantKind::Normal,
+                width: 5,
+                pixel_size: 16.0,
+                ascent_px: 13.0,
+                descent_px: 3.0,
+                space_advance_px: 8.0,
+                glyph_advance: Default::default(),
+                spacing: None,
+            }
+        };
+        let font_a = make_font(10, "TestMono");
+        let font_b = make_font(11, "AltMono");
+
+        let mut face0 = Face::new(FaceId::new(0));
+        face0.font_family = "TestMono".into();
+        face0.font_size = 16.0;
+        face0.default_resolved_font_id = Some(font_a.id);
+
+        let mut faces = neomacs_display_protocol::face::FrameFaceMap::default();
+        faces.insert(FaceId::new(0), face0);
+
+        let mut fonts = ResolvedFontTable::default();
+        fonts.insert(font_a.id, font_a.clone());
+        fonts.insert(font_b.id, font_b.clone());
+
+        let mut by_char = FaceCharFontMap::default();
+        by_char.insert(
+            'A',
+            ResolvedCharGlyph {
+                resolved_font_id: font_a.id,
+                glyph_id: ResolvedGlyphId::new(65),
+                advance_px: 8.0,
+            },
+        );
+        let mut char_fonts = CharFontTable::default();
+        char_fonts.insert(FaceId::new(0), by_char);
+
+        let res_v1 = FrameSceneResources {
+            faces: faces.clone(),
+            fonts: fonts.clone(),
+            char_fonts: char_fonts.clone(),
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        };
+
+        let mut prims = RowPrimitives::default();
+        prims.text_glyphs.push(SceneTextGlyph {
+            slot_id: DisplaySlotId {
+                window_id: DisplayWindowId::new(1),
+                row: 0,
+                col: 0,
+            },
+            ch: 'A',
+            composed: None,
+            x: 0.0,
+            y: 0.0,
+            baseline: 13.0,
+            width: 8.0,
+            height: 16.0,
+            face_id: FaceId::new(0),
+            fg: Color::WHITE,
+            bg: Color::BLACK,
+            font_size: 16.0,
+            overstrike: false,
+            clip_rect: None,
+        });
+        let row = RowSceneNode::new(
+            RowSceneId {
+                window_id: DisplayWindowId::new(1),
+                role: GlyphRowRole::Text,
+                row_slot: 0,
+            },
+            0xABCD,
+            Rect::new(0.0, 0.0, 80.0, 16.0),
+            None,
+            prims,
+        );
+        let sub = &row.sub_scene;
+
+        let h1 = subscene_font_bindings_hash(
+            sub,
+            &res_v1,
+            &mut FxHashMap::default(),
+            &mut FxHashMap::default(),
+        );
+
+        // 模拟滚屏/切行号时 mode-line 或其他行新增字符 '%' 到 char_fonts：
+        // 当前只含 'A' 的行局部绑定指纹必须严格保持不变！
+        let mut char_fonts_v2 = char_fonts.clone();
+        char_fonts_v2.entry(FaceId::new(0)).or_default().insert(
+            '%',
+            ResolvedCharGlyph {
+                resolved_font_id: font_a.id,
+                glyph_id: ResolvedGlyphId::new(37),
+                advance_px: 8.0,
+            },
+        );
+        let res_v2 = FrameSceneResources {
+            faces: faces.clone(),
+            fonts: fonts.clone(),
+            char_fonts: char_fonts_v2,
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        };
+        let h2 = subscene_font_bindings_hash(
+            sub,
+            &res_v2,
+            &mut FxHashMap::default(),
+            &mut FxHashMap::default(),
+        );
+        assert_eq!(
+            h1, h2,
+            "adding an unrelated char_font entry must not invalidate untouched row font binding hash"
+        );
+
+        // 若本行实际使用的字符 'A' 的绑定切换到另一字体 font_b，指纹必须立刻变化！
+        let mut char_fonts_v3 = char_fonts;
+        char_fonts_v3.entry(FaceId::new(0)).or_default().insert(
+            'A',
+            ResolvedCharGlyph {
+                resolved_font_id: font_b.id,
+                glyph_id: ResolvedGlyphId::new(99),
+                advance_px: 8.0,
+            },
+        );
+        let res_v3 = FrameSceneResources {
+            faces,
+            fonts,
+            char_fonts: char_fonts_v3,
+            shaped_clusters: ShapedClusterTable::default(),
+            fringe_bitmaps: FringeBitmapTable::default(),
+        };
+        let h3 = subscene_font_bindings_hash(
+            sub,
+            &res_v3,
+            &mut FxHashMap::default(),
+            &mut FxHashMap::default(),
+        );
+        assert_ne!(
+            h1, h3,
+            "changing the font binding of a glyph actually used in the row must change its hash"
+        );
     }
 }

@@ -44,7 +44,9 @@ mod ui_overlays;
 pub use fx_state::RendererFrameEffects;
 pub(crate) use fx_state::*;
 pub(crate) use resources::*;
-pub use row_reuse::{FrameRowDamage, RowDamageInfo, RowReuseStats, WindowRowDamage};
+pub use row_reuse::{
+    FrameRowDamage, RowDamageInfo, RowReuseStats, SceneDamageTracker, WindowRowDamage,
+};
 pub use stats::*;
 
 #[cfg(feature = "video")]

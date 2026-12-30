@@ -76,6 +76,9 @@ pub(crate) struct FrameCompositor {
     /// together with the frame via `set_current_frame` so a summary can
     /// never describe a different frame than the glyphs it accompanies.
     pub current_row_damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
+    /// 直出 `FrameScene` 的渲染基线行级损毁追踪器（严格以“上一实际渲染上屏帧”为基线，
+    /// 免疫 `poll_frame` 合批或队列跳过中间帧导致的脏区/平移复用行丢失）。
+    pub scene_damage_tracker: neomacs_renderer_wgpu::SceneDamageTracker,
     /// 当前帧对应的不可变 `FrameScene`（仅 `renderer-scene-ir` 路径启用时填充）。
     pub current_scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
     /// 跨帧稳定 `TransformId` 槽位分配器（供 Scene Graph IR v3 GPU `StorageBuffer` 零重传查表）。
@@ -220,6 +223,7 @@ impl FrameCompositor {
             #[cfg(feature = "neo-term")]
             terminal_expansion: TerminalExpansion::default(),
             current_row_damage: None,
+            scene_damage_tracker: neomacs_renderer_wgpu::SceneDamageTracker::new(),
             current_scene: None,
             transform_allocator:
                 neomacs_display_protocol::scene_graph::TransformSlotAllocator::new(),

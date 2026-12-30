@@ -208,6 +208,24 @@ pub fn resolved_glyph_stream_identity(glyphs: &[ResolvedGlyph]) -> ResolvedGlyph
     ResolvedGlyphStreamIdentity(hasher.finish())
 }
 
+/// 计算单个已解析字体 [`ResolvedFont`] 的稳定内容指纹（供帧级与按行级字体绑定缓存复用）。
+pub(crate) fn resolved_font_identity(font: &ResolvedFont) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    font.id.hash(&mut hasher);
+    font.identity.hash(&mut hasher);
+    font.replay.hash(&mut hasher);
+    font.family.hash(&mut hasher);
+    font.weight.hash(&mut hasher);
+    font.slant.hash(&mut hasher);
+    font.width.hash(&mut hasher);
+    font.pixel_size.to_bits().hash(&mut hasher);
+    font.ascent_px.to_bits().hash(&mut hasher);
+    font.descent_px.to_bits().hash(&mut hasher);
+    font.space_advance_px.to_bits().hash(&mut hasher);
+    font.glyph_advance.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Identity of the complete font projection installed for one frame draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct FrameFontBindingsIdentity(pub(crate) u64);
@@ -231,17 +249,7 @@ fn frame_font_bindings_identity(
     font_entries.sort_unstable_by_key(|(id, _)| **id);
     for (id, font) in font_entries {
         id.hash(&mut hasher);
-        font.identity.hash(&mut hasher);
-        font.replay.hash(&mut hasher);
-        font.family.hash(&mut hasher);
-        font.weight.hash(&mut hasher);
-        font.slant.hash(&mut hasher);
-        font.width.hash(&mut hasher);
-        font.pixel_size.to_bits().hash(&mut hasher);
-        font.ascent_px.to_bits().hash(&mut hasher);
-        font.descent_px.to_bits().hash(&mut hasher);
-        font.space_advance_px.to_bits().hash(&mut hasher);
-        font.glyph_advance.hash(&mut hasher);
+        resolved_font_identity(font).hash(&mut hasher);
     }
 
     // `CharFontTable` 与内层 `FaceCharFontMap` 均为有序 `OrdMap`，天然按 `FaceId` 与 `char` 升序遍历。

@@ -329,7 +329,7 @@ impl RenderApp {
         window_state: &mut GuiFrameWindowState,
         frame: crate::core::frame_glyphs::FrameGlyphBuffer,
         scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
-        row_damage: neomacs_renderer_wgpu::FrameRowDamage,
+        row_damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
         cursor_config: CursorConfigSnapshot,
         scroll_anchors: crate::render_thread::frame_compositor::ScrollAnchorsByWindow,
         reflow_imprints: crate::render_thread::frame_compositor::ReflowImprintsByWindow,
@@ -349,7 +349,7 @@ impl RenderApp {
         render: &mut GuiFrameRenderState,
         frame: crate::core::frame_glyphs::FrameGlyphBuffer,
         scene: Option<std::sync::Arc<neomacs_display_protocol::scene_ir::FrameScene>>,
-        row_damage: neomacs_renderer_wgpu::FrameRowDamage,
+        row_damage: Option<neomacs_renderer_wgpu::FrameRowDamage>,
         cursor_config: CursorConfigSnapshot,
         scroll_anchors: crate::render_thread::frame_compositor::ScrollAnchorsByWindow,
         reflow_imprints: crate::render_thread::frame_compositor::ReflowImprintsByWindow,
@@ -376,7 +376,7 @@ impl RenderApp {
             .reset_blink(neomacs_display_protocol::frame_time::observe_platform_now());
         let presentation = render.set_current_frame(
             Some(frame),
-            Some(row_damage),
+            row_damage,
             scroll_anchors,
             reflow_imprints,
         );
