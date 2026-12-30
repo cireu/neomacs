@@ -11,9 +11,6 @@ mod headless_probe;
 #[path = "downlevel_gl.rs"]
 mod downlevel_gl;
 
-#[path = "offscreen_frame.rs"]
-mod offscreen_frame;
-
 #[path = "shader_surface_compose.rs"]
 mod shader_surface_compose;
 
