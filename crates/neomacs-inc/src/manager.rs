@@ -1,7 +1,7 @@
 //! 顶层长生命周期增量状态宿主（`WindowManager` 三桶状态托管与全生命周期收口）。
 //!
 //! 贯彻三元正交分层：`WindowManager [状态宿主/路由] × IncDSL [纯无状态逻辑] × Interpreter [按次策略]`：
-//! - 宿主自身**不实现 `StepAlgebra`**，不在内部堆砌 `enum Mode` 分支；
+//! - 宿主自身**不实现 `ReflectAlgebra`**，不在内部堆砌 `enum Mode` 分支；
 //! - 将跨帧中间状态按 Emacs 真实归属域拆分为三桶（Frame / Buffer / Window），避免多分屏重复计算与
 //!   Rust `&mut` 双借用冲突；
 //! - 统一收口 `StabilizeRev` 递增、GC 弃根保截断与关窗/杀 Buffer RAII 自动取消。
@@ -114,7 +114,7 @@ where
         Some((wa?, wb?))
     }
 
-    /// 关窗销毁：直接 Drop 对应窗口状态，RAII 自动取消下属 `ParkSlot` 全部在途作业。
+    /// 关窗销毁：直接 Drop 对应窗口状态，RAII 自动取消下属 `FlightScope` 全部在途作业。
     #[inline]
     pub fn remove_window(&mut self, id: &WId) -> Option<WState> {
         self.windows.remove(id)

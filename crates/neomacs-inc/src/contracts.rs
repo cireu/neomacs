@@ -1,4 +1,4 @@
-//! 增量计算底层无关契约、三态控制通道与基础取消/依赖原语。
+//! 增量计算底层无关契约、三态控制通道、精确作业键与基础取消/依赖原语。
 
 use core::fmt;
 use smallvec::SmallVec;
@@ -20,6 +20,25 @@ impl StabilizeRev {
             self.0 = 1;
         }
         *self
+    }
+}
+
+/// 精确无碰撞语义作业身份键（24 字节 `Copy`，零堆分配）：
+/// - 供并发解释器私有 [`crate::FlightScope`] 跨帧去重、同 `rev` 完成缓存复用与跨解释器接管；
+/// - 串行解释器直接忽略；
+/// - 不同业务模块以 `tag` 隔离命名空间，同一 `FlightScope` 可安全托管任意输出类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WorkKey {
+    pub tag: u32,
+    pub rev: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl WorkKey {
+    #[inline]
+    pub const fn new(tag: u32, rev: u64, lo: u64, hi: u64) -> Self {
+        Self { tag, rev, lo, hi }
     }
 }
 
@@ -216,7 +235,7 @@ impl<D: DepToken> Drop for SimpleDepScope<D> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cancelled;
 
-/// 无锁协作取消探测接口（跨线程零 TLS，供 `LocalStep` 与 `FocusView::compute_chunk` 轮询）。
+/// 无锁协作取消探测接口（跨线程零 TLS，供 [`crate::WorkUnit::run`] 协作轮询）。
 pub trait CancelCheck: Send + Sync {
     fn is_cancelled(&self) -> bool;
 
@@ -261,11 +280,11 @@ impl<D: DepToken> CancelCheck for CompositeCancelCheck<D> {
     }
 }
 
-/// 提升到解释器 `Repr` 层的三态控制信号（业务代码不再手写 `IncOutcome` 匹配胶水）。
-///
+/// 提升到解释器 `Repr` 层的三态控制信号：
 /// - `Ready(T)`：正常收敛；
-/// - `Degraded`：非中止降级（如帧预算超时），在 `join` 中与兄弟臂合并而不撤回兄弟臂；
-/// - `Abort`：中止控制流，其中硬中止在 `join` 中短路并按 LIFO 撤回已完成兄弟臂。
+/// - `Degraded`：非中止降级（如帧预算超时），在 `join` 中与兄弟臂经张量积合并而不取消，
+///   可被 [`crate::ReflectAlgebra::reflect`] 观测反思；
+/// - `Abort`：纯粹硬中止控制流，穿透 `ifte` / `reflect` 并在 `join` 中立即短路取消兄弟在途作业。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IncSignal<T, H, E> {
     Ready(T),
@@ -273,38 +292,25 @@ pub enum IncSignal<T, H, E> {
     Abort(IncAbort<H, E>),
 }
 
-/// 中止细分原因（软/硬双轨：仅 `Rejected` 允许被 `ifte` 捕获）。
+/// 中止细分原因（纯 3 态，优先级全序：`Preempted ≺ Effect ≺ Backend`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IncAbort<H, E> {
-    /// 纯 Rust 路径遇未着色区间或动态 `:eval`，必须穿透 `ifte` 与 `join` 直达 Step 5 安全点。
-    NeedHostEffect(H),
-    /// 被高优事件（`P0 Quit` / `P0 UpstreamDirty` / `P1 UserInput`）抢占，已触发清理。
+    /// 代数效应中止（如纯 Rust 路径遇未着色区间或动态 `:eval`，或不可缓存早退），穿透一切组合子直达安全点。
+    Effect(H),
+    /// 被高优事件（`P0 Quit` / `P0 UpstreamDirty` / `P1 UserInput`）抢占，已取消在途作业。
     Preempted(NackReason),
-    /// 快路径主动拒绝（如 `WalSlice::ResetRequired`）：唯一允许被 `StepAlgebra::ifte` 捕获的中止类型。
-    Rejected,
     /// 底层执行/后端错误或运行期环检测报错。
     Backend(E),
 }
 
 impl<H, E> IncAbort<H, E> {
-    #[inline]
-    pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected)
-    }
-
-    #[inline]
-    pub fn is_hard(&self) -> bool {
-        !self.is_rejected()
-    }
-
-    /// 中止优先级全序（数值越小越优先）：`Preempted ≺ NeedHostEffect ≺ Backend ≺ Rejected`。
+    /// 中止优先级全序（数值越小越优先）：`Preempted ≺ Effect ≺ Backend`。
     #[inline]
     pub fn priority_rank(&self) -> u8 {
         match self {
             Self::Preempted(_) => 0,
-            Self::NeedHostEffect(_) => 1,
+            Self::Effect(_) => 1,
             Self::Backend(_) => 2,
-            Self::Rejected => 3,
         }
     }
 
@@ -315,6 +321,16 @@ impl<H, E> IncAbort<H, E> {
             self
         } else {
             other
+        }
+    }
+
+    /// 将中止原因映射为底层取消使用的 [`NackReason`]。
+    #[inline]
+    pub fn to_nack_reason(&self) -> NackReason {
+        match self {
+            Self::Preempted(r) => *r,
+            Self::Effect(_) => NackReason::LostChoice,
+            Self::Backend(_) => NackReason::Unwound,
         }
     }
 }
@@ -345,6 +361,24 @@ impl<T, H, E> IncSignal<T, H, E> {
                 in_flight,
             },
             Self::Abort(a) => IncSignal::Abort(a),
+        }
+    }
+
+    /// 降级通道保真染色（`reflect` 的 `on_pending` 专用）：
+    /// 将 `Ready(b)` 保持在 `Degraded { value: Some(b), in_flight }` 通道内，
+    /// 绝不洗白为 `Ready` 误提交外层 `memo`，同时原样穿透 `Abort`。
+    #[inline]
+    pub fn taint_degraded(self, parent_in_flight: bool) -> Self {
+        match self {
+            Self::Ready(v) => Self::Degraded {
+                value: Some(v),
+                in_flight: parent_in_flight,
+            },
+            Self::Degraded { value, in_flight } => Self::Degraded {
+                value,
+                in_flight: parent_in_flight || in_flight,
+            },
+            Self::Abort(a) => Self::Abort(a),
         }
     }
 

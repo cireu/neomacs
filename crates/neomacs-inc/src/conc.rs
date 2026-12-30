@@ -1,18 +1,20 @@
-//! 基于 `neomacs-cml` 优先级仲裁引擎的三大并发/调度解释器：
-//! - [`ImmediateInterp`]：强同步（无放弃 deadline），直接接管 `ParkSlot` 在途块，绝不双发；
-//! - [`BudgetedFrameInterp`]：帧预算（如 1ms）试等；`join` 先令两侧并发起飞并共享同一截止时刻，
-//!   超时后保留在途块并以半物化 Rope 返回 `Degraded`；
-//! - [`CoalescedBgInterp`]：`P1 UserInput` 抢占立即 `Cancelled` 让核，并对 `join` 下多视图按块量子公平轮转派发。
+//! 基于 `neomacs-cml` 优先级仲裁引擎与私有 `FlightScope` 的并发/调度解释器家族：
+//! - [`ImmediateInterp`]：强同步（无放弃 deadline），按 `WorkKey` 复用同 `rev` 缓存并接管在途块（0 双发）；
+//! - [`BudgetedFrameInterp`]：帧预算（如 1ms）试等；`join` 令所有叶子 `reify` 并发起飞共享同一截止时刻，
+//!   超时后保留在途作业于 `FlightScope`，由 `reflect` 产出降级视图并保真 `Degraded` 通道；
+//! - [`CoalescedBgInterp`]：`P1 UserInput` 抢占立即 `Cancelled` 让核，并对 `join` 按块量子公平轮转派发；
+//! - [`FastPathOnlyInterp`]：紧预算特化解释器——`ifte(Option)` 遇 `None` 直接短路降级而不进入慢路径。
+//!
+//! 全状态机仅保留 6 个紧凑 `PendingNode`（`Map`/`Join`/`Bind`/`Memo`/`Reify`/`Reflect`），
+//! 零 `RollbackPendingNode`、零 `IftePendingNode`、零 `FocusPendingNode`。
 
-use crate::algebra::{CoreAlgebra, IncAlgebra, StepAlgebra};
+use crate::algebra::{CoreAlgebra, Inc, IncAlgebra, ReflectAlgebra};
 use crate::contracts::{
-    CompositeCancelCheck, DepToken, FromCycleError, IncAbort, IncSignal, NackReason, StabilizeRev,
-    WakeNotifier,
+    DepToken, FromCycleError, IncAbort, IncSignal, NackReason, StabilizeRev, WakeNotifier,
 };
+use crate::flight::{ChunkExecutor, FlightScope, FlightTicketId, SubmitOutcome};
 use crate::slot::{IncSlot, MemoVal};
-use crate::step::{
-    ChunkExecutor, FocusPlan, FocusView, LocalStep, LocalStepResult, ParkInFlightView, ParkSlot,
-};
+use crate::work::WorkUnit;
 use core::fmt;
 use core::marker::PhantomData;
 use neomacs_cml::{
@@ -21,7 +23,6 @@ use neomacs_cml::{
 };
 use neomacs_tagless::{Expr, TaglessBase};
 use smallvec::SmallVec;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -89,7 +90,9 @@ impl CondvarWakeNotifier {
             if now >= deadline {
                 return WaitStatus::DeadlineElapsed;
             }
-            let rem = deadline.saturating_duration_since(now).min(Duration::from_millis(5));
+            let rem = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(5));
             let (next_g, res) = self
                 .cvar
                 .wait_timeout(g, rem)
@@ -211,12 +214,14 @@ impl ConcClock for ManualClock {
 
 /// 并发解释器编译期策略特征。
 pub trait ConcPolicy: 'static {
-    /// 是否允许帧预算到期时以 `Degraded` 让渡并保留 `ParkSlot` 在途块。
+    /// 是否允许帧预算到期时以 `Degraded` 让渡并保留 `FlightScope` 在途作业。
     const ALLOW_BUDGET_YIELD: bool;
     /// 是否启用 `P1 UserInput` 外部输入抢占（命中后立刻 `Cancelled` 取消低优预热）。
     const PREEMPT_ON_INPUT: bool;
-    /// 单拍每子树派发块量子上限（`usize::MAX` 表示全并发起飞，`1` 表示严格按块量子公平轮转）。
+    /// 单拍派发量子上限（`usize::MAX` 表示全并发单波起飞，`1` 表示按块量子公平轮转）。
     const DEFAULT_QUANTUM: usize;
+    /// 是否特化 `ifte(Option)` 为紧预算快路径门控（快路径返 `None` 时拒绝进入慢路径直接降级）。
+    const FAST_PATH_ONLY: bool = false;
 }
 
 /// 强同步即时策略（`(window-end)` / `(posn-at-point)`）：无放弃 deadline，直接接管在途块。
@@ -227,7 +232,7 @@ impl ConcPolicy for ImmediatePolicy {
     const DEFAULT_QUANTUM: usize = usize::MAX;
 }
 
-/// 交互帧预算策略（如 1ms）：`join` 两侧并发起飞并共享截止时刻，超预算返半物化 `Degraded`。
+/// 交互帧预算策略（如 1ms）：`join` 并发起飞共享截止时刻，超预算由 `reflect` 产出降级视图。
 pub struct BudgetedFramePolicy;
 impl ConcPolicy for BudgetedFramePolicy {
     const ALLOW_BUDGET_YIELD: bool = true;
@@ -243,22 +248,35 @@ impl ConcPolicy for CoalescedBgPolicy {
     const DEFAULT_QUANTUM: usize = 1;
 }
 
+/// 紧预算仅快路径策略（特化 `ifte`）：快路径返 `None` 时拒绝启动重型慢路径，直接返回 `Degraded`。
+pub struct FastPathOnlyPolicy;
+impl ConcPolicy for FastPathOnlyPolicy {
+    const ALLOW_BUDGET_YIELD: bool = true;
+    const PREEMPT_ON_INPUT: bool = false;
+    const DEFAULT_QUANTUM: usize = usize::MAX;
+    const FAST_PATH_ONLY: bool = true;
+}
+
 /// 强同步解释器（无超时放弃）。
-pub type ImmediateInterp<D, H, E, C = SystemClock> =
-    CmlStrategyInterp<ImmediatePolicy, D, H, E, C>;
+pub type ImmediateInterp<'f, D, H, E, C = SystemClock> =
+    CmlStrategyInterp<'f, ImmediatePolicy, D, H, E, C>;
 /// 帧预算降级解释器（如 1ms）。
-pub type BudgetedFrameInterp<D, H, E, C = SystemClock> =
-    CmlStrategyInterp<BudgetedFramePolicy, D, H, E, C>;
+pub type BudgetedFrameInterp<'f, D, H, E, C = SystemClock> =
+    CmlStrategyInterp<'f, BudgetedFramePolicy, D, H, E, C>;
 /// 合帧/离屏后台预热解释器（带 `P1` 输入抢占与按块量子公平派发）。
-pub type CoalescedBgInterp<D, H, E, C = SystemClock> =
-    CmlStrategyInterp<CoalescedBgPolicy, D, H, E, C>;
+pub type CoalescedBgInterp<'f, D, H, E, C = SystemClock> =
+    CmlStrategyInterp<'f, CoalescedBgPolicy, D, H, E, C>;
+/// 紧预算仅快路径解释器（特化 `ifte(Option)` 拒绝进慢路径）。
+pub type FastPathOnlyInterp<'f, D, H, E, C = SystemClock> =
+    CmlStrategyInterp<'f, FastPathOnlyPolicy, D, H, E, C>;
 
 // ============================================================================
 // 3. 统一 CML 并发策略解释器内核
 // ============================================================================
 
-/// 并发策略解释器实例（状态托管在外侧 `WindowManager`，本对象按次 `eval` 创建）。
+/// 并发策略解释器实例（业务状态与 `FlightScope` 托管在外侧宿主桶中，本对象按次 `eval` 借入创建）。
 pub struct CmlStrategyInterp<
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -267,6 +285,7 @@ pub struct CmlStrategyInterp<
 > {
     rev: StabilizeRev,
     executor: Arc<dyn ChunkExecutor>,
+    flight: &'f mut FlightScope,
     clock: Arc<C>,
     wake: Arc<CondvarWakeNotifier>,
     budget_deadline: Option<C::Time>,
@@ -277,32 +296,35 @@ pub struct CmlStrategyInterp<
     _marker: PhantomData<(P, H, E)>,
 }
 
-impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
-    CmlStrategyInterp<ImmediatePolicy, D, H, E, C>
+impl<'f, D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
+    CmlStrategyInterp<'f, ImmediatePolicy, D, H, E, C>
 {
     pub fn new(
         rev: StabilizeRev,
         executor: Arc<dyn ChunkExecutor>,
+        flight: &'f mut FlightScope,
         clock: Arc<C>,
         external_wake: Option<Arc<dyn WakeNotifier>>,
     ) -> Self {
-        Self::build(rev, executor, clock, external_wake, None, None)
+        Self::build(rev, executor, flight, clock, external_wake, None, None)
     }
 }
 
-impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
-    CmlStrategyInterp<BudgetedFramePolicy, D, H, E, C>
+impl<'f, D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
+    CmlStrategyInterp<'f, BudgetedFramePolicy, D, H, E, C>
 {
     pub fn new(
         rev: StabilizeRev,
         budget_deadline: C::Time,
         executor: Arc<dyn ChunkExecutor>,
+        flight: &'f mut FlightScope,
         clock: Arc<C>,
         external_wake: Option<Arc<dyn WakeNotifier>>,
     ) -> Self {
         Self::build(
             rev,
             executor,
+            flight,
             clock,
             external_wake,
             Some(budget_deadline),
@@ -311,20 +333,22 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcCl
     }
 }
 
-impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
-    CmlStrategyInterp<CoalescedBgPolicy, D, H, E, C>
+impl<'f, D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
+    CmlStrategyInterp<'f, CoalescedBgPolicy, D, H, E, C>
 {
     pub fn new(
         rev: StabilizeRev,
         coalesce_deadline: Option<C::Time>,
         input_preempt: Arc<AtomicBool>,
         executor: Arc<dyn ChunkExecutor>,
+        flight: &'f mut FlightScope,
         clock: Arc<C>,
         external_wake: Option<Arc<dyn WakeNotifier>>,
     ) -> Self {
         Self::build(
             rev,
             executor,
+            flight,
             clock,
             external_wake,
             coalesce_deadline,
@@ -333,17 +357,33 @@ impl<D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcCl
     }
 }
 
+impl<'f, D: DepToken, H: Clone + Send + Sync + 'static, E: FromCycleError, C: ConcClock>
+    CmlStrategyInterp<'f, FastPathOnlyPolicy, D, H, E, C>
+{
+    pub fn new(
+        rev: StabilizeRev,
+        executor: Arc<dyn ChunkExecutor>,
+        flight: &'f mut FlightScope,
+        clock: Arc<C>,
+        external_wake: Option<Arc<dyn WakeNotifier>>,
+    ) -> Self {
+        Self::build(rev, executor, flight, clock, external_wake, None, None)
+    }
+}
+
 impl<
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
-> CmlStrategyInterp<P, D, H, E, C>
+> CmlStrategyInterp<'f, P, D, H, E, C>
 {
     fn build(
         rev: StabilizeRev,
         executor: Arc<dyn ChunkExecutor>,
+        flight: &'f mut FlightScope,
         clock: Arc<C>,
         external_wake: Option<Arc<dyn WakeNotifier>>,
         budget_deadline: Option<C::Time>,
@@ -352,6 +392,7 @@ impl<
         Self {
             rev,
             executor,
+            flight,
             clock,
             wake: Arc::new(CondvarWakeNotifier::new(external_wake)),
             budget_deadline: if P::ALLOW_BUDGET_YIELD {
@@ -371,12 +412,23 @@ impl<
         }
     }
 
+    /// 便捷获取零字节领域见证句柄（省去显式生命周期与泛型 turbofish）。
+    #[inline]
+    pub fn dsl(&self) -> Inc<Self> {
+        Inc::NEW
+    }
+
     #[inline]
     pub fn rev(&self) -> StabilizeRev {
         self.rev
     }
 
-    /// 覆盖单拍每子树派发块量子（默认 `Immediate`/`Budgeted` 为无上限并发，`CoalescedBg` 为 1）。
+    #[inline]
+    pub fn flight(&self) -> &FlightScope {
+        self.flight
+    }
+
+    /// 覆盖单拍派发量子上限（默认 `Immediate`/`Budgeted` 为无上限单波起飞，`CoalescedBg` 为 1）。
     #[inline]
     pub fn with_quantum(mut self, quantum: usize) -> Self {
         self.quantum = quantum.max(1);
@@ -393,21 +445,6 @@ impl<
     #[inline]
     pub fn wake_notifier(&self) -> Arc<dyn WakeNotifier> {
         Arc::clone(&self.wake) as Arc<dyn WakeNotifier>
-    }
-
-    #[inline]
-    fn abort_nack_reason(abort: &IncAbort<H, E>) -> NackReason {
-        match abort {
-            IncAbort::Preempted(r) => *r,
-            IncAbort::NeedHostEffect(_) | IncAbort::Rejected => NackReason::LostChoice,
-            IncAbort::Backend(_) => NackReason::Unwound,
-        }
-    }
-
-    fn run_rollbacks_lifo(&mut self, mut rollbacks: Vec<ConcRollback<'_, Self>>, reason: NackReason) {
-        while let Some(cb) = rollbacks.pop() {
-            cb(self, reason);
-        }
     }
 
     #[inline]
@@ -433,34 +470,45 @@ impl<
     }
 
     /// 顶层求值入口：
-    /// 1. Phase 1（Launch）：推进纯计算与外层 `plan_focus`，令 `join` 两侧独立块并发起飞；
-    /// 2. Phase 2（CML Arbitrate）：若存在在途块，经 [`neomacs_cml::EventSync`] 按严格优先级
-    ///    `P0 UpstreamDirty ≻ P1 UserInput ≻ P2 ChunkDone ≻ P3 SyncBudget` 裁决直至收敛、降级或抢占！
+    /// 1. 绑定 `FlightScope` 唤醒目标并重置本帧活跃键集合；
+    /// 2. Phase 1（Launch）：推进同步逻辑，令 `join` 下的叶子 `reify` 并发起飞；
+    /// 3. Phase 2（CML Arbitrate）：经 [`neomacs_cml::EventSync`] 按严格优先级
+    ///    `P0 UpstreamDirty ≻ P1 UserInput ≻ P2 ChunkDone ≻ P3 SyncBudget` 裁决；
+    /// 4. Phase 3（Sweep）：非中止帧末自动 mark-and-sweep 取消离屏旧键，`Effect` 中止保留同 `rev` 完成缓存。
     pub fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> IncSignal<T, H, E>
     where
         Self: 'a,
     {
         self.last_cml_chunk_nack = None;
-        match (expr.into_repr().launch)(self) {
-            LaunchState::Settled(mut done) => match &done.signal {
-                IncSignal::Abort(a) => {
-                    let reason = Self::abort_nack_reason(a);
-                    let rbs = core::mem::take(&mut done.rollbacks);
-                    self.run_rollbacks_lifo(rbs, reason);
-                    done.signal
+        let wake_arc: Arc<dyn WakeNotifier> = Arc::clone(&self.wake) as Arc<dyn WakeNotifier>;
+        self.flight.begin_eval(wake_arc);
+
+        let sig = match (expr.into_repr().launch)(self) {
+            LaunchState::Settled(done) => match &done.signal {
+                IncSignal::Ready(_) if !done.deps.iter().all(DepToken::is_valid) => {
+                    IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled))
                 }
-                IncSignal::Ready(_) => {
-                    if !done.deps.iter().all(DepToken::is_valid) {
-                        let rbs = core::mem::take(&mut done.rollbacks);
-                        self.run_rollbacks_lifo(rbs, NackReason::Cancelled);
-                        return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
-                    }
-                    done.signal
-                }
-                IncSignal::Degraded { .. } => done.signal,
+                _ => done.signal,
             },
             LaunchState::Pending(mut node) => self.arbitrate_pending(&mut node),
+        };
+
+        match &sig {
+            IncSignal::Ready(_) => {
+                self.flight.finish_eval_settled(true);
+            }
+            IncSignal::Degraded { .. } => {
+                self.flight.finish_eval_settled(false);
+            }
+            IncSignal::Abort(IncAbort::Effect(_)) => {
+                // C9：兄弟未完在途已在短路时取消；保留本轮已完同 rev 短缓存供 Step 5 重试 O(1) 复用。
+                self.flight.finish_eval_effect();
+            }
+            IncSignal::Abort(a) => {
+                self.flight.finish_eval_abort(a.to_nack_reason());
+            }
         }
+        sig
     }
 
     fn arbitrate_pending<'a, T: 'a>(
@@ -483,7 +531,7 @@ impl<
                 chunk_arm_nack: None,
             };
 
-            let c = Cml::<EventSync<ArbBackend<'_, '_, P, D, H, E, C, T>>>::NEW;
+            let c = Cml::<EventSync<ArbBackend<'_, '_, 'f, P, D, H, E, C, T>>>::NEW;
             let arb_expr = c.choose([
                 c.base(EventPriority::Critical, ArbSource::UpstreamDirty)
                     .wrap(|()| ArbChoice::UpstreamDirty),
@@ -510,21 +558,15 @@ impl<
             }
 
             match choice {
-                Ok(ArbChoice::UpstreamDirty) => {
+                Ok(ArbChoice::UpstreamDirty) | Ok(ArbChoice::InputPreempt) => {
                     if let Some(node) = node_slot.take() {
-                        node.cancel_and_rollback(self, NackReason::Cancelled);
-                    }
-                    return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
-                }
-                Ok(ArbChoice::InputPreempt) => {
-                    if let Some(node) = node_slot.take() {
-                        node.cancel_and_rollback(self, NackReason::Cancelled);
+                        node.cancel(self, NackReason::Cancelled);
                     }
                     return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
                 }
                 Ok(ArbChoice::BudgetExpired) => {
                     // 帧预算到期（P3 胜出且未被 P0/P1 抢占）：
-                    // 绝不取消 ParkSlot 在途块，直接提取当前半物化视图以 Degraded 返回！
+                    // 保留 FlightScope 在途作业不取消，沿树触发 reflect::on_pending 与张量积生成降级快照！
                     return if let Some(node) = node_slot.take() {
                         node.snapshot_degraded(self)
                     } else {
@@ -535,34 +577,17 @@ impl<
                     };
                 }
                 Ok(ArbChoice::ChunkProgress) => {
-                    if let Some(mut done) = finished {
-                        // 收敛后清掉节点句柄（已结算完毕）。
+                    if let Some(done) = finished {
                         let _ = node_slot.take();
-                        match &done.signal {
-                            IncSignal::Abort(a) => {
-                                let reason = Self::abort_nack_reason(a);
-                                let rbs = core::mem::take(&mut done.rollbacks);
-                                self.run_rollbacks_lifo(rbs, reason);
-                                return done.signal;
-                            }
-                            IncSignal::Ready(_) => {
-                                if !done.deps.iter().all(DepToken::is_valid) {
-                                    let rbs = core::mem::take(&mut done.rollbacks);
-                                    self.run_rollbacks_lifo(rbs, NackReason::Cancelled);
-                                    return IncSignal::Abort(IncAbort::Preempted(
-                                        NackReason::Cancelled,
-                                    ));
-                                }
-                                return done.signal;
-                            }
-                            IncSignal::Degraded { .. } => return done.signal,
+                        if done.signal.is_ready() && !done.deps.iter().all(DepToken::is_valid) {
+                            return IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled));
                         }
+                        return done.signal;
                     }
-                    // 本拍取得局部进展（合并了部分块或新派发了一量子块），回到 CML 下一轮仲裁。
                 }
                 Err(_) => {
                     if let Some(node) = node_slot.take() {
-                        node.cancel_and_rollback(self, NackReason::Unwound);
+                        node.cancel(self, NackReason::Unwound);
                     }
                     return IncSignal::Abort(IncAbort::Preempted(NackReason::Unwound));
                 }
@@ -590,20 +615,19 @@ enum ArbChoice {
     BudgetExpired,
 }
 
-type BoxedConcPending<'a, P, D, H, E, C, T> =
-    Box<dyn PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, Output = T> + 'a>;
-type ConcSettled<'a, P, D, H, E, C, T> =
-    SettledState<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T>;
-type ConcLaunchFn<'a, P, D, H, E, C, T> = Box<
+type BoxedConcPending<'a, 'f, P, D, H, E, C, T> =
+    Box<dyn PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, Output = T> + 'a>;
+type ConcLaunchFn<'a, 'f, P, D, H, E, C, T> = Box<
     dyn FnOnce(
-            &mut CmlStrategyInterp<P, D, H, E, C>,
-        ) -> LaunchState<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T>
+            &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        ) -> LaunchState<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, T>
         + 'a,
 >;
 
 struct ArbBackend<
     'a,
     'b,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -611,22 +635,23 @@ struct ArbBackend<
     C: ConcClock,
     T: 'a,
 > {
-    interp: &'b mut CmlStrategyInterp<P, D, H, E, C>,
-    node: &'b mut Option<BoxedConcPending<'a, P, D, H, E, C, T>>,
+    interp: &'b mut CmlStrategyInterp<'f, P, D, H, E, C>,
+    node: &'b mut Option<BoxedConcPending<'a, 'f, P, D, H, E, C, T>>,
     quantum: usize,
-    finished: Option<ConcSettled<'a, P, D, H, E, C, T>>,
+    finished: Option<SettledState<D, H, E, T>>,
     chunk_arm_nack: Option<NackReason>,
 }
 
 impl<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
     T: 'a,
-> CmlBackend for ArbBackend<'a, '_, P, D, H, E, C, T>
+> CmlBackend for ArbBackend<'a, '_, 'f, P, D, H, E, C, T>
 {
     type Time = C::Time;
     type Source = ArbSource;
@@ -649,7 +674,9 @@ impl<
                 let Some(node) = self.node.as_mut() else {
                     return Ok(None);
                 };
-                match node.poll_progress(self.interp, self.quantum) {
+                self.interp.flight.drain_completions();
+                let mut dispatch_budget = self.quantum;
+                match node.poll_progress(self.interp, &mut dispatch_budget) {
                     ProgressOutcome::Idle => Ok(None),
                     ProgressOutcome::Progressed => Ok(Some(())),
                     ProgressOutcome::Finished(settled) => {
@@ -671,26 +698,23 @@ impl<
 }
 
 // ============================================================================
-// 5. 两阶段并发语义域（LaunchState + PendingNode 组合树）
+// 5. 两阶段并发语义域（仅 6 个紧凑 PendingNode：Map / Join / Bind / Memo / Reify / Reflect）
 // ============================================================================
 
-type ConcRollback<'a, I> = Box<dyn FnOnce(&mut I, NackReason) + 'a>;
-
-struct SettledState<'a, I: 'a, D: DepToken, H, E, T: 'a> {
+struct SettledState<D: DepToken, H, E, T> {
     signal: IncSignal<T, H, E>,
     deps: SmallVec<[D; 4]>,
-    rollbacks: Vec<ConcRollback<'a, I>>,
 }
 
 enum LaunchState<'a, I: 'a, D: DepToken, H, E, T: 'a> {
-    Settled(SettledState<'a, I, D, H, E, T>),
+    Settled(SettledState<D, H, E, T>),
     Pending(Option<Box<dyn PendingNode<'a, I, D, H, E, Output = T> + 'a>>),
 }
 
-enum ProgressOutcome<'a, I: 'a, D: DepToken, H, E, T: 'a> {
+enum ProgressOutcome<D: DepToken, H, E, T> {
     Idle,
     Progressed,
-    Finished(SettledState<'a, I, D, H, E, T>),
+    Finished(SettledState<D, H, E, T>),
 }
 
 trait PendingNode<'a, I: 'a, D: DepToken, H, E> {
@@ -699,19 +723,22 @@ trait PendingNode<'a, I: 'a, D: DepToken, H, E> {
     fn poll_progress(
         &mut self,
         interp: &mut I,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, I, D, H, E, Self::Output>;
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, Self::Output>;
 
     fn any_dep_invalid(&self) -> bool;
 
+    /// 帧预算到期（`P3`）快照：保留 `FlightScope` 在途作业，触发沿途 `reflect::on_pending` 与张量积。
     fn snapshot_degraded(self: Box<Self>, interp: &mut I) -> IncSignal<Self::Output, H, E>;
 
-    fn cancel_and_rollback(self: Box<Self>, interp: &mut I, reason: NackReason);
+    /// 硬中止或抢占取消（`P0`/`P1`/`Effect`）：取消在途作业并清理 `memo` 哨兵，绝不调用 `reflect::on_pending`。
+    fn cancel(self: Box<Self>, interp: &mut I, reason: NackReason);
 }
 
 /// `CmlStrategyInterp` 的 Tagless Final `Repr` 表示。
 pub struct ConcRepr<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -719,24 +746,25 @@ pub struct ConcRepr<
     C: ConcClock,
     T: 'a,
 > {
-    launch: ConcLaunchFn<'a, P, D, H, E, C, T>,
+    launch: ConcLaunchFn<'a, 'f, P, D, H, E, C, T>,
 }
 
 impl<
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
-> TaglessBase for CmlStrategyInterp<P, D, H, E, C>
+> TaglessBase for CmlStrategyInterp<'f, P, D, H, E, C>
 {
     type Repr<'a, T: 'a>
-        = ConcRepr<'a, P, D, H, E, C, T>
+        = ConcRepr<'a, 'f, P, D, H, E, C, T>
     where
         Self: 'a;
 }
 
-// ---- MapPendingNode ----
+// ---- (1) MapPendingNode ----
 
 struct MapPendingNode<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F> {
     inner: Box<dyn PendingNode<'a, I, D, H, E, Output = A> + 'a>,
@@ -752,9 +780,9 @@ impl<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F: FnOnce(A) -> B + 'a>
     fn poll_progress(
         &mut self,
         interp: &mut I,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, I, D, H, E, B> {
-        match self.inner.poll_progress(interp, quantum) {
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, B> {
+        match self.inner.poll_progress(interp, dispatch_budget) {
             ProgressOutcome::Idle => ProgressOutcome::Idle,
             ProgressOutcome::Progressed => ProgressOutcome::Progressed,
             ProgressOutcome::Finished(settled) => {
@@ -762,7 +790,6 @@ impl<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F: FnOnce(A) -> B + 'a>
                 ProgressOutcome::Finished(SettledState {
                     signal: settled.signal.map(f),
                     deps: settled.deps,
-                    rollbacks: settled.rollbacks,
                 })
             }
         }
@@ -777,99 +804,29 @@ impl<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F: FnOnce(A) -> B + 'a>
         self.inner.snapshot_degraded(interp).map(f)
     }
 
-    fn cancel_and_rollback(self: Box<Self>, interp: &mut I, reason: NackReason) {
-        self.inner.cancel_and_rollback(interp, reason);
+    fn cancel(self: Box<Self>, interp: &mut I, reason: NackReason) {
+        self.inner.cancel(interp, reason);
     }
 }
 
-// ---- RollbackPendingNode ----
-
-struct RollbackPendingNode<'a, I: 'a, D: DepToken, H, E, T: 'a> {
-    inner: Box<dyn PendingNode<'a, I, D, H, E, Output = T> + 'a>,
-    on_rollback: Option<ConcRollback<'a, I>>,
-}
-
-impl<
-    'a,
-    P: ConcPolicy,
-    D: DepToken,
-    H: Clone + Send + Sync + 'static,
-    E: FromCycleError,
-    C: ConcClock,
-    T: 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E>
-    for RollbackPendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T>
-{
-    type Output = T;
-
-    fn poll_progress(
-        &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T> {
-        match self.inner.poll_progress(interp, quantum) {
-            ProgressOutcome::Idle => ProgressOutcome::Idle,
-            ProgressOutcome::Progressed => ProgressOutcome::Progressed,
-            ProgressOutcome::Finished(mut settled) => {
-                if let IncSignal::Abort(a) = &settled.signal {
-                    let reason = CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(a);
-                    let rbs = core::mem::take(&mut settled.rollbacks);
-                    interp.run_rollbacks_lifo(rbs, reason);
-                    if let Some(cb) = self.on_rollback.take() {
-                        cb(interp, reason);
-                    }
-                    return ProgressOutcome::Finished(settled);
-                }
-                if let Some(cb) = self.on_rollback.take() {
-                    settled.rollbacks.insert(0, cb);
-                }
-                ProgressOutcome::Finished(settled)
-            }
-        }
-    }
-
-    fn any_dep_invalid(&self) -> bool {
-        self.inner.any_dep_invalid()
-    }
-
-    fn snapshot_degraded(
-        self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-    ) -> IncSignal<T, H, E> {
-        // 非中止 Degraded 不触发回滚钩子。
-        self.inner.snapshot_degraded(interp)
-    }
-
-    fn cancel_and_rollback(
-        mut self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        reason: NackReason,
-    ) {
-        // 严格 LIFO：先撤内层再撤外层。
-        self.inner.cancel_and_rollback(interp, reason);
-        if let Some(cb) = self.on_rollback.take() {
-            cb(interp, reason);
-        }
-    }
-}
-
-// ---- JoinPendingNode（并发起飞 + 同级按量子公平轮转 + 硬中止自动撤回兄弟臂） ----
+// ---- (2) JoinPendingNode（并发起飞 + 同级按量子公平轮转 + 硬中止自动取消兄弟在途） ----
 
 enum JoinSide<'a, I: 'a, D: DepToken, H, E, T: 'a> {
-    Done(SettledState<'a, I, D, H, E, T>),
+    Done(SettledState<D, H, E, T>),
     Pending(Box<dyn PendingNode<'a, I, D, H, E, Output = T> + 'a>),
     Empty,
 }
 
 impl<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
     T: 'a,
-> JoinSide<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T>
+> JoinSide<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, T>
 {
     fn any_dep_invalid(&self) -> bool {
         match self {
@@ -879,21 +836,15 @@ impl<
         }
     }
 
-    fn cancel_and_rollback(
-        self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        reason: NackReason,
-    ) {
-        match self {
-            Self::Done(s) => interp.run_rollbacks_lifo(s.rollbacks, reason),
-            Self::Pending(p) => p.cancel_and_rollback(interp, reason),
-            Self::Empty => {}
+    fn cancel(self, interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>, reason: NackReason) {
+        if let Self::Pending(p) = self {
+            p.cancel(interp, reason);
         }
     }
 
     fn into_signal_or_degraded(
         self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
     ) -> IncSignal<T, H, E> {
         match self {
             Self::Done(s) => s.signal,
@@ -914,6 +865,7 @@ struct JoinPendingNode<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a> {
 
 impl<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -921,18 +873,17 @@ impl<
     C: ConcClock,
     A: 'a,
     B: 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E>
-    for JoinPendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, A, B>
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
+    for JoinPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, A, B>
 {
     type Output = (A, B);
 
     fn poll_progress(
         &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, (A, B)> {
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, (A, B)> {
         let mut progressed = false;
-        // 交替轮转顺序，确保同优先级多臂在有限量子下绝不出现队头阻塞。
         let order = if self.next_turn_right {
             [true, false]
         } else {
@@ -943,21 +894,18 @@ impl<
         for poll_right in order {
             if !poll_right {
                 if let JoinSide::Pending(node) = &mut self.left {
-                    match node.poll_progress(interp, quantum) {
+                    match node.poll_progress(interp, dispatch_budget) {
                         ProgressOutcome::Idle => {}
                         ProgressOutcome::Progressed => progressed = true,
                         ProgressOutcome::Finished(settled) => {
                             if let IncSignal::Abort(a) = settled.signal {
-                                let reason =
-                                    CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(&a);
-                                interp.run_rollbacks_lifo(settled.rollbacks, reason);
+                                let reason = a.to_nack_reason();
                                 let other = core::mem::replace(&mut self.right, JoinSide::Empty);
-                                other.cancel_and_rollback(interp, reason);
+                                other.cancel(interp, reason);
                                 self.left = JoinSide::Empty;
                                 return ProgressOutcome::Finished(SettledState {
                                     signal: IncSignal::Abort(a),
                                     deps: settled.deps,
-                                    rollbacks: Vec::new(),
                                 });
                             }
                             self.left = JoinSide::Done(settled);
@@ -966,20 +914,18 @@ impl<
                     }
                 }
             } else if let JoinSide::Pending(node) = &mut self.right {
-                match node.poll_progress(interp, quantum) {
+                match node.poll_progress(interp, dispatch_budget) {
                     ProgressOutcome::Idle => {}
                     ProgressOutcome::Progressed => progressed = true,
                     ProgressOutcome::Finished(settled) => {
                         if let IncSignal::Abort(b) = settled.signal {
-                            let reason = CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(&b);
-                            interp.run_rollbacks_lifo(settled.rollbacks, reason);
+                            let reason = b.to_nack_reason();
                             let other = core::mem::replace(&mut self.left, JoinSide::Empty);
-                            other.cancel_and_rollback(interp, reason);
+                            other.cancel(interp, reason);
                             self.right = JoinSide::Empty;
                             return ProgressOutcome::Finished(SettledState {
                                 signal: IncSignal::Abort(b),
                                 deps: settled.deps,
-                                rollbacks: Vec::new(),
                             });
                         }
                         self.right = JoinSide::Done(settled);
@@ -997,11 +943,9 @@ impl<
                 unreachable!()
             };
             l.deps.extend(r.deps);
-            l.rollbacks.extend(r.rollbacks);
             return ProgressOutcome::Finished(SettledState {
                 signal: l.signal.tensor_join(r.signal),
                 deps: l.deps,
-                rollbacks: l.rollbacks,
             });
         }
 
@@ -1018,24 +962,24 @@ impl<
 
     fn snapshot_degraded(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
     ) -> IncSignal<(A, B), H, E> {
         let sl = self.left.into_signal_or_degraded(interp);
         let sr = self.right.into_signal_or_degraded(interp);
         sl.tensor_join(sr)
     }
 
-    fn cancel_and_rollback(
+    fn cancel(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
         reason: NackReason,
     ) {
-        self.right.cancel_and_rollback(interp, reason);
-        self.left.cancel_and_rollback(interp, reason);
+        self.right.cancel(interp, reason);
+        self.left.cancel(interp, reason);
     }
 }
 
-// ---- BindPendingNode ----
+// ---- (3) BindPendingNode（前缀依赖全程压栈传递给续延与后台 worker） ----
 
 enum BindStage<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F> {
     First {
@@ -1044,7 +988,6 @@ enum BindStage<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F> {
     },
     Second {
         prefix_deps: SmallVec<[D; 4]>,
-        prefix_rollbacks: Vec<ConcRollback<'a, I>>,
         degraded_in_flight: Option<bool>,
         node: Box<dyn PendingNode<'a, I, D, H, E, Output = B> + 'a>,
     },
@@ -1057,6 +1000,7 @@ struct BindPendingNode<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, F> {
 
 impl<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -1064,114 +1008,56 @@ impl<
     C: ConcClock,
     A: 'a,
     B: 'a,
-    F: FnOnce(A) -> ConcRepr<'a, P, D, H, E, C, B> + 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E>
-    for BindPendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, A, B, F>
+    F: FnOnce(A) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
+    for BindPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, A, B, F>
 {
     type Output = B;
 
     fn poll_progress(
         &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, B> {
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, B> {
         let stage = core::mem::replace(&mut self.stage, BindStage::Empty);
         match stage {
-            BindStage::First { mut node, next } => match node.poll_progress(interp, quantum) {
-                ProgressOutcome::Idle => {
-                    self.stage = BindStage::First { node, next };
-                    ProgressOutcome::Idle
-                }
-                ProgressOutcome::Progressed => {
-                    self.stage = BindStage::First { node, next };
-                    ProgressOutcome::Progressed
-                }
-                ProgressOutcome::Finished(first) => match first.signal {
-                    IncSignal::Abort(a) => ProgressOutcome::Finished(SettledState {
-                        signal: IncSignal::Abort(a),
-                        deps: first.deps,
-                        rollbacks: first.rollbacks,
-                    }),
-                    IncSignal::Ready(v) => {
-                        let repr = next(v);
-                        match (repr.launch)(interp) {
-                            LaunchState::Settled(mut second) => {
-                                if let IncSignal::Abort(a) = &second.signal {
-                                    let reason =
-                                        CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(a);
-                                    let rbs2 = core::mem::take(&mut second.rollbacks);
-                                    interp.run_rollbacks_lifo(rbs2, reason);
-                                    interp.run_rollbacks_lifo(first.rollbacks, reason);
-                                    return ProgressOutcome::Finished(SettledState {
+            BindStage::First { mut node, next } => {
+                match node.poll_progress(interp, dispatch_budget) {
+                    ProgressOutcome::Idle => {
+                        self.stage = BindStage::First { node, next };
+                        ProgressOutcome::Idle
+                    }
+                    ProgressOutcome::Progressed => {
+                        self.stage = BindStage::First { node, next };
+                        ProgressOutcome::Progressed
+                    }
+                    ProgressOutcome::Finished(mut first) => match first.signal {
+                        IncSignal::Abort(a) => ProgressOutcome::Finished(SettledState {
+                            signal: IncSignal::Abort(a),
+                            deps: first.deps,
+                        }),
+                        IncSignal::Ready(v) => {
+                            let pushed = !first.deps.is_empty();
+                            if pushed {
+                                interp.dep_stack.push(first.deps.clone());
+                            }
+                            let repr = next(v);
+                            let launched = (repr.launch)(interp);
+                            if pushed {
+                                let _ = interp.dep_stack.pop();
+                            }
+                            match launched {
+                                LaunchState::Settled(second) => {
+                                    first.deps.extend(second.deps);
+                                    ProgressOutcome::Finished(SettledState {
                                         signal: second.signal,
                                         deps: first.deps,
-                                        rollbacks: Vec::new(),
-                                    });
-                                }
-                                let mut deps = first.deps;
-                                deps.extend(second.deps);
-                                let mut rbs = first.rollbacks;
-                                rbs.extend(second.rollbacks);
-                                ProgressOutcome::Finished(SettledState {
-                                    signal: second.signal,
-                                    deps,
-                                    rollbacks: rbs,
-                                })
-                            }
-                            LaunchState::Pending(Some(second_node)) => {
-                                self.stage = BindStage::Second {
-                                    prefix_deps: first.deps,
-                                    prefix_rollbacks: first.rollbacks,
-                                    degraded_in_flight: None,
-                                    node: second_node,
-                                };
-                                ProgressOutcome::Progressed
-                            }
-                            LaunchState::Pending(None) => unreachable!(),
-                        }
-                    }
-                    IncSignal::Degraded { value, in_flight } => match value {
-                        Some(v) => {
-                            let repr = next(v);
-                            match (repr.launch)(interp) {
-                                LaunchState::Settled(second) => {
-                                    let mut deps = first.deps;
-                                    deps.extend(second.deps);
-                                    let mut rbs = first.rollbacks;
-                                    rbs.extend(second.rollbacks);
-                                    let sig = match second.signal {
-                                        IncSignal::Ready(b) => IncSignal::Degraded {
-                                            value: Some(b),
-                                            in_flight,
-                                        },
-                                        IncSignal::Degraded {
-                                            value: b,
-                                            in_flight: f2,
-                                        } => IncSignal::Degraded {
-                                            value: b,
-                                            in_flight: in_flight || f2,
-                                        },
-                                        IncSignal::Abort(a) => {
-                                            let reason = CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(&a);
-                                            interp.run_rollbacks_lifo(rbs, reason);
-                                            return ProgressOutcome::Finished(SettledState {
-                                                signal: IncSignal::Abort(a),
-                                                deps,
-                                                rollbacks: Vec::new(),
-                                            });
-                                        }
-                                    };
-                                    ProgressOutcome::Finished(SettledState {
-                                        signal: sig,
-                                        deps,
-                                        rollbacks: rbs,
                                     })
                                 }
                                 LaunchState::Pending(Some(second_node)) => {
                                     self.stage = BindStage::Second {
                                         prefix_deps: first.deps,
-                                        prefix_rollbacks: first.rollbacks,
-                                        degraded_in_flight: Some(in_flight),
+                                        degraded_in_flight: None,
                                         node: second_node,
                                     };
                                     ProgressOutcome::Progressed
@@ -1179,79 +1065,90 @@ impl<
                                 LaunchState::Pending(None) => unreachable!(),
                             }
                         }
-                        None => ProgressOutcome::Finished(SettledState {
-                            signal: IncSignal::Degraded {
-                                value: None,
-                                in_flight,
-                            },
-                            deps: first.deps,
-                            rollbacks: first.rollbacks,
-                        }),
+                        IncSignal::Degraded { value, in_flight } => match value {
+                            Some(v) => {
+                                let pushed = !first.deps.is_empty();
+                                if pushed {
+                                    interp.dep_stack.push(first.deps.clone());
+                                }
+                                let repr = next(v);
+                                let launched = (repr.launch)(interp);
+                                if pushed {
+                                    let _ = interp.dep_stack.pop();
+                                }
+                                match launched {
+                                    LaunchState::Settled(second) => {
+                                        first.deps.extend(second.deps);
+                                        ProgressOutcome::Finished(SettledState {
+                                            signal: second.signal.taint_degraded(in_flight),
+                                            deps: first.deps,
+                                        })
+                                    }
+                                    LaunchState::Pending(Some(second_node)) => {
+                                        self.stage = BindStage::Second {
+                                            prefix_deps: first.deps,
+                                            degraded_in_flight: Some(in_flight),
+                                            node: second_node,
+                                        };
+                                        ProgressOutcome::Progressed
+                                    }
+                                    LaunchState::Pending(None) => unreachable!(),
+                                }
+                            }
+                            None => ProgressOutcome::Finished(SettledState {
+                                signal: IncSignal::Degraded {
+                                    value: None,
+                                    in_flight,
+                                },
+                                deps: first.deps,
+                            }),
+                        },
                     },
-                },
-            },
+                }
+            }
             BindStage::Second {
                 mut prefix_deps,
-                mut prefix_rollbacks,
                 degraded_in_flight,
                 mut node,
-            } => match node.poll_progress(interp, quantum) {
-                ProgressOutcome::Idle => {
-                    self.stage = BindStage::Second {
-                        prefix_deps,
-                        prefix_rollbacks,
-                        degraded_in_flight,
-                        node,
-                    };
-                    ProgressOutcome::Idle
+            } => {
+                let pushed = !prefix_deps.is_empty();
+                if pushed {
+                    interp.dep_stack.push(prefix_deps.clone());
                 }
-                ProgressOutcome::Progressed => {
-                    self.stage = BindStage::Second {
-                        prefix_deps,
-                        prefix_rollbacks,
-                        degraded_in_flight,
-                        node,
-                    };
-                    ProgressOutcome::Progressed
+                let res = node.poll_progress(interp, dispatch_budget);
+                if pushed {
+                    let _ = interp.dep_stack.pop();
                 }
-                ProgressOutcome::Finished(mut second) => {
-                    if let IncSignal::Abort(a) = &second.signal {
-                        let reason = CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(a);
-                        let rbs2 = core::mem::take(&mut second.rollbacks);
-                        interp.run_rollbacks_lifo(rbs2, reason);
-                        interp.run_rollbacks_lifo(prefix_rollbacks, reason);
-                        return ProgressOutcome::Finished(SettledState {
-                            signal: second.signal,
-                            deps: prefix_deps,
-                            rollbacks: Vec::new(),
-                        });
+                match res {
+                    ProgressOutcome::Idle => {
+                        self.stage = BindStage::Second {
+                            prefix_deps,
+                            degraded_in_flight,
+                            node,
+                        };
+                        ProgressOutcome::Idle
                     }
-                    prefix_deps.extend(second.deps);
-                    prefix_rollbacks.extend(second.rollbacks);
-                    let signal = match degraded_in_flight {
-                        None => second.signal,
-                        Some(f1) => match second.signal {
-                            IncSignal::Ready(b) => IncSignal::Degraded {
-                                value: Some(b),
-                                in_flight: f1,
-                            },
-                            IncSignal::Degraded {
-                                value: b,
-                                in_flight: f2,
-                            } => IncSignal::Degraded {
-                                value: b,
-                                in_flight: f1 || f2,
-                            },
-                            IncSignal::Abort(a) => IncSignal::Abort(a),
-                        },
-                    };
-                    ProgressOutcome::Finished(SettledState {
-                        signal,
-                        deps: prefix_deps,
-                        rollbacks: prefix_rollbacks,
-                    })
+                    ProgressOutcome::Progressed => {
+                        self.stage = BindStage::Second {
+                            prefix_deps,
+                            degraded_in_flight,
+                            node,
+                        };
+                        ProgressOutcome::Progressed
+                    }
+                    ProgressOutcome::Finished(second) => {
+                        prefix_deps.extend(second.deps);
+                        let sig = match degraded_in_flight {
+                            Some(f1) => second.signal.taint_degraded(f1),
+                            None => second.signal,
+                        };
+                        ProgressOutcome::Finished(SettledState {
+                            signal: sig,
+                            deps: prefix_deps,
+                        })
+                    }
                 }
-            },
+            }
             BindStage::Empty => ProgressOutcome::Idle,
         }
     }
@@ -1268,29 +1165,44 @@ impl<
 
     fn snapshot_degraded(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
     ) -> IncSignal<B, H, E> {
         match self.stage {
-            BindStage::First { node, .. } => {
-                let sig = node.snapshot_degraded(interp);
-                let in_flight = matches!(sig, IncSignal::Degraded { in_flight: true, .. });
-                IncSignal::Degraded {
-                    value: None,
-                    in_flight,
+            BindStage::First { node, next } => match node.snapshot_degraded(interp) {
+                IncSignal::Abort(a) => IncSignal::Abort(a),
+                IncSignal::Ready(v) => {
+                    let repr = next(v);
+                    match (repr.launch)(interp) {
+                        LaunchState::Settled(s) => s.signal,
+                        LaunchState::Pending(Some(p)) => p.snapshot_degraded(interp),
+                        LaunchState::Pending(None) => unreachable!(),
+                    }
                 }
-            }
+                IncSignal::Degraded { value, in_flight } => match value {
+                    Some(v) => {
+                        let repr = next(v);
+                        let sig = match (repr.launch)(interp) {
+                            LaunchState::Settled(s) => s.signal,
+                            LaunchState::Pending(Some(p)) => p.snapshot_degraded(interp),
+                            LaunchState::Pending(None) => unreachable!(),
+                        };
+                        sig.taint_degraded(in_flight)
+                    }
+                    None => IncSignal::Degraded {
+                        value: None,
+                        in_flight,
+                    },
+                },
+            },
             BindStage::Second {
-                node,
                 degraded_in_flight,
+                node,
                 ..
             } => {
                 let sig = node.snapshot_degraded(interp);
-                match (degraded_in_flight, sig) {
-                    (Some(f1), IncSignal::Degraded { value, in_flight }) => IncSignal::Degraded {
-                        value,
-                        in_flight: f1 || in_flight,
-                    },
-                    (_, other) => other,
+                match degraded_in_flight {
+                    Some(f1) => sig.taint_degraded(f1),
+                    None => sig,
                 }
             }
             BindStage::Empty => IncSignal::Degraded {
@@ -1300,295 +1212,105 @@ impl<
         }
     }
 
-    fn cancel_and_rollback(
+    fn cancel(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
         reason: NackReason,
     ) {
         match self.stage {
-            BindStage::First { node, .. } => node.cancel_and_rollback(interp, reason),
-            BindStage::Second {
-                prefix_rollbacks,
-                node,
-                ..
-            } => {
-                node.cancel_and_rollback(interp, reason);
-                interp.run_rollbacks_lifo(prefix_rollbacks, reason);
-            }
+            BindStage::First { node, .. } => node.cancel(interp, reason),
+            BindStage::Second { node, .. } => node.cancel(interp, reason),
             BindStage::Empty => {}
         }
     }
 }
 
-// ---- IftePendingNode ----
-
-enum IfteStage<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, FHit, FFb> {
-    Cond {
-        node: Box<dyn PendingNode<'a, I, D, H, E, Output = A> + 'a>,
-        on_hit: FHit,
-        fallback: FFb,
-    },
-    Branch {
-        prefix_deps: SmallVec<[D; 4]>,
-        prefix_rollbacks: Vec<ConcRollback<'a, I>>,
-        node: Box<dyn PendingNode<'a, I, D, H, E, Output = B> + 'a>,
-    },
-    Empty,
-}
-
-struct IftePendingNode<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, FHit, FFb> {
-    stage: IfteStage<'a, I, D, H, E, A, B, FHit, FFb>,
+/// 轻量包装：当前缀已同步结算、续延仍在途时，持续传承前缀依赖与降级标记（零多余闭包泛型）。
+struct PrefixDepsPendingNode<'a, I: 'a, D: DepToken, H, E, B: 'a> {
+    prefix_deps: SmallVec<[D; 4]>,
+    degraded_in_flight: Option<bool>,
+    node: Box<dyn PendingNode<'a, I, D, H, E, Output = B> + 'a>,
 }
 
 impl<
     'a,
+    'f: 'a,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
-    A: 'a,
     B: 'a,
-    FHit: FnOnce(A) -> ConcRepr<'a, P, D, H, E, C, B> + 'a,
-    FFb: FnOnce() -> ConcRepr<'a, P, D, H, E, C, B> + 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E>
-    for IftePendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, A, B, FHit, FFb>
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
+    for PrefixDepsPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, B>
 {
     type Output = B;
 
     fn poll_progress(
         &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, B> {
-        let stage = core::mem::replace(&mut self.stage, IfteStage::Empty);
-        match stage {
-            IfteStage::Cond {
-                mut node,
-                on_hit,
-                fallback,
-            } => match node.poll_progress(interp, quantum) {
-                ProgressOutcome::Idle => {
-                    self.stage = IfteStage::Cond {
-                        node,
-                        on_hit,
-                        fallback,
-                    };
-                    ProgressOutcome::Idle
-                }
-                ProgressOutcome::Progressed => {
-                    self.stage = IfteStage::Cond {
-                        node,
-                        on_hit,
-                        fallback,
-                    };
-                    ProgressOutcome::Progressed
-                }
-                ProgressOutcome::Finished(cond) => match cond.signal {
-                    IncSignal::Abort(IncAbort::Rejected) => {
-                        interp.run_rollbacks_lifo(cond.rollbacks, NackReason::LostChoice);
-                        let fb = fallback();
-                        match (fb.launch)(interp) {
-                            LaunchState::Settled(s) => ProgressOutcome::Finished(s),
-                            LaunchState::Pending(Some(fb_node)) => {
-                                self.stage = IfteStage::Branch {
-                                    prefix_deps: SmallVec::new(),
-                                    prefix_rollbacks: Vec::new(),
-                                    node: fb_node,
-                                };
-                                ProgressOutcome::Progressed
-                            }
-                            LaunchState::Pending(None) => unreachable!(),
-                        }
-                    }
-                    IncSignal::Abort(hard) => ProgressOutcome::Finished(SettledState {
-                        signal: IncSignal::Abort(hard),
-                        deps: cond.deps,
-                        rollbacks: cond.rollbacks,
-                    }),
-                    IncSignal::Ready(v) => {
-                        let hit = on_hit(v);
-                        match (hit.launch)(interp) {
-                            LaunchState::Settled(mut out) => {
-                                if let IncSignal::Abort(a) = &out.signal {
-                                    let reason =
-                                        CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(a);
-                                    let rbs = core::mem::take(&mut out.rollbacks);
-                                    interp.run_rollbacks_lifo(rbs, reason);
-                                    interp.run_rollbacks_lifo(cond.rollbacks, reason);
-                                    return ProgressOutcome::Finished(SettledState {
-                                        signal: out.signal,
-                                        deps: cond.deps,
-                                        rollbacks: Vec::new(),
-                                    });
-                                }
-                                let mut deps = cond.deps;
-                                deps.extend(out.deps);
-                                let mut rbs = cond.rollbacks;
-                                rbs.extend(out.rollbacks);
-                                ProgressOutcome::Finished(SettledState {
-                                    signal: out.signal,
-                                    deps,
-                                    rollbacks: rbs,
-                                })
-                            }
-                            LaunchState::Pending(Some(hit_node)) => {
-                                self.stage = IfteStage::Branch {
-                                    prefix_deps: cond.deps,
-                                    prefix_rollbacks: cond.rollbacks,
-                                    node: hit_node,
-                                };
-                                ProgressOutcome::Progressed
-                            }
-                            LaunchState::Pending(None) => unreachable!(),
-                        }
-                    }
-                    IncSignal::Degraded { value, in_flight } => match value {
-                        Some(v) => {
-                            let hit = on_hit(v);
-                            match (hit.launch)(interp) {
-                                LaunchState::Settled(out) => ProgressOutcome::Finished(SettledState {
-                                    signal: match out.signal {
-                                        IncSignal::Ready(b) => IncSignal::Degraded {
-                                            value: Some(b),
-                                            in_flight,
-                                        },
-                                        other => other,
-                                    },
-                                    deps: cond.deps,
-                                    rollbacks: cond.rollbacks,
-                                }),
-                                LaunchState::Pending(Some(hit_node)) => {
-                                    self.stage = IfteStage::Branch {
-                                        prefix_deps: cond.deps,
-                                        prefix_rollbacks: cond.rollbacks,
-                                        node: hit_node,
-                                    };
-                                    ProgressOutcome::Progressed
-                                }
-                                LaunchState::Pending(None) => unreachable!(),
-                            }
-                        }
-                        None => ProgressOutcome::Finished(SettledState {
-                            signal: IncSignal::Degraded {
-                                value: None,
-                                in_flight,
-                            },
-                            deps: cond.deps,
-                            rollbacks: cond.rollbacks,
-                        }),
-                    },
-                },
-            },
-            IfteStage::Branch {
-                mut prefix_deps,
-                mut prefix_rollbacks,
-                mut node,
-            } => match node.poll_progress(interp, quantum) {
-                ProgressOutcome::Idle => {
-                    self.stage = IfteStage::Branch {
-                        prefix_deps,
-                        prefix_rollbacks,
-                        node,
-                    };
-                    ProgressOutcome::Idle
-                }
-                ProgressOutcome::Progressed => {
-                    self.stage = IfteStage::Branch {
-                        prefix_deps,
-                        prefix_rollbacks,
-                        node,
-                    };
-                    ProgressOutcome::Progressed
-                }
-                ProgressOutcome::Finished(mut out) => {
-                    if let IncSignal::Abort(a) = &out.signal {
-                        let reason = CmlStrategyInterp::<P, D, H, E, C>::abort_nack_reason(a);
-                        let rbs = core::mem::take(&mut out.rollbacks);
-                        interp.run_rollbacks_lifo(rbs, reason);
-                        interp.run_rollbacks_lifo(prefix_rollbacks, reason);
-                        return ProgressOutcome::Finished(SettledState {
-                            signal: out.signal,
-                            deps: prefix_deps,
-                            rollbacks: Vec::new(),
-                        });
-                    }
-                    prefix_deps.extend(out.deps);
-                    prefix_rollbacks.extend(out.rollbacks);
-                    ProgressOutcome::Finished(SettledState {
-                        signal: out.signal,
-                        deps: prefix_deps,
-                        rollbacks: prefix_rollbacks,
-                    })
-                }
-            },
-            IfteStage::Empty => ProgressOutcome::Idle,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, B> {
+        let pushed = !self.prefix_deps.is_empty();
+        if pushed {
+            interp.dep_stack.push(self.prefix_deps.clone());
+        }
+        let res = self.node.poll_progress(interp, dispatch_budget);
+        if pushed {
+            let _ = interp.dep_stack.pop();
+        }
+        match res {
+            ProgressOutcome::Idle => ProgressOutcome::Idle,
+            ProgressOutcome::Progressed => ProgressOutcome::Progressed,
+            ProgressOutcome::Finished(second) => {
+                let mut deps = core::mem::take(&mut self.prefix_deps);
+                deps.extend(second.deps);
+                let sig = match self.degraded_in_flight {
+                    Some(f1) => second.signal.taint_degraded(f1),
+                    None => second.signal,
+                };
+                ProgressOutcome::Finished(SettledState { signal: sig, deps })
+            }
         }
     }
 
     fn any_dep_invalid(&self) -> bool {
-        match &self.stage {
-            IfteStage::Cond { node, .. } => node.any_dep_invalid(),
-            IfteStage::Branch {
-                prefix_deps, node, ..
-            } => !prefix_deps.iter().all(DepToken::is_valid) || node.any_dep_invalid(),
-            IfteStage::Empty => false,
-        }
+        !self.prefix_deps.iter().all(DepToken::is_valid) || self.node.any_dep_invalid()
     }
 
     fn snapshot_degraded(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
     ) -> IncSignal<B, H, E> {
-        match self.stage {
-            IfteStage::Cond { node, .. } => {
-                let sig = node.snapshot_degraded(interp);
-                let in_flight = matches!(sig, IncSignal::Degraded { in_flight: true, .. });
-                IncSignal::Degraded {
-                    value: None,
-                    in_flight,
-                }
-            }
-            IfteStage::Branch { node, .. } => node.snapshot_degraded(interp),
-            IfteStage::Empty => IncSignal::Degraded {
-                value: None,
-                in_flight: false,
-            },
+        let sig = self.node.snapshot_degraded(interp);
+        match self.degraded_in_flight {
+            Some(f1) => sig.taint_degraded(f1),
+            None => sig,
         }
     }
 
-    fn cancel_and_rollback(
+    fn cancel(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
         reason: NackReason,
     ) {
-        match self.stage {
-            IfteStage::Cond { node, .. } => node.cancel_and_rollback(interp, reason),
-            IfteStage::Branch {
-                prefix_rollbacks,
-                node,
-                ..
-            } => {
-                node.cancel_and_rollback(interp, reason);
-                interp.run_rollbacks_lifo(prefix_rollbacks, reason);
-            }
-            IfteStage::Empty => {}
-        }
+        self.node.cancel(interp, reason);
     }
 }
 
-// ---- MemoPendingNode ----
+// ---- (4) MemoPendingNode（Early Cutoff + 无环哨兵 + Degraded 不提交 Green + 默认 SWR） ----
 
 struct MemoPendingNode<'a, I: 'a, D: DepToken, H, E, T: 'a, K: 'a> {
     slot: &'a mut IncSlot<T, D, K>,
     key_fn: fn(&T) -> Option<K>,
     rev: StabilizeRev,
-    initial_deps: SmallVec<[D; 4]>,
+    recorded_prefix: SmallVec<[D; 4]>,
     inner: Box<dyn PendingNode<'a, I, D, H, E, Output = T> + 'a>,
 }
 
 impl<
     'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
@@ -1596,66 +1318,72 @@ impl<
     C: ConcClock,
     T: Clone + PartialEq + 'a,
     K: PartialEq + 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E>
-    for MemoPendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, T, K>
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
+    for MemoPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, T, K>
 {
     type Output = MemoVal<T>;
 
     fn poll_progress(
         &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, MemoVal<T>> {
-        match self.inner.poll_progress(interp, quantum) {
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, MemoVal<T>> {
+        interp.dep_stack.push(self.recorded_prefix.clone());
+        let res = self.inner.poll_progress(interp, dispatch_budget);
+        let collected = interp.dep_stack.pop().unwrap_or_default();
+        self.recorded_prefix = collected;
+
+        match res {
             ProgressOutcome::Idle => ProgressOutcome::Idle,
             ProgressOutcome::Progressed => ProgressOutcome::Progressed,
             ProgressOutcome::Finished(settled) => {
-                let mut recorded = self.initial_deps.clone();
-                recorded.extend(settled.deps);
+                let mut all_deps = core::mem::take(&mut self.recorded_prefix);
+                all_deps.extend(settled.deps);
                 match settled.signal {
                     IncSignal::Ready(new_val) => {
-                        if !recorded.iter().all(DepToken::is_valid) {
+                        if !all_deps.iter().all(DepToken::is_valid) {
                             self.slot.leave_compute();
-                            interp.run_rollbacks_lifo(settled.rollbacks, NackReason::Cancelled);
                             return ProgressOutcome::Finished(SettledState {
                                 signal: IncSignal::Abort(IncAbort::Preempted(
                                     NackReason::Cancelled,
                                 )),
                                 deps: SmallVec::new(),
-                                rollbacks: Vec::new(),
                             });
                         }
                         let new_key = (self.key_fn)(&new_val);
                         let (stored, changed, epoch) = self.slot.commit_with_cutoff(
                             self.rev,
-                            recorded.clone(),
+                            all_deps.clone(),
                             new_val,
                             new_key,
                         );
+                        let val_cloned = stored.clone();
+                        if let Some(parent) = interp.dep_stack.last_mut() {
+                            parent.extend(all_deps.iter().cloned());
+                        }
                         ProgressOutcome::Finished(SettledState {
                             signal: IncSignal::Ready(MemoVal {
-                                value: stored.clone(),
+                                value: val_cloned,
                                 changed,
                                 epoch,
                             }),
-                            deps: recorded,
-                            rollbacks: settled.rollbacks,
+                            deps: all_deps,
                         })
                     }
                     IncSignal::Degraded { value, in_flight } => {
                         self.slot.leave_compute();
                         let epoch = self.slot.changed_epoch();
+                        let fallback = value.or_else(|| self.slot.peek_value().cloned());
                         ProgressOutcome::Finished(SettledState {
                             signal: IncSignal::Degraded {
-                                value: value.map(|v| MemoVal {
+                                value: fallback.map(|v| MemoVal {
                                     value: v,
                                     changed: false,
                                     epoch,
                                 }),
                                 in_flight,
                             },
-                            deps: recorded,
-                            rollbacks: settled.rollbacks,
+                            deps: all_deps,
                         })
                     }
                     IncSignal::Abort(a) => {
@@ -1663,7 +1391,6 @@ impl<
                         ProgressOutcome::Finished(SettledState {
                             signal: IncSignal::Abort(a),
                             deps: SmallVec::new(),
-                            rollbacks: settled.rollbacks,
                         })
                     }
                 }
@@ -1672,17 +1399,28 @@ impl<
     }
 
     fn any_dep_invalid(&self) -> bool {
-        !self.initial_deps.iter().all(DepToken::is_valid) || self.inner.any_dep_invalid()
+        !self.recorded_prefix.iter().all(DepToken::is_valid) || self.inner.any_dep_invalid()
     }
 
     fn snapshot_degraded(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
     ) -> IncSignal<MemoVal<T>, H, E> {
-        // 绝不把 Degraded 提交为 Green，离开 InProgress 哨兵并透传半物化值。
         self.slot.leave_compute();
         let epoch = self.slot.changed_epoch();
         match self.inner.snapshot_degraded(interp) {
+            IncSignal::Abort(a) => IncSignal::Abort(a),
+            IncSignal::Degraded { value, in_flight } => {
+                let fallback = value.or_else(|| self.slot.peek_value().cloned());
+                IncSignal::Degraded {
+                    value: fallback.map(|v| MemoVal {
+                        value: v,
+                        changed: false,
+                        epoch,
+                    }),
+                    in_flight,
+                }
+            }
             IncSignal::Ready(v) => IncSignal::Degraded {
                 value: Some(MemoVal {
                     value: v,
@@ -1691,214 +1429,461 @@ impl<
                 }),
                 in_flight: false,
             },
-            IncSignal::Degraded { value, in_flight } => IncSignal::Degraded {
-                value: value.map(|v| MemoVal {
-                    value: v,
-                    changed: false,
-                    epoch,
-                }),
-                in_flight,
-            },
-            IncSignal::Abort(a) => IncSignal::Abort(a),
         }
     }
 
-    fn cancel_and_rollback(
+    fn cancel(
         self: Box<Self>,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
         reason: NackReason,
     ) {
         self.slot.leave_compute();
-        self.inner.cancel_and_rollback(interp, reason);
+        self.inner.cancel(interp, reason);
     }
 }
 
-// ---- FocusPendingNode（Rope-Spine 外侧 ParkSlot 驱动） ----
+// ---- (5) ReifyPendingNode（~65 行极简单任务认领状态机，支持 quantum 公平派发） ----
 
-struct FocusPendingNode<'a, V: FocusView, Slot: ParkSlot<View = V, Dep = D>, D: DepToken> {
-    slot: &'a mut Slot,
-    demand: V::Demand,
-    deps: SmallVec<[D; 4]>,
-    pending_queue: VecDeque<(V::ChunkKey, V::ChunkInput)>,
+enum ReifyState<W: WorkUnit, D: DepToken> {
+    Queued {
+        unit: W,
+        deps: SmallVec<[D; 4]>,
+    },
+    InFlight {
+        id: FlightTicketId,
+        deps: SmallVec<[D; 4]>,
+    },
+    Done,
 }
 
-impl<'a, V: FocusView, Slot: ParkSlot<View = V, Dep = D>, D: DepToken>
-    FocusPendingNode<'a, V, Slot, D>
-{
-    fn dispatch_up_to_quantum(
-        &mut self,
-        executor: &dyn ChunkExecutor,
-        wake: &Arc<dyn WakeNotifier>,
-        mut budget: usize,
-    ) -> usize {
-        let mut dispatched = 0;
-        while budget > 0 {
-            let Some((key, input)) = self.pending_queue.pop_front() else {
-                break;
-            };
-            if self
-                .slot
-                .submit_chunk(key, input, &self.deps, executor, Some(wake))
-            {
-                dispatched += 1;
-                budget -= 1;
-            }
-        }
-        dispatched
-    }
-
-    fn enqueue_plan_chunks(
-        &mut self,
-        chunks: SmallVec<[(V::ChunkKey, V::ChunkInput); 4]>,
-    ) {
-        for (key, input) in chunks {
-            if !self.slot.is_chunk_in_flight(&key)
-                && !self.pending_queue.iter().any(|(k, _)| k == &key)
-            {
-                self.pending_queue.push_back((key, input));
-            }
-        }
-    }
+struct ReifyPendingNode<W: WorkUnit, D: DepToken> {
+    state: ReifyState<W, D>,
 }
 
 impl<
     'a,
+    'f: 'a,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
-    E: FromCycleError + 'a,
+    E: FromCycleError + Send + 'static,
     C: ConcClock + 'a,
-    V: FocusView<HostEffect = H, Error = E> + 'a,
-    Slot: ParkSlot<View = V, Dep = D> + 'a,
-> PendingNode<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E> for FocusPendingNode<'a, V, Slot, D>
+    W: WorkUnit<Effect = H, Error = E> + 'a,
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E> for ReifyPendingNode<W, D>
 {
-    type Output = V;
+    type Output = W::Output;
 
     fn poll_progress(
         &mut self,
-        interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-        quantum: usize,
-    ) -> ProgressOutcome<'a, CmlStrategyInterp<P, D, H, E, C>, D, H, E, V> {
-        let mut progressed = false;
-        let wake = interp.wake_notifier();
-        // attach-before-poll：确保任何上一帧/上一解释器派发的在途块完成后能准确唤醒当前解释器。
-        self.slot.attach_wake(Arc::clone(&wake));
-
-        // 1. 收割最多 `quantum` 条已完成块（`CoalescedBg` 设 1 保证多窗公平推进）。
-        let mut reaped = 0usize;
-        while reaped < quantum {
-            let Some(done) = self.slot.try_recv_chunk() else {
-                break;
-            };
-            progressed = true;
-            reaped += 1;
-            match done.result {
-                Ok(out) => {
-                    let cur = self
-                        .slot
-                        .working_view()
-                        .expect("working_view initialized")
-                        .clone();
-                    let (next_view, _) = cur.merge_chunk(out);
-                    self.slot.sync_working_view(next_view);
-                }
-                Err(abort) => {
-                    // 保留已合入 Rope 的块；返回中止交由外层裁决（如 NeedHostEffect 回 Step 5）。
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, W::Output> {
+        let state = core::mem::replace(&mut self.state, ReifyState::Done);
+        match state {
+            ReifyState::Queued { unit, deps } => {
+                if !deps.iter().all(DepToken::is_valid) {
                     return ProgressOutcome::Finished(SettledState {
-                        signal: IncSignal::Abort(abort),
-                        deps: self.deps.clone(),
-                        rollbacks: Vec::new(),
+                        signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+                        deps: SmallVec::new(),
                     });
                 }
-            }
-        }
-
-        // 2. 按量子派发排队中的块。
-        let mut remaining_dispatch = quantum;
-        let sent_from_q =
-            self.dispatch_up_to_quantum(&*interp.executor, &wake, remaining_dispatch);
-        if sent_from_q > 0 {
-            progressed = true;
-            remaining_dispatch = remaining_dispatch.saturating_sub(sent_from_q);
-        }
-
-        // 3. 重新探测外层 Rope 聚焦状态。
-        let cur = self
-            .slot
-            .working_view()
-            .expect("working_view initialized")
-            .clone();
-        match cur.plan_focus(&self.demand, &ParkInFlightView(&*self.slot)) {
-            FocusPlan::Satisfied => ProgressOutcome::Finished(SettledState {
-                signal: IncSignal::Ready(cur),
-                deps: self.deps.clone(),
-                rollbacks: Vec::new(),
-            }),
-            FocusPlan::Abort(a) => ProgressOutcome::Finished(SettledState {
-                signal: IncSignal::Abort(a),
-                deps: self.deps.clone(),
-                rollbacks: Vec::new(),
-            }),
-            FocusPlan::Dispatch(chunks) => {
-                self.enqueue_plan_chunks(chunks);
-                if remaining_dispatch > 0 {
-                    let sent =
-                        self.dispatch_up_to_quantum(&*interp.executor, &wake, remaining_dispatch);
-                    if sent > 0 {
-                        progressed = true;
+                if *dispatch_budget == 0 {
+                    self.state = ReifyState::Queued { unit, deps };
+                    return ProgressOutcome::Idle;
+                }
+                *dispatch_budget = dispatch_budget.saturating_sub(1);
+                let mut all_deps = interp.active_deps_snapshot();
+                all_deps.extend(deps.iter().cloned());
+                match interp
+                    .flight
+                    .submit_or_claim(unit, &all_deps, interp.executor.as_ref())
+                {
+                    SubmitOutcome::Ready(res) => ProgressOutcome::Finished(SettledState {
+                        signal: match res {
+                            Ok(v) => IncSignal::Ready(v),
+                            Err(a) => IncSignal::Abort(a),
+                        },
+                        deps: SmallVec::new(),
+                    }),
+                    SubmitOutcome::InFlight { id, .. } => {
+                        if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
+                            return ProgressOutcome::Finished(SettledState {
+                                signal: match res {
+                                    Ok(v) => IncSignal::Ready(v),
+                                    Err(a) => IncSignal::Abort(a),
+                                },
+                                deps: SmallVec::new(),
+                            });
+                        }
+                        self.state = ReifyState::InFlight { id, deps: all_deps };
+                        ProgressOutcome::Progressed
                     }
                 }
-                if progressed {
-                    ProgressOutcome::Progressed
+            }
+            ReifyState::InFlight { id, deps } => {
+                if !deps.iter().all(DepToken::is_valid) {
+                    interp.flight.cancel_ticket(id, NackReason::Cancelled);
+                    return ProgressOutcome::Finished(SettledState {
+                        signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+                        deps: SmallVec::new(),
+                    });
+                }
+                if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
+                    ProgressOutcome::Finished(SettledState {
+                        signal: match res {
+                            Ok(v) => IncSignal::Ready(v),
+                            Err(a) => IncSignal::Abort(a),
+                        },
+                        deps: SmallVec::new(),
+                    })
                 } else {
+                    self.state = ReifyState::InFlight { id, deps };
                     ProgressOutcome::Idle
                 }
             }
-            FocusPlan::AwaitInFlight => {
-                if progressed {
-                    ProgressOutcome::Progressed
-                } else {
-                    ProgressOutcome::Idle
-                }
-            }
+            ReifyState::Done => ProgressOutcome::Idle,
         }
     }
 
     fn any_dep_invalid(&self) -> bool {
-        !self.deps.iter().all(DepToken::is_valid)
+        match &self.state {
+            ReifyState::Queued { deps, .. } | ReifyState::InFlight { deps, .. } => {
+                !deps.iter().all(DepToken::is_valid)
+            }
+            ReifyState::Done => false,
+        }
     }
 
     fn snapshot_degraded(
         self: Box<Self>,
-        _interp: &mut CmlStrategyInterp<P, D, H, E, C>,
-    ) -> IncSignal<V, H, E> {
-        // 帧预算让渡：不取消 ParkSlot 中在途块，当前半物化 Rope 直接作为 approx 出帧！
-        IncSignal::Degraded {
-            value: self.slot.working_view().cloned(),
-            in_flight: self.slot.in_flight_count() > 0 || !self.pending_queue.is_empty(),
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+    ) -> IncSignal<W::Output, H, E> {
+        match self.state {
+            ReifyState::InFlight { id, .. } => {
+                // 若恰好刚在通道就绪则顺手收割，否则保留在 FlightScope 中以 Degraded 返回。
+                if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
+                    match res {
+                        Ok(v) => IncSignal::Ready(v),
+                        Err(a) => IncSignal::Abort(a),
+                    }
+                } else {
+                    IncSignal::Degraded {
+                        value: None,
+                        in_flight: true,
+                    }
+                }
+            }
+            ReifyState::Queued { .. } => IncSignal::Degraded {
+                value: None,
+                in_flight: false,
+            },
+            ReifyState::Done => IncSignal::Degraded {
+                value: None,
+                in_flight: false,
+            },
         }
     }
 
-    fn cancel_and_rollback(
+    fn cancel(
         self: Box<Self>,
-        _interp: &mut CmlStrategyInterp<P, D, H, E, C>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
         reason: NackReason,
     ) {
-        self.slot.cancel_in_flight(reason);
+        if let ReifyState::InFlight { id, .. } = self.state {
+            interp.flight.cancel_ticket(id, reason);
+        }
     }
 }
 
-// ============================================================================
-// 6. 为 CmlStrategyInterp 实现三层正交代数（Core -> Inc -> Step）
-// ============================================================================
+// ---- (6) ReflectPendingNode（投机反思：收敛走 on_ready，超时走 on_pending 且强制保真 Degraded 通道） ----
+
+enum ReflectStage<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, R, F> {
+    Spec {
+        node: Box<dyn PendingNode<'a, I, D, H, E, Output = A> + 'a>,
+        on_ready: R,
+        on_pending: F,
+    },
+    OnReady {
+        prefix_deps: SmallVec<[D; 4]>,
+        node: Box<dyn PendingNode<'a, I, D, H, E, Output = B> + 'a>,
+    },
+    OnPending {
+        prefix_deps: SmallVec<[D; 4]>,
+        parent_in_flight: bool,
+        node: Box<dyn PendingNode<'a, I, D, H, E, Output = B> + 'a>,
+    },
+    Empty,
+}
+
+struct ReflectPendingNode<'a, I: 'a, D: DepToken, H, E, A: 'a, B: 'a, R, F> {
+    stage: ReflectStage<'a, I, D, H, E, A, B, R, F>,
+}
 
 impl<
+    'a,
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
-> CoreAlgebra for CmlStrategyInterp<P, D, H, E, C>
+    A: 'a,
+    B: 'a,
+    R: FnOnce(A) -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
+    F: FnOnce() -> ConcRepr<'a, 'f, P, D, H, E, C, B> + 'a,
+> PendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E>
+    for ReflectPendingNode<'a, CmlStrategyInterp<'f, P, D, H, E, C>, D, H, E, A, B, R, F>
+{
+    type Output = B;
+
+    fn poll_progress(
+        &mut self,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        dispatch_budget: &mut usize,
+    ) -> ProgressOutcome<D, H, E, B> {
+        let stage = core::mem::replace(&mut self.stage, ReflectStage::Empty);
+        match stage {
+            ReflectStage::Spec {
+                mut node,
+                on_ready,
+                on_pending,
+            } => match node.poll_progress(interp, dispatch_budget) {
+                ProgressOutcome::Idle => {
+                    self.stage = ReflectStage::Spec {
+                        node,
+                        on_ready,
+                        on_pending,
+                    };
+                    ProgressOutcome::Idle
+                }
+                ProgressOutcome::Progressed => {
+                    self.stage = ReflectStage::Spec {
+                        node,
+                        on_ready,
+                        on_pending,
+                    };
+                    ProgressOutcome::Progressed
+                }
+                ProgressOutcome::Finished(mut first) => match first.signal {
+                    IncSignal::Abort(a) => ProgressOutcome::Finished(SettledState {
+                        signal: IncSignal::Abort(a),
+                        deps: first.deps,
+                    }),
+                    IncSignal::Ready(v) => {
+                        let pushed = !first.deps.is_empty();
+                        if pushed {
+                            interp.dep_stack.push(first.deps.clone());
+                        }
+                        let repr = on_ready(v);
+                        let launched = (repr.launch)(interp);
+                        if pushed {
+                            let _ = interp.dep_stack.pop();
+                        }
+                        match launched {
+                            LaunchState::Settled(second) => {
+                                first.deps.extend(second.deps);
+                                ProgressOutcome::Finished(SettledState {
+                                    signal: second.signal,
+                                    deps: first.deps,
+                                })
+                            }
+                            LaunchState::Pending(Some(second_node)) => {
+                                self.stage = ReflectStage::OnReady {
+                                    prefix_deps: first.deps,
+                                    node: second_node,
+                                };
+                                ProgressOutcome::Progressed
+                            }
+                            LaunchState::Pending(None) => unreachable!(),
+                        }
+                    }
+                    IncSignal::Degraded { in_flight, .. } => {
+                        let pushed = !first.deps.is_empty();
+                        if pushed {
+                            interp.dep_stack.push(first.deps.clone());
+                        }
+                        let repr = on_pending();
+                        let launched = (repr.launch)(interp);
+                        if pushed {
+                            let _ = interp.dep_stack.pop();
+                        }
+                        match launched {
+                            LaunchState::Settled(second) => {
+                                first.deps.extend(second.deps);
+                                ProgressOutcome::Finished(SettledState {
+                                    signal: second.signal.taint_degraded(in_flight),
+                                    deps: first.deps,
+                                })
+                            }
+                            LaunchState::Pending(Some(second_node)) => {
+                                self.stage = ReflectStage::OnPending {
+                                    prefix_deps: first.deps,
+                                    parent_in_flight: in_flight,
+                                    node: second_node,
+                                };
+                                ProgressOutcome::Progressed
+                            }
+                            LaunchState::Pending(None) => unreachable!(),
+                        }
+                    }
+                },
+            },
+            ReflectStage::OnReady {
+                mut prefix_deps,
+                mut node,
+            } => {
+                let pushed = !prefix_deps.is_empty();
+                if pushed {
+                    interp.dep_stack.push(prefix_deps.clone());
+                }
+                let res = node.poll_progress(interp, dispatch_budget);
+                if pushed {
+                    let _ = interp.dep_stack.pop();
+                }
+                match res {
+                    ProgressOutcome::Idle => {
+                        self.stage = ReflectStage::OnReady { prefix_deps, node };
+                        ProgressOutcome::Idle
+                    }
+                    ProgressOutcome::Progressed => {
+                        self.stage = ReflectStage::OnReady { prefix_deps, node };
+                        ProgressOutcome::Progressed
+                    }
+                    ProgressOutcome::Finished(second) => {
+                        prefix_deps.extend(second.deps);
+                        ProgressOutcome::Finished(SettledState {
+                            signal: second.signal,
+                            deps: prefix_deps,
+                        })
+                    }
+                }
+            }
+            ReflectStage::OnPending {
+                mut prefix_deps,
+                parent_in_flight,
+                mut node,
+            } => {
+                let pushed = !prefix_deps.is_empty();
+                if pushed {
+                    interp.dep_stack.push(prefix_deps.clone());
+                }
+                let res = node.poll_progress(interp, dispatch_budget);
+                if pushed {
+                    let _ = interp.dep_stack.pop();
+                }
+                match res {
+                    ProgressOutcome::Idle => {
+                        self.stage = ReflectStage::OnPending {
+                            prefix_deps,
+                            parent_in_flight,
+                            node,
+                        };
+                        ProgressOutcome::Idle
+                    }
+                    ProgressOutcome::Progressed => {
+                        self.stage = ReflectStage::OnPending {
+                            prefix_deps,
+                            parent_in_flight,
+                            node,
+                        };
+                        ProgressOutcome::Progressed
+                    }
+                    ProgressOutcome::Finished(second) => {
+                        prefix_deps.extend(second.deps);
+                        ProgressOutcome::Finished(SettledState {
+                            signal: second.signal.taint_degraded(parent_in_flight),
+                            deps: prefix_deps,
+                        })
+                    }
+                }
+            }
+            ReflectStage::Empty => ProgressOutcome::Idle,
+        }
+    }
+
+    fn any_dep_invalid(&self) -> bool {
+        match &self.stage {
+            ReflectStage::Spec { node, .. } => node.any_dep_invalid(),
+            ReflectStage::OnReady {
+                prefix_deps, node, ..
+            }
+            | ReflectStage::OnPending {
+                prefix_deps, node, ..
+            } => !prefix_deps.iter().all(DepToken::is_valid) || node.any_dep_invalid(),
+            ReflectStage::Empty => false,
+        }
+    }
+
+    fn snapshot_degraded(
+        self: Box<Self>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+    ) -> IncSignal<B, H, E> {
+        match self.stage {
+            ReflectStage::Spec {
+                node,
+                on_ready,
+                on_pending,
+            } => match node.snapshot_degraded(interp) {
+                IncSignal::Abort(a) => IncSignal::Abort(a),
+                IncSignal::Ready(v) => {
+                    let repr = on_ready(v);
+                    match (repr.launch)(interp) {
+                        LaunchState::Settled(s) => s.signal,
+                        LaunchState::Pending(Some(p)) => p.snapshot_degraded(interp),
+                        LaunchState::Pending(None) => unreachable!(),
+                    }
+                }
+                IncSignal::Degraded { in_flight, .. } => {
+                    // 预算耗尽进入 on_pending() “看情况”，但强制保持 Degraded 通道绝不洗白为 Ready！
+                    let repr = on_pending();
+                    let pend_sig = match (repr.launch)(interp) {
+                        LaunchState::Settled(s) => s.signal,
+                        LaunchState::Pending(Some(p)) => p.snapshot_degraded(interp),
+                        LaunchState::Pending(None) => unreachable!(),
+                    };
+                    pend_sig.taint_degraded(in_flight)
+                }
+            },
+            ReflectStage::OnReady { node, .. } => node.snapshot_degraded(interp),
+            ReflectStage::OnPending {
+                parent_in_flight,
+                node,
+                ..
+            } => node.snapshot_degraded(interp).taint_degraded(parent_in_flight),
+            ReflectStage::Empty => IncSignal::Degraded {
+                value: None,
+                in_flight: false,
+            },
+        }
+    }
+
+    fn cancel(
+        self: Box<Self>,
+        interp: &mut CmlStrategyInterp<'f, P, D, H, E, C>,
+        reason: NackReason,
+    ) {
+        match self.stage {
+            ReflectStage::Spec { node, .. } => node.cancel(interp, reason),
+            ReflectStage::OnReady { node, .. } | ReflectStage::OnPending { node, .. } => {
+                node.cancel(interp, reason)
+            }
+            ReflectStage::Empty => {}
+        }
+    }
+}
+
+// ============================================================================
+// 6. CoreAlgebra / IncAlgebra / ReflectAlgebra 实现（三层 10 原语）
+// ============================================================================
+
+impl<
+    'f,
+    P: ConcPolicy,
+    D: DepToken,
+    H: Clone + Send + Sync + 'static,
+    E: FromCycleError,
+    C: ConcClock,
+> CoreAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
 {
     type Error = E;
 
@@ -1912,7 +1897,6 @@ impl<
                 LaunchState::Settled(SettledState {
                     signal: IncSignal::Ready(value),
                     deps: SmallVec::new(),
-                    rollbacks: Vec::new(),
                 })
             }),
         }
@@ -1926,79 +1910,56 @@ impl<
     {
         ConcRepr {
             launch: Box::new(move |interp| {
-                // ★ 外层并发发射律（C10）：
-                // 先推左臂 launch（后台块立即起飞），紧接着推右臂 launch（右臂块也立即起飞），再统一仲裁！
-                let l_state = (left.launch)(interp);
-                if let LaunchState::Settled(l_done) = &l_state
-                    && let IncSignal::Abort(a) = &l_done.signal
-                {
-                    let reason = Self::abort_nack_reason(a);
-                    if let LaunchState::Settled(l_owned) = l_state {
-                        interp.run_rollbacks_lifo(l_owned.rollbacks, reason);
+                let l = match (left.launch)(interp) {
+                    LaunchState::Settled(SettledState {
+                        signal: IncSignal::Abort(a),
+                        deps,
+                    }) => {
                         return LaunchState::Settled(SettledState {
-                            signal: IncSignal::Abort(match l_owned.signal {
-                                IncSignal::Abort(ab) => ab,
-                                _ => unreachable!(),
-                            }),
-                            deps: l_owned.deps,
-                            rollbacks: Vec::new(),
+                            signal: IncSignal::Abort(a),
+                            deps,
                         });
                     }
-                }
-
-                let r_state = (right.launch)(interp);
-                match (l_state, r_state) {
-                    (LaunchState::Settled(mut l), LaunchState::Settled(r)) => {
-                        if let IncSignal::Abort(b) = r.signal {
-                            let reason = Self::abort_nack_reason(&b);
-                            interp.run_rollbacks_lifo(r.rollbacks, reason);
-                            interp.run_rollbacks_lifo(l.rollbacks, reason);
-                            return LaunchState::Settled(SettledState {
-                                signal: IncSignal::Abort(b),
-                                deps: l.deps,
-                                rollbacks: Vec::new(),
-                            });
-                        }
-                        l.deps.extend(r.deps);
-                        l.rollbacks.extend(r.rollbacks);
+                    other => other,
+                };
+                let r = (right.launch)(interp);
+                match (l, r) {
+                    (LaunchState::Settled(mut ls), LaunchState::Settled(rs)) => {
+                        ls.deps.extend(rs.deps);
                         LaunchState::Settled(SettledState {
-                            signal: l.signal.tensor_join(r.signal),
-                            deps: l.deps,
-                            rollbacks: l.rollbacks,
+                            signal: ls.signal.tensor_join(rs.signal),
+                            deps: ls.deps,
                         })
                     }
-                    (LaunchState::Pending(Some(l_node)), LaunchState::Settled(r)) => {
-                        if let IncSignal::Abort(b) = r.signal {
-                            let reason = Self::abort_nack_reason(&b);
-                            interp.run_rollbacks_lifo(r.rollbacks, reason);
-                            l_node.cancel_and_rollback(interp, reason);
+                    (LaunchState::Pending(Some(lp)), LaunchState::Settled(rs)) => {
+                        if let IncSignal::Abort(b) = rs.signal {
+                            lp.cancel(interp, b.to_nack_reason());
                             return LaunchState::Settled(SettledState {
                                 signal: IncSignal::Abort(b),
-                                deps: r.deps,
-                                rollbacks: Vec::new(),
+                                deps: rs.deps,
                             });
                         }
                         LaunchState::Pending(Some(Box::new(JoinPendingNode {
-                            left: JoinSide::Pending(l_node),
-                            right: JoinSide::Done(r),
+                            left: JoinSide::Pending(lp),
+                            right: JoinSide::Done(rs),
                             next_turn_right: false,
                         })))
                     }
-                    (LaunchState::Settled(l), LaunchState::Pending(Some(r_node))) => {
+                    (LaunchState::Settled(ls), LaunchState::Pending(Some(rp))) => {
                         LaunchState::Pending(Some(Box::new(JoinPendingNode {
-                            left: JoinSide::Done(l),
-                            right: JoinSide::Pending(r_node),
+                            left: JoinSide::Done(ls),
+                            right: JoinSide::Pending(rp),
                             next_turn_right: false,
                         })))
                     }
-                    (LaunchState::Pending(Some(l_node)), LaunchState::Pending(Some(r_node))) => {
+                    (LaunchState::Pending(Some(lp)), LaunchState::Pending(Some(rp))) => {
                         LaunchState::Pending(Some(Box::new(JoinPendingNode {
-                            left: JoinSide::Pending(l_node),
-                            right: JoinSide::Pending(r_node),
+                            left: JoinSide::Pending(lp),
+                            right: JoinSide::Pending(rp),
                             next_turn_right: false,
                         })))
                     }
-                    _ => unreachable!(),
+                    _ => unreachable!("pending launch state always carries Some(node)"),
                 }
             }),
         }
@@ -2018,15 +1979,14 @@ impl<
                 LaunchState::Settled(s) => LaunchState::Settled(SettledState {
                     signal: s.signal.map(f),
                     deps: s.deps,
-                    rollbacks: s.rollbacks,
                 }),
-                LaunchState::Pending(Some(node)) => LaunchState::Pending(Some(Box::new(
-                    MapPendingNode {
-                        inner: node,
+                LaunchState::Pending(Some(inner)) => {
+                    LaunchState::Pending(Some(Box::new(MapPendingNode {
+                        inner,
                         f: Some(f),
                         _marker: PhantomData,
-                    },
-                ))),
+                    })))
+                }
                 LaunchState::Pending(None) => unreachable!(),
             }),
         }
@@ -2043,48 +2003,34 @@ impl<
     {
         ConcRepr {
             launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(first) => match first.signal {
+                LaunchState::Settled(mut first) => match first.signal {
+                    IncSignal::Abort(a) => LaunchState::Settled(SettledState {
+                        signal: IncSignal::Abort(a),
+                        deps: first.deps,
+                    }),
                     IncSignal::Ready(v) => {
-                        let second_repr = next(v);
-                        match (second_repr.launch)(interp) {
-                            LaunchState::Settled(mut second) => {
-                                if let IncSignal::Abort(a) = &second.signal {
-                                    let reason = Self::abort_nack_reason(a);
-                                    let rbs2 = core::mem::take(&mut second.rollbacks);
-                                    interp.run_rollbacks_lifo(rbs2, reason);
-                                    interp.run_rollbacks_lifo(first.rollbacks, reason);
-                                    return LaunchState::Settled(SettledState {
-                                        signal: second.signal,
-                                        deps: first.deps,
-                                        rollbacks: Vec::new(),
-                                    });
-                                }
-                                let mut deps = first.deps;
-                                deps.extend(second.deps);
-                                let mut rbs = first.rollbacks;
-                                rbs.extend(second.rollbacks);
+                        let pushed = !first.deps.is_empty();
+                        if pushed {
+                            interp.dep_stack.push(first.deps.clone());
+                        }
+                        let repr = next(v);
+                        let launched = (repr.launch)(interp);
+                        if pushed {
+                            let _ = interp.dep_stack.pop();
+                        }
+                        match launched {
+                            LaunchState::Settled(second) => {
+                                first.deps.extend(second.deps);
                                 LaunchState::Settled(SettledState {
                                     signal: second.signal,
-                                    deps,
-                                    rollbacks: rbs,
+                                    deps: first.deps,
                                 })
                             }
                             LaunchState::Pending(Some(second_node)) => {
-                                LaunchState::Pending(Some(Box::new(BindPendingNode::<
-                                    Self,
-                                    D,
-                                    H,
-                                    E,
-                                    This,
-                                    B,
-                                    Box<dyn FnOnce(This) -> Self::Repr<'a, B> + 'a>,
-                                > {
-                                    stage: BindStage::Second {
-                                        prefix_deps: first.deps,
-                                        prefix_rollbacks: first.rollbacks,
-                                        degraded_in_flight: None,
-                                        node: second_node,
-                                    },
+                                LaunchState::Pending(Some(Box::new(PrefixDepsPendingNode {
+                                    prefix_deps: first.deps,
+                                    degraded_in_flight: None,
+                                    node: second_node,
                                 })))
                             }
                             LaunchState::Pending(None) => unreachable!(),
@@ -2092,57 +2038,28 @@ impl<
                     }
                     IncSignal::Degraded { value, in_flight } => match value {
                         Some(v) => {
-                            let second_repr = next(v);
-                            match (second_repr.launch)(interp) {
+                            let pushed = !first.deps.is_empty();
+                            if pushed {
+                                interp.dep_stack.push(first.deps.clone());
+                            }
+                            let repr = next(v);
+                            let launched = (repr.launch)(interp);
+                            if pushed {
+                                let _ = interp.dep_stack.pop();
+                            }
+                            match launched {
                                 LaunchState::Settled(second) => {
-                                    let mut deps = first.deps;
-                                    deps.extend(second.deps);
-                                    let mut rbs = first.rollbacks;
-                                    rbs.extend(second.rollbacks);
-                                    let sig = match second.signal {
-                                        IncSignal::Ready(b) => IncSignal::Degraded {
-                                            value: Some(b),
-                                            in_flight,
-                                        },
-                                        IncSignal::Degraded {
-                                            value: b,
-                                            in_flight: f2,
-                                        } => IncSignal::Degraded {
-                                            value: b,
-                                            in_flight: in_flight || f2,
-                                        },
-                                        IncSignal::Abort(a) => {
-                                            let reason = Self::abort_nack_reason(&a);
-                                            interp.run_rollbacks_lifo(rbs, reason);
-                                            return LaunchState::Settled(SettledState {
-                                                signal: IncSignal::Abort(a),
-                                                deps,
-                                                rollbacks: Vec::new(),
-                                            });
-                                        }
-                                    };
+                                    first.deps.extend(second.deps);
                                     LaunchState::Settled(SettledState {
-                                        signal: sig,
-                                        deps,
-                                        rollbacks: rbs,
+                                        signal: second.signal.taint_degraded(in_flight),
+                                        deps: first.deps,
                                     })
                                 }
                                 LaunchState::Pending(Some(second_node)) => {
-                                    LaunchState::Pending(Some(Box::new(BindPendingNode::<
-                                        Self,
-                                        D,
-                                        H,
-                                        E,
-                                        This,
-                                        B,
-                                        Box<dyn FnOnce(This) -> Self::Repr<'a, B> + 'a>,
-                                    > {
-                                        stage: BindStage::Second {
-                                            prefix_deps: first.deps,
-                                            prefix_rollbacks: first.rollbacks,
-                                            degraded_in_flight: Some(in_flight),
-                                            node: second_node,
-                                        },
+                                    LaunchState::Pending(Some(Box::new(PrefixDepsPendingNode {
+                                        prefix_deps: first.deps,
+                                        degraded_in_flight: Some(in_flight),
+                                        node: second_node,
                                     })))
                                 }
                                 LaunchState::Pending(None) => unreachable!(),
@@ -2154,18 +2071,8 @@ impl<
                                 in_flight,
                             },
                             deps: first.deps,
-                            rollbacks: first.rollbacks,
                         }),
                     },
-                    IncSignal::Abort(a) => {
-                        let reason = Self::abort_nack_reason(&a);
-                        interp.run_rollbacks_lifo(first.rollbacks, reason);
-                        LaunchState::Settled(SettledState {
-                            signal: IncSignal::Abort(a),
-                            deps: first.deps,
-                            rollbacks: Vec::new(),
-                        })
-                    }
                 },
                 LaunchState::Pending(Some(node)) => {
                     LaunchState::Pending(Some(Box::new(BindPendingNode {
@@ -2176,22 +2083,58 @@ impl<
             }),
         }
     }
+
+    fn ifte<'a, A, B>(
+        test: Self::Repr<'a, Option<A>>,
+        on_some: impl FnOnce(A) -> Self::Repr<'a, B> + 'a,
+        on_none: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+    ) -> Self::Repr<'a, B>
+    where
+        Self: 'a,
+        A: 'a,
+        B: 'a,
+    {
+        if P::FAST_PATH_ONLY {
+            // 紧预算仅快路径特化：快路径返 None 时拒绝进入慢路径，直接返回 Degraded 交外层 SWR 兜底！
+            Self::bind(test, move |opt| match opt {
+                Some(x) => on_some(x),
+                None => ConcRepr {
+                    launch: Box::new(move |_| {
+                        LaunchState::Settled(SettledState {
+                            signal: IncSignal::Degraded {
+                                value: None,
+                                in_flight: false,
+                            },
+                            deps: SmallVec::new(),
+                        })
+                    }),
+                },
+            })
+        } else {
+            Self::bind(test, move |opt| match opt {
+                Some(x) => on_some(x),
+                None => on_none(),
+            })
+        }
+    }
 }
 
 impl<
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
     E: FromCycleError,
     C: ConcClock,
-> IncAlgebra for CmlStrategyInterp<P, D, H, E, C>
+> IncAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
 {
     type Dep = D;
-    type HostEffect = H;
+    type Effect = H;
 
-    fn depend<'a>(dep: Self::Dep) -> Self::Repr<'a, ()>
+    fn track<'a, T>(dep: Self::Dep, read: impl FnOnce() -> T + 'a) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         ConcRepr {
             launch: Box::new(move |interp| {
@@ -2199,18 +2142,17 @@ impl<
                     return LaunchState::Settled(SettledState {
                         signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
                         deps: SmallVec::new(),
-                        rollbacks: Vec::new(),
                     });
                 }
                 if let Some(frame) = interp.dep_stack.last_mut() {
                     frame.push(dep.clone());
                 }
+                let val = read();
                 let mut deps = SmallVec::new();
                 deps.push(dep);
                 LaunchState::Settled(SettledState {
-                    signal: IncSignal::Ready(()),
+                    signal: IncSignal::Ready(val),
                     deps,
-                    rollbacks: Vec::new(),
                 })
             }),
         }
@@ -2236,9 +2178,6 @@ impl<
                     for d in dep_slice {
                         deps.push(d.clone());
                     }
-                    if let Some(parent) = interp.dep_stack.last_mut() {
-                        parent.extend(deps.iter().cloned());
-                    }
                     return LaunchState::Settled(SettledState {
                         signal: IncSignal::Ready(MemoVal {
                             value: val.clone(),
@@ -2246,7 +2185,6 @@ impl<
                             epoch,
                         }),
                         deps,
-                        rollbacks: Vec::new(),
                     });
                 }
 
@@ -2254,60 +2192,51 @@ impl<
                     return LaunchState::Settled(SettledState {
                         signal: IncSignal::Abort(IncAbort::Backend(E::cycle_detected())),
                         deps: SmallVec::new(),
-                        rollbacks: Vec::new(),
                     });
                 }
 
                 interp.dep_stack.push(SmallVec::new());
-                let body = make_compute();
-                let state = (body.launch)(interp);
+                let body_repr = make_compute();
+                let launched = (body_repr.launch)(interp);
                 let mut recorded = interp.dep_stack.pop().unwrap_or_default();
 
-                match state {
-                    LaunchState::Settled(settled) => {
-                        recorded.extend(settled.deps);
-                        match settled.signal {
+                match launched {
+                    LaunchState::Settled(out) => {
+                        recorded.extend(out.deps);
+                        match out.signal {
                             IncSignal::Ready(new_val) => {
                                 if !recorded.iter().all(DepToken::is_valid) {
                                     slot.leave_compute();
-                                    interp.run_rollbacks_lifo(
-                                        settled.rollbacks,
-                                        NackReason::Cancelled,
-                                    );
                                     return LaunchState::Settled(SettledState {
                                         signal: IncSignal::Abort(IncAbort::Preempted(
                                             NackReason::Cancelled,
                                         )),
                                         deps: SmallVec::new(),
-                                        rollbacks: Vec::new(),
                                     });
                                 }
                                 let new_key = key_fn(&new_val);
-                                let (stored, changed, epoch) = slot.commit_with_cutoff(
-                                    rev,
-                                    recorded.clone(),
-                                    new_val,
-                                    new_key,
-                                );
+                                let (stored, changed, epoch) =
+                                    slot.commit_with_cutoff(rev, recorded.clone(), new_val, new_key);
+                                let val_cloned = stored.clone();
                                 if let Some(parent) = interp.dep_stack.last_mut() {
                                     parent.extend(recorded.iter().cloned());
                                 }
                                 LaunchState::Settled(SettledState {
                                     signal: IncSignal::Ready(MemoVal {
-                                        value: stored.clone(),
+                                        value: val_cloned,
                                         changed,
                                         epoch,
                                     }),
                                     deps: recorded,
-                                    rollbacks: settled.rollbacks,
                                 })
                             }
                             IncSignal::Degraded { value, in_flight } => {
                                 slot.leave_compute();
                                 let epoch = slot.changed_epoch();
+                                let fallback = value.or_else(|| slot.peek_value().cloned());
                                 LaunchState::Settled(SettledState {
                                     signal: IncSignal::Degraded {
-                                        value: value.map(|v| MemoVal {
+                                        value: fallback.map(|v| MemoVal {
                                             value: v,
                                             changed: false,
                                             epoch,
@@ -2315,28 +2244,24 @@ impl<
                                         in_flight,
                                     },
                                     deps: recorded,
-                                    rollbacks: settled.rollbacks,
                                 })
                             }
                             IncSignal::Abort(a) => {
                                 slot.leave_compute();
-                                let reason = Self::abort_nack_reason(&a);
-                                interp.run_rollbacks_lifo(settled.rollbacks, reason);
                                 LaunchState::Settled(SettledState {
                                     signal: IncSignal::Abort(a),
                                     deps: SmallVec::new(),
-                                    rollbacks: Vec::new(),
                                 })
                             }
                         }
                     }
-                    LaunchState::Pending(Some(node)) => {
+                    LaunchState::Pending(Some(inner)) => {
                         LaunchState::Pending(Some(Box::new(MemoPendingNode {
                             slot,
                             key_fn,
                             rev,
-                            initial_deps: recorded,
-                            inner: node,
+                            recorded_prefix: recorded,
+                            inner,
                         })))
                     }
                     LaunchState::Pending(None) => unreachable!(),
@@ -2345,7 +2270,7 @@ impl<
         }
     }
 
-    fn host_effect<'a, T>(effect: Self::HostEffect) -> Self::Repr<'a, T>
+    fn effect<'a, T>(eff: Self::Effect) -> Self::Repr<'a, T>
     where
         Self: 'a,
         T: 'a,
@@ -2353,75 +2278,91 @@ impl<
         ConcRepr {
             launch: Box::new(move |_| {
                 LaunchState::Settled(SettledState {
-                    signal: IncSignal::Abort(IncAbort::NeedHostEffect(effect)),
+                    signal: IncSignal::Abort(IncAbort::Effect(eff)),
                     deps: SmallVec::new(),
-                    rollbacks: Vec::new(),
                 })
-            }),
-        }
-    }
-
-    fn with_rollback<'a, This>(
-        this: Self::Repr<'a, This>,
-        on_rollback: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(mut s) => {
-                    if let IncSignal::Abort(a) = &s.signal {
-                        let reason = Self::abort_nack_reason(a);
-                        let rbs = core::mem::take(&mut s.rollbacks);
-                        interp.run_rollbacks_lifo(rbs, reason);
-                        on_rollback(interp, reason);
-                        return LaunchState::Settled(s);
-                    }
-                    s.rollbacks.insert(0, Box::new(on_rollback));
-                    LaunchState::Settled(s)
-                }
-                LaunchState::Pending(Some(node)) => {
-                    LaunchState::Pending(Some(Box::new(RollbackPendingNode {
-                        inner: node,
-                        on_rollback: Some(Box::new(on_rollback)),
-                    })))
-                }
-                LaunchState::Pending(None) => unreachable!(),
             }),
         }
     }
 }
 
 impl<
+    'f,
     P: ConcPolicy,
     D: DepToken,
     H: Clone + Send + Sync + 'static,
-    E: FromCycleError,
+    E: FromCycleError + Send + 'static,
     C: ConcClock,
-> StepAlgebra for CmlStrategyInterp<P, D, H, E, C>
+> ReflectAlgebra for CmlStrategyInterp<'f, P, D, H, E, C>
 {
-    fn reject<'a, T>() -> Self::Repr<'a, T>
+    fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
-        T: 'a,
+        W: 'a,
+        W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
     {
         ConcRepr {
-            launch: Box::new(move |_| {
-                LaunchState::Settled(SettledState {
-                    signal: IncSignal::Abort(IncAbort::Rejected),
-                    deps: SmallVec::new(),
-                    rollbacks: Vec::new(),
-                })
+            launch: Box::new(move |interp| {
+                let active_deps = interp.active_deps_snapshot();
+                if !active_deps.iter().all(DepToken::is_valid) {
+                    return LaunchState::Settled(SettledState {
+                        signal: IncSignal::Abort(IncAbort::Preempted(NackReason::Cancelled)),
+                        deps: SmallVec::new(),
+                    });
+                }
+
+                // 有限量子策略（如 CoalescedBg quantum=1）：若既无完成缓存又未在途，先入队等待公平轮转派发！
+                if interp.quantum < usize::MAX {
+                    let already_ready_or_in_flight = unit.work_key().is_some_and(|k| {
+                        interp.flight.has_completed_cached(&k) || interp.flight.is_in_flight(&k)
+                    });
+                    if !already_ready_or_in_flight {
+                        return LaunchState::Pending(Some(Box::new(ReifyPendingNode {
+                            state: ReifyState::Queued {
+                                unit,
+                                deps: active_deps,
+                            },
+                        })));
+                    }
+                }
+
+                match interp
+                    .flight
+                    .submit_or_claim(unit, &active_deps, interp.executor.as_ref())
+                {
+                    SubmitOutcome::Ready(res) => LaunchState::Settled(SettledState {
+                        signal: match res {
+                            Ok(v) => IncSignal::Ready(v),
+                            Err(a) => IncSignal::Abort(a),
+                        },
+                        deps: SmallVec::new(),
+                    }),
+                    SubmitOutcome::InFlight { id, .. } => {
+                        if let Some(res) = interp.flight.try_take_ready::<W::Output, H, E>(id) {
+                            return LaunchState::Settled(SettledState {
+                                signal: match res {
+                                    Ok(v) => IncSignal::Ready(v),
+                                    Err(a) => IncSignal::Abort(a),
+                                },
+                                deps: SmallVec::new(),
+                            });
+                        }
+                        LaunchState::Pending(Some(Box::new(ReifyPendingNode::<W, D> {
+                            state: ReifyState::InFlight {
+                                id,
+                                deps: active_deps,
+                            },
+                        })))
+                    }
+                }
             }),
         }
     }
 
-    fn ifte<'a, This, B>(
+    fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
-        on_hit: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        fallback: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
@@ -2430,232 +2371,78 @@ impl<
     {
         ConcRepr {
             launch: Box::new(move |interp| match (this.launch)(interp) {
-                LaunchState::Settled(cond) => match cond.signal {
-                    IncSignal::Abort(IncAbort::Rejected) => {
-                        interp.run_rollbacks_lifo(cond.rollbacks, NackReason::LostChoice);
-                        let fb = fallback();
-                        (fb.launch)(interp)
-                    }
-                    IncSignal::Abort(hard) => {
-                        let reason = Self::abort_nack_reason(&hard);
-                        interp.run_rollbacks_lifo(cond.rollbacks, reason);
-                        LaunchState::Settled(SettledState {
-                            signal: IncSignal::Abort(hard),
-                            deps: cond.deps,
-                            rollbacks: Vec::new(),
-                        })
-                    }
+                LaunchState::Settled(mut first) => match first.signal {
+                    IncSignal::Abort(a) => LaunchState::Settled(SettledState {
+                        signal: IncSignal::Abort(a),
+                        deps: first.deps,
+                    }),
                     IncSignal::Ready(v) => {
-                        let hit = on_hit(v);
-                        match (hit.launch)(interp) {
-                            LaunchState::Settled(mut out) => {
-                                if let IncSignal::Abort(a) = &out.signal {
-                                    let reason = Self::abort_nack_reason(a);
-                                    let rbs = core::mem::take(&mut out.rollbacks);
-                                    interp.run_rollbacks_lifo(rbs, reason);
-                                    interp.run_rollbacks_lifo(cond.rollbacks, reason);
-                                    return LaunchState::Settled(SettledState {
-                                        signal: out.signal,
-                                        deps: cond.deps,
-                                        rollbacks: Vec::new(),
-                                    });
-                                }
-                                let mut deps = cond.deps;
-                                deps.extend(out.deps);
-                                let mut rbs = cond.rollbacks;
-                                rbs.extend(out.rollbacks);
+                        let pushed = !first.deps.is_empty();
+                        if pushed {
+                            interp.dep_stack.push(first.deps.clone());
+                        }
+                        let repr = on_ready(v);
+                        let launched = (repr.launch)(interp);
+                        if pushed {
+                            let _ = interp.dep_stack.pop();
+                        }
+                        match launched {
+                            LaunchState::Settled(second) => {
+                                first.deps.extend(second.deps);
                                 LaunchState::Settled(SettledState {
-                                    signal: out.signal,
-                                    deps,
-                                    rollbacks: rbs,
+                                    signal: second.signal,
+                                    deps: first.deps,
                                 })
                             }
-                            LaunchState::Pending(Some(hit_node)) => {
-                                LaunchState::Pending(Some(Box::new(IftePendingNode::<
-                                    Self,
-                                    D,
-                                    H,
-                                    E,
-                                    This,
-                                    B,
-                                    Box<dyn FnOnce(This) -> Self::Repr<'a, B> + 'a>,
-                                    Box<dyn FnOnce() -> Self::Repr<'a, B> + 'a>,
-                                > {
-                                    stage: IfteStage::Branch {
-                                        prefix_deps: cond.deps,
-                                        prefix_rollbacks: cond.rollbacks,
-                                        node: hit_node,
-                                    },
+                            LaunchState::Pending(Some(second_node)) => {
+                                LaunchState::Pending(Some(Box::new(PrefixDepsPendingNode {
+                                    prefix_deps: first.deps,
+                                    degraded_in_flight: None,
+                                    node: second_node,
                                 })))
                             }
                             LaunchState::Pending(None) => unreachable!(),
                         }
                     }
-                    IncSignal::Degraded { value, in_flight } => match value {
-                        Some(v) => {
-                            let hit = on_hit(v);
-                            match (hit.launch)(interp) {
-                                LaunchState::Settled(out) => LaunchState::Settled(SettledState {
-                                    signal: match out.signal {
-                                        IncSignal::Ready(b) => IncSignal::Degraded {
-                                            value: Some(b),
-                                            in_flight,
-                                        },
-                                        other => other,
-                                    },
-                                    deps: cond.deps,
-                                    rollbacks: cond.rollbacks,
-                                }),
-                                LaunchState::Pending(Some(hit_node)) => {
-                                    LaunchState::Pending(Some(Box::new(IftePendingNode::<
-                                        Self,
-                                        D,
-                                        H,
-                                        E,
-                                        This,
-                                        B,
-                                        Box<dyn FnOnce(This) -> Self::Repr<'a, B> + 'a>,
-                                        Box<dyn FnOnce() -> Self::Repr<'a, B> + 'a>,
-                                    > {
-                                        stage: IfteStage::Branch {
-                                            prefix_deps: cond.deps,
-                                            prefix_rollbacks: cond.rollbacks,
-                                            node: hit_node,
-                                        },
-                                    })))
-                                }
-                                LaunchState::Pending(None) => unreachable!(),
-                            }
+                    IncSignal::Degraded { in_flight, .. } => {
+                        let pushed = !first.deps.is_empty();
+                        if pushed {
+                            interp.dep_stack.push(first.deps.clone());
                         }
-                        None => LaunchState::Settled(SettledState {
-                            signal: IncSignal::Degraded {
-                                value: None,
-                                in_flight,
-                            },
-                            deps: cond.deps,
-                            rollbacks: cond.rollbacks,
-                        }),
-                    },
+                        let repr = on_pending();
+                        let launched = (repr.launch)(interp);
+                        if pushed {
+                            let _ = interp.dep_stack.pop();
+                        }
+                        match launched {
+                            LaunchState::Settled(second) => {
+                                first.deps.extend(second.deps);
+                                LaunchState::Settled(SettledState {
+                                    signal: second.signal.taint_degraded(in_flight),
+                                    deps: first.deps,
+                                })
+                            }
+                            LaunchState::Pending(Some(second_node)) => {
+                                LaunchState::Pending(Some(Box::new(PrefixDepsPendingNode {
+                                    prefix_deps: first.deps,
+                                    degraded_in_flight: Some(in_flight),
+                                    node: second_node,
+                                })))
+                            }
+                            LaunchState::Pending(None) => unreachable!(),
+                        }
+                    }
                 },
                 LaunchState::Pending(Some(node)) => {
-                    LaunchState::Pending(Some(Box::new(IftePendingNode {
-                        stage: IfteStage::Cond {
+                    LaunchState::Pending(Some(Box::new(ReflectPendingNode {
+                        stage: ReflectStage::Spec {
                             node,
-                            on_hit,
-                            fallback,
+                            on_ready,
+                            on_pending,
                         },
                     })))
                 }
                 LaunchState::Pending(None) => unreachable!(),
-            }),
-        }
-    }
-
-    fn step<'a, S>(local: S) -> Self::Repr<'a, S::Output>
-    where
-        Self: 'a,
-        S: 'a,
-        S: LocalStep<HostEffect = Self::HostEffect, Error = Self::Error>,
-        S::Output: 'a,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                let deps = interp.active_deps_snapshot();
-                let cancel = CompositeCancelCheck::new(Arc::new(AtomicBool::new(false)), deps);
-                let signal = match local.run_local(&cancel) {
-                    LocalStepResult::Done(v) => IncSignal::Ready(v),
-                    LocalStepResult::Abort(a) => IncSignal::Abort(a),
-                };
-                LaunchState::Settled(SettledState {
-                    signal,
-                    deps: SmallVec::new(),
-                    rollbacks: Vec::new(),
-                })
-            }),
-        }
-    }
-
-    fn focus_parked<'a, V, Slot>(
-        slot: &'a mut Slot,
-        demand: V::Demand,
-        init_view: impl FnOnce() -> V + 'a,
-    ) -> Self::Repr<'a, V>
-    where
-        Self: 'a,
-        V: 'a,
-        Slot: 'a,
-        V: FocusView<HostEffect = Self::HostEffect, Error = Self::Error>,
-        Slot: ParkSlot<View = V, Dep = Self::Dep>,
-    {
-        ConcRepr {
-            launch: Box::new(move |interp| {
-                if slot.working_view().is_none() {
-                    slot.sync_working_view(init_view());
-                }
-                // 先精准取消与新视口 demand 不匹配的旧离屏在途块（C11 视口热切换）。
-                if let Some(cur) = slot.working_view().cloned() {
-                    slot.cancel_unmatched_chunks(
-                        &|k| cur.retains_in_flight(&demand, k),
-                        NackReason::Cancelled,
-                    );
-                }
-
-                // attach-before-poll：跨解释器接管在途块前先挂载当前解释器的唤醒器，杜绝丢失唤醒死锁。
-                slot.attach_wake(interp.wake_notifier());
-
-                // 若后台已有提前完成的块，先零等待收割并入最新 Rope（如 C7 跨帧接管）。
-                while let Some(done) = slot.try_recv_chunk() {
-                    match done.result {
-                        Ok(out) => {
-                            let cur = slot.working_view().expect("working_view initialized").clone();
-                            let (next_view, _) = cur.merge_chunk(out);
-                            slot.sync_working_view(next_view);
-                        }
-                        Err(abort) => {
-                            return LaunchState::Settled(SettledState {
-                                signal: IncSignal::Abort(abort),
-                                deps: SmallVec::new(),
-                                rollbacks: Vec::new(),
-                            });
-                        }
-                    }
-                }
-
-                let deps = interp.active_deps_snapshot();
-                let cur = slot.working_view().expect("working_view initialized").clone();
-                match cur.plan_focus(&demand, &ParkInFlightView(&*slot)) {
-                    FocusPlan::Satisfied => LaunchState::Settled(SettledState {
-                        signal: IncSignal::Ready(cur),
-                        deps,
-                        rollbacks: Vec::new(),
-                    }),
-                    FocusPlan::Abort(a) => LaunchState::Settled(SettledState {
-                        signal: IncSignal::Abort(a),
-                        deps,
-                        rollbacks: Vec::new(),
-                    }),
-                    FocusPlan::Dispatch(chunks) => {
-                        let mut node = FocusPendingNode {
-                            slot,
-                            demand,
-                            deps,
-                            pending_queue: VecDeque::new(),
-                        };
-                        node.enqueue_plan_chunks(chunks);
-                        let wake = interp.wake_notifier();
-                        let _ = node.dispatch_up_to_quantum(&*interp.executor, &wake, interp.quantum);
-                        LaunchState::Pending(Some(Box::new(node)))
-                    }
-                    FocusPlan::AwaitInFlight => {
-                        let node = FocusPendingNode {
-                            slot,
-                            demand,
-                            deps,
-                            pending_queue: VecDeque::new(),
-                        };
-                        LaunchState::Pending(Some(Box::new(node)))
-                    }
-                }
             }),
         }
     }

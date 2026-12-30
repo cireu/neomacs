@@ -1,15 +1,15 @@
 //! 诊断解释器家族：`StaticExplain` / `CachedExplain` / `TraceExplain<Inner>`（均不依赖 CML）。
 
-use crate::algebra::{CoreAlgebra, IncAlgebra, StepAlgebra};
-use crate::contracts::{DepToken, FromCycleError, IncSignal, NackReason};
+use crate::algebra::{CoreAlgebra, IncAlgebra, ReflectAlgebra};
+use crate::contracts::{DepToken, FromCycleError, IncSignal, WorkKey};
 use crate::slot::{IncSlot, MemoVal};
-use crate::step::{FocusView, LocalStep, ParkSlot};
+use crate::work::WorkUnit;
 use core::marker::PhantomData;
 use neomacs_tagless::{Expr, TaglessBase};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// 静态/缓存拓扑诊断 AST 节点。
+/// 静态/缓存拓扑诊断 AST 节点（精确映射三层 10 原语）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplainNode {
     Pure,
@@ -19,27 +19,31 @@ pub enum ExplainNode {
         upstream: Box<ExplainNode>,
         continuation: Box<ExplainNode>,
     },
-    /// 遇 `bind` 或 `ifte` 动态续延时诚实截断（绝不伪造动态分支值）。
+    /// 遇 `bind` 或 `ifte`/`reflect` 值续延时诚实截断（绝不伪造动态分支值）。
     DynamicContinuation,
-    Depend,
+    Ifte {
+        test: Box<ExplainNode>,
+        on_some: Box<ExplainNode>,
+        on_none: Box<ExplainNode>,
+    },
+    Track,
     Memo {
         cached_hit: bool,
         body: Box<ExplainNode>,
     },
-    HostEffect(String),
-    WithRollback(Box<ExplainNode>),
-    Reject,
-    Ifte {
-        cond: Box<ExplainNode>,
-        on_hit: Box<ExplainNode>,
-        fallback: Box<ExplainNode>,
+    Effect(String),
+    Reify {
+        work_key: Option<WorkKey>,
     },
-    Step,
-    FocusParked,
+    Reflect {
+        spec: Box<ExplainNode>,
+        on_ready: Box<ExplainNode>,
+        on_pending: Box<ExplainNode>,
+    },
 }
 
 // ============================================================================
-// 1. StaticExplain：零执行、零槽位修改，遇 bind 诚实截断为 DynamicContinuation
+// 1. StaticExplain：零执行、零槽位修改，展开 ifte/reflect 骨架，reify 不调 run()
 // ============================================================================
 
 /// 静态骨架表示（零执行）。
@@ -51,18 +55,11 @@ pub struct StaticRepr<T> {
 /// 纯静态拓扑分析解释器（不执行计算、不修改槽位、不依赖 CML）。
 pub struct StaticExplain<D: DepToken, H, E>(PhantomData<(D, H, E)>);
 
-impl<D: DepToken, H: Clone + fmt_debug_bound::FmtDebug + Send + Sync + 'static, E>
-    StaticExplain<D, H, E>
-{
+impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> StaticExplain<D, H, E> {
     /// 导出静态拓扑骨架。
     pub fn explain<'a, T: 'a>(expr: Expr<'a, Self, T>) -> ExplainNode {
         expr.into_repr().node
     }
-}
-
-mod fmt_debug_bound {
-    pub trait FmtDebug: core::fmt::Debug {}
-    impl<T: core::fmt::Debug> FmtDebug for T {}
 }
 
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> TaglessBase
@@ -134,20 +131,42 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> CoreAl
             _marker: PhantomData,
         }
     }
+
+    fn ifte<'a, A, B>(
+        test: Self::Repr<'a, Option<A>>,
+        _on_some: impl FnOnce(A) -> Self::Repr<'a, B> + 'a,
+        on_none: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+    ) -> Self::Repr<'a, B>
+    where
+        Self: 'a,
+        A: 'a,
+        B: 'a,
+    {
+        let fb = on_none().node;
+        StaticRepr {
+            node: ExplainNode::Ifte {
+                test: Box::new(test.node),
+                on_some: Box::new(ExplainNode::DynamicContinuation),
+                on_none: Box::new(fb),
+            },
+            _marker: PhantomData,
+        }
+    }
 }
 
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlgebra
     for StaticExplain<D, H, E>
 {
     type Dep = D;
-    type HostEffect = H;
+    type Effect = H;
 
-    fn depend<'a>(_dep: Self::Dep) -> Self::Repr<'a, ()>
+    fn track<'a, T>(_dep: Self::Dep, _read: impl FnOnce() -> T + 'a) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         StaticRepr {
-            node: ExplainNode::Depend,
+            node: ExplainNode::Track,
             _marker: PhantomData,
         }
     }
@@ -164,7 +183,6 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlg
         T: Clone + PartialEq,
         K: PartialEq,
     {
-        // 只读检查但不修改槽位，静态展开内部骨架。
         let cached_hit = slot.peek_value().is_some() && !slot.is_stale();
         let body = make_compute().node;
         StaticRepr {
@@ -176,101 +194,59 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlg
         }
     }
 
-    fn host_effect<'a, T>(effect: Self::HostEffect) -> Self::Repr<'a, T>
+    fn effect<'a, T>(eff: Self::Effect) -> Self::Repr<'a, T>
     where
         Self: 'a,
         T: 'a,
     {
         StaticRepr {
-            node: ExplainNode::HostEffect(format!("{effect:?}")),
-            _marker: PhantomData,
-        }
-    }
-
-    fn with_rollback<'a, This>(
-        this: Self::Repr<'a, This>,
-        _on_rollback: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        StaticRepr {
-            node: ExplainNode::WithRollback(Box::new(this.node)),
+            node: ExplainNode::Effect(format!("{eff:?}")),
             _marker: PhantomData,
         }
     }
 }
 
-impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> StepAlgebra
-    for StaticExplain<D, H, E>
+impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send + 'static>
+    ReflectAlgebra for StaticExplain<D, H, E>
 {
-    fn reject<'a, T>() -> Self::Repr<'a, T>
+    fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
-        T: 'a,
+        W: 'a,
+        W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
     {
         StaticRepr {
-            node: ExplainNode::Reject,
+            node: ExplainNode::Reify {
+                work_key: unit.work_key(),
+            },
             _marker: PhantomData,
         }
     }
 
-    fn ifte<'a, This, B>(
+    fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
-        _on_hit: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        fallback: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        _on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
         This: 'a,
         B: 'a,
     {
-        let fb = fallback().node;
+        let pend = on_pending().node;
         StaticRepr {
-            node: ExplainNode::Ifte {
-                cond: Box::new(this.node),
-                on_hit: Box::new(ExplainNode::DynamicContinuation),
-                fallback: Box::new(fb),
+            node: ExplainNode::Reflect {
+                spec: Box::new(this.node),
+                on_ready: Box::new(ExplainNode::DynamicContinuation),
+                on_pending: Box::new(pend),
             },
-            _marker: PhantomData,
-        }
-    }
-
-    fn step<'a, S>(_local: S) -> Self::Repr<'a, S::Output>
-    where
-        Self: 'a,
-        S: 'a,
-        S: LocalStep<HostEffect = Self::HostEffect, Error = Self::Error>,
-        S::Output: 'a,
-    {
-        StaticRepr {
-            node: ExplainNode::Step,
-            _marker: PhantomData,
-        }
-    }
-
-    fn focus_parked<'a, V, Slot>(
-        _slot: &'a mut Slot,
-        _demand: V::Demand,
-        _init_view: impl FnOnce() -> V + 'a,
-    ) -> Self::Repr<'a, V>
-    where
-        Self: 'a,
-        V: 'a,
-        Slot: 'a,
-        V: FocusView<HostEffect = Self::HostEffect, Error = Self::Error>,
-        Slot: ParkSlot<View = V, Dep = Self::Dep>,
-    {
-        StaticRepr {
-            node: ExplainNode::FocusParked,
             _marker: PhantomData,
         }
     }
 }
 
 // ============================================================================
-// 2. CachedExplain：只读探测已有缓存值并尝试穿透 bind 展开，不触发重算、不写槽位
+// 2. CachedExplain：只读探测已有缓存值并尝试穿透 bind/ifte/reflect 展开，不触发重算、不写槽位
 // ============================================================================
 
 /// 缓存探测表示：携带静态节点与只读探测到的已有缓存值（若有）。
@@ -279,7 +255,7 @@ pub struct CachedRepr<T> {
     peek: Option<T>,
 }
 
-/// 缓存探测诊断解释器：若上游槽已有缓存值则代入 `bind` 展开后续静态骨架，否则诚实退回 `DynamicContinuation`。
+/// 缓存探测诊断解释器：若上游槽已有缓存值则代入动态续延展开后续骨架，否则诚实退回 `DynamicContinuation`。
 pub struct CachedExplain<D: DepToken, H, E>(PhantomData<(D, H, E)>);
 
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> CachedExplain<D, H, E> {
@@ -369,21 +345,64 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> CoreAl
             },
         }
     }
+
+    fn ifte<'a, A, B>(
+        test: Self::Repr<'a, Option<A>>,
+        on_some: impl FnOnce(A) -> Self::Repr<'a, B> + 'a,
+        on_none: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+    ) -> Self::Repr<'a, B>
+    where
+        Self: 'a,
+        A: 'a,
+        B: 'a,
+    {
+        let fb = on_none();
+        match test.peek {
+            Some(Some(x)) => {
+                let hit = on_some(x);
+                CachedRepr {
+                    node: ExplainNode::Ifte {
+                        test: Box::new(test.node),
+                        on_some: Box::new(hit.node),
+                        on_none: Box::new(fb.node),
+                    },
+                    peek: hit.peek,
+                }
+            }
+            Some(None) => CachedRepr {
+                node: ExplainNode::Ifte {
+                    test: Box::new(test.node),
+                    on_some: Box::new(ExplainNode::DynamicContinuation),
+                    on_none: Box::new(fb.node),
+                },
+                peek: fb.peek,
+            },
+            None => CachedRepr {
+                node: ExplainNode::Ifte {
+                    test: Box::new(test.node),
+                    on_some: Box::new(ExplainNode::DynamicContinuation),
+                    on_none: Box::new(fb.node),
+                },
+                peek: None,
+            },
+        }
+    }
 }
 
 impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlgebra
     for CachedExplain<D, H, E>
 {
     type Dep = D;
-    type HostEffect = H;
+    type Effect = H;
 
-    fn depend<'a>(_dep: Self::Dep) -> Self::Repr<'a, ()>
+    fn track<'a, T>(_dep: Self::Dep, _read: impl FnOnce() -> T + 'a) -> Self::Repr<'a, T>
     where
         Self: 'a,
+        T: 'a,
     {
         CachedRepr {
-            node: ExplainNode::Depend,
-            peek: Some(()),
+            node: ExplainNode::Track,
+            peek: None,
         }
     }
 
@@ -415,131 +434,88 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> IncAlg
         }
     }
 
-    fn host_effect<'a, T>(effect: Self::HostEffect) -> Self::Repr<'a, T>
+    fn effect<'a, T>(eff: Self::Effect) -> Self::Repr<'a, T>
     where
         Self: 'a,
         T: 'a,
     {
         CachedRepr {
-            node: ExplainNode::HostEffect(format!("{effect:?}")),
+            node: ExplainNode::Effect(format!("{eff:?}")),
             peek: None,
-        }
-    }
-
-    fn with_rollback<'a, This>(
-        this: Self::Repr<'a, This>,
-        _on_rollback: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        CachedRepr {
-            node: ExplainNode::WithRollback(Box::new(this.node)),
-            peek: this.peek,
         }
     }
 }
 
-impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E> StepAlgebra
-    for CachedExplain<D, H, E>
+impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: Send + 'static>
+    ReflectAlgebra for CachedExplain<D, H, E>
 {
-    fn reject<'a, T>() -> Self::Repr<'a, T>
+    fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
-        T: 'a,
+        W: 'a,
+        W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
     {
         CachedRepr {
-            node: ExplainNode::Reject,
+            node: ExplainNode::Reify {
+                work_key: unit.work_key(),
+            },
             peek: None,
         }
     }
 
-    fn ifte<'a, This, B>(
+    fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
-        on_hit: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        fallback: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
         This: 'a,
         B: 'a,
     {
-        let fb = fallback().node;
+        let pend = on_pending();
         match this.peek {
             Some(v) => {
-                let hit = on_hit(v);
+                let ready = on_ready(v);
                 CachedRepr {
-                    node: ExplainNode::Ifte {
-                        cond: Box::new(this.node),
-                        on_hit: Box::new(hit.node),
-                        fallback: Box::new(fb),
+                    node: ExplainNode::Reflect {
+                        spec: Box::new(this.node),
+                        on_ready: Box::new(ready.node),
+                        on_pending: Box::new(pend.node),
                     },
-                    peek: hit.peek,
+                    peek: ready.peek,
                 }
             }
             None => CachedRepr {
-                node: ExplainNode::Ifte {
-                    cond: Box::new(this.node),
-                    on_hit: Box::new(ExplainNode::DynamicContinuation),
-                    fallback: Box::new(fb),
+                node: ExplainNode::Reflect {
+                    spec: Box::new(this.node),
+                    on_ready: Box::new(ExplainNode::DynamicContinuation),
+                    on_pending: Box::new(pend.node),
                 },
                 peek: None,
             },
         }
     }
-
-    fn step<'a, S>(_local: S) -> Self::Repr<'a, S::Output>
-    where
-        Self: 'a,
-        S: 'a,
-        S: LocalStep<HostEffect = Self::HostEffect, Error = Self::Error>,
-        S::Output: 'a,
-    {
-        CachedRepr {
-            node: ExplainNode::Step,
-            peek: None,
-        }
-    }
-
-    fn focus_parked<'a, V, Slot>(
-        slot: &'a mut Slot,
-        _demand: V::Demand,
-        _init_view: impl FnOnce() -> V + 'a,
-    ) -> Self::Repr<'a, V>
-    where
-        Self: 'a,
-        V: 'a,
-        Slot: 'a,
-        V: FocusView<HostEffect = Self::HostEffect, Error = Self::Error>,
-        Slot: ParkSlot<View = V, Dep = Self::Dep>,
-    {
-        CachedRepr {
-            node: ExplainNode::FocusParked,
-            peek: slot.working_view().cloned(),
-        }
-    }
 }
 
 // ============================================================================
-// 3. TraceExplain<Inner>：运行期轨迹记录装饰器（记录真实执行路径、命中与 Early Cutoff）
+// 3. TraceExplain<Inner>：运行期轨迹记录装饰器（记录真实路径、快慢命中率与投机反思命中）
 // ============================================================================
 
 /// 运行期实测追踪事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceEvent {
-    Depend,
+    Track,
     MemoGreen { epoch: u64 },
     MemoComputeEnter,
     MemoSettled { changed: bool, epoch: u64 },
     BindContinuationEntered,
-    HostEffect(String),
-    Reject,
-    IfteHitEntered,
-    IfteFallbackEntered,
-    StepExecuted,
-    FocusParkedEntered,
-    RollbackFired(NackReason),
+    Effect(String),
+    IfteFastHit,
+    IfteFallback,
+    ReifyEntered { work_key: Option<WorkKey> },
+    ReflectHit,
+    ReflectPending,
 }
 
 type TraceLog = Rc<RefCell<Vec<TraceEvent>>>;
@@ -547,17 +523,17 @@ type TraceBuildFn<'a, Inner, T> =
     Box<dyn FnOnce(TraceLog) -> <Inner as TaglessBase>::Repr<'a, T> + 'a>;
 
 /// 轨迹装饰器表示：携带内层解释器原生 `Repr` 与共享运行期事件日志句柄。
-pub struct TraceRepr<'a, Inner: StepAlgebra + 'a, T: 'a> {
+pub struct TraceRepr<'a, Inner: ReflectAlgebra + 'a, T: 'a> {
     build: TraceBuildFn<'a, Inner, T>,
 }
 
 /// 运行期轨迹追踪解释器装饰器（包在任意真实执行解释器外围记录实际走过的路径）。
-pub struct TraceExplain<Inner: StepAlgebra> {
+pub struct TraceExplain<Inner: ReflectAlgebra> {
     inner: Inner,
     events: Rc<RefCell<Vec<TraceEvent>>>,
 }
 
-impl<Inner: StepAlgebra> TraceExplain<Inner> {
+impl<Inner: ReflectAlgebra> TraceExplain<Inner> {
     pub fn new(inner: Inner) -> Self {
         Self {
             inner,
@@ -598,16 +574,35 @@ impl<D: DepToken, H: core::fmt::Debug + Clone + Send + Sync + 'static, E: FromCy
     }
 }
 
-impl<Inner: StepAlgebra> TaglessBase for TraceExplain<Inner> {
+/// 为包在 `CmlStrategyInterp` 外的 `TraceExplain` 提供一步到位 `eval` 便捷入口。
+impl<
+    'f,
+    P: crate::conc::ConcPolicy,
+    D: DepToken,
+    H: core::fmt::Debug + Clone + Send + Sync + 'static,
+    E: FromCycleError + Send + 'static,
+    C: crate::conc::ConcClock,
+> TraceExplain<crate::conc::CmlStrategyInterp<'f, P, D, H, E, C>>
+{
+    pub fn eval<'a, T: 'a>(&mut self, expr: Expr<'a, Self, T>) -> IncSignal<T, H, E>
+    where
+        Self: 'a,
+    {
+        let lowered = self.lower(expr);
+        self.inner.eval(lowered)
+    }
+}
+
+impl<Inner: ReflectAlgebra> TaglessBase for TraceExplain<Inner> {
     type Repr<'a, T: 'a>
         = TraceRepr<'a, Inner, T>
     where
         Self: 'a;
 }
 
-impl<Inner: StepAlgebra> CoreAlgebra for TraceExplain<Inner>
+impl<Inner: ReflectAlgebra> CoreAlgebra for TraceExplain<Inner>
 where
-    Inner::HostEffect: core::fmt::Debug,
+    Inner::Effect: core::fmt::Debug,
 {
     type Error = Inner::Error;
 
@@ -669,23 +664,55 @@ where
             }),
         }
     }
-}
 
-impl<Inner: StepAlgebra> IncAlgebra for TraceExplain<Inner>
-where
-    Inner::HostEffect: core::fmt::Debug,
-{
-    type Dep = Inner::Dep;
-    type HostEffect = Inner::HostEffect;
-
-    fn depend<'a>(dep: Self::Dep) -> Self::Repr<'a, ()>
+    fn ifte<'a, A, B>(
+        test: Self::Repr<'a, Option<A>>,
+        on_some: impl FnOnce(A) -> Self::Repr<'a, B> + 'a,
+        on_none: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+    ) -> Self::Repr<'a, B>
     where
         Self: 'a,
+        A: 'a,
+        B: 'a,
     {
         TraceRepr {
             build: Box::new(move |log| {
-                log.borrow_mut().push(TraceEvent::Depend);
-                Inner::depend(dep)
+                let cond = (test.build)(Rc::clone(&log));
+                let log_hit = Rc::clone(&log);
+                Inner::ifte(
+                    cond,
+                    move |v| {
+                        log_hit.borrow_mut().push(TraceEvent::IfteFastHit);
+                        (on_some(v).build)(log_hit)
+                    },
+                    move || {
+                        log.borrow_mut().push(TraceEvent::IfteFallback);
+                        (on_none().build)(log)
+                    },
+                )
+            }),
+        }
+    }
+}
+
+impl<Inner: ReflectAlgebra> IncAlgebra for TraceExplain<Inner>
+where
+    Inner::Effect: core::fmt::Debug,
+{
+    type Dep = Inner::Dep;
+    type Effect = Inner::Effect;
+
+    fn track<'a, T>(dep: Self::Dep, read: impl FnOnce() -> T + 'a) -> Self::Repr<'a, T>
+    where
+        Self: 'a,
+        T: 'a,
+    {
+        TraceRepr {
+            build: Box::new(move |log| {
+                Inner::track(dep, move || {
+                    log.borrow_mut().push(TraceEvent::Track);
+                    read()
+                })
             }),
         }
     }
@@ -726,64 +753,44 @@ where
         }
     }
 
-    fn host_effect<'a, T>(effect: Self::HostEffect) -> Self::Repr<'a, T>
+    fn effect<'a, T>(eff: Self::Effect) -> Self::Repr<'a, T>
     where
         Self: 'a,
         T: 'a,
     {
         TraceRepr {
             build: Box::new(move |log| {
-                log.borrow_mut()
-                    .push(TraceEvent::HostEffect(format!("{effect:?}")));
-                Inner::host_effect(effect)
-            }),
-        }
-    }
-
-    fn with_rollback<'a, This>(
-        this: Self::Repr<'a, This>,
-        on_rollback: impl FnOnce(&mut Self, NackReason) + 'a,
-    ) -> Self::Repr<'a, This>
-    where
-        Self: 'a,
-        This: 'a,
-    {
-        // Note: on_rollback 接收 &mut Self，包装器在触发时记录 RollbackFired 轨迹。
-        // 为避免在 Inner 内部二次构造 Self，若需访问外部状态推荐经闭包捕获；
-        // 此处按最小占位透传给 Inner::with_rollback 记录事件。
-        let _ = on_rollback;
-        TraceRepr {
-            build: Box::new(move |log| {
-                let inner = (this.build)(Rc::clone(&log));
-                Inner::with_rollback(inner, move |_inner, reason| {
-                    log.borrow_mut().push(TraceEvent::RollbackFired(reason));
-                })
+                log.borrow_mut().push(TraceEvent::Effect(format!("{eff:?}")));
+                Inner::effect(eff)
             }),
         }
     }
 }
 
-impl<Inner: StepAlgebra> StepAlgebra for TraceExplain<Inner>
+impl<Inner: ReflectAlgebra> ReflectAlgebra for TraceExplain<Inner>
 where
-    Inner::HostEffect: core::fmt::Debug,
+    Inner::Effect: core::fmt::Debug,
 {
-    fn reject<'a, T>() -> Self::Repr<'a, T>
+    fn reify<'a, W>(unit: W) -> Self::Repr<'a, W::Output>
     where
         Self: 'a,
-        T: 'a,
+        W: 'a,
+        W: WorkUnit<Effect = Self::Effect, Error = Self::Error>,
     {
+        let key = unit.work_key();
         TraceRepr {
             build: Box::new(move |log| {
-                log.borrow_mut().push(TraceEvent::Reject);
-                Inner::reject()
+                log.borrow_mut()
+                    .push(TraceEvent::ReifyEntered { work_key: key });
+                Inner::reify(unit)
             }),
         }
     }
 
-    fn ifte<'a, This, B>(
+    fn reflect<'a, This, B>(
         this: Self::Repr<'a, This>,
-        on_hit: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
-        fallback: impl FnOnce() -> Self::Repr<'a, B> + 'a,
+        on_ready: impl FnOnce(This) -> Self::Repr<'a, B> + 'a,
+        on_pending: impl FnOnce() -> Self::Repr<'a, B> + 'a,
     ) -> Self::Repr<'a, B>
     where
         Self: 'a,
@@ -792,54 +799,19 @@ where
     {
         TraceRepr {
             build: Box::new(move |log| {
-                let cond = (this.build)(Rc::clone(&log));
-                let log_hit = Rc::clone(&log);
-                Inner::ifte(
-                    cond,
+                let spec = (this.build)(Rc::clone(&log));
+                let log_ready = Rc::clone(&log);
+                Inner::reflect(
+                    spec,
                     move |v| {
-                        log_hit.borrow_mut().push(TraceEvent::IfteHitEntered);
-                        (on_hit(v).build)(log_hit)
+                        log_ready.borrow_mut().push(TraceEvent::ReflectHit);
+                        (on_ready(v).build)(log_ready)
                     },
                     move || {
-                        log.borrow_mut().push(TraceEvent::IfteFallbackEntered);
-                        (fallback().build)(log)
+                        log.borrow_mut().push(TraceEvent::ReflectPending);
+                        (on_pending().build)(log)
                     },
                 )
-            }),
-        }
-    }
-
-    fn step<'a, S>(local: S) -> Self::Repr<'a, S::Output>
-    where
-        Self: 'a,
-        S: 'a,
-        S: LocalStep<HostEffect = Self::HostEffect, Error = Self::Error>,
-        S::Output: 'a,
-    {
-        TraceRepr {
-            build: Box::new(move |log| {
-                log.borrow_mut().push(TraceEvent::StepExecuted);
-                Inner::step(local)
-            }),
-        }
-    }
-
-    fn focus_parked<'a, V, Slot>(
-        slot: &'a mut Slot,
-        demand: V::Demand,
-        init_view: impl FnOnce() -> V + 'a,
-    ) -> Self::Repr<'a, V>
-    where
-        Self: 'a,
-        V: 'a,
-        Slot: 'a,
-        V: FocusView<HostEffect = Self::HostEffect, Error = Self::Error>,
-        Slot: ParkSlot<View = V, Dep = Self::Dep>,
-    {
-        TraceRepr {
-            build: Box::new(move |log| {
-                log.borrow_mut().push(TraceEvent::FocusParkedEntered);
-                Inner::focus_parked(slot, demand, init_view)
             }),
         }
     }

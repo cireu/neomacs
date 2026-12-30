@@ -3,8 +3,8 @@
 //! 与 `zst` 编译期零字节闭包防回归断言。
 
 use neomacs_inc::{
-    AtomicDepSource, AtomicDepToken, CoreExprExt, CoreOps, Inc, IncError, IncOps, IncSignal,
-    IncSlot, PullDemandInterp, StabilizeRev, zst,
+    AtomicDepSource, AtomicDepToken, CoreExprExt, CoreOps, Inc, IncDerivedOps, IncError, IncOps,
+    IncSignal, IncSlot, PullDemandInterp, StabilizeRev, zst,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
