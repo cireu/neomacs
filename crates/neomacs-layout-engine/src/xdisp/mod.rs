@@ -12,6 +12,7 @@ pub mod body_view;
 pub mod iterator;
 pub mod line_cache;
 pub mod row_builder;
+pub(crate) mod scene_assets;
 pub mod scene_composer;
 pub mod scheduler;
 pub mod text_source;
@@ -24,7 +25,9 @@ pub use async_pool::{
 pub use body_view::{
     BlockSlot, BodyBlockModel, BodyByteDim, BodyFocusView, BodyHeightDim, BodyLayoutContext,
     BodyParkSlot, BodyStyleEntry, BodyStylePalette, BodyView, BodyViewExt, BodyViewSlot,
-    BodyVisualLine, BodyWorkerScratch, LayoutSummary, SceneBlock,
+    BodyVisualLine, BodyWorkerScratch, ByteRangeSegments, ByteRangeStyle, InvisibleByteRange,
+    LayoutSummary, LineNumberConfig, PointAffix, ResolvedDisplayItem, ResolvedImageRun,
+    ResolvedSpaceSpec, RichSegment, SceneBlock, WindowRenderAssets, merge_body_style,
 };
 pub use scene_composer::{PreparedSceneFrame, XdispSceneComposer};
 pub use window_manager::{

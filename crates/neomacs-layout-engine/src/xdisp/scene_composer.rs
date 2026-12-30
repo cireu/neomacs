@@ -4,19 +4,20 @@
 //! 直接由 [`WindowManager`]（CML 三桶增量状态 + `BodyView` 并行 Rayon `Arc<SubScene>`）
 //! 组装不可变 [`Arc<FrameScene>`] 并通过 [`SealedFramePresentation::seal_with_scene`] 直通 GPU。
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use neomacs_display_protocol::cursor::CursorStyle;
-use neomacs_display_protocol::face::{BasicFaceId, Face, FrameFaceMap};
+use neomacs_display_protocol::face::{BasicFaceId, FrameFaceMap};
 use neomacs_display_protocol::font::{
     CharFontTable, FontCatalogGeneration, ResolvedFontTable, ShapedClusterTable,
 };
 use neomacs_display_protocol::frame_chrome::PresentationId;
 use neomacs_display_protocol::frame_glyphs::{
-    DisplaySlotId, GlyphRowRole, PhysCursor, PresentedCellOrigin, PresentedWindowGeometry,
-    PresentedWindowRegions, WindowCursor, WindowInfo,
+    DisplaySlotId, GlyphRowRole, LineNumberFieldWidth, PhysCursor, PresentedCellOrigin,
+    PresentedWindowGeometry, PresentedWindowRegions, WindowCursor, WindowInfo,
 };
 use neomacs_display_protocol::FrameRect;
 use neomacs_display_protocol::glyph_matrix::{
@@ -29,15 +30,19 @@ use neomacs_display_protocol::presented_pointer::{
     PresentedHitIndex, PresentedHitRegion, PresentedRegionKind,
 };
 use neomacs_display_protocol::scene_ir::{
-    ActiveDynamicSurfaces, FrameScene, FrameSceneResources, QuadPrimitive, RowPrimitives,
-    RowSceneId, RowSceneNode, SceneBuildStats, SceneTextGlyph, WindowSceneNode,
+    ActiveDynamicSurfaces, DecorationPrimitive, DecorationStyle, FrameScene, FrameSceneResources,
+    ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives, RowSceneId, RowSceneNode,
+    SceneBuildStats, SceneTextGlyph, WindowSceneNode,
 };
-use neomacs_display_protocol::types::{Color, DisplayFrameId, DisplayWindowId, FaceId, Point, Rect, Size};
+use neomacs_display_protocol::types::{
+    Color, DisplayFrameId, DisplayWindowId, FaceId, ImageId, Point, Rect, Size,
+};
 use neomacs_display_protocol::SealedFramePresentation;
 use neomacs_inc::IncSignal;
 use neovm_core::buffer::position::{CharPos0, LispCharPos1};
 use neovm_core::buffer::{BufferId, BufferSnapshot, EmacsBytePos, EmacsByteRange, Lsn};
 use neovm_core::emacs_core::eval::Context;
+use neovm_core::emacs_core::image_catalog::ImageScaleEnvironment;
 use neovm_core::emacs_core::intern::intern;
 use neovm_core::emacs_core::Value;
 use neovm_core::mv::TreeDemand;
@@ -50,6 +55,7 @@ use neovm_core::window::{
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
+use crate::display_pixel_calc::PixelCalcContext;
 use crate::display_row::face_state::resolved_display_row_face;
 use crate::font::metrics::{
     FontMetricsService, realize_face_map_primary_fonts, realize_scene_char_fonts,
@@ -60,11 +66,17 @@ use crate::incremental_layout::LayoutStats;
 use crate::neovm_bridge::{
     FaceResolver, ResolvedFace, frame_params_from_neovm, visible_display_value,
 };
+use crate::types::SharedImageCatalog;
 
 use super::body_view::{
-    BlockSlot, BodyByteDim, BodyLayoutContext, BodyStyleEntry, BodyStylePalette,
+    BlockSlot, BodyByteDim, BodyLayoutContext, BodyStyleEntry, BodyStylePalette, RichSegment,
+    merge_body_style,
 };
 use super::iterator::LineWrapMode;
+use super::scene_assets::{
+    DisplayResolveEnv, FrameFaceRegistry, collect_window_render_assets,
+    flatten_lisp_string_to_segments,
+};
 use super::window_manager::{
     FrameSharedInput, WindowEvalInput, WindowEvalOutput, WindowManager,
 };
@@ -90,10 +102,7 @@ struct PaletteCacheKey {
 /// 每 Frame 跨帧共享的字体、Face 映射与只读调色板缓存（仅在主题/字号/字体目录变更时重建）。
 struct CachedFramePalette {
     key: PaletteCacheKey,
-    palette: Arc<BodyStylePalette>,
-    faces: FrameFaceMap,
-    fonts: ResolvedFontTable,
-    char_fonts: CharFontTable,
+    registry: FrameFaceRegistry,
     default_bg: Color,
     default_fg: Color,
     fringe_bg: Color,
@@ -101,16 +110,24 @@ struct CachedFramePalette {
     cursor_fg: Color,
     mode_line_active_style: BodyStyleEntry,
     mode_line_inactive_style: BodyStyleEntry,
+    mode_line_active_resolved: ResolvedFace,
+    mode_line_inactive_resolved: ResolvedFace,
+    header_line_active_style: BodyStyleEntry,
+    header_line_inactive_style: BodyStyleEntry,
+    header_line_active_resolved: ResolvedFace,
+    header_line_inactive_resolved: ResolvedFace,
+    tab_line_style: BodyStyleEntry,
+    tab_line_resolved: ResolvedFace,
+    line_number_style: BodyStyleEntry,
+    line_number_current_style: BodyStyleEntry,
     border_color: Color,
-    /// 记录已全部登记过 ASCII 字符位掩码的 Face，稳态帧直接跳过重复查表。
-    known_ascii_masks: FxHashMap<FaceId, [u64; 2]>,
-    known_non_ascii: FxHashSet<(FaceId, char)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ChromeCacheKey {
     window_id: DisplayWindowId,
-    text_hash: u64,
+    role: u8,
+    content_hash: u64,
     is_selected: bool,
     width_bits: u32,
     y_bits: u32,
@@ -203,6 +220,7 @@ impl XdispSceneComposer {
                     .unwrap_or(0x0000_0000),
                 vertical_border_fg: params.vertical_border_fg,
                 near_same_threshold: params.face_near_same_color_threshold,
+                image_scale_environment: params.image_scale_environment,
             }
         };
 
@@ -243,6 +261,11 @@ impl XdispSceneComposer {
             cursor_fg,
             mode_line_active_style,
             mode_line_inactive_style,
+            header_line_active_style,
+            header_line_inactive_style,
+            tab_line_style,
+            line_number_style,
+            line_number_current_style,
             border_color,
             line_h,
             char_w,
@@ -250,8 +273,8 @@ impl XdispSceneComposer {
         ) = {
             let cached = self.palette_cache.get(&frame_id)?;
             (
-                Arc::clone(&cached.palette),
-                cached.palette.semantic_hash,
+                Arc::clone(&cached.registry.palette),
+                cached.registry.palette.semantic_hash,
                 cached.default_bg,
                 cached.default_fg,
                 cached.fringe_bg,
@@ -259,10 +282,15 @@ impl XdispSceneComposer {
                 cached.cursor_fg,
                 cached.mode_line_active_style,
                 cached.mode_line_inactive_style,
+                cached.header_line_active_style,
+                cached.header_line_inactive_style,
+                cached.tab_line_style,
+                cached.line_number_style,
+                cached.line_number_current_style,
                 cached.border_color,
-                cached.palette.line_height.max(1.0),
-                cached.palette.char_width.max(1.0),
-                cached.palette.ascent.max(1.0),
+                cached.registry.palette.line_height.max(1.0),
+                cached.registry.palette.char_width.max(1.0),
+                cached.registry.palette.ascent.max(1.0),
             )
         };
 
@@ -292,6 +320,8 @@ impl XdispSceneComposer {
 
         // 收集各叶窗口元数据并构造 `WindowEvalInput`
         let mode_line_format_sym = intern("mode-line-format");
+        let header_line_format_sym = intern("header-line-format");
+        let tab_line_format_sym = intern("tab-line-format");
         let truncate_lines_sym = intern("truncate-lines");
         let word_wrap_sym = intern("word-wrap");
         let tab_width_sym = intern("tab-width");
@@ -376,7 +406,27 @@ impl XdispSceneComposer {
                 raw_buf_id
             };
 
-            // 判断是否显示 mode-line（普通窗且 mode-line-format 非 nil 且高度足够）
+            // 判断是否显示 tab-line / header-line / mode-line（严格自顶向下无重叠划区）
+            let has_tab_line = if is_minibuffer {
+                false
+            } else {
+                let fmt = visible_display_value(evaluator, buf_id, tab_line_format_sym)
+                    .unwrap_or(Value::NIL);
+                !fmt.is_nil() && win_bounds.height >= line_h * 3.0
+            };
+            let tab_line_h = if has_tab_line { line_h } else { 0.0 };
+            let rem_after_tab = (win_bounds.height - tab_line_h).max(0.0);
+
+            let has_header_line = if is_minibuffer {
+                false
+            } else {
+                let fmt = visible_display_value(evaluator, buf_id, header_line_format_sym)
+                    .unwrap_or(Value::NIL);
+                !fmt.is_nil() && rem_after_tab >= line_h * 2.5
+            };
+            let header_line_h = if has_header_line { line_h } else { 0.0 };
+            let rem_after_top = (rem_after_tab - header_line_h).max(0.0);
+
             let has_mode_line = if is_minibuffer {
                 false
             } else {
@@ -386,39 +436,51 @@ impl XdispSceneComposer {
                     .and_then(|b| b.buffer_local_value_id(mode_line_format_sym))
                     .or_else(|| visible_display_value(evaluator, buf_id, mode_line_format_sym))
                     .unwrap_or(Value::NIL);
-                !fmt.is_nil() && win_bounds.height >= line_h * 1.5
+                !fmt.is_nil() && rem_after_top >= line_h * 1.5
             };
             let mode_line_h = if has_mode_line {
-                line_h.min(win_bounds.height)
+                line_h.min(rem_after_top)
             } else {
                 0.0
             };
-            let body_h = (win_bounds.height - mode_line_h).max(0.0);
-            let (lf_w, rf_w) = if !is_minibuffer && win_bounds.width > left_fringe_px + right_fringe_px + char_w * 2.0 {
+            let body_h = (rem_after_top - mode_line_h).max(0.0);
+            let tab_line_rect = (tab_line_h > 0.0).then(|| {
+                Rect::new(win_bounds.x, win_bounds.y, win_bounds.width, tab_line_h)
+            });
+            let header_line_rect = (header_line_h > 0.0).then(|| {
+                Rect::new(
+                    win_bounds.x,
+                    win_bounds.y + tab_line_h,
+                    win_bounds.width,
+                    header_line_h,
+                )
+            });
+            let body_y = win_bounds.y + tab_line_h + header_line_h;
+            let (lf_w, rf_w) = if !is_minibuffer
+                && win_bounds.width > left_fringe_px + right_fringe_px + char_w * 2.0
+            {
                 (left_fringe_px, right_fringe_px)
             } else {
                 (0.0, 0.0)
             };
-            let left_fringe_rect = (lf_w > 0.0 && body_h > 0.0)
-                .then(|| Rect::new(win_bounds.x, win_bounds.y, lf_w, body_h));
+            let left_fringe_rect =
+                (lf_w > 0.0 && body_h > 0.0).then(|| Rect::new(win_bounds.x, body_y, lf_w, body_h));
             let text_body = Rect::new(
                 win_bounds.x + lf_w,
-                win_bounds.y,
+                body_y,
                 (win_bounds.width - lf_w - rf_w).max(0.0),
                 body_h,
             );
             let right_fringe_rect = (rf_w > 0.0 && body_h > 0.0)
-                .then(|| Rect::new(text_body.right(), win_bounds.y, rf_w, body_h));
-            let mode_line_rect = if mode_line_h > 0.0 {
-                Some(Rect::new(
+                .then(|| Rect::new(text_body.right(), body_y, rf_w, body_h));
+            let mode_line_rect = (mode_line_h > 0.0).then(|| {
+                Rect::new(
                     win_bounds.x,
-                    win_bounds.y + body_h,
+                    body_y + body_h,
                     win_bounds.width,
                     mode_line_h,
-                ))
-            } else {
-                None
-            };
+                )
+            });
 
             // 读取折行与 Tab 宽度设置
             let truncate_lines = visible_display_value(evaluator, buf_id, truncate_lines_sym)
@@ -539,16 +601,54 @@ impl XdispSceneComposer {
             let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
                 continue;
             };
+            let snap_for_assets = if did_fontify {
+                buf.capture_snapshot()
+            } else {
+                snap_preview
+            };
             let demand = if did_fontify {
-                let refreshed_snap = buf.capture_snapshot();
                 compute_viewport_demand(
-                    &refreshed_snap,
-                    start_byte.min(refreshed_snap.total_bytes()),
+                    &snap_for_assets,
+                    start_byte.min(snap_for_assets.total_bytes()),
                     visible_rows_est,
                 )
             } else {
                 demand
             };
+            let demand_end_byte = match demand {
+                TreeDemand::ByteRange(rng) => rng.end().get(),
+                _ => snap_for_assets.total_bytes(),
+            };
+
+            // 采集当前视口内的富渲染资产（Overlay 前后缀、图片/切片/动图、(space :align-to ...)、
+            // 匿名 Face、非 ASCII 与异字体精确字宽、行号槽）；纯 ASCII 代码窗走零分配快路径返回 None。
+            let win_assets = {
+                let cached = self.palette_cache.get_mut(&frame_id)?;
+                collect_window_render_assets(
+                    evaluator,
+                    &mut cached.registry,
+                    font_metrics,
+                    wid,
+                    buf_id,
+                    &snap_for_assets,
+                    start_byte,
+                    demand_end_byte,
+                    text_body,
+                    lf_w,
+                    rf_w,
+                    point_byte,
+                    frame_snapshot.image_scale_environment,
+                    frame_snapshot.window_system.clone(),
+                    font_sizing,
+                    frame_snapshot.near_same_threshold,
+                    line_number_style,
+                    line_number_current_style,
+                )
+            };
+            let line_number_width_px = win_assets
+                .as_ref()
+                .and_then(|a| a.line_numbers)
+                .map_or(0.0, |l| l.width_px);
 
             let ctx = BodyLayoutContext {
                 window_id: wid.0,
@@ -562,6 +662,7 @@ impl XdispSceneComposer {
                 display_vars_hash: palette_hash,
                 require_fontified: false,
                 palette: Some(Arc::clone(&palette_arc)),
+                assets: win_assets,
             };
 
             let since_lsn = wm
@@ -583,6 +684,9 @@ impl XdispSceneComposer {
                 );
             }
 
+            let Some(buf) = evaluator.edit.buffers.get(buf_id) else {
+                continue;
+            };
             let eval_in =
                 WindowEvalInput::capture_from_buffer(frame_id, buf, since_lsn, ctx.clone(), demand);
             let snap = eval_in.snap.clone();
@@ -597,10 +701,15 @@ impl XdispSceneComposer {
                 is_selected,
                 is_echo_display,
                 outer_bounds: win_bounds,
+                tab_line_rect,
+                header_line_rect,
                 left_fringe_rect,
                 text_body,
                 right_fringe_rect,
                 mode_line_rect,
+                left_fringe_w: lf_w,
+                right_fringe_w: rf_w,
+                line_number_width_px,
                 start_char,
                 start_byte,
                 start_adjusted,
@@ -625,11 +734,11 @@ impl XdispSceneComposer {
             active_face_count: self
                 .palette_cache
                 .get(&frame_id)
-                .map_or(1, |c| c.faces.len()),
+                .map_or(1, |c| c.registry.faces.len()),
             total_face_entries: self
                 .palette_cache
                 .get(&frame_id)
-                .map_or(1, |c| c.faces.len()),
+                .map_or(1, |c| c.registry.faces.len()),
             display_vars_hash: palette_hash,
         };
 
@@ -692,6 +801,34 @@ impl XdispSceneComposer {
             };
             let new_demand =
                 compute_viewport_demand(&spec.snap, new_start_byte, spec.visible_rows_est);
+            let new_demand_end_byte = match new_demand {
+                TreeDemand::ByteRange(rng) => rng.end().get(),
+                _ => spec.snap.total_bytes(),
+            };
+            let refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
+                collect_window_render_assets(
+                    evaluator,
+                    &mut cached.registry,
+                    font_metrics,
+                    spec.window_id,
+                    spec.buffer_id,
+                    &spec.snap,
+                    new_start_byte,
+                    new_demand_end_byte,
+                    spec.text_body,
+                    spec.left_fringe_w,
+                    spec.right_fringe_w,
+                    spec.point_byte,
+                    frame_snapshot.image_scale_environment,
+                    frame_snapshot.window_system.clone(),
+                    font_sizing,
+                    frame_snapshot.near_same_threshold,
+                    line_number_style,
+                    line_number_current_style,
+                )
+            });
+            let mut retry_ctx = spec.ctx.clone();
+            retry_ctx.assets = refreshed_assets;
             if let Some(buf) = evaluator.edit.buffers.get(spec.buffer_id) {
                 let since_lsn = wm
                     .window(spec.window_id)
@@ -700,7 +837,7 @@ impl XdispSceneComposer {
                     frame_id,
                     buf,
                     since_lsn,
-                    spec.ctx.clone(),
+                    retry_ctx.clone(),
                     new_demand,
                 );
                 let retry_sig = wm.eval_window_budgeted(
@@ -710,12 +847,14 @@ impl XdispSceneComposer {
                     Instant::now(),
                     Duration::from_millis(2),
                 );
-                if let IncSignal::Ready(o) | IncSignal::Degraded { value: Some(o), .. } = retry_sig {
+                if let IncSignal::Ready(o) | IncSignal::Degraded { value: Some(o), .. } = retry_sig
+                {
                     window_outputs[idx] = Some(o);
                     win_specs[idx].start_byte = new_start_byte;
                     win_specs[idx].start_char = new_start_char;
                     win_specs[idx].start_adjusted = true;
                     win_specs[idx].snap = retry_in.snap;
+                    win_specs[idx].ctx = retry_ctx;
                 }
             }
         }
@@ -741,6 +880,7 @@ impl XdispSceneComposer {
         let mut new_ascii_by_face: Vec<(FaceId, [u64; 2])> = Vec::new();
         let mut new_non_ascii: Vec<(FaceId, char)> = Vec::new();
         let mut seen_new_non_ascii: FxHashSet<(FaceId, char)> = FxHashSet::default();
+        let mut active_animated_images: Vec<ImageId> = Vec::new();
         let mut total_rows_scene = 0u32;
         let mut reused_rows_scene = 0u32;
         let mut selected_window_chrome_generated = false;
@@ -779,7 +919,7 @@ impl XdispSceneComposer {
             let body_bottom = spec.text_body.y + spec.text_body.height;
             let mut last_visible_char = spec.start_char;
             let mut last_visible_byte = spec.start_byte;
-            let mut found_cursor: Option<(f32, f32, f32, f32, u32, u16)> = None; // (x, y, w, h, row_slot, col)
+            let mut found_cursor: Option<(f32, f32, f32, f32, f32, u32, u16)> = None; // (x, y, w, h, ascent, row_slot, col)
             let mut last_row_ended_with_nl = false;
             let mut last_row_char_end = spec.start_char;
 
@@ -843,12 +983,19 @@ impl XdispSceneComposer {
                                         Arc::clone(&line.sub_scene),
                                     );
 
+                                    // 收集本行活跃动图 ID
+                                    for &img_id in &line.animated_images {
+                                        if !active_animated_images.contains(&img_id) {
+                                            active_animated_images.push(img_id);
+                                        }
+                                    }
+
                                     // 仅收集尚未登记过的新字符（稳态几乎 0 工作量）
                                     if let Some(cached) = self.palette_cache.get(&frame_id) {
                                         collect_missing_row_chars(
                                             &line.local_primitives.text_glyphs,
                                             line.has_non_ascii,
-                                            cached,
+                                            &cached.registry,
                                             &mut new_ascii_by_face,
                                             &mut new_non_ascii,
                                             &mut seen_new_non_ascii,
@@ -884,8 +1031,15 @@ impl XdispSceneComposer {
                                     });
 
                                     // 检查光标是否落在本视觉行内，并记录精确 DisplayPointSnapshot
+                                    // 跳过由零宽 `before-string` 拆出的纯虚拟前导行，确保光标落在真正的缓冲正文行上。
+                                    let is_pure_virtual_leading_row = line_abs_c0 == line_abs_c1
+                                        && line_abs_b0 == line_abs_b1
+                                        && !line.ends_at_newline
+                                        && line.char_anchors.is_empty()
+                                        && line_abs_c1 < spec.total_chars;
                                     let mut cursor_on_this_row = false;
                                     if !spec.is_echo_display
+                                        && !is_pure_virtual_leading_row
                                         && found_cursor.is_none()
                                         && spec.point_char >= line_abs_c0
                                     {
@@ -907,6 +1061,7 @@ impl XdispSceneComposer {
                                                 cur_y,
                                                 cw_clamped,
                                                 row_h,
+                                                line.ascent_px.max(1.0),
                                                 row_slot,
                                                 col,
                                             ));
@@ -919,7 +1074,7 @@ impl XdispSceneComposer {
                                         let pt_lisp = LispCharPos1::from_one_based_usize(
                                             spec.point_char + 1,
                                         );
-                                        if let Some((cx, _, cw, _, _, col)) = found_cursor {
+                                        if let Some((cx, _, cw, _, _, _, col)) = found_cursor {
                                             snap_points.push(DisplayPointSnapshot {
                                                 buffer_pos: pt_lisp,
                                                 role: PosnPointRole::Glyph,
@@ -968,6 +1123,75 @@ impl XdispSceneComposer {
                 }
             }
 
+            // 空缓冲但存在挂在字节 0 处的零宽 overlay `before-string`/`after-string` 时，发射虚拟行
+            if body_rows.is_empty()
+                && spec.total_bytes == 0
+                && let Some(assets) = spec.ctx.assets.as_deref()
+                && !assets.point_affixes.is_empty()
+                && cur_y < body_bottom
+            {
+                let empty_rows = build_empty_buffer_affix_rows(
+                    spec.display_window_id,
+                    spec.text_body,
+                    cur_y,
+                    body_bottom,
+                    &assets.point_affixes,
+                    &palette_arc,
+                    assets,
+                    default_bg,
+                    &mut active_animated_images,
+                );
+                for (row_node, row_h, row_ascent, row_w, has_non_ascii) in empty_rows {
+                    let row_slot = body_rows.len() as u32;
+                    if let Some(cached) = self.palette_cache.get(&frame_id) {
+                        collect_missing_row_chars(
+                            &row_node.primitives.text_glyphs,
+                            has_non_ascii,
+                            &cached.registry,
+                            &mut new_ascii_by_face,
+                            &mut new_non_ascii,
+                            &mut seen_new_non_ascii,
+                        );
+                    }
+                    let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
+                    let row_h_i64 = row_h.round().max(1.0) as i64;
+                    let pt_lisp = LispCharPos1::from_one_based_usize(1);
+                    snap_body_rows.push(PresentedBodyRowSnapshot {
+                        output_row: row_slot as i64,
+                        body_row: row_slot as i64,
+                        body_y: rel_y_px,
+                    });
+                    snap_rows.push(DisplayRowSnapshot {
+                        row: row_slot as i64,
+                        y: (cur_y - spec.outer_bounds.y).round() as i64,
+                        height: row_h_i64,
+                        extra_line_spacing: 0,
+                        start_x: 0,
+                        start_col: 0,
+                        end_x: row_w.round() as i64,
+                        end_col: (row_w / char_w).round() as i64,
+                        start_buffer_pos: Some(pt_lisp),
+                        end_buffer_pos: Some(pt_lisp),
+                        truncated_end_buffer_pos: None,
+                        ..DisplayRowSnapshot::default()
+                    });
+                    if found_cursor.is_none() && !spec.is_echo_display {
+                        found_cursor = Some((
+                            spec.text_body.x + spec.line_number_width_px,
+                            cur_y,
+                            char_w,
+                            row_h,
+                            row_ascent,
+                            row_slot,
+                            0,
+                        ));
+                    }
+                    body_rows.push(Arc::new(row_node));
+                    total_rows_scene += 1;
+                    cur_y += row_h;
+                }
+            }
+
             // 空缓冲或末尾换行后 EOB 处的光标放置
             if !spec.is_echo_display
                 && found_cursor.is_none()
@@ -981,7 +1205,8 @@ impl XdispSceneComposer {
                 let rel_y_px = (cur_y - spec.text_body.y).round() as i64;
                 let ch_i64 = ch.round().max(1.0) as i64;
                 let pt_lisp = LispCharPos1::from_one_based_usize(spec.point_char + 1);
-                found_cursor = Some((spec.text_body.x, cur_y, char_w, ch, row_slot, 0));
+                let cursor_x = spec.text_body.x + spec.line_number_width_px;
+                found_cursor = Some((cursor_x, cur_y, char_w, ch, ascent, row_slot, 0));
                 snap_body_rows.push(PresentedBodyRowSnapshot {
                     output_row: row_slot as i64,
                     body_row: row_slot as i64,
@@ -994,7 +1219,7 @@ impl XdispSceneComposer {
                     extra_line_spacing: 0,
                     start_x: 0,
                     start_col: 0,
-                    end_x: 0,
+                    end_x: spec.line_number_width_px.round() as i64,
                     end_col: 0,
                     start_buffer_pos: Some(pt_lisp),
                     end_buffer_pos: Some(pt_lisp),
@@ -1005,7 +1230,7 @@ impl XdispSceneComposer {
                     snap_points.push(DisplayPointSnapshot {
                         buffer_pos: pt_lisp,
                         role: PosnPointRole::InsertionBoundary,
-                        x: 0,
+                        x: spec.line_number_width_px.round() as i64,
                         y: rel_y_px,
                         width: char_w.round().max(1.0) as i64,
                         height: ch_i64,
@@ -1015,25 +1240,22 @@ impl XdispSceneComposer {
                 }
             }
 
-            // 发射光标（选中窗实心盒 + 反白前景色，非选中窗空心盒）并同步填写入 WindowDisplaySnapshot
+            // 发射光标（严格遵循 `cursor-type` 与 `cursor-in-non-selected-windows`）并同步填写入 WindowDisplaySnapshot
             let mut snap_phys_cursor: Option<WindowCursorSnapshot> = None;
             let mut snap_logical_cursor: Option<WindowCursorPos> = None;
             let mut snap_logical_dims: Option<LogicalCursorDimensions> = None;
-            if let Some((cx, cy, cw, ch, row_slot, col)) = found_cursor {
+            let resolved_cursor_style = resolve_window_cursor_style(
+                evaluator,
+                spec.buffer_id,
+                spec.is_selected,
+            );
+            if let Some((cx, cy, cw, ch, cur_ascent, row_slot, col)) = found_cursor
+                && let Some((style, cursor_kind)) = resolved_cursor_style
+            {
                 let slot_id = DisplaySlotId {
                     window_id: spec.display_window_id,
                     row: row_slot,
                     col,
-                };
-                let style = if spec.is_selected {
-                    CursorStyle::FilledBox
-                } else {
-                    CursorStyle::Hollow
-                };
-                let cursor_kind = if spec.is_selected {
-                    WindowCursorKind::FilledBox
-                } else {
-                    WindowCursorKind::HollowBox
                 };
                 let cur_snap = WindowCursorSnapshot {
                     kind: cursor_kind,
@@ -1041,7 +1263,7 @@ impl XdispSceneComposer {
                     y: (cy - spec.text_body.y).round() as i64,
                     width: cw.round().max(1.0) as i64,
                     height: ch.round().max(1.0) as i64,
-                    ascent: ascent.round() as i64,
+                    ascent: cur_ascent.round() as i64,
                     row: row_slot as i64,
                     col: col as i64,
                 };
@@ -1062,7 +1284,7 @@ impl XdispSceneComposer {
                     style,
                     color: cursor_bg,
                     cursor_fg,
-                    ascent,
+                    ascent: cur_ascent,
                     active: spec.is_selected,
                     clip_window_id: Some(spec.display_window_id),
                 };
@@ -1078,7 +1300,7 @@ impl XdispSceneComposer {
                         y: cy,
                         width: cw,
                         height: ch,
-                        ascent,
+                        ascent: cur_ascent,
                         style,
                         color: cursor_bg,
                         cursor_fg,
@@ -1097,7 +1319,7 @@ impl XdispSceneComposer {
                         style,
                         color: cursor_bg,
                         cursor_fg,
-                        ascent,
+                        ascent: cur_ascent,
                         clip_window_id: Some(spec.display_window_id),
                     });
                 }
@@ -1120,92 +1342,193 @@ impl XdispSceneComposer {
                 body_rows.len(),
             ));
 
-            // 渲染 mode-line（命中 chrome_row_cache 时零重建！）
+            // 渲染富文本 tab-line / header-line / mode-line（完整支持多 Face、图片/SVG 条与 `(space :align-to ...)`）
             let mut chrome_rows: Vec<Arc<RowSceneNode>> = Vec::new();
-            if let Some(ml_rect) = spec.mode_line_rect {
-                let target_cols = (ml_rect.width / char_w).floor().max(1.0) as usize;
-                let format_val = evaluator
-                    .buffer_manager()
-                    .get(spec.buffer_id)
-                    .and_then(|b| b.buffer_local_value_id(mode_line_format_sym))
-                    .or_else(|| {
-                        visible_display_value(evaluator, spec.buffer_id, mode_line_format_sym)
-                    })
-                    .unwrap_or(Value::NIL);
-                if !format_val.is_nil() {
-                    let rendered =
-                        neovm_core::emacs_core::xdisp::format_mode_line_for_display_with_sources(
-                            evaluator,
-                            format_val,
-                            Value::make_window(spec.window_id.0),
-                            Value::make_buffer(spec.buffer_id),
-                            target_cols,
-                        );
-                    // 严守 GNU 非局部退出契约：若 mode-line 求值触发 Flow，立刻安全中止本帧
-                    if evaluator.has_mode_line_display_flow()
-                        || evaluator.redisplay_hook_flow_pending()
-                    {
-                        evaluator.retire_interaction_presentation(presentation_raw);
-                        return None;
-                    }
-                    let ml_text = rendered
-                        .value()
-                        .as_runtime_string_owned()
-                        .unwrap_or_default();
+            let chrome_bands = [
+                (
+                    spec.tab_line_rect,
+                    tab_line_format_sym,
+                    GlyphRowRole::TabLine,
+                    2u8,
+                    tab_line_style,
+                    false,
+                ),
+                (
+                    spec.header_line_rect,
+                    header_line_format_sym,
+                    GlyphRowRole::HeaderLine,
+                    1u8,
                     if spec.is_selected {
-                        selected_window_chrome_generated = true;
-                    }
-                    let ml_style = if spec.is_selected {
+                        header_line_active_style
+                    } else {
+                        header_line_inactive_style
+                    },
+                    false,
+                ),
+                (
+                    spec.mode_line_rect,
+                    mode_line_format_sym,
+                    GlyphRowRole::ModeLine,
+                    0u8,
+                    if spec.is_selected {
                         mode_line_active_style
                     } else {
                         mode_line_inactive_style
-                    };
-                    let text_hash = {
-                        let mut h = FxHasher::default();
-                        ml_text.hash(&mut h);
-                        h.finish()
-                    };
-                    let cache_key = ChromeCacheKey {
-                        window_id: spec.display_window_id,
-                        text_hash,
-                        is_selected: spec.is_selected,
-                        width_bits: ml_rect.width.to_bits(),
-                        y_bits: ml_rect.y.to_bits(),
-                        palette_hash,
-                    };
-                    let ml_node = if let Some(hit) = self.chrome_row_cache.get(&cache_key) {
-                        stats.reused_chrome_rows += 1;
-                        stats.chrome_memo_hits += 1;
-                        Arc::clone(hit)
-                    } else {
-                        stats.relaid_chrome_rows += 1;
-                        let built = build_mode_line_row_node(
-                            spec.display_window_id,
-                            ml_rect,
-                            &ml_text,
-                            &ml_style,
-                            &palette_arc,
-                            border_color,
-                            text_hash,
-                        );
-                        if let Some(cached) = self.palette_cache.get(&frame_id) {
-                            let has_non_ascii = !ml_text.is_ascii();
-                            collect_missing_row_chars(
-                                &built.primitives.text_glyphs,
-                                has_non_ascii,
-                                cached,
-                                &mut new_ascii_by_face,
-                                &mut new_non_ascii,
-                                &mut seen_new_non_ascii,
-                            );
-                        }
-                        let arc_node = Arc::new(built);
-                        self.chrome_row_cache.insert(cache_key, Arc::clone(&arc_node));
-                        arc_node
-                    };
-                    chrome_rows.push(ml_node);
-                    total_rows_scene += 1;
+                    },
+                    true,
+                ),
+            ];
+            for (band_rect_opt, fmt_sym, role, role_code, base_style, is_mode_line) in chrome_bands {
+                let Some(band_rect) = band_rect_opt else {
+                    continue;
+                };
+                let target_cols = (band_rect.width / char_w).floor().max(1.0) as usize;
+                let format_val = evaluator
+                    .buffer_manager()
+                    .get(spec.buffer_id)
+                    .and_then(|b| b.buffer_local_value_id(fmt_sym))
+                    .or_else(|| visible_display_value(evaluator, spec.buffer_id, fmt_sym))
+                    .unwrap_or(Value::NIL);
+                if format_val.is_nil() {
+                    continue;
                 }
+                let rendered =
+                    neovm_core::emacs_core::xdisp::format_mode_line_for_display_with_sources(
+                        evaluator,
+                        format_val,
+                        Value::make_window(spec.window_id.0),
+                        Value::make_buffer(spec.buffer_id),
+                        target_cols,
+                    );
+                // 严守 GNU 非局部退出契约：若 mode/header/tab-line 求值触发 Flow，立刻安全中止本帧
+                if evaluator.has_mode_line_display_flow()
+                    || evaluator.redisplay_hook_flow_pending()
+                {
+                    evaluator.retire_interaction_presentation(presentation_raw);
+                    return None;
+                }
+                if is_mode_line && spec.is_selected {
+                    selected_window_chrome_generated = true;
+                }
+
+                let rendered_val = rendered.value();
+                let mut newly_registered = false;
+                let segments = {
+                    let cached = self.palette_cache.get_mut(&frame_id)?;
+                    let resolver = FaceResolver::new_with_font_sizing_and_threshold(
+                        evaluator.face_table(),
+                        cached.registry.default_resolved.fg,
+                        cached.registry.default_resolved.bg,
+                        cached.registry.palette.font_size,
+                        frame_snapshot.window_system.clone(),
+                        font_sizing,
+                        frame_snapshot.near_same_threshold,
+                    );
+                    let base_resolved = match role_code {
+                        2 => cached.tab_line_resolved.clone(),
+                        1 => {
+                            if spec.is_selected {
+                                cached.header_line_active_resolved.clone()
+                            } else {
+                                cached.header_line_inactive_resolved.clone()
+                            }
+                        }
+                        _ => {
+                            if spec.is_selected {
+                                cached.mode_line_active_resolved.clone()
+                            } else {
+                                cached.mode_line_inactive_resolved.clone()
+                            }
+                        }
+                    };
+                    let mut pctx = PixelCalcContext::for_chrome_row(
+                        band_rect.width,
+                        char_w,
+                        band_rect.height,
+                        HashMap::new(),
+                    );
+                    pctx.left_fringe_width = spec.left_fringe_w as f64;
+                    pctx.right_fringe_width = spec.right_fringe_w as f64;
+                    let catalog = evaluator
+                        .local_display_host_ref()
+                        .and_then(|h| h.image_catalog_shared())
+                        .map(SharedImageCatalog);
+                    let env = DisplayResolveEnv {
+                        evaluator,
+                        buffer_id: spec.buffer_id,
+                        resolver: &resolver,
+                        catalog,
+                        platform_colors: resolver.platform_colors_arc(),
+                        image_scale_env: frame_snapshot.image_scale_environment,
+                        frame_fg: cached.registry.default_resolved.fg,
+                        frame_bg: cached.registry.default_resolved.bg,
+                        base_pctx: pctx,
+                        default_ascent: ascent,
+                        default_line_h: band_rect.height,
+                        default_char_w: char_w,
+                        default_font_size: cached.registry.palette.font_size,
+                    };
+                    let segs = flatten_lisp_string_to_segments(
+                        rendered_val,
+                        &env,
+                        &mut cached.registry,
+                        font_metrics,
+                        &base_resolved,
+                        &mut newly_registered,
+                        true,
+                        0,
+                    );
+                    if newly_registered {
+                        cached.registry.flush_new_primary_fonts(font_metrics);
+                    }
+                    segs
+                };
+
+                let seg_hash = hash_chrome_segments(&segments, &base_style);
+                let cache_key = ChromeCacheKey {
+                    window_id: spec.display_window_id,
+                    role: role_code,
+                    content_hash: seg_hash,
+                    is_selected: spec.is_selected,
+                    width_bits: band_rect.width.to_bits(),
+                    y_bits: band_rect.y.to_bits(),
+                    palette_hash,
+                };
+                let chrome_node = if let Some(hit) = self.chrome_row_cache.get(&cache_key) {
+                    stats.reused_chrome_rows += 1;
+                    stats.chrome_memo_hits += 1;
+                    Arc::clone(hit)
+                } else {
+                    stats.relaid_chrome_rows += 1;
+                    let cached = self.palette_cache.get_mut(&frame_id)?;
+                    let (built, has_non_ascii) = build_rich_chrome_row_node(
+                        spec.display_window_id,
+                        role,
+                        band_rect,
+                        &segments,
+                        &base_style,
+                        &mut cached.registry,
+                        font_metrics,
+                        border_color,
+                        is_mode_line,
+                        seg_hash,
+                        &mut active_animated_images,
+                    );
+                    collect_missing_row_chars(
+                        &built.primitives.text_glyphs,
+                        has_non_ascii,
+                        &cached.registry,
+                        &mut new_ascii_by_face,
+                        &mut new_non_ascii,
+                        &mut seen_new_non_ascii,
+                    );
+                    let arc_node = Arc::new(built);
+                    self.chrome_row_cache
+                        .insert(cache_key, Arc::clone(&arc_node));
+                    arc_node
+                };
+                chrome_rows.push(chrome_node);
+                total_rows_scene += 1;
             }
 
             let regions = PresentedWindowRegions {
@@ -1220,8 +1543,8 @@ impl XdispSceneComposer {
                 left_scroll_bar: None,
                 right_scroll_bar: None,
                 horizontal_scroll_bar: None,
-                tab_line: None,
-                header_line: None,
+                tab_line: spec.tab_line_rect,
+                header_line: spec.header_line_rect,
                 mode_line: spec.mode_line_rect,
                 right_divider: None,
                 bottom_divider: None,
@@ -1232,6 +1555,30 @@ impl XdispSceneComposer {
                 line: (spec.outer_bounds.y / line_h).round() as i64,
             };
 
+            if let Some(tl) = regions.tab_line {
+                if tl.width > 0.0 && tl.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(tl.x, tl.y, tl.width, tl.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::TabLine,
+                            fr,
+                            1,
+                        ));
+                    }
+                }
+            }
+            if let Some(hl) = regions.header_line {
+                if hl.width > 0.0 && hl.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(hl.x, hl.y, hl.width, hl.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::HeaderLine,
+                            fr,
+                            1,
+                        ));
+                    }
+                }
+            }
             if let Some(lf) = regions.left_fringe {
                 if lf.width > 0.0 && lf.height > 0.0 {
                     if let Ok(fr) = FrameRect::new(lf.x, lf.y, lf.width, lf.height) {
@@ -1296,10 +1643,12 @@ impl XdispSceneComposer {
                     cell_origin,
                     regions,
                 },
-                line_number_field: None,
+                line_number_field: (spec.line_number_width_px > 0.0)
+                    .then(|| LineNumberFieldWidth::measured(spec.line_number_width_px))
+                    .flatten(),
                 mode_line_height: spec.mode_line_rect.map_or(0.0, |r| r.height),
-                header_line_height: 0.0,
-                tab_line_height: 0.0,
+                header_line_height: spec.header_line_rect.map_or(0.0, |r| r.height),
+                tab_line_height: spec.tab_line_rect.map_or(0.0, |r| r.height),
                 selected: spec.is_selected,
                 is_minibuffer: spec.is_minibuffer,
                 char_height: line_h,
@@ -1319,6 +1668,8 @@ impl XdispSceneComposer {
                 body_rows: snap_body_rows,
                 text_area_left_offset: (spec.text_body.x - spec.outer_bounds.x).round() as i64,
                 mode_line_height: spec.mode_line_rect.map_or(0, |r| r.height.round() as i64),
+                header_line_height: spec.header_line_rect.map_or(0, |r| r.height.round() as i64),
+                tab_line_height: spec.tab_line_rect.map_or(0, |r| r.height.round() as i64),
                 logical_cursor: snap_logical_cursor,
                 logical_cursor_dimensions: snap_logical_dims,
                 phys_cursor: snap_phys_cursor,
@@ -1350,25 +1701,29 @@ impl XdispSceneComposer {
             let cached = self.palette_cache.get_mut(&frame_id)?;
             if !new_ascii_by_face.is_empty() || !new_non_ascii.is_empty() {
                 realize_scene_char_fonts(
-                    &cached.faces,
+                    &cached.registry.faces,
                     &new_ascii_by_face,
                     &new_non_ascii,
-                    &mut cached.fonts,
-                    &mut cached.char_fonts,
+                    &mut cached.registry.fonts,
+                    &mut cached.registry.char_fonts,
                     font_metrics,
                 );
                 for &(fid, mask) in &new_ascii_by_face {
-                    let entry = cached.known_ascii_masks.entry(fid).or_insert([0u64; 2]);
+                    let entry = cached
+                        .registry
+                        .known_ascii_masks
+                        .entry(fid)
+                        .or_insert([0u64; 2]);
                     entry[0] |= mask[0];
                     entry[1] |= mask[1];
                 }
                 for pair in &new_non_ascii {
-                    cached.known_non_ascii.insert(*pair);
+                    cached.registry.known_non_ascii.insert(*pair);
                 }
             }
-            let faces_c = cached.faces.clone();
-            let fonts_c = cached.fonts.clone();
-            let char_fonts_c = cached.char_fonts.clone();
+            let faces_c = cached.registry.faces.clone();
+            let fonts_c = cached.registry.fonts.clone();
+            let char_fonts_c = cached.registry.char_fonts.clone();
             let res = Arc::new(FrameSceneResources {
                 faces: faces_c.clone(),
                 fonts: fonts_c.clone(),
@@ -1418,7 +1773,10 @@ impl XdispSceneComposer {
             frame_borders,
             scroll_bars: Vec::new(),
             cursors: scene_cursors,
-            active_dynamic_surfaces: ActiveDynamicSurfaces::default(),
+            active_dynamic_surfaces: ActiveDynamicSurfaces {
+                animated_images: active_animated_images,
+                ..ActiveDynamicSurfaces::default()
+            },
             build_stats: SceneBuildStats {
                 total_rows: total_rows_scene,
                 reused_rows: reused_rows_scene,
@@ -1546,6 +1904,7 @@ struct FrameMetaSnapshot {
     default_fg_pixel: u32,
     vertical_border_fg: u32,
     near_same_threshold: i64,
+    image_scale_environment: ImageScaleEnvironment,
 }
 
 struct WindowSpec {
@@ -1556,10 +1915,15 @@ struct WindowSpec {
     is_selected: bool,
     is_echo_display: bool,
     outer_bounds: Rect,
+    tab_line_rect: Option<Rect>,
+    header_line_rect: Option<Rect>,
     left_fringe_rect: Option<Rect>,
     text_body: Rect,
     right_fringe_rect: Option<Rect>,
     mode_line_rect: Option<Rect>,
+    left_fringe_w: f32,
+    right_fringe_w: f32,
+    line_number_width_px: f32,
     start_char: usize,
     start_byte: usize,
     start_adjusted: bool,
@@ -1580,45 +1944,6 @@ struct WindowSpec {
 #[inline]
 fn pixel_to_color(pixel: u32) -> Color {
     Color::from_pixel(pixel)
-}
-
-#[inline]
-fn resolved_to_body_style(
-    face_id: FaceId,
-    resolved: &ResolvedFace,
-    default_face: &ResolvedFace,
-    explicit_fg: bool,
-    explicit_bg: bool,
-) -> BodyStyleEntry {
-    let fg = pixel_to_color(resolved.fg);
-    let bg = pixel_to_color(resolved.bg);
-    let has_fg = explicit_fg || resolved.fg != default_face.fg;
-    let has_bg = explicit_bg || resolved.bg != default_face.bg;
-    let box_color = if resolved.box_type != 0 {
-        Some(pixel_to_color(resolved.box_color))
-    } else {
-        None
-    };
-    let box_width = if resolved.box_type != 0 {
-        resolved.box_line_width.gnu_value().unsigned_abs().max(1) as f32
-    } else {
-        0.0
-    };
-    BodyStyleEntry {
-        face_id,
-        fg,
-        bg,
-        has_fg,
-        has_bg,
-        bold: resolved.font_weight >= 700,
-        italic: resolved.font_slant.is_italic(),
-        underline: resolved.underline_style != 0,
-        strike_through: resolved.strike_through,
-        overline: resolved.overline,
-        extend: resolved.extend,
-        box_color,
-        box_width,
-    }
 }
 
 /// 一次性解析当前帧的全部命名 Face 与基础字体度量，构造零 GC 根、跨线程共享的 [`CachedFramePalette`]。
@@ -1684,25 +2009,6 @@ fn build_frame_palette(
     };
     let descent = (line_height - ascent).max(1.0);
 
-    let mut faces = FrameFaceMap::default();
-    let mut by_face_bits: FxHashMap<u64, BodyStyleEntry> = FxHashMap::default();
-    let mut semantic_hasher = FxHasher::default();
-    key.face_change_count.hash(&mut semantic_hasher);
-    font_size.to_bits().hash(&mut semantic_hasher);
-    char_width.to_bits().hash(&mut semantic_hasher);
-    line_height.to_bits().hash(&mut semantic_hasher);
-    default_resolved.fg.hash(&mut semantic_hasher);
-    default_resolved.bg.hash(&mut semantic_hasher);
-
-    // 1. 注册基础固定槽位（BasicFaceId 0..20）
-    let default_proto_face = resolved_display_row_face(
-        FaceId::from(BasicFaceId::Default),
-        &default_resolved,
-        Some(default_metrics),
-    )
-    .render_face();
-    faces.insert(FaceId::from(BasicFaceId::Default), default_proto_face);
-
     let default_style = BodyStyleEntry {
         face_id: FaceId::from(BasicFaceId::Default),
         fg: pixel_to_color(default_resolved.fg),
@@ -1712,37 +2018,128 @@ fn build_frame_palette(
         bold: default_resolved.font_weight >= 700,
         italic: default_resolved.font_slant.is_italic(),
         underline: default_resolved.underline_style != 0,
+        underline_style: default_resolved.underline_style,
+        underline_color: (default_resolved.underline_style != 0
+            && default_resolved.underline_color != 0)
+            .then(|| pixel_to_color(default_resolved.underline_color)),
         strike_through: default_resolved.strike_through,
         overline: default_resolved.overline,
         extend: default_resolved.extend,
         box_color: None,
         box_width: 0.0,
+        font_size: 0.0,
+        line_height: 0.0,
+        ascent: 0.0,
+        char_width: 0.0,
+        raise_px: 0.0,
     };
 
-    let mut register_basic = |basic: BasicFaceId, name: &'static str| -> BodyStyleEntry {
+    let mut semantic_hasher = FxHasher::default();
+    key.face_change_count.hash(&mut semantic_hasher);
+    font_size.to_bits().hash(&mut semantic_hasher);
+    char_width.to_bits().hash(&mut semantic_hasher);
+    line_height.to_bits().hash(&mut semantic_hasher);
+    default_resolved.fg.hash(&mut semantic_hasher);
+    default_resolved.bg.hash(&mut semantic_hasher);
+
+    let mut faces = FrameFaceMap::default();
+    let default_proto_face = resolved_display_row_face(
+        FaceId::from(BasicFaceId::Default),
+        &default_resolved,
+        Some(default_metrics),
+    )
+    .render_face();
+    faces.insert(FaceId::from(BasicFaceId::Default), default_proto_face);
+
+    let mut registry = FrameFaceRegistry {
+        palette: Arc::new(BodyStylePalette {
+            semantic_hash: 0,
+            default_style,
+            font_size,
+            char_width,
+            ascent,
+            descent,
+            line_height,
+            ascii_advances,
+            wide_char_advance,
+            by_face_bits: FxHashMap::default(),
+            char_advances: FxHashMap::default(),
+        }),
+        faces,
+        fonts: ResolvedFontTable::default(),
+        char_fonts: CharFontTable::default(),
+        default_resolved: default_resolved.clone(),
+        default_metrics,
+        default_image_font: None,
+        next_dynamic_face_id: BasicFaceId::SENTINEL,
+        extra_face_cache: FxHashMap::default(),
+        dynamic_style_dedup: FxHashMap::default(),
+        face_font_specs: FxHashMap::default(),
+        face_ascii_advances: FxHashMap::default(),
+        measured_char_advances: FxHashMap::default(),
+        known_ascii_masks: FxHashMap::default(),
+        known_non_ascii: FxHashSet::default(),
+    };
+
+    let mut by_face_bits: FxHashMap<u64, BodyStyleEntry> = FxHashMap::default();
+
+    let mut register_basic = |basic: BasicFaceId,
+                              name: &'static str,
+                              reg: &mut FrameFaceRegistry,
+                              fm: &mut FontMetricsService|
+     -> (BodyStyleEntry, ResolvedFace) {
         let sym = Value::symbol(name);
         let fid = FaceId::from(basic);
         let resolved = resolver
             .resolve_face_from_value(&sym)
             .unwrap_or_else(|| default_resolved.clone());
-        let proto = resolved_display_row_face(fid, &resolved, Some(default_metrics)).render_face();
-        faces.insert(fid, proto);
-        let entry = resolved_to_body_style(fid, &resolved, &default_resolved, true, true);
+        let entry = reg.build_style_entry(fid, &resolved, true, true, fm);
         by_face_bits.insert(sym.bits() as u64, entry);
-        entry
+        (entry, resolved)
     };
 
-    let mode_line_active_style = register_basic(BasicFaceId::ModeLineActive, "mode-line-active");
-    let mode_line_inactive_style =
-        register_basic(BasicFaceId::ModeLineInactive, "mode-line-inactive");
-    let fringe_style = register_basic(BasicFaceId::Fringe, "fringe");
-    let _ = register_basic(BasicFaceId::HeaderLineActive, "header-line-active");
-    let _ = register_basic(BasicFaceId::HeaderLineInactive, "header-line-inactive");
-    let cursor_style = register_basic(BasicFaceId::Cursor, "cursor");
-    let _ = register_basic(BasicFaceId::VerticalBorder, "vertical-border");
-    let _ = register_basic(BasicFaceId::WindowDivider, "window-divider");
+    let (mode_line_active_style, mode_line_active_resolved) = register_basic(
+        BasicFaceId::ModeLineActive,
+        "mode-line-active",
+        &mut registry,
+        font_metrics,
+    );
+    let (mode_line_inactive_style, mode_line_inactive_resolved) = register_basic(
+        BasicFaceId::ModeLineInactive,
+        "mode-line-inactive",
+        &mut registry,
+        font_metrics,
+    );
+    let (fringe_style, _) =
+        register_basic(BasicFaceId::Fringe, "fringe", &mut registry, font_metrics);
+    let (header_line_active_style, header_line_active_resolved) = register_basic(
+        BasicFaceId::HeaderLineActive,
+        "header-line-active",
+        &mut registry,
+        font_metrics,
+    );
+    let (header_line_inactive_style, header_line_inactive_resolved) = register_basic(
+        BasicFaceId::HeaderLineInactive,
+        "header-line-inactive",
+        &mut registry,
+        font_metrics,
+    );
+    let (cursor_style, _) =
+        register_basic(BasicFaceId::Cursor, "cursor", &mut registry, font_metrics);
+    let _ = register_basic(
+        BasicFaceId::VerticalBorder,
+        "vertical-border",
+        &mut registry,
+        font_metrics,
+    );
+    let _ = register_basic(
+        BasicFaceId::WindowDivider,
+        "window-divider",
+        &mut registry,
+        font_metrics,
+    );
 
-    // 2. 遍历 FaceTable 中所有命名 Face，稳定排序后分配动态 FaceId（从 SENTINEL 起）
+    // 2. 遍历 FaceTable 中所有命名 Face，稳定排序后分配动态 FaceId（异字体/缩放 Face 自动实测真实度量）
     let mut named_entries: Vec<(u64, Value, bool, bool)> = face_table
         .faces
         .map
@@ -1758,7 +2155,6 @@ fn build_frame_palette(
         .collect();
     named_entries.sort_unstable_by_key(|(bits, _, _, _)| *bits);
 
-    let mut next_dynamic_id = BasicFaceId::SENTINEL;
     for (bits, sym_val, explicit_fg, explicit_bg) in named_entries {
         if by_face_bits.contains_key(&bits) {
             continue;
@@ -1766,26 +2162,42 @@ fn build_frame_palette(
         let Some(resolved) = resolver.resolve_face_from_value(&sym_val) else {
             continue;
         };
-        let fid = FaceId::new(next_dynamic_id);
-        next_dynamic_id = next_dynamic_id.saturating_add(1);
-        let proto: Face =
-            resolved_display_row_face(fid, &resolved, Some(default_metrics)).render_face();
-        faces.insert(fid, proto);
-        let entry =
-            resolved_to_body_style(fid, &resolved, &default_resolved, explicit_fg, explicit_bg);
+        let fid = FaceId::new(registry.next_dynamic_face_id);
+        registry.next_dynamic_face_id = registry.next_dynamic_face_id.saturating_add(1);
+        let entry = registry.build_style_entry(fid, &resolved, explicit_fg, explicit_bg, font_metrics);
         by_face_bits.insert(bits, entry);
         bits.hash(&mut semantic_hasher);
         resolved.fg.hash(&mut semantic_hasher);
         resolved.bg.hash(&mut semantic_hasher);
+        resolved.font_size.to_bits().hash(&mut semantic_hasher);
     }
 
+    // 读取 tab-line / line-number / line-number-current-line 样式（若主题未定义则优雅回退）
+    let tab_line_sym = Value::symbol("tab-line");
+    let tab_line_resolved = resolver
+        .resolve_face_from_value(&tab_line_sym)
+        .unwrap_or_else(|| mode_line_inactive_resolved.clone());
+    let tab_line_style = by_face_bits
+        .get(&(tab_line_sym.bits() as u64))
+        .copied()
+        .unwrap_or(mode_line_inactive_style);
+
+    let line_number_sym = Value::symbol("line-number");
+    let line_number_style = by_face_bits
+        .get(&(line_number_sym.bits() as u64))
+        .copied()
+        .unwrap_or(default_style);
+    let line_number_cur_sym = Value::symbol("line-number-current-line");
+    let line_number_current_style = by_face_bits
+        .get(&(line_number_cur_sym.bits() as u64))
+        .copied()
+        .unwrap_or(line_number_style);
+
     // 3. 一次性解析所有已登记 Face 的主字体到 ResolvedFontTable
-    let mut fonts = ResolvedFontTable::default();
-    realize_face_map_primary_fonts(&mut faces, &mut fonts, font_metrics);
+    realize_face_map_primary_fonts(&mut registry.faces, &mut registry.fonts, font_metrics);
 
     let default_bg = pixel_to_color(default_resolved.bg);
     let default_fg = pixel_to_color(default_resolved.fg);
-    // cursor face 的背景色就是光标填充色；若与默认背景完全相同则自动回落至默认前景色，确保可见
     let cursor_bg = if cursor_style.bg != default_bg {
         cursor_style.bg
     } else {
@@ -1794,7 +2206,7 @@ fn build_frame_palette(
     let cursor_fg = default_bg;
     let border_color = pixel_to_color(frame.vertical_border_fg);
 
-    let palette = Arc::new(BodyStylePalette {
+    registry.palette = Arc::new(BodyStylePalette {
         semantic_hash: semantic_hasher.finish(),
         default_style,
         font_size,
@@ -1810,10 +2222,7 @@ fn build_frame_palette(
 
     CachedFramePalette {
         key,
-        palette,
-        faces,
-        fonts,
-        char_fonts: CharFontTable::default(),
+        registry,
         default_bg,
         default_fg,
         fringe_bg: fringe_style.bg,
@@ -1821,9 +2230,17 @@ fn build_frame_palette(
         cursor_fg,
         mode_line_active_style,
         mode_line_inactive_style,
+        mode_line_active_resolved,
+        mode_line_inactive_resolved,
+        header_line_active_style,
+        header_line_inactive_style,
+        header_line_active_resolved,
+        header_line_inactive_resolved,
+        tab_line_style,
+        tab_line_resolved,
+        line_number_style,
+        line_number_current_style,
         border_color,
-        known_ascii_masks: FxHashMap::default(),
-        known_non_ascii: FxHashSet::default(),
     }
 }
 
@@ -1944,11 +2361,11 @@ fn point_is_below_viewport(spec: &WindowSpec, out: &WindowEvalOutput, line_h: f3
     false
 }
 
-/// 收集尚未登记在 `cached` 中的新字符（ASCII 走 128-bit 掩码，非 ASCII 仅当 `has_non_ascii` 时扫描）。
+/// 收集尚未登记在 `registry` 中的新字符（ASCII 走 128-bit 掩码，非 ASCII 仅当 `has_non_ascii` 时扫描）。
 fn collect_missing_row_chars(
     glyphs: &[SceneTextGlyph],
     has_non_ascii: bool,
-    cached: &CachedFramePalette,
+    registry: &FrameFaceRegistry,
     out_ascii: &mut Vec<(FaceId, [u64; 2])>,
     out_non_ascii: &mut Vec<(FaceId, char)>,
     seen_non_ascii: &mut FxHashSet<(FaceId, char)>,
@@ -1960,7 +2377,7 @@ fn collect_missing_row_chars(
             let known_mask = match last_face {
                 Some((fid, m)) if fid == g.face_id => m,
                 _ => {
-                    let m = cached
+                    let m = registry
                         .known_ascii_masks
                         .get(&g.face_id)
                         .copied()
@@ -1982,87 +2399,598 @@ fn collect_missing_row_chars(
             }
         } else if has_non_ascii {
             let pair = (g.face_id, g.ch);
-            if !cached.known_non_ascii.contains(&pair) && seen_non_ascii.insert(pair) {
+            if !registry.known_non_ascii.contains(&pair) && seen_non_ascii.insert(pair) {
                 out_non_ascii.push(pair);
             }
         }
     }
 }
 
-/// 将格式化后的 mode-line 字符串直接构造为单行 [`RowSceneNode`]。
-fn build_mode_line_row_node(
+fn hash_chrome_segments(segments: &[RichSegment], base_style: &BodyStyleEntry) -> u64 {
+    let mut h = FxHasher::default();
+    base_style.face_id.get().hash(&mut h);
+    base_style.fg.r.to_bits().hash(&mut h);
+    base_style.bg.r.to_bits().hash(&mut h);
+    segments.len().hash(&mut h);
+    for seg in segments {
+        match seg {
+            RichSegment::Text { text, style } => {
+                1u8.hash(&mut h);
+                text.hash(&mut h);
+                if let Some(st) = style {
+                    st.face_id.get().hash(&mut h);
+                    st.fg.r.to_bits().hash(&mut h);
+                    st.fg.g.to_bits().hash(&mut h);
+                    st.fg.b.to_bits().hash(&mut h);
+                    st.bg.r.to_bits().hash(&mut h);
+                    st.bg.g.to_bits().hash(&mut h);
+                    st.bg.b.to_bits().hash(&mut h);
+                    st.font_size.to_bits().hash(&mut h);
+                }
+            }
+            RichSegment::Image(img) => {
+                2u8.hash(&mut h);
+                img.image_id.get().hash(&mut h);
+                img.width.to_bits().hash(&mut h);
+                img.height.to_bits().hash(&mut h);
+                (img.presentation as u8).hash(&mut h);
+            }
+            RichSegment::Space { spec, style } => {
+                3u8.hash(&mut h);
+                spec.width_px.map(f32::to_bits).hash(&mut h);
+                spec.align_to_px.map(f32::to_bits).hash(&mut h);
+                if let Some(st) = style {
+                    st.face_id.get().hash(&mut h);
+                    st.bg.r.to_bits().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+/// 渲染空缓冲（`total_bytes == 0`）上挂接在字节 0 处的零宽 Overlay `before-string`/`after-string`。
+#[allow(clippy::too_many_arguments)]
+fn build_empty_buffer_affix_rows(
     window_id: DisplayWindowId,
-    bounds: Rect,
-    text: &str,
-    style: &BodyStyleEntry,
+    text_body: Rect,
+    start_y: f32,
+    body_bottom: f32,
+    affixes: &[super::body_view::PointAffix],
     palette: &BodyStylePalette,
-    border_color: Color,
-    text_hash: u64,
-) -> RowSceneNode {
+    assets: &super::body_view::WindowRenderAssets,
+    default_bg: Color,
+    animated_images: &mut Vec<ImageId>,
+) -> Vec<(RowSceneNode, f32, f32, f32, bool)> {
+    let mut rows = Vec::new();
+    let lnum_w = assets.line_numbers.map_or(0.0, |l| l.width_px);
+    let base_line_h = palette.line_height.max(1.0);
+    let base_ascent = palette.ascent.max(1.0);
+    let default_st = palette.default_style;
+    let mut cur_y = start_y;
+    let mut prims = RowPrimitives::default();
+    let mut x = lnum_w;
+    let mut row_h = base_line_h;
+    let mut row_ascent = base_ascent;
+    let mut has_non_ascii = false;
+    let mut col = 0u16;
+    let mut row_slot = 0u32;
+
+    let flush_row = |prims: &mut RowPrimitives,
+                     x: &mut f32,
+                     row_h: &mut f32,
+                     row_ascent: &mut f32,
+                     has_non_ascii: &mut bool,
+                     col: &mut u16,
+                     cur_y: &mut f32,
+                     row_slot: &mut u32,
+                     rows: &mut Vec<(RowSceneNode, f32, f32, f32, bool)>| {
+        if *cur_y >= body_bottom {
+            return;
+        }
+        let h = (*row_h).max(base_line_h);
+        let bounds = Rect::new(text_body.x, *cur_y, text_body.width, h);
+        let mut hsh = FxHasher::default();
+        (*row_slot).hash(&mut hsh);
+        (*x).to_bits().hash(&mut hsh);
+        let taken = std::mem::take(prims);
+        let node = RowSceneNode::new(
+            RowSceneId {
+                window_id,
+                role: GlyphRowRole::Text,
+                row_slot: *row_slot,
+            },
+            hsh.finish(),
+            bounds,
+            Some(text_body),
+            taken,
+        );
+        rows.push((node, h, *row_ascent, *x, *has_non_ascii));
+        *cur_y += h;
+        *row_slot += 1;
+        *x = lnum_w;
+        *row_h = base_line_h;
+        *row_ascent = base_ascent;
+        *has_non_ascii = false;
+        *col = 0;
+    };
+
+    for aff in affixes {
+        if aff.byte_pos != 0 {
+            continue;
+        }
+        for seg in aff.segments.iter() {
+            match seg {
+                RichSegment::Text { text, style } => {
+                    let eff = style.map_or(default_st, |s| merge_body_style(default_st, s));
+                    let fsize = if eff.font_size > 0.0 {
+                        eff.font_size
+                    } else {
+                        palette.font_size
+                    };
+                    for ch in text.chars() {
+                        if ch == '\n' {
+                            flush_row(
+                                &mut prims,
+                                &mut x,
+                                &mut row_h,
+                                &mut row_ascent,
+                                &mut has_non_ascii,
+                                &mut col,
+                                &mut cur_y,
+                                &mut row_slot,
+                                &mut rows,
+                            );
+                            continue;
+                        }
+                        if ch == '\r' {
+                            continue;
+                        }
+                        let adv = assets
+                            .char_advances
+                            .get(&(eff.face_id, ch))
+                            .copied()
+                            .unwrap_or_else(|| palette.char_advance(ch));
+                        if eff.bg != default_bg && eff.bg.a > 0.0 {
+                            prims.bg_quads.push(QuadPrimitive::solid(
+                                Rect::new(text_body.x + x, cur_y, adv, base_line_h),
+                                Some(text_body),
+                                eff.bg,
+                            ));
+                        }
+                        if ch != ' ' {
+                            if ch as u32 >= 128 {
+                                has_non_ascii = true;
+                            }
+                            prims.text_glyphs.push(SceneTextGlyph {
+                                slot_id: DisplaySlotId {
+                                    window_id,
+                                    row: row_slot,
+                                    col,
+                                },
+                                ch,
+                                composed: None,
+                                x: text_body.x + x,
+                                y: cur_y,
+                                baseline: cur_y + row_ascent,
+                                width: adv,
+                                height: base_line_h,
+                                face_id: eff.face_id,
+                                fg: eff.fg,
+                                bg: eff.bg,
+                                font_size: fsize,
+                                overstrike: eff.bold,
+                                clip_rect: Some(text_body),
+                            });
+                            col = col.saturating_add(1);
+                        }
+                        x += adv;
+                    }
+                }
+                RichSegment::Image(img) => {
+                    let total_h = (img.height + img.v_margin * 2.0).max(base_line_h);
+                    row_h = row_h.max(total_h);
+                    row_ascent = row_ascent.max(img.ascent + img.v_margin);
+                    prims.images.push(ImagePrimitive {
+                        image_id: img.image_id,
+                        dst_rect: Rect::new(
+                            text_body.x + x + img.h_margin,
+                            cur_y + (row_ascent - img.ascent).max(0.0),
+                            img.width,
+                            img.height,
+                        ),
+                        source_rect: img.source_rect,
+                        clip_rect: Some(text_body),
+                        fallback_bg: img.fallback_bg,
+                        presentation: img.presentation,
+                    });
+                    if img.animated && !animated_images.contains(&img.image_id) {
+                        animated_images.push(img.image_id);
+                    }
+                    x += img.width + img.h_margin * 2.0;
+                }
+                RichSegment::Space { spec, style } => {
+                    let eff = style.map_or(default_st, |s| merge_body_style(default_st, s));
+                    let adv = if let Some(tx) = spec.align_to_px {
+                        (tx - x).max(0.0)
+                    } else {
+                        spec.width_px.unwrap_or(palette.char_width).max(0.0)
+                    };
+                    if eff.bg != default_bg && eff.bg.a > 0.0 && adv > 0.0 {
+                        prims.bg_quads.push(QuadPrimitive::solid(
+                            Rect::new(text_body.x + x, cur_y, adv, base_line_h),
+                            Some(text_body),
+                            eff.bg,
+                        ));
+                    }
+                    x += adv;
+                }
+            }
+        }
+    }
+    if !prims.text_glyphs.is_empty()
+        || !prims.images.is_empty()
+        || !prims.bg_quads.is_empty()
+        || rows.is_empty()
+    {
+        flush_row(
+            &mut prims,
+            &mut x,
+            &mut row_h,
+            &mut row_ascent,
+            &mut has_non_ascii,
+            &mut col,
+            &mut cur_y,
+            &mut row_slot,
+            &mut rows,
+        );
+    }
+    rows
+}
+
+/// 将富文本格式化后的 mode-line / header-line / tab-line 直接构造为单行 [`RowSceneNode`]
+/// （完整支持多 Face 彩色区段、`(space :align-to ...)` 右对齐、行内图片/SVG 条、合并 `:box`/下划线与精准非 ASCII/图标字宽）。
+#[allow(clippy::too_many_arguments)]
+fn build_rich_chrome_row_node(
+    window_id: DisplayWindowId,
+    role: GlyphRowRole,
+    bounds: Rect,
+    segments: &[RichSegment],
+    base_style: &BodyStyleEntry,
+    registry: &mut FrameFaceRegistry,
+    font_metrics: &mut FontMetricsService,
+    _border_color: Color,
+    _draw_top_border: bool,
+    seg_hash: u64,
+    animated_images: &mut Vec<ImageId>,
+) -> (RowSceneNode, bool) {
     let mut prims = RowPrimitives::default();
     prims
         .bg_quads
-        .push(QuadPrimitive::solid(bounds, Some(bounds), style.bg));
-    // 顶部 1px 细分隔线提升视觉层次
-    prims.border_quads.push(QuadPrimitive::solid(
-        Rect::new(bounds.x, bounds.y, bounds.width, 1.0),
-        Some(bounds),
-        border_color,
-    ));
+        .push(QuadPrimitive::solid(bounds, Some(bounds), base_style.bg));
 
-    let mut x = bounds.x;
-    let max_x = bounds.right();
-    let baseline = bounds.y + palette.ascent.min(bounds.height - 1.0).max(1.0);
+    let mut x = 0.0f32;
+    let max_x = bounds.width;
+    let base_ascent = registry.palette.ascent.min(bounds.height - 1.0).max(1.0);
+    let base_font_size = registry.palette.font_size.max(6.0);
+    let char_w = registry.palette.char_width.max(1.0);
     let mut col = 0u16;
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\r' {
-            continue;
+    let mut has_non_ascii = false;
+
+    let mut bg_run: Option<(f32, f32, Color)> = None;
+    let mut box_run: Option<(f32, f32, Color, f32)> = None;
+    let mut ul_run: Option<(f32, f32, f32, Color)> = None;
+
+    let flush_bg = |run: &mut Option<(f32, f32, Color)>, prims: &mut RowPrimitives| {
+        if let Some((x0, x1, col)) = run.take()
+            && x1 > x0
+        {
+            prims.bg_quads.push(QuadPrimitive::solid(
+                Rect::new(x0, bounds.y, x1 - x0, bounds.height),
+                Some(bounds),
+                col,
+            ));
         }
-        let adv = palette.char_advance(ch);
-        if x + adv > max_x && x > bounds.x {
-            break;
+    };
+    let flush_box = |run: &mut Option<(f32, f32, Color, f32)>, prims: &mut RowPrimitives| {
+        if let Some((x0, x1, bc, bw)) = run.take()
+            && x1 > x0
+        {
+            let bw = bw.max(1.0);
+            prims.border_quads.push(QuadPrimitive {
+                bounds: Rect::new(x0, bounds.y, (x1 - x0).max(1.0), bounds.height),
+                clip_rect: Some(bounds),
+                fill_color: Color::TRANSPARENT,
+                border_color: bc,
+                border_widths: [bw, bw, bw, bw],
+                corner_radii: [0.0; 4],
+                kind: QuadKind::RoundedBox,
+                wave_params: [0.0; 3],
+            });
         }
-        if ch != ' ' {
-            prims.text_glyphs.push(SceneTextGlyph {
-                slot_id: DisplaySlotId {
-                    window_id,
-                    row: 0,
-                    col,
-                },
-                ch,
-                composed: None,
-                x,
-                y: bounds.y,
-                baseline,
-                width: adv,
-                height: bounds.height,
-                face_id: style.face_id,
-                fg: style.fg,
-                bg: style.bg,
-                font_size: palette.font_size,
-                overstrike: style.bold,
+    };
+    let flush_ul = |run: &mut Option<(f32, f32, f32, Color)>, prims: &mut RowPrimitives| {
+        if let Some((x0, x1, y, color)) = run.take()
+            && x1 > x0
+        {
+            prims.decorations.push(DecorationPrimitive {
+                x0,
+                x1,
+                y,
+                thickness: 1.0,
+                color,
+                style: DecorationStyle::Line,
                 clip_rect: Some(bounds),
             });
-            col = col.saturating_add(1);
         }
-        x += adv;
+    };
+
+    for seg in segments {
+        if x >= max_x {
+            break;
+        }
+        match seg {
+            RichSegment::Text { text, style } => {
+                let eff = style.map_or(*base_style, |s| merge_body_style(*base_style, s));
+                let fsize = if eff.font_size > 0.0 {
+                    eff.font_size
+                } else {
+                    base_font_size
+                };
+                let baseline = bounds.y + (base_ascent - eff.raise_px).clamp(1.0, bounds.height);
+                for ch in text.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        continue;
+                    }
+                    let adv = registry.measure_char_advance(eff.face_id, ch, font_metrics);
+                    if x + adv > max_x && x > 0.0 {
+                        break;
+                    }
+                    let gx = bounds.x + x;
+                    if eff.bg != base_style.bg && eff.bg.a > 0.0 {
+                        match &mut bg_run {
+                            Some((_, rx1, rcol)) if *rcol == eff.bg && (*rx1 - gx).abs() <= 0.5 => {
+                                *rx1 = gx + adv;
+                            }
+                            _ => {
+                                flush_bg(&mut bg_run, &mut prims);
+                                bg_run = Some((gx, gx + adv, eff.bg));
+                            }
+                        }
+                    } else {
+                        flush_bg(&mut bg_run, &mut prims);
+                    }
+                    if eff.underline || eff.underline_style != 0 {
+                        let uy = (baseline + 2.0).min(bounds.bottom() - 1.0);
+                        let uc = eff.underline_color.unwrap_or(eff.fg);
+                        match &mut ul_run {
+                            Some((_, rx1, ry, rcol))
+                                if *rcol == uc
+                                    && (*ry - uy).abs() < 0.5
+                                    && (*rx1 - gx).abs() <= 0.5 =>
+                            {
+                                *rx1 = gx + adv;
+                            }
+                            _ => {
+                                flush_ul(&mut ul_run, &mut prims);
+                                ul_run = Some((gx, gx + adv, uy, uc));
+                            }
+                        }
+                    } else {
+                        flush_ul(&mut ul_run, &mut prims);
+                    }
+                    if let Some(bc) = eff.box_color {
+                        let bw = eff.box_width.max(1.0);
+                        match &mut box_run {
+                            Some((_, rx1, rcol, rbw))
+                                if *rcol == bc
+                                    && (*rbw - bw).abs() < 0.01
+                                    && (*rx1 - gx).abs() <= 0.5 =>
+                            {
+                                *rx1 = gx + adv;
+                            }
+                            _ => {
+                                flush_box(&mut box_run, &mut prims);
+                                box_run = Some((gx, gx + adv, bc, bw));
+                            }
+                        }
+                    } else {
+                        flush_box(&mut box_run, &mut prims);
+                    }
+                    if ch != ' ' {
+                        if ch as u32 >= 128 {
+                            has_non_ascii = true;
+                        }
+                        prims.text_glyphs.push(SceneTextGlyph {
+                            slot_id: DisplaySlotId {
+                                window_id,
+                                row: 0,
+                                col,
+                            },
+                            ch,
+                            composed: None,
+                            x: gx,
+                            y: bounds.y,
+                            baseline,
+                            width: adv,
+                            height: bounds.height,
+                            face_id: eff.face_id,
+                            fg: eff.fg,
+                            bg: eff.bg,
+                            font_size: fsize,
+                            overstrike: eff.bold,
+                            clip_rect: Some(bounds),
+                        });
+                        col = col.saturating_add(1);
+                    }
+                    x += adv;
+                }
+            }
+            RichSegment::Image(img) => {
+                flush_bg(&mut bg_run, &mut prims);
+                flush_ul(&mut ul_run, &mut prims);
+                let total_w = (img.width + img.h_margin * 2.0).max(1.0);
+                if x + total_w > max_x && x > 0.0 {
+                    break;
+                }
+                let iy = bounds.y + ((bounds.height - img.height) * 0.5).max(0.0);
+                prims.images.push(ImagePrimitive {
+                    image_id: img.image_id,
+                    dst_rect: Rect::new(bounds.x + x + img.h_margin, iy, img.width, img.height),
+                    source_rect: img.source_rect,
+                    clip_rect: Some(bounds),
+                    fallback_bg: img.fallback_bg,
+                    presentation: img.presentation,
+                });
+                if img.animated && !animated_images.contains(&img.image_id) {
+                    animated_images.push(img.image_id);
+                }
+                x += total_w;
+            }
+            RichSegment::Space { spec, style } => {
+                let eff = style.map_or(*base_style, |s| merge_body_style(*base_style, s));
+                let mut adv = if let Some(tx) = spec.align_to_px {
+                    (tx - x).max(0.0)
+                } else if let Some(w) = spec.width_px {
+                    w.max(0.0)
+                } else {
+                    char_w
+                };
+                if !spec.zero_width_ok && adv <= 0.0 {
+                    adv = char_w;
+                }
+                let clamped_adv = adv.min((max_x - x).max(0.0));
+                let gx = bounds.x + x;
+                if clamped_adv > 0.0 && eff.bg != base_style.bg && eff.bg.a > 0.0 {
+                    match &mut bg_run {
+                        Some((_, rx1, rcol)) if *rcol == eff.bg && (*rx1 - gx).abs() <= 0.5 => {
+                            *rx1 = gx + clamped_adv;
+                        }
+                        _ => {
+                            flush_bg(&mut bg_run, &mut prims);
+                            bg_run = Some((gx, gx + clamped_adv, eff.bg));
+                        }
+                    }
+                } else {
+                    flush_bg(&mut bg_run, &mut prims);
+                }
+                if clamped_adv > 0.0
+                    && let Some(bc) = eff.box_color
+                {
+                    let bw = eff.box_width.max(1.0);
+                    match &mut box_run {
+                        Some((_, rx1, rcol, rbw))
+                            if *rcol == bc
+                                && (*rbw - bw).abs() < 0.01
+                                && (*rx1 - gx).abs() <= 0.5 =>
+                        {
+                            *rx1 = gx + clamped_adv;
+                        }
+                        _ => {
+                            flush_box(&mut box_run, &mut prims);
+                            box_run = Some((gx, gx + clamped_adv, bc, bw));
+                        }
+                    }
+                }
+                x += clamped_adv;
+            }
+        }
     }
 
+    // 若整条 chrome 行带有基础 `:box`（例如默认 `mode-line-inactive`），将边框延伸至行尾
+    if x < max_x
+        && let Some(bc) = base_style.box_color
+    {
+        let bw = base_style.box_width.max(1.0);
+        let gx = bounds.x + x;
+        match &mut box_run {
+            Some((_, rx1, rcol, rbw))
+                if *rcol == bc && (*rbw - bw).abs() < 0.01 && (*rx1 - gx).abs() <= 0.5 =>
+            {
+                *rx1 = bounds.right();
+            }
+            _ => {
+                flush_box(&mut box_run, &mut prims);
+                box_run = Some((gx, bounds.right(), bc, bw));
+            }
+        }
+    }
+    flush_bg(&mut bg_run, &mut prims);
+    flush_box(&mut box_run, &mut prims);
+    flush_ul(&mut ul_run, &mut prims);
+
     let mut h = FxHasher::default();
-    text_hash.hash(&mut h);
-    style.face_id.get().hash(&mut h);
+    seg_hash.hash(&mut h);
+    base_style.face_id.get().hash(&mut h);
     bounds.width.to_bits().hash(&mut h);
-    RowSceneNode::new(
+    let node = RowSceneNode::new(
         RowSceneId {
             window_id,
-            role: GlyphRowRole::ModeLine,
+            role,
             row_slot: 0,
         },
         h.finish(),
         bounds,
         Some(bounds),
         prims,
-    )
+    );
+    (node, has_non_ascii)
+}
+
+/// 按 GNU `cursor-type` 与 `cursor-in-non-selected-windows` 解析窗口光标样式（`None` 表示隐藏光标）。
+fn resolve_window_cursor_style(
+    evaluator: &Context,
+    buffer_id: BufferId,
+    is_selected: bool,
+) -> Option<(CursorStyle, WindowCursorKind)> {
+    let val = if is_selected {
+        visible_display_value(evaluator, buffer_id, intern("cursor-type")).unwrap_or(Value::T)
+    } else {
+        visible_display_value(
+            evaluator,
+            buffer_id,
+            intern("cursor-in-non-selected-windows"),
+        )
+        .unwrap_or(Value::T)
+    };
+    if val.is_nil() {
+        return None;
+    }
+    if val.is_t() {
+        return Some(if is_selected {
+            (CursorStyle::FilledBox, WindowCursorKind::FilledBox)
+        } else {
+            (CursorStyle::Hollow, WindowCursorKind::HollowBox)
+        });
+    }
+    let sym_name = if val.is_cons() {
+        val.cons_car().as_bare_symbol_name()
+    } else {
+        val.as_bare_symbol_name()
+    };
+    let width_arg = if val.is_cons() {
+        val.cons_cdr()
+            .as_fixnum()
+            .map(|n| n.clamp(1, 32) as f32)
+            .unwrap_or(2.0)
+    } else {
+        2.0
+    };
+    match sym_name {
+        Some("hollow") => Some((CursorStyle::Hollow, WindowCursorKind::HollowBox)),
+        Some("bar") => Some((CursorStyle::Bar(width_arg), WindowCursorKind::Bar)),
+        Some("hbar") => Some((CursorStyle::Hbar(width_arg), WindowCursorKind::Hbar)),
+        Some("box") => Some(if is_selected {
+            (CursorStyle::FilledBox, WindowCursorKind::FilledBox)
+        } else {
+            (CursorStyle::Hollow, WindowCursorKind::HollowBox)
+        }),
+        _ => Some(if is_selected {
+            (CursorStyle::FilledBox, WindowCursorKind::FilledBox)
+        } else {
+            (CursorStyle::Hollow, WindowCursorKind::HollowBox)
+        }),
+    }
 }
 
 /// 当配置 `NEOMACS_LAYOUT_STATS_FILE` 时，追加与旧引擎同口径的一行帧统计，兼容全套 A/B 基准脚本。

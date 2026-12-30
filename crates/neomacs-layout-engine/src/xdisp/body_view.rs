@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use neomacs_display_protocol::frame_glyphs::DisplaySlotId;
 use neomacs_display_protocol::scene_graph::SubScene;
 use neomacs_display_protocol::scene_ir::{
-    DecorationPrimitive, DecorationStyle, QuadKind, QuadPrimitive, RowPrimitives, SceneTextGlyph,
+    DecorationPrimitive, DecorationStyle, ImagePrimitive, QuadKind, QuadPrimitive, RowPrimitives,
+    SceneTextGlyph,
 };
-use neomacs_display_protocol::types::{Color, DisplayWindowId, FaceId, Rect};
+use neomacs_display_protocol::types::{Color, DisplayWindowId, FaceId, ImageId, Rect};
+use neomacs_display_protocol::{ImageGlyphPresentation, ImageSourceRect};
 use neovm_core::buffer::{
     BufferSnapshot, EmacsBytePos, EmacsByteRange, OvlDomainMask, PropDomainMask, WalInterest,
 };
@@ -54,11 +56,25 @@ pub struct BodyStyleEntry {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// GNU `enum face_underline_type`：0=none, 1=line, 2=double, 3=wave, 4=dots, 5=dashes。
+    pub underline_style: u8,
+    /// 显式下划线颜色（`None` 时沿用前景色）。
+    pub underline_color: Option<Color>,
     pub strike_through: bool,
     pub overline: bool,
     pub extend: bool,
     pub box_color: Option<Color>,
     pub box_width: f32,
+    /// 若 > 0.0，覆盖默认字号（支持 `:height 1.5` / `:height 200` 等缩放 Face）。
+    pub font_size: f32,
+    /// 若 > 0.0，覆盖默认行高。
+    pub line_height: f32,
+    /// 若 > 0.0，覆盖默认基线高度。
+    pub ascent: f32,
+    /// 若 > 0.0，覆盖默认单字符宽度。
+    pub char_width: f32,
+    /// 垂直基线偏移（正值上移、负值下移，支持 `(raise F)`）。
+    pub raise_px: f32,
 }
 
 impl Default for BodyStyleEntry {
@@ -72,13 +88,221 @@ impl Default for BodyStyleEntry {
             bold: false,
             italic: false,
             underline: false,
+            underline_style: 0,
+            underline_color: None,
             strike_through: false,
             overline: false,
             extend: false,
             box_color: None,
             box_width: 0.0,
+            font_size: 0.0,
+            line_height: 0.0,
+            ascent: 0.0,
+            char_width: 0.0,
+            raise_px: 0.0,
         }
     }
+}
+
+/// 已解析的行内图片运行项（含切片矩形、边距、基线与动图标记，零 GC 根）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedImageRun {
+    pub image_id: ImageId,
+    pub source_rect: ImageSourceRect,
+    pub width: f32,
+    pub height: f32,
+    pub ascent: f32,
+    pub h_margin: f32,
+    pub v_margin: f32,
+    pub fallback_bg: Color,
+    pub presentation: ImageGlyphPresentation,
+    pub animated: bool,
+}
+
+/// 已解析的 GNU `(space ...)` 拉伸占位规格（坐标相对于 `text_body.x`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedSpaceSpec {
+    /// 显式像素宽度（来自 `:width`）。
+    pub width_px: Option<f32>,
+    /// 相对 `text_body.x` 的目标对齐像素横坐标（来自 `:align-to`，已计入行号槽宽度）。
+    pub align_to_px: Option<f32>,
+    /// 相对首被覆字符宽度的缩放因子（来自 `:relative-width`）。
+    pub relative_width: Option<f32>,
+    /// 显式像素高度（来自 `:height` / `:relative-height`）。
+    pub height_px: Option<f32>,
+    /// 显式像素基线（来自 `:ascent`）。
+    pub ascent_px: Option<f32>,
+    /// 是否允许 0 宽（GNU `:width 0` 或 `:align-to` 已越过目标时为 `true`）。
+    pub zero_width_ok: bool,
+}
+
+/// 富文本片段：供 `before-string`、`after-string`、`display` 字符串、`line-prefix`、`wrap-prefix` 与 chrome 行共用。
+#[derive(Clone, Debug)]
+pub enum RichSegment {
+    Text {
+        text: Box<str>,
+        style: Option<BodyStyleEntry>,
+    },
+    Image(ResolvedImageRun),
+    Space {
+        spec: ResolvedSpaceSpec,
+        style: Option<BodyStyleEntry>,
+    },
+}
+
+/// 已解析的单个 `'display` 属性结果（零 GC 根）。
+#[derive(Clone, Debug)]
+pub enum ResolvedDisplayItem {
+    Image(ResolvedImageRun),
+    Space(ResolvedSpaceSpec),
+    String(Arc<[RichSegment]>),
+    /// 非替换型显示修饰符（`(raise F)` / `(height F)` / `(space-width F)`）。
+    Modifiers {
+        raise_factor: Option<f32>,
+        height_factor: Option<f32>,
+        space_width_factor: Option<f32>,
+    },
+    /// 零宽占位（如空图片切片或已转交 fringe/margin 的 display 项）。
+    Empty,
+}
+
+/// 锚定在字节偏移处的虚拟前后缀（按 `(byte_pos, phase)` 有序排列，支持零宽 Overlay）。
+#[derive(Clone, Debug)]
+pub struct PointAffix {
+    pub byte_pos: usize,
+    /// GNU 发射顺序：
+    /// - 0: 非空 overlay 的 `after-string`（`end == pos`）
+    /// - 1: 零宽 overlay 的 `before-string`（`start == end == pos`）
+    /// - 2: 零宽 overlay 的 `after-string`（`start == end == pos`）
+    /// - 3: 非空 overlay 的 `before-string`（`start == pos`）
+    pub phase: u8,
+    pub segments: Arc<[RichSegment]>,
+}
+
+/// 经 `buffer-invisibility-spec` 精确计算后的不可见字节区间。
+#[derive(Clone, Debug)]
+pub struct InvisibleByteRange {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    /// `Some("...")` 表示折叠并显示省略号；`None` 表示完全隐藏。
+    pub ellipsis: Option<Box<str>>,
+}
+
+/// 附加字节区间样式（用于 `font-lock-face` 回退或 `category` 继承的 face）。
+#[derive(Clone, Copy, Debug)]
+pub struct ByteRangeStyle {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub style: BodyStyleEntry,
+}
+
+/// 字节区间前缀段（用于 `line-prefix` / `wrap-prefix`）。
+#[derive(Clone, Debug)]
+pub struct ByteRangeSegments {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub segments: Arc<[RichSegment]>,
+}
+
+/// 窗口行号槽纯值配置（`display-line-numbers-mode`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineNumberConfig {
+    /// 1=Absolute, 2=Relative, 3=Visual
+    pub mode: u8,
+    pub width_px: f32,
+    /// 1-based 当前光标逻辑行号。
+    pub current_line: usize,
+    pub normal_style: BodyStyleEntry,
+    pub current_style: BodyStyleEntry,
+}
+
+/// 窗口级纯值富渲染资产快照（在主线程仅针对当前视口提取一次，100% `Send + Sync`、零 GC 根）。
+#[derive(Clone, Debug, Default)]
+pub struct WindowRenderAssets {
+    pub semantic_hash: u64,
+    /// 匿名 plist / 列表 / 重映射 Face 解析表（`Value::bits() -> BodyStyleEntry`）。
+    pub extra_faces: FxHashMap<u64, BodyStyleEntry>,
+    /// 文本属性与 Overlay 的 `'display` 属性解析表（`display_bits -> ResolvedDisplayItem`）。
+    pub displays: FxHashMap<u64, ResolvedDisplayItem>,
+    /// 视口内全部 Overlay `before-string` / `after-string`（含零宽 overlay），按 `(byte_pos, phase)` 有序。
+    pub point_affixes: Vec<PointAffix>,
+    /// 按 `buffer-invisibility-spec` 精确计算的不可见区间（有序且不重叠）。
+    pub invisible_ranges: Vec<InvisibleByteRange>,
+    /// 为 `true` 时使用精确 `invisible_ranges`，避免在 `buffer-invisibility-spec` 未匹配时误隐藏。
+    pub has_invisibility_rules: bool,
+    /// `font-lock-face` 回退与 `category` 继承样式区间（按 `start_byte` 有序）。
+    pub extra_byte_faces: Vec<ByteRangeStyle>,
+    /// `line-prefix` 区间（按 `start_byte` 有序）。
+    pub line_prefixes: Vec<ByteRangeSegments>,
+    /// `wrap-prefix` 区间（按 `start_byte` 有序）。
+    pub wrap_prefixes: Vec<ByteRangeSegments>,
+    /// 经 `FontMetricsService` 实测的 `(FaceId, char) -> advance_px`（精确对齐 CJK/框线/Nerd Font/Emoji）。
+    pub char_advances: FxHashMap<(FaceId, char), f32>,
+    /// 非默认字体/字号 Face 的 ASCII 0..128 实测字宽表。
+    pub face_ascii_advances: FxHashMap<FaceId, [f32; 128]>,
+    /// 可选行号槽配置（`display-line-numbers`）。
+    pub line_numbers: Option<LineNumberConfig>,
+}
+
+impl WindowRenderAssets {
+    #[inline]
+    pub fn find_extra_byte_face(&self, byte_pos: usize) -> Option<BodyStyleEntry> {
+        if self.extra_byte_faces.is_empty() {
+            return None;
+        }
+        let idx = self
+            .extra_byte_faces
+            .partition_point(|r| r.start_byte <= byte_pos);
+        if idx > 0 {
+            let r = &self.extra_byte_faces[idx - 1];
+            if byte_pos < r.end_byte {
+                return Some(r.style);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_line_prefix(&self, byte_pos: usize) -> Option<&[RichSegment]> {
+        find_byte_segments(&self.line_prefixes, byte_pos)
+    }
+
+    #[inline]
+    pub fn find_wrap_prefix(&self, byte_pos: usize) -> Option<&[RichSegment]> {
+        find_byte_segments(&self.wrap_prefixes, byte_pos)
+    }
+
+    #[inline]
+    pub fn find_invisible_range(&self, byte_pos: usize) -> Option<(usize, &InvisibleByteRange)> {
+        if self.invisible_ranges.is_empty() {
+            return None;
+        }
+        let idx = self
+            .invisible_ranges
+            .partition_point(|r| r.start_byte <= byte_pos);
+        if idx > 0 {
+            let r = &self.invisible_ranges[idx - 1];
+            if byte_pos < r.end_byte {
+                return Some((idx - 1, r));
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn find_byte_segments(table: &[ByteRangeSegments], byte_pos: usize) -> Option<&[RichSegment]> {
+    if table.is_empty() {
+        return None;
+    }
+    let idx = table.partition_point(|r| r.start_byte <= byte_pos);
+    if idx > 0 {
+        let r = &table[idx - 1];
+        if byte_pos < r.end_byte {
+            return Some(&r.segments);
+        }
+    }
+    None
 }
 
 /// 跨线程只读字体度量与 Face 调色板快照（按帧/主题变化构建一次，零 GC 根、`Send + Sync`）。
@@ -143,16 +367,36 @@ impl BodyStylePalette {
         prop_face_bits: u64,
         overlay_faces: &[u64],
     ) -> BodyStyleEntry {
+        self.resolve_span_style_with_assets(prop_face_bits, overlay_faces, None, None)
+    }
+
+    #[inline]
+    pub fn resolve_span_style_with_assets(
+        &self,
+        prop_face_bits: u64,
+        overlay_faces: &[u64],
+        fallback_byte_style: Option<BodyStyleEntry>,
+        assets: Option<&WindowRenderAssets>,
+    ) -> BodyStyleEntry {
         let mut style = self.default_style;
-        if prop_face_bits != 0
-            && let Some(s) = self.by_face_bits.get(&prop_face_bits)
-        {
-            style = merge_body_style(style, *s);
+        if prop_face_bits != 0 {
+            if let Some(s) = self
+                .by_face_bits
+                .get(&prop_face_bits)
+                .or_else(|| assets.and_then(|a| a.extra_faces.get(&prop_face_bits)))
+            {
+                style = merge_body_style(style, *s);
+            }
+        } else if let Some(s) = fallback_byte_style {
+            style = merge_body_style(style, s);
         }
         // `active_overlays` 已按优先级从高到低排序，反向叠加以令最高优先级胜出。
         for &ov_bits in overlay_faces.iter().rev() {
             if ov_bits != 0
-                && let Some(s) = self.by_face_bits.get(&ov_bits)
+                && let Some(s) = self
+                    .by_face_bits
+                    .get(&ov_bits)
+                    .or_else(|| assets.and_then(|a| a.extra_faces.get(&ov_bits)))
             {
                 style = merge_body_style(style, *s);
             }
@@ -162,7 +406,14 @@ impl BodyStylePalette {
 }
 
 #[inline]
-fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleEntry {
+pub fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleEntry {
+    let underline_style = if top.underline_style != 0 {
+        top.underline_style
+    } else if top.underline && base.underline_style == 0 {
+        1
+    } else {
+        base.underline_style
+    };
     BodyStyleEntry {
         face_id: if top.face_id.get() != 0 {
             top.face_id
@@ -175,7 +426,9 @@ fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleEntry
         has_bg: base.has_bg || top.has_bg,
         bold: base.bold || top.bold,
         italic: base.italic || top.italic,
-        underline: base.underline || top.underline,
+        underline: base.underline || top.underline || underline_style != 0,
+        underline_style,
+        underline_color: top.underline_color.or(base.underline_color),
         strike_through: base.strike_through || top.strike_through,
         overline: base.overline || top.overline,
         extend: base.extend || top.extend,
@@ -185,6 +438,94 @@ fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleEntry
         } else {
             base.box_width
         },
+        font_size: if top.font_size > 0.0 {
+            top.font_size
+        } else {
+            base.font_size
+        },
+        line_height: if top.line_height > 0.0 {
+            top.line_height
+        } else {
+            base.line_height
+        },
+        ascent: if top.ascent > 0.0 {
+            top.ascent
+        } else {
+            base.ascent
+        },
+        char_width: if top.char_width > 0.0 {
+            top.char_width
+        } else {
+            base.char_width
+        },
+        raise_px: base.raise_px + top.raise_px,
+    }
+}
+
+#[inline]
+fn measure_char_advance(
+    palette: &BodyStylePalette,
+    assets: Option<&WindowRenderAssets>,
+    style: &BodyStyleEntry,
+    ch: char,
+) -> f32 {
+    let cp = ch as u32;
+    if let Some(a) = assets {
+        if cp < 128 {
+            if let Some(tbl) = a.face_ascii_advances.get(&style.face_id) {
+                return tbl[cp as usize];
+            }
+        } else if let Some(&w) = a.char_advances.get(&(style.face_id, ch)) {
+            return w;
+        }
+    }
+    let scale = if style.font_size > 0.0 && (style.font_size - palette.font_size).abs() > 0.25 {
+        style.font_size / palette.font_size.max(1.0)
+    } else {
+        1.0
+    };
+    if cp < 128 {
+        palette.ascii_advances[cp as usize] * scale
+    } else {
+        palette.char_advance(ch) * scale
+    }
+}
+
+#[inline]
+fn effective_style_metrics(style: &BodyStyleEntry, palette: &BodyStylePalette) -> (f32, f32, f32) {
+    let fsize = if style.font_size > 0.0 {
+        style.font_size
+    } else {
+        palette.font_size
+    };
+    let lh = if style.line_height > 0.0 {
+        style.line_height
+    } else if (fsize - palette.font_size).abs() > 0.25 {
+        (palette.line_height * (fsize / palette.font_size.max(1.0))).max(1.0)
+    } else {
+        palette.line_height
+    };
+    let asc = if style.ascent > 0.0 {
+        style.ascent
+    } else if (lh - palette.line_height).abs() > 0.25 {
+        (palette.ascent * (lh / palette.line_height.max(1.0))).clamp(1.0, lh)
+    } else {
+        palette.ascent
+    };
+    (fsize.max(6.0), asc.max(1.0), lh.max(1.0))
+}
+
+#[inline]
+fn decoration_style_for_underline(style: u8) -> DecorationStyle {
+    match style {
+        2 => DecorationStyle::Double,
+        3 => DecorationStyle::Wave {
+            amplitude: 1.5,
+            wavelength: 6.0,
+        },
+        4 => DecorationStyle::Dots,
+        5 => DecorationStyle::Dashes,
+        _ => DecorationStyle::Line,
     }
 }
 
@@ -230,6 +571,8 @@ pub struct BodyVisualLine {
     pub sub_scene: Arc<SubScene>,
     /// 逐字符相对定位锚点 `(char_offset_from_char_start, x_px, advance_px)`，供 O(log L) 精确光标与鼠标命中。
     pub char_anchors: Arc<[(u32, f32, f32)]>,
+    /// 本视觉行内出现的活跃动图 ID（供组装器汇总至 `FrameScene::active_dynamic_surfaces.animated_images`）。
+    pub animated_images: SmallVec<[ImageId; 2]>,
 }
 
 impl BodyVisualLine {
@@ -467,6 +810,8 @@ pub struct BodyLayoutContext {
     pub require_fontified: bool,
     /// 可选真实字体与 Face 调色板快照；`None` 时退化为轻量等宽默认调色板（兼容独立单测）。
     pub palette: Option<Arc<BodyStylePalette>>,
+    /// 可选窗口级富渲染资产（overlay 前后缀、`display` 替换/图片/空格对齐、匿名 Face、精确字宽、行号槽）。
+    pub assets: Option<Arc<WindowRenderAssets>>,
 }
 
 impl PartialEq for BodyLayoutContext {
@@ -483,6 +828,8 @@ impl PartialEq for BodyLayoutContext {
             && self.require_fontified == other.require_fontified
             && self.palette.as_ref().map(|p| p.semantic_hash)
                 == other.palette.as_ref().map(|p| p.semantic_hash)
+            && self.assets.as_ref().map(|a| a.semantic_hash)
+                == other.assets.as_ref().map(|a| a.semantic_hash)
     }
 }
 
@@ -502,6 +849,7 @@ impl Default for BodyLayoutContext {
             display_vars_hash: 0,
             require_fontified: false,
             palette: None,
+            assets: None,
         }
     }
 }
@@ -606,6 +954,7 @@ impl TreeBlockModel for BodyBlockModel {
                             && la.wrapped == lb.wrapped
                             && la.truncated == lb.truncated
                             && la.style_fingerprint == lb.style_fingerprint
+                            && la.content_hash == lb.content_hash
                     })
             }
             _ => false,
@@ -737,36 +1086,56 @@ impl TreeBlockModel for BodyBlockModel {
 
         let wrap_w = ctx.text_area_width_px();
         let char_w = palette.char_width.max(1.0);
-        let line_h = palette.line_height.max(1.0);
-        let ascent = palette.ascent.max(1.0);
-        let font_size = palette.font_size.max(6.0);
+        let base_line_h = palette.line_height.max(1.0);
+        let base_ascent = palette.ascent.max(1.0);
+        let base_descent = (base_line_h - base_ascent).max(1.0);
         let tab_w = (ctx.tab_width.max(1) as f32) * char_w;
         let default_bg = palette.default_style.bg;
+        let assets = ctx.assets.as_deref();
         let encoding = if snap.is_multibyte() {
             TextEncoding::Multibyte
         } else {
             TextEncoding::Unibyte
         };
 
-        let mut lines: Vec<BodyVisualLine> = Vec::new();
-        let mut buf_chars = 0usize;
-        let mut logical_lines = 0usize;
-        let mut total_visual_rows = 0usize;
-        let mut total_height_px = 0.0f32;
-        let mut max_width_px = 0.0f32;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum DisplayRunOwner {
+            TextProp(u64),
+            Overlay { serial: u64, display_bits: u64 },
+        }
 
-        // 当前正在构建的视觉行状态
+        impl DisplayRunOwner {
+            #[inline]
+            fn display_bits(self) -> u64 {
+                match self {
+                    Self::TextProp(b) | Self::Overlay { display_bits: b, .. } => b,
+                }
+            }
+        }
+
+        // 当前正在构建的视觉行状态（支持动态行高、基线统一对齐、图片/切片/动图与全套下划线样式）
         struct ActiveVisualRow {
             byte_start: usize,
             char_start: usize,
             x: f32,
+            row_ascent: f32,
+            row_descent: f32,
+            has_normal_glyph: bool,
+            has_explicit_stretch_height: bool,
             wrapped: bool,
             truncated: bool,
             has_non_ascii: bool,
             style_fp: u64,
             prims: RowPrimitives,
+            /// 与 `prims.decorations` 等长：0=underline, 1=strike-through, 2=overline，供 finish 时按最终基线对齐。
+            deco_kinds: Vec<u8>,
             anchors: Vec<(u32, f32, f32)>,
+            animated_images: SmallVec<[ImageId; 2]>,
             bg_run: Option<(f32, f32, Color)>,
+            box_run: Option<(f32, f32, Color, f32)>,
+            underline_run: Option<(f32, f32, Color, u8)>,
+            strike_run: Option<(f32, f32, Color)>,
+            overline_run: Option<(f32, f32, Color)>,
             hasher: FxHasher,
         }
 
@@ -779,24 +1148,34 @@ impl TreeBlockModel for BodyBlockModel {
                     byte_start,
                     char_start,
                     x: 0.0,
+                    row_ascent: 0.0,
+                    row_descent: 0.0,
+                    has_normal_glyph: false,
+                    has_explicit_stretch_height: false,
                     wrapped,
                     truncated: false,
                     has_non_ascii: false,
                     style_fp: 0,
                     prims: RowPrimitives::default(),
+                    deco_kinds: Vec::new(),
                     anchors: Vec::with_capacity(64),
+                    animated_images: SmallVec::new(),
                     bg_run: None,
+                    box_run: None,
+                    underline_run: None,
+                    strike_run: None,
+                    overline_run: None,
                     hasher,
                 }
             }
 
             #[inline]
-            fn flush_bg_run(&mut self, line_h: f32) {
+            fn flush_bg_run(&mut self, placeholder_h: f32) {
                 if let Some((x0, x1, color)) = self.bg_run.take()
                     && x1 > x0
                 {
                     self.prims.bg_quads.push(QuadPrimitive::solid(
-                        Rect::new(x0, 0.0, x1 - x0, line_h),
+                        Rect::new(x0, 0.0, x1 - x0, placeholder_h),
                         None,
                         color,
                     ));
@@ -810,9 +1189,16 @@ impl TreeBlockModel for BodyBlockModel {
             }
 
             #[inline]
-            fn push_bg(&mut self, x0: f32, x1: f32, color: Color, default_bg: Color, line_h: f32) {
+            fn push_bg(
+                &mut self,
+                x0: f32,
+                x1: f32,
+                color: Color,
+                default_bg: Color,
+                placeholder_h: f32,
+            ) {
                 if color == default_bg || color.a <= 0.0 || x1 <= x0 {
-                    self.flush_bg_run(line_h);
+                    self.flush_bg_run(placeholder_h);
                     return;
                 }
                 match &mut self.bg_run {
@@ -821,9 +1207,86 @@ impl TreeBlockModel for BodyBlockModel {
                         *rx1 = x1;
                     }
                     _ => {
-                        self.flush_bg_run(line_h);
+                        self.flush_bg_run(placeholder_h);
                         self.bg_run = Some((x0, x1, color));
                     }
+                }
+            }
+
+            #[inline]
+            fn flush_box_run(&mut self, line_h: f32) {
+                if let Some((x0, x1, bc, bw)) = self.box_run.take()
+                    && x1 > x0
+                {
+                    let bw = bw.max(1.0);
+                    self.prims.border_quads.push(QuadPrimitive {
+                        bounds: Rect::new(x0, 0.0, (x1 - x0).max(1.0), line_h),
+                        clip_rect: None,
+                        fill_color: Color::TRANSPARENT,
+                        border_color: bc,
+                        border_widths: [bw, bw, bw, bw],
+                        corner_radii: [0.0; 4],
+                        kind: QuadKind::RoundedBox,
+                        wave_params: [0.0; 3],
+                    });
+                    (4u8, x0.to_bits(), x1.to_bits(), bc.r.to_bits()).hash(&mut self.hasher);
+                }
+            }
+
+            #[inline]
+            fn flush_underline_run(&mut self, ascent: f32, line_h: f32) {
+                if let Some((x0, x1, color, ustyle_code)) = self.underline_run.take()
+                    && x1 > x0
+                {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: (ascent + 2.0).min(line_h - 1.0),
+                        thickness: 1.0,
+                        color,
+                        style: decoration_style_for_underline(ustyle_code),
+                        clip_rect: None,
+                    });
+                    self.deco_kinds.push(0);
+                    (1u8, ustyle_code, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
+                }
+            }
+
+            #[inline]
+            fn flush_strike_run(&mut self, ascent: f32) {
+                if let Some((x0, x1, color)) = self.strike_run.take()
+                    && x1 > x0
+                {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: ascent * 0.6,
+                        thickness: 1.0,
+                        color,
+                        style: DecorationStyle::Line,
+                        clip_rect: None,
+                    });
+                    self.deco_kinds.push(1);
+                    (2u8, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
+                }
+            }
+
+            #[inline]
+            fn flush_overline_run(&mut self) {
+                if let Some((x0, x1, color)) = self.overline_run.take()
+                    && x1 > x0
+                {
+                    self.prims.decorations.push(DecorationPrimitive {
+                        x0,
+                        x1,
+                        y: 1.0,
+                        thickness: 1.0,
+                        color,
+                        style: DecorationStyle::Line,
+                        clip_rect: None,
+                    });
+                    self.deco_kinds.push(2);
+                    (3u8, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
                 }
             }
 
@@ -836,55 +1299,82 @@ impl TreeBlockModel for BodyBlockModel {
                 ascent: f32,
                 line_h: f32,
             ) {
-                if style.underline {
-                    self.prims.decorations.push(DecorationPrimitive {
-                        x0,
-                        x1,
-                        y: (ascent + 2.0).min(line_h - 1.0),
-                        thickness: 1.0,
-                        color: style.fg,
-                        style: DecorationStyle::Line,
-                        clip_rect: None,
-                    });
-                    1u8.hash(&mut self.hasher);
+                if x1 <= x0 {
+                    return;
                 }
+                // 连续下划线合并（确保波浪线相位连续且减少图元数）
+                if style.underline || style.underline_style != 0 {
+                    let ucolor = style.underline_color.unwrap_or(style.fg);
+                    let ucode = if style.underline_style != 0 {
+                        style.underline_style
+                    } else {
+                        1
+                    };
+                    match &mut self.underline_run {
+                        Some((_, rx1, rcol, rcode))
+                            if *rcol == ucolor && *rcode == ucode && (*rx1 - x0).abs() <= 0.5 =>
+                        {
+                            *rx1 = x1;
+                        }
+                        _ => {
+                            self.flush_underline_run(ascent, line_h);
+                            self.underline_run = Some((x0, x1, ucolor, ucode));
+                        }
+                    }
+                } else {
+                    self.flush_underline_run(ascent, line_h);
+                }
+
                 if style.strike_through {
-                    self.prims.decorations.push(DecorationPrimitive {
-                        x0,
-                        x1,
-                        y: ascent * 0.6,
-                        thickness: 1.0,
-                        color: style.fg,
-                        style: DecorationStyle::Line,
-                        clip_rect: None,
-                    });
-                    2u8.hash(&mut self.hasher);
+                    match &mut self.strike_run {
+                        Some((_, rx1, rcol))
+                            if *rcol == style.fg && (*rx1 - x0).abs() <= 0.5 =>
+                        {
+                            *rx1 = x1;
+                        }
+                        _ => {
+                            self.flush_strike_run(ascent);
+                            self.strike_run = Some((x0, x1, style.fg));
+                        }
+                    }
+                } else {
+                    self.flush_strike_run(ascent);
                 }
+
                 if style.overline {
-                    self.prims.decorations.push(DecorationPrimitive {
-                        x0,
-                        x1,
-                        y: 1.0,
-                        thickness: 1.0,
-                        color: style.fg,
-                        style: DecorationStyle::Line,
-                        clip_rect: None,
-                    });
-                    3u8.hash(&mut self.hasher);
+                    match &mut self.overline_run {
+                        Some((_, rx1, rcol))
+                            if *rcol == style.fg && (*rx1 - x0).abs() <= 0.5 =>
+                        {
+                            *rx1 = x1;
+                        }
+                        _ => {
+                            self.flush_overline_run();
+                            self.overline_run = Some((x0, x1, style.fg));
+                        }
+                    }
+                } else {
+                    self.flush_overline_run();
                 }
+
+                // 连续 :box 合并为单个完整边框矩形（消除字间多余竖线）
                 if let Some(bc) = style.box_color {
                     let bw = style.box_width.max(1.0);
-                    self.prims.border_quads.push(QuadPrimitive {
-                        bounds: Rect::new(x0, 0.0, (x1 - x0).max(1.0), line_h),
-                        clip_rect: None,
-                        fill_color: Color::TRANSPARENT,
-                        border_color: bc,
-                        border_widths: [bw, bw, bw, bw],
-                        corner_radii: [0.0; 4],
-                        kind: QuadKind::RoundedBox,
-                        wave_params: [0.0; 3],
-                    });
-                    4u8.hash(&mut self.hasher);
+                    match &mut self.box_run {
+                        Some((_, rx1, rcol, rbw))
+                            if *rcol == bc
+                                && (*rbw - bw).abs() < 0.01
+                                && (*rx1 - x0).abs() <= 0.5 =>
+                        {
+                            *rx1 = x1;
+                        }
+                        _ => {
+                            self.flush_box_run(line_h);
+                            self.box_run = Some((x0, x1, bc, bw));
+                        }
+                    }
+                } else {
+                    self.flush_box_run(line_h);
                 }
             }
 
@@ -895,19 +1385,24 @@ impl TreeBlockModel for BodyBlockModel {
                 char_pos: usize,
                 adv: f32,
                 style: &BodyStyleEntry,
+                palette: &BodyStylePalette,
                 default_bg: Color,
-                font_size: f32,
-                ascent: f32,
-                line_h: f32,
                 record_anchor: bool,
             ) {
+                let (eff_fsize, eff_asc, eff_lh) = effective_style_metrics(style, palette);
+                let eff_desc = (eff_lh - eff_asc).max(1.0);
+                let raise = style.raise_px;
+                self.has_normal_glyph = true;
+                self.row_ascent = self.row_ascent.max(eff_asc + raise.max(0.0));
+                self.row_descent = self.row_descent.max(eff_desc + (-raise).max(0.0));
+
                 let gx = self.x;
                 if record_anchor {
                     let rel_c = char_pos.saturating_sub(self.char_start) as u32;
                     self.anchors.push((rel_c, gx, adv));
                 }
-                self.push_bg(gx, gx + adv, style.bg, default_bg, line_h);
-                self.push_decorations(gx, gx + adv, style, ascent, line_h);
+                self.push_bg(gx, gx + adv, style.bg, default_bg, eff_lh);
+                self.push_decorations(gx, gx + adv, style, eff_asc, eff_lh);
                 if ch != ' ' {
                     if ch as u32 >= 128 {
                         self.has_non_ascii = true;
@@ -922,20 +1417,22 @@ impl TreeBlockModel for BodyBlockModel {
                         ch,
                         composed: None,
                         x: gx,
-                        y: 0.0,
-                        baseline: ascent,
+                        // 暂存 raise_px，finish() 统一按整行最终基线换算并清零 y。
+                        y: raise,
+                        baseline: eff_asc,
                         width: adv,
-                        height: line_h,
+                        height: eff_lh,
                         face_id: style.face_id,
                         fg: style.fg,
                         bg: style.bg,
-                        font_size,
+                        font_size: eff_fsize,
                         overstrike: style.bold,
                         clip_rect: None,
                     });
                     (ch as u32).hash(&mut self.hasher);
                     gx.to_bits().hash(&mut self.hasher);
                     style.face_id.get().hash(&mut self.hasher);
+                    eff_fsize.to_bits().hash(&mut self.hasher);
                     style.fg.r.to_bits().hash(&mut self.hasher);
                     style.fg.g.to_bits().hash(&mut self.hasher);
                     style.fg.b.to_bits().hash(&mut self.hasher);
@@ -943,29 +1440,187 @@ impl TreeBlockModel for BodyBlockModel {
                 self.x += adv;
             }
 
+            #[allow(clippy::too_many_arguments)]
+            fn emit_space(
+                &mut self,
+                spec: &ResolvedSpaceSpec,
+                char_pos: usize,
+                style: &BodyStyleEntry,
+                palette: &BodyStylePalette,
+                assets: Option<&WindowRenderAssets>,
+                first_char: Option<char>,
+                default_bg: Color,
+                record_anchor: bool,
+            ) {
+                let char_w = palette.char_width.max(1.0);
+                let mut adv = if let Some(target_x) = spec.align_to_px {
+                    (target_x - self.x).max(0.0)
+                } else if let Some(w) = spec.width_px {
+                    w.max(0.0)
+                } else if let Some(factor) = spec.relative_width {
+                    let base_w = first_char
+                        .map_or(char_w, |c| measure_char_advance(palette, assets, style, c));
+                    (base_w * factor).trunc().max(0.0)
+                } else {
+                    char_w
+                };
+                if !spec.zero_width_ok && adv <= 0.0 {
+                    adv = char_w;
+                }
+
+                let (_, eff_asc, eff_lh) = effective_style_metrics(style, palette);
+                let eff_desc = (eff_lh - eff_asc).max(1.0);
+                if let Some(sh) = spec.height_px {
+                    self.has_explicit_stretch_height = true;
+                    let sh_c = sh.max(0.0);
+                    let s_asc = spec.ascent_px.unwrap_or(sh_c).clamp(0.0, sh_c);
+                    let s_desc = (sh_c - s_asc).max(0.0);
+                    self.row_ascent = self.row_ascent.max(s_asc);
+                    self.row_descent = self.row_descent.max(s_desc);
+                } else {
+                    self.row_ascent = self.row_ascent.max(eff_asc);
+                    self.row_descent = self.row_descent.max(eff_desc);
+                }
+
+                let gx = self.x;
+                if record_anchor {
+                    let rel_c = char_pos.saturating_sub(self.char_start) as u32;
+                    self.anchors.push((rel_c, gx, adv.max(char_w * 0.5)));
+                }
+                if adv > 0.0 {
+                    self.push_bg(gx, gx + adv, style.bg, default_bg, eff_lh);
+                    self.push_decorations(gx, gx + adv, style, eff_asc, eff_lh);
+                    (0x53u8, gx.to_bits(), adv.to_bits()).hash(&mut self.hasher);
+                    self.x += adv;
+                }
+            }
+
+            fn emit_image(
+                &mut self,
+                img: &ResolvedImageRun,
+                char_pos: usize,
+                style: &BodyStyleEntry,
+                default_bg: Color,
+                record_anchor: bool,
+            ) {
+                let total_w = (img.width + img.h_margin * 2.0).max(1.0);
+                let total_h = (img.height + img.v_margin * 2.0).max(1.0);
+                let img_asc_total = (img.ascent + img.v_margin).clamp(0.0, total_h);
+                let img_desc_total = (total_h - img_asc_total).max(0.0);
+                self.has_normal_glyph = true;
+                self.row_ascent = self.row_ascent.max(img_asc_total);
+                self.row_descent = self.row_descent.max(img_desc_total);
+
+                let gx = self.x;
+                if record_anchor {
+                    let rel_c = char_pos.saturating_sub(self.char_start) as u32;
+                    self.anchors.push((rel_c, gx, total_w));
+                }
+                self.push_bg(gx, gx + total_w, style.bg, default_bg, total_h);
+                self.prims.images.push(ImagePrimitive {
+                    image_id: img.image_id,
+                    // 暂存 img.ascent 于 dst_rect.y，finish() 统一按整行最终基线换算为 `final_ascent - img.ascent`。
+                    dst_rect: Rect::new(gx + img.h_margin, img.ascent, img.width, img.height),
+                    source_rect: img.source_rect,
+                    clip_rect: None,
+                    fallback_bg: img.fallback_bg,
+                    presentation: img.presentation,
+                });
+                if img.animated && !self.animated_images.contains(&img.image_id) {
+                    self.animated_images.push(img.image_id);
+                }
+                (
+                    0x49u8,
+                    img.image_id.get(),
+                    gx.to_bits(),
+                    img.width.to_bits(),
+                    img.height.to_bits(),
+                    img.source_rect.x().to_bits(),
+                    img.source_rect.y().to_bits(),
+                    img.source_rect.width().to_bits(),
+                    img.source_rect.height().to_bits(),
+                )
+                    .hash(&mut self.hasher);
+                self.x += total_w;
+            }
+
+            #[allow(clippy::too_many_arguments)]
             fn finish(
                 mut self,
                 byte_end: usize,
                 char_end: usize,
                 ends_at_newline: bool,
                 wrap_w: f32,
-                line_h: f32,
-                ascent: f32,
+                base_line_h: f32,
+                base_ascent: f32,
+                base_descent: f32,
                 extend_style: Option<&BodyStyleEntry>,
                 default_bg: Color,
             ) -> BodyVisualLine {
+                let (final_ascent, final_line_h) = if !self.has_normal_glyph
+                    && self.has_explicit_stretch_height
+                    && (self.row_ascent + self.row_descent) > 0.0
+                {
+                    let h = (self.row_ascent + self.row_descent).max(1.0);
+                    let a = self.row_ascent.clamp(0.5, h);
+                    (a, h)
+                } else {
+                    let a = self.row_ascent.max(base_ascent);
+                    let d = self.row_descent.max(base_descent);
+                    (a, (a + d).max(base_line_h))
+                };
+
                 if let Some(st) = extend_style
                     && st.extend
                     && st.bg != default_bg
                     && st.bg.a > 0.0
                     && self.x < wrap_w
                 {
-                    self.push_bg(self.x, wrap_w, st.bg, default_bg, line_h);
+                    self.push_bg(self.x, wrap_w, st.bg, default_bg, final_line_h);
                 }
-                self.flush_bg_run(line_h);
+                self.flush_bg_run(final_line_h);
+                self.flush_box_run(final_line_h);
+                self.flush_underline_run(final_ascent, final_line_h);
+                self.flush_strike_run(final_ascent);
+                self.flush_overline_run();
+
+                // 按整行最终高度与基线统一对齐所有图元（支持混合图片、缩放字号、raise 与紧凑分隔线）
+                for q in &mut self.prims.bg_quads {
+                    q.bounds.y = 0.0;
+                    q.bounds.height = final_line_h;
+                }
+                for q in &mut self.prims.border_quads {
+                    q.bounds.y = 0.0;
+                    q.bounds.height = final_line_h;
+                }
+                for g in &mut self.prims.text_glyphs {
+                    let raise_px = g.y;
+                    g.y = 0.0;
+                    g.height = final_line_h;
+                    g.baseline = (final_ascent - raise_px).clamp(1.0, final_line_h);
+                }
+                for img in &mut self.prims.images {
+                    let img_asc = img.dst_rect.y;
+                    img.dst_rect.y = (final_ascent - img_asc).max(0.0);
+                }
+                for (d, &kind) in self
+                    .prims
+                    .decorations
+                    .iter_mut()
+                    .zip(self.deco_kinds.iter())
+                {
+                    d.y = match kind {
+                        0 => (final_ascent + 2.0).min(final_line_h - 1.0).max(0.0),
+                        1 => final_ascent * 0.6,
+                        _ => 1.0,
+                    };
+                }
+
+                final_line_h.to_bits().hash(&mut self.hasher);
+                final_ascent.to_bits().hash(&mut self.hasher);
                 self.truncated.hash(&mut self.hasher);
                 let content_hash = self.hasher.finish();
-                let local_bounds = Rect::new(0.0, 0.0, wrap_w.max(self.x).max(1.0), line_h);
+                let local_bounds = Rect::new(0.0, 0.0, wrap_w.max(self.x).max(1.0), final_line_h);
                 let sub_scene = SubScene::from_row_primitives(local_bounds, &self.prims);
                 BodyVisualLine {
                     byte_start: self.byte_start,
@@ -973,8 +1628,8 @@ impl TreeBlockModel for BodyBlockModel {
                     char_start: self.char_start,
                     char_end,
                     width_px: self.x,
-                    height_px: line_h,
-                    ascent_px: ascent,
+                    height_px: final_line_h,
+                    ascent_px: final_ascent,
                     wrapped: self.wrapped,
                     truncated: self.truncated,
                     ends_at_newline,
@@ -984,6 +1639,7 @@ impl TreeBlockModel for BodyBlockModel {
                     local_primitives: Arc::new(self.prims),
                     sub_scene,
                     char_anchors: Arc::from(self.anchors),
+                    animated_images: self.animated_images,
                 }
             }
         }
@@ -992,6 +1648,9 @@ impl TreeBlockModel for BodyBlockModel {
             let mut h = FxHasher::default();
             ctx.font_epoch.hash(&mut h);
             palette.semantic_hash.hash(&mut h);
+            if let Some(a) = assets {
+                a.semantic_hash.hash(&mut h);
+            }
             wrap_w.to_bits().hash(&mut h);
             ctx.wrap_mode_code().hash(&mut h);
             ctx.tab_width.hash(&mut h);
@@ -1003,24 +1662,457 @@ impl TreeBlockModel for BodyBlockModel {
         } else {
             snap.text.byte_to_char(start_b)
         };
-        let mut active = ActiveVisualRow::new(start_b, start_char_0, false, base_row_hash);
-        let mut skip_to_newline = false;
+        let total_buf_bytes = snap.total_bytes();
+        let initial_line_1based = if assets.and_then(|a| a.line_numbers).is_some() {
+            snap.text.count_newlines(0, start_b) + 1
+        } else {
+            1
+        };
+
+        struct ChunkLayouter<'a> {
+            palette: &'a BodyStylePalette,
+            assets: Option<&'a WindowRenderAssets>,
+            wrap_w: f32,
+            char_w: f32,
+            base_line_h: f32,
+            base_ascent: f32,
+            base_descent: f32,
+            tab_w: f32,
+            default_bg: Color,
+            wrap_mode: LineWrapMode,
+            base_row_hash: u64,
+            total_buf_bytes: usize,
+            active: ActiveVisualRow,
+            lines: Vec<BodyVisualLine>,
+            logical_lines: usize,
+            total_visual_rows: usize,
+            total_height_px: f32,
+            max_width_px: f32,
+            cur_logical_line: usize,
+            row_has_content: bool,
+            row_min_x: f32,
+            skip_to_newline: bool,
+            affix_idx: usize,
+            last_invisible_emitted: Option<usize>,
+            active_display_owner: Option<DisplayRunOwner>,
+        }
+
+        impl<'a> ChunkLayouter<'a> {
+            fn commit_finished(&mut self, row: BodyVisualLine) {
+                self.total_visual_rows += 1;
+                self.total_height_px += row.height_px;
+                if row.width_px > self.max_width_px {
+                    self.max_width_px = row.width_px;
+                }
+                self.lines.push(row);
+            }
+
+            fn init_row_prefix(&mut self, byte_pos: usize, is_continuation: bool, is_virtual: bool) {
+                self.row_min_x = 0.0;
+                if let Some(a) = self.assets
+                    && let Some(lnum) = a.line_numbers
+                {
+                    let gw = lnum.width_px.max(0.0);
+                    let is_cur = !is_continuation
+                        && !is_virtual
+                        && self.cur_logical_line == lnum.current_line;
+                    let gutter_style = if is_cur {
+                        lnum.current_style
+                    } else {
+                        lnum.normal_style
+                    };
+                    if gw > 0.0 {
+                        self.active.push_bg(
+                            0.0,
+                            gw,
+                            gutter_style.bg,
+                            self.default_bg,
+                            self.base_line_h,
+                        );
+                        if !is_continuation && !is_virtual {
+                            let disp_num = match lnum.mode {
+                                2 | 3 if self.cur_logical_line != lnum.current_line => {
+                                    self.cur_logical_line.abs_diff(lnum.current_line)
+                                }
+                                _ => self.cur_logical_line,
+                            };
+                            let text = disp_num.to_string();
+                            let num_w: f32 = text
+                                .chars()
+                                .map(|c| {
+                                    measure_char_advance(
+                                        self.palette,
+                                        self.assets,
+                                        &gutter_style,
+                                        c,
+                                    )
+                                })
+                                .sum();
+                            let pad_right = self.char_w;
+                            let start_x = (gw - pad_right - num_w).max(0.0);
+                            self.active.x = start_x;
+                            for ch in text.chars() {
+                                let adv = measure_char_advance(
+                                    self.palette,
+                                    self.assets,
+                                    &gutter_style,
+                                    ch,
+                                );
+                                self.active.emit_glyph(
+                                    ch,
+                                    0,
+                                    adv,
+                                    &gutter_style,
+                                    self.palette,
+                                    self.default_bg,
+                                    false,
+                                );
+                            }
+                        }
+                        self.active.x = gw;
+                        self.active.flush_bg_run(self.base_line_h);
+                        self.row_min_x = gw;
+                    }
+                }
+                if !is_virtual
+                    && let Some(a) = self.assets
+                {
+                    let pref = if is_continuation {
+                        a.find_wrap_prefix(byte_pos)
+                    } else {
+                        a.find_line_prefix(byte_pos)
+                    };
+                    if let Some(segs) = pref {
+                        let base_st = self.palette.default_style;
+                        self.emit_rich_segments_nonbreaking(segs, byte_pos, 0, &base_st);
+                        self.row_min_x = self.active.x;
+                    }
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn finish_and_start_row(
+                &mut self,
+                byte_end: usize,
+                char_end: usize,
+                ends_at_newline: bool,
+                next_wrapped: bool,
+                next_is_virtual: bool,
+                extend_style: Option<&BodyStyleEntry>,
+                span_fp: u64,
+            ) {
+                if ends_at_newline {
+                    self.logical_lines += 1;
+                    self.cur_logical_line += 1;
+                }
+                let finished = std::mem::replace(
+                    &mut self.active,
+                    ActiveVisualRow::new(byte_end, char_end, next_wrapped, self.base_row_hash),
+                )
+                .finish(
+                    byte_end,
+                    char_end,
+                    ends_at_newline,
+                    self.wrap_w,
+                    self.base_line_h,
+                    self.base_ascent,
+                    self.base_descent,
+                    extend_style,
+                    self.default_bg,
+                );
+                self.commit_finished(finished);
+                self.active.style_fp ^= span_fp;
+                self.row_has_content = false;
+                self.init_row_prefix(byte_end, next_wrapped, next_is_virtual);
+            }
+
+            fn emit_rich_segments_nonbreaking(
+                &mut self,
+                segments: &[RichSegment],
+                _byte_pos: usize,
+                char_pos: usize,
+                base_style: &BodyStyleEntry,
+            ) {
+                for seg in segments {
+                    match seg {
+                        RichSegment::Text { text, style } => {
+                            let eff = style
+                                .map_or(*base_style, |s| merge_body_style(*base_style, s));
+                            for ch in text.chars() {
+                                if ch == '\n' || ch == '\r' {
+                                    continue;
+                                }
+                                let adv = measure_char_advance(self.palette, self.assets, &eff, ch);
+                                if self.active.x + adv > self.wrap_w && self.active.x > self.row_min_x {
+                                    break;
+                                }
+                                self.active.emit_glyph(
+                                    ch,
+                                    char_pos,
+                                    adv,
+                                    &eff,
+                                    self.palette,
+                                    self.default_bg,
+                                    false,
+                                );
+                            }
+                        }
+                        RichSegment::Image(img) => {
+                            self.active.emit_image(img, char_pos, base_style, self.default_bg, false);
+                        }
+                        RichSegment::Space { spec, style } => {
+                            let eff = style
+                                .map_or(*base_style, |s| merge_body_style(*base_style, s));
+                            self.active.emit_space(
+                                spec,
+                                char_pos,
+                                &eff,
+                                self.palette,
+                                self.assets,
+                                None,
+                                self.default_bg,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+
+            fn emit_rich_segments(
+                &mut self,
+                segments: &[RichSegment],
+                byte_pos: usize,
+                char_pos: usize,
+                base_style: &BodyStyleEntry,
+                record_first_anchor: bool,
+                span_fp: u64,
+            ) {
+                let mut anchor_pending = record_first_anchor;
+                let mut virtual_truncated = false;
+                for seg in segments {
+                    match seg {
+                        RichSegment::Text { text, style } => {
+                            let eff = style
+                                .map_or(*base_style, |s| merge_body_style(*base_style, s));
+                            for ch in text.chars() {
+                                if ch == '\n' {
+                                    virtual_truncated = false;
+                                    self.finish_and_start_row(
+                                        byte_pos,
+                                        char_pos,
+                                        false,
+                                        false,
+                                        true,
+                                        Some(&eff),
+                                        span_fp,
+                                    );
+                                    continue;
+                                }
+                                if virtual_truncated || ch == '\r' {
+                                    continue;
+                                }
+                                self.row_has_content = true;
+                                let adv = if ch == '\t' {
+                                    let next_stop = ((self.active.x / self.tab_w).floor() + 1.0) * self.tab_w;
+                                    (next_stop - self.active.x).max(self.char_w)
+                                } else {
+                                    measure_char_advance(self.palette, self.assets, &eff, ch)
+                                };
+                                if self.active.x + adv > self.wrap_w && self.active.x > self.row_min_x {
+                                    if self.wrap_mode == LineWrapMode::Truncate {
+                                        self.active.truncated = true;
+                                        virtual_truncated = true;
+                                        continue;
+                                    }
+                                    self.finish_and_start_row(
+                                        byte_pos,
+                                        char_pos,
+                                        false,
+                                        true,
+                                        true,
+                                        None,
+                                        span_fp,
+                                    );
+                                    self.row_has_content = true;
+                                }
+                                let draw_ch = if ch == '\t' { ' ' } else { ch };
+                                self.active.emit_glyph(
+                                    draw_ch,
+                                    char_pos,
+                                    adv,
+                                    &eff,
+                                    self.palette,
+                                    self.default_bg,
+                                    anchor_pending,
+                                );
+                                anchor_pending = false;
+                            }
+                        }
+                        RichSegment::Image(img) => {
+                            if virtual_truncated {
+                                continue;
+                            }
+                            self.row_has_content = true;
+                            let total_w = (img.width + img.h_margin * 2.0).max(1.0);
+                            if self.active.x + total_w > self.wrap_w
+                                && self.active.x > self.row_min_x
+                            {
+                                if self.wrap_mode == LineWrapMode::Truncate {
+                                    self.active.truncated = true;
+                                    virtual_truncated = true;
+                                    continue;
+                                }
+                                self.finish_and_start_row(
+                                    byte_pos,
+                                    char_pos,
+                                    false,
+                                    true,
+                                    true,
+                                    None,
+                                    span_fp,
+                                );
+                                self.row_has_content = true;
+                            }
+                            self.active.emit_image(
+                                img,
+                                char_pos,
+                                base_style,
+                                self.default_bg,
+                                anchor_pending,
+                            );
+                            anchor_pending = false;
+                        }
+                        RichSegment::Space { spec, style } => {
+                            if virtual_truncated {
+                                continue;
+                            }
+                            self.row_has_content = true;
+                            let eff = style
+                                .map_or(*base_style, |s| merge_body_style(*base_style, s));
+                            self.active.emit_space(
+                                spec,
+                                char_pos,
+                                &eff,
+                                self.palette,
+                                self.assets,
+                                None,
+                                self.default_bg,
+                                anchor_pending,
+                            );
+                            anchor_pending = false;
+                        }
+                    }
+                }
+            }
+
+            #[inline]
+            fn emit_affixes_at(
+                &mut self,
+                byte_pos: usize,
+                char_pos: usize,
+                allow_phase0: bool,
+                allow_other: bool,
+                span_fp: u64,
+            ) {
+                let Some(a) = self.assets else {
+                    return;
+                };
+                if self.affix_idx >= a.point_affixes.len() {
+                    return;
+                }
+                let default_st = self.palette.default_style;
+                while self.affix_idx < a.point_affixes.len() {
+                    let aff = &a.point_affixes[self.affix_idx];
+                    if aff.byte_pos < byte_pos {
+                        self.affix_idx += 1;
+                        continue;
+                    }
+                    if aff.byte_pos > byte_pos {
+                        break;
+                    }
+                    let allowed = if aff.phase == 0 {
+                        allow_phase0
+                    } else {
+                        allow_other
+                    };
+                    if !allowed {
+                        if aff.phase == 0 && !allow_phase0 {
+                            self.affix_idx += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    self.affix_idx += 1;
+                    self.emit_rich_segments(
+                        &aff.segments,
+                        byte_pos,
+                        char_pos,
+                        &default_st,
+                        false,
+                        span_fp,
+                    );
+                }
+            }
+
+            #[inline]
+            fn advance_affix_past(&mut self, byte_pos: usize) {
+                let Some(a) = self.assets else {
+                    return;
+                };
+                while self.affix_idx < a.point_affixes.len()
+                    && a.point_affixes[self.affix_idx].byte_pos < byte_pos
+                {
+                    self.affix_idx += 1;
+                }
+            }
+        }
+
+        let initial_affix_idx = assets.map_or(0, |a| {
+            let mut idx = a.point_affixes.partition_point(|x| x.byte_pos < start_b);
+            if start_b > 0 {
+                while idx < a.point_affixes.len()
+                    && a.point_affixes[idx].byte_pos == start_b
+                    && a.point_affixes[idx].phase == 0
+                {
+                    idx += 1;
+                }
+            }
+            idx
+        });
+
+        let mut layouter = ChunkLayouter {
+            palette,
+            assets,
+            wrap_w,
+            char_w,
+            base_line_h,
+            base_ascent,
+            base_descent,
+            tab_w,
+            default_bg,
+            wrap_mode: ctx.wrap_mode,
+            base_row_hash,
+            total_buf_bytes,
+            active: ActiveVisualRow::new(start_b, start_char_0, false, base_row_hash),
+            lines: Vec::new(),
+            logical_lines: 0,
+            total_visual_rows: 0,
+            total_height_px: 0.0,
+            max_width_px: 0.0,
+            cur_logical_line: initial_line_1based,
+            row_has_content: false,
+            row_min_x: 0.0,
+            skip_to_newline: false,
+            affix_idx: initial_affix_idx,
+            last_invisible_emitted: None,
+            active_display_owner: None,
+        };
+        layouter.init_row_prefix(start_b, false, false);
+
+        let mut buf_chars = 0usize;
         let mut last_byte = start_b;
         let mut last_char = start_char_0;
-        let mut row_has_content = false;
-
-        let commit_row = |row: BodyVisualLine,
-                          lines: &mut Vec<BodyVisualLine>,
-                          total_visual_rows: &mut usize,
-                          total_height_px: &mut f32,
-                          max_width_px: &mut f32| {
-            *total_visual_rows += 1;
-            *total_height_px += row.height_px;
-            if row.width_px > *max_width_px {
-                *max_width_px = row.width_px;
-            }
-            lines.push(row);
-        };
+        let mut last_style = palette.default_style;
 
         for span in snap.span_scan(
             range,
@@ -1035,21 +2127,32 @@ impl TreeBlockModel for BodyBlockModel {
             last_byte = span_end_b;
             last_char = span.char_end;
 
-            // 不可见文本直接折叠（0 宽不产生字形）
-            let invisible =
-                span.prop_style.invisible || span.active_overlays.iter().any(|ov| ov.invisible);
-            if invisible {
-                continue;
-            }
-
             scratch.overlay_faces_buf.clear();
+            let mut winning_display_owner: Option<DisplayRunOwner> = None;
             for ov in &span.active_overlays {
                 if ov.face_bits != 0 {
                     scratch.overlay_faces_buf.push(ov.face_bits);
                 }
+                if winning_display_owner.is_none() && ov.has_display && ov.display_bits != 0 {
+                    winning_display_owner = Some(DisplayRunOwner::Overlay {
+                        serial: ov.serial,
+                        display_bits: ov.display_bits,
+                    });
+                }
             }
-            let style =
-                palette.resolve_span_style(span.prop_style.face_bits, &scratch.overlay_faces_buf);
+            if winning_display_owner.is_none() && span.prop_style.display_bits != 0 {
+                winning_display_owner = Some(DisplayRunOwner::TextProp(span.prop_style.display_bits));
+            }
+
+            let fallback_byte_style = assets.and_then(|a| a.find_extra_byte_face(span_start_b));
+            let mut style = palette.resolve_span_style_with_assets(
+                span.prop_style.face_bits,
+                &scratch.overlay_faces_buf,
+                fallback_byte_style,
+                assets,
+            );
+            last_style = style;
+
             let span_fp = span.prop_style.face_bits
                 ^ span.prop_style.display_bits.rotate_left(13)
                 ^ scratch
@@ -1058,110 +2161,331 @@ impl TreeBlockModel for BodyBlockModel {
                     .copied()
                     .unwrap_or(0)
                     .rotate_left(29);
-            active.style_fp ^= span_fp;
+            layouter.active.style_fp ^= span_fp;
+
+            // 检查不可见性：若存在主线程基于 `buffer-invisibility-spec` 解析的精确规则则严格遵循；
+            // 否则沿用轻量无资产快路径。
+            let use_precise_invis = assets.is_some_and(|a| a.has_invisibility_rules);
+            if !use_precise_invis {
+                let invisible = span.prop_style.invisible
+                    || span.active_overlays.iter().any(|ov| ov.invisible);
+                if invisible {
+                    layouter.active_display_owner = None;
+                    if !layouter.skip_to_newline {
+                        layouter.emit_affixes_at(
+                            span_start_b,
+                            span.char_start,
+                            span_start_b > start_b,
+                            true,
+                            span_fp,
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            // 检查是否命中替换型 `'display` 属性（图片、切片、(space :align-to ...)、替换字符串）
+            let resolved_display = winning_display_owner
+                .and_then(|owner| assets.and_then(|a| a.displays.get(&owner.display_bits())));
+            match resolved_display {
+                Some(ResolvedDisplayItem::Modifiers {
+                    raise_factor,
+                    height_factor,
+                    space_width_factor: _,
+                }) => {
+                    layouter.active_display_owner = None;
+                    if let Some(hf) = height_factor {
+                        let (_, eff_asc, eff_lh) = effective_style_metrics(&style, palette);
+                        let base_fs = if style.font_size > 0.0 {
+                            style.font_size
+                        } else {
+                            palette.font_size
+                        };
+                        style.font_size = (base_fs * hf).max(6.0);
+                        style.line_height = (eff_lh * hf).max(1.0);
+                        style.ascent = (eff_asc * hf).max(1.0);
+                    }
+                    if let Some(rf) = raise_factor {
+                        let (_, _, eff_lh) = effective_style_metrics(&style, palette);
+                        style.raise_px += rf * eff_lh;
+                    }
+                }
+                Some(replacement) => {
+                    // 若起点处于精确不可见区间内，优先按不可见跳过
+                    let hidden_by_invis = use_precise_invis
+                        && assets.is_some_and(|a| a.find_invisible_range(span_start_b).is_some());
+                    if !hidden_by_invis && !layouter.skip_to_newline {
+                        layouter.emit_affixes_at(
+                            span_start_b,
+                            span.char_start,
+                            span_start_b > start_b,
+                            true,
+                            span_fp,
+                        );
+                        if layouter.active_display_owner != winning_display_owner {
+                            layouter.active_display_owner = winning_display_owner;
+                            let first_ch = decode_one_char(span.bytes, 0, encoding)
+                                .and_then(|(c, _)| char::from_u32(c));
+                            match replacement {
+                                ResolvedDisplayItem::Image(img) => {
+                                    layouter.row_has_content = true;
+                                    let total_w = (img.width + img.h_margin * 2.0).max(1.0);
+                                    if layouter.active.x + total_w > layouter.wrap_w
+                                        && layouter.active.x > layouter.row_min_x
+                                    {
+                                        if layouter.wrap_mode == LineWrapMode::Truncate {
+                                            layouter.active.truncated = true;
+                                            layouter.skip_to_newline = true;
+                                        } else {
+                                            layouter.finish_and_start_row(
+                                                span_start_b,
+                                                span.char_start,
+                                                false,
+                                                true,
+                                                false,
+                                                None,
+                                                span_fp,
+                                            );
+                                            layouter.row_has_content = true;
+                                        }
+                                    }
+                                    if !layouter.skip_to_newline {
+                                        layouter.active.emit_image(
+                                            img,
+                                            span.char_start,
+                                            &style,
+                                            default_bg,
+                                            true,
+                                        );
+                                    }
+                                }
+                                ResolvedDisplayItem::Space(spec) => {
+                                    layouter.row_has_content = true;
+                                    layouter.active.emit_space(
+                                        spec,
+                                        span.char_start,
+                                        &style,
+                                        palette,
+                                        assets,
+                                        first_ch,
+                                        default_bg,
+                                        true,
+                                    );
+                                }
+                                ResolvedDisplayItem::String(segs) => {
+                                    layouter.emit_rich_segments(
+                                        segs,
+                                        span_start_b,
+                                        span.char_start,
+                                        &style,
+                                        true,
+                                        span_fp,
+                                    );
+                                }
+                                ResolvedDisplayItem::Empty => {
+                                    let rel_c =
+                                        span.char_start.saturating_sub(layouter.active.char_start)
+                                            as u32;
+                                    layouter.active.anchors.push((rel_c, layouter.active.x, 0.0));
+                                }
+                                ResolvedDisplayItem::Modifiers { .. } => unreachable!(),
+                            }
+                        }
+                    }
+                    // 计入被替换片段内的逻辑换行以保持行号统计准确
+                    if assets.and_then(|a| a.line_numbers).is_some() {
+                        let nls = memchr::memchr_iter(b'\n', span.bytes).count();
+                        layouter.cur_logical_line += nls;
+                    }
+                    continue;
+                }
+                None => {
+                    layouter.active_display_owner = None;
+                }
+            }
 
             let bytes = span.bytes;
             let mut local_b = 0usize;
             let mut cur_c = span.char_start;
             while local_b < bytes.len() {
-                if skip_to_newline {
+                if layouter.skip_to_newline {
                     if let Some(nl) = memchr::memchr(b'\n', &bytes[local_b..]) {
                         let nl_b = span_start_b + local_b + nl + 1;
-                        let nl_c = if encoding == TextEncoding::Unibyte || bytes[local_b..local_b + nl + 1].is_ascii() {
+                        let nl_c = if encoding == TextEncoding::Unibyte
+                            || bytes[local_b..local_b + nl + 1].is_ascii()
+                        {
                             cur_c + nl + 1
                         } else {
                             let mut c_adv = 0usize;
                             let mut p = local_b;
                             let lim = local_b + nl + 1;
                             while p < lim {
-                                let (_, clen) = decode_one_char(bytes, p, encoding).unwrap_or((0, 1));
+                                let (_, clen) =
+                                    decode_one_char(bytes, p, encoding).unwrap_or((0, 1));
                                 p += clen.max(1);
                                 c_adv += 1;
                             }
                             cur_c + c_adv
                         };
-                        logical_lines += 1;
-                        let finished = std::mem::replace(
-                            &mut active,
-                            ActiveVisualRow::new(nl_b, nl_c, false, base_row_hash),
-                        )
-                        .finish(nl_b, nl_c, true, wrap_w, line_h, ascent, Some(&style), default_bg);
-                        commit_row(
-                            finished,
-                            &mut lines,
-                            &mut total_visual_rows,
-                            &mut total_height_px,
-                            &mut max_width_px,
+                        layouter.advance_affix_past(nl_b);
+                        layouter.finish_and_start_row(
+                            nl_b,
+                            nl_c,
+                            true,
+                            false,
+                            false,
+                            Some(&style),
+                            span_fp,
                         );
-                        skip_to_newline = false;
-                        row_has_content = false;
+                        layouter.skip_to_newline = false;
                         local_b += nl + 1;
                         cur_c = nl_c;
                         continue;
                     } else {
+                        layouter.advance_affix_past(span_end_b);
                         break;
                     }
                 }
+
+                let char_abs_b = span_start_b + local_b;
+
+                // 精确不可见区间检查（先在区间起点触发 before/after affix，再输出可选省略号并跳过）
+                if use_precise_invis
+                    && let Some(a) = assets
+                    && let Some((inv_idx, inv_rng)) = a.find_invisible_range(char_abs_b)
+                {
+                    if char_abs_b == inv_rng.start_byte {
+                        layouter.emit_affixes_at(
+                            char_abs_b,
+                            cur_c,
+                            char_abs_b > start_b,
+                            true,
+                            span_fp,
+                        );
+                    }
+                    if layouter.last_invisible_emitted != Some(inv_idx) {
+                        layouter.last_invisible_emitted = Some(inv_idx);
+                        if let Some(ell) = inv_rng.ellipsis.as_deref() {
+                            layouter.row_has_content = true;
+                            for (ei, ech) in ell.chars().enumerate() {
+                                let adv = measure_char_advance(palette, assets, &style, ech);
+                                if layouter.active.x + adv > layouter.wrap_w
+                                    && layouter.active.x > layouter.row_min_x
+                                {
+                                    if layouter.wrap_mode == LineWrapMode::Truncate {
+                                        layouter.active.truncated = true;
+                                        layouter.skip_to_newline = true;
+                                        break;
+                                    }
+                                    layouter.finish_and_start_row(
+                                        char_abs_b,
+                                        cur_c,
+                                        false,
+                                        true,
+                                        false,
+                                        None,
+                                        span_fp,
+                                    );
+                                    layouter.row_has_content = true;
+                                }
+                                layouter.active.emit_glyph(
+                                    ech,
+                                    cur_c,
+                                    adv,
+                                    &style,
+                                    palette,
+                                    default_bg,
+                                    ei == 0,
+                                );
+                            }
+                        }
+                    }
+                    let skip_until_local = (inv_rng.end_byte.min(span_end_b)) - span_start_b;
+                    let mut p = local_b;
+                    while p < skip_until_local {
+                        let (c_code, clen) = decode_one_char(bytes, p, encoding).unwrap_or((0, 1));
+                        if c_code == b'\n' as u32 {
+                            layouter.cur_logical_line += 1;
+                        }
+                        p += clen.max(1);
+                        cur_c += 1;
+                    }
+                    local_b = skip_until_local;
+                    continue;
+                }
+
+                // 在绘制本字节前发射挂接在 `char_abs_b` 的 Overlay `after-string` / 零宽 / `before-string`
+                layouter.emit_affixes_at(
+                    char_abs_b,
+                    cur_c,
+                    char_abs_b > start_b,
+                    true,
+                    span_fp,
+                );
 
                 let (code, clen) = match decode_one_char(bytes, local_b, encoding) {
                     Some(pair) => pair,
                     None => break,
                 };
-                let char_abs_b = span_start_b + local_b;
                 let next_b = char_abs_b + clen;
                 let next_c = cur_c + 1;
 
                 if code == b'\n' as u32 {
-                    logical_lines += 1;
-                    let finished = std::mem::replace(
-                        &mut active,
-                        ActiveVisualRow::new(next_b, next_c, false, base_row_hash),
-                    )
-                    .finish(next_b, next_c, true, wrap_w, line_h, ascent, Some(&style), default_bg);
-                    commit_row(
-                        finished,
-                        &mut lines,
-                        &mut total_visual_rows,
-                        &mut total_height_px,
-                        &mut max_width_px,
+                    layouter.finish_and_start_row(
+                        next_b,
+                        next_c,
+                        true,
+                        false,
+                        false,
+                        Some(&style),
+                        span_fp,
                     );
-                    row_has_content = false;
                     local_b += clen;
                     cur_c = next_c;
                     continue;
                 }
 
-                row_has_content = true;
+                layouter.row_has_content = true;
 
                 // 计算该字符（或控制符/原始字节转义）的总前进宽度
                 if code == b'\t' as u32 {
-                    let next_stop = ((active.x / tab_w).floor() + 1.0) * tab_w;
-                    let adv = (next_stop - active.x).max(char_w);
-                    if active.x + adv > wrap_w && active.x > 0.0 {
-                        if ctx.wrap_mode == LineWrapMode::Truncate {
-                            active.truncated = true;
-                            skip_to_newline = true;
+                    let content_x = (layouter.active.x - layouter.row_min_x).max(0.0);
+                    let next_stop = layouter.row_min_x + ((content_x / tab_w).floor() + 1.0) * tab_w;
+                    let adv = (next_stop - layouter.active.x).max(char_w);
+                    if layouter.active.x + adv > layouter.wrap_w
+                        && layouter.active.x > layouter.row_min_x
+                    {
+                        if layouter.wrap_mode == LineWrapMode::Truncate {
+                            layouter.active.truncated = true;
+                            layouter.skip_to_newline = true;
                             local_b += clen;
                             cur_c = next_c;
                             continue;
                         }
-                        let finished = std::mem::replace(
-                            &mut active,
-                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
-                        )
-                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
-                        commit_row(
-                            finished,
-                            &mut lines,
-                            &mut total_visual_rows,
-                            &mut total_height_px,
-                            &mut max_width_px,
+                        layouter.finish_and_start_row(
+                            char_abs_b,
+                            cur_c,
+                            false,
+                            true,
+                            false,
+                            None,
+                            span_fp,
                         );
-                        active.style_fp ^= span_fp;
+                        layouter.row_has_content = true;
                     }
-                    let next_stop2 = ((active.x / tab_w).floor() + 1.0) * tab_w;
-                    let adv2 = (next_stop2 - active.x).max(char_w);
-                    active.emit_glyph(' ', cur_c, adv2, &style, default_bg, font_size, ascent, line_h, true);
+                    let content_x2 = (layouter.active.x - layouter.row_min_x).max(0.0);
+                    let next_stop2 =
+                        layouter.row_min_x + ((content_x2 / tab_w).floor() + 1.0) * tab_w;
+                    let adv2 = (next_stop2 - layouter.active.x).max(char_w);
+                    layouter.active.emit_glyph(
+                        ' ',
+                        cur_c,
+                        adv2,
+                        &style,
+                        palette,
+                        default_bg,
+                        true,
+                    );
                 } else if let Some(raw_b) = is_raw_byte_code(code, encoding) {
                     let esc = [
                         '\\',
@@ -1169,87 +2493,111 @@ impl TreeBlockModel for BodyBlockModel {
                         (b'0' + ((raw_b >> 3) & 7)) as char,
                         (b'0' + (raw_b & 7)) as char,
                     ];
-                    let total_adv: f32 = esc.iter().map(|&c| palette.char_advance(c)).sum();
-                    if active.x + total_adv > wrap_w && active.x > 0.0 {
-                        if ctx.wrap_mode == LineWrapMode::Truncate {
-                            active.truncated = true;
-                            skip_to_newline = true;
+                    let total_adv: f32 = esc
+                        .iter()
+                        .map(|&c| measure_char_advance(palette, assets, &style, c))
+                        .sum();
+                    if layouter.active.x + total_adv > layouter.wrap_w
+                        && layouter.active.x > layouter.row_min_x
+                    {
+                        if layouter.wrap_mode == LineWrapMode::Truncate {
+                            layouter.active.truncated = true;
+                            layouter.skip_to_newline = true;
                             local_b += clen;
                             cur_c = next_c;
                             continue;
                         }
-                        let finished = std::mem::replace(
-                            &mut active,
-                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
-                        )
-                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
-                        commit_row(
-                            finished,
-                            &mut lines,
-                            &mut total_visual_rows,
-                            &mut total_height_px,
-                            &mut max_width_px,
+                        layouter.finish_and_start_row(
+                            char_abs_b,
+                            cur_c,
+                            false,
+                            true,
+                            false,
+                            None,
+                            span_fp,
                         );
-                        active.style_fp ^= span_fp;
+                        layouter.row_has_content = true;
                     }
                     for (ei, &ech) in esc.iter().enumerate() {
-                        let a = palette.char_advance(ech);
-                        active.emit_glyph(ech, cur_c, a, &style, default_bg, font_size, ascent, line_h, ei == 0);
+                        let a = measure_char_advance(palette, assets, &style, ech);
+                        layouter.active.emit_glyph(
+                            ech,
+                            cur_c,
+                            a,
+                            &style,
+                            palette,
+                            default_bg,
+                            ei == 0,
+                        );
                     }
                 } else if code < 0x20 || code == 0x7F {
-                    let second = if code == 0x7F { '?' } else { ((code as u8) + b'@') as char };
-                    let a0 = palette.char_advance('^');
-                    let a1 = palette.char_advance(second);
-                    if active.x + a0 + a1 > wrap_w && active.x > 0.0 {
-                        if ctx.wrap_mode == LineWrapMode::Truncate {
-                            active.truncated = true;
-                            skip_to_newline = true;
+                    let second = if code == 0x7F {
+                        '?'
+                    } else {
+                        ((code as u8) + b'@') as char
+                    };
+                    let a0 = measure_char_advance(palette, assets, &style, '^');
+                    let a1 = measure_char_advance(palette, assets, &style, second);
+                    if layouter.active.x + a0 + a1 > layouter.wrap_w
+                        && layouter.active.x > layouter.row_min_x
+                    {
+                        if layouter.wrap_mode == LineWrapMode::Truncate {
+                            layouter.active.truncated = true;
+                            layouter.skip_to_newline = true;
                             local_b += clen;
                             cur_c = next_c;
                             continue;
                         }
-                        let finished = std::mem::replace(
-                            &mut active,
-                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
-                        )
-                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
-                        commit_row(
-                            finished,
-                            &mut lines,
-                            &mut total_visual_rows,
-                            &mut total_height_px,
-                            &mut max_width_px,
+                        layouter.finish_and_start_row(
+                            char_abs_b,
+                            cur_c,
+                            false,
+                            true,
+                            false,
+                            None,
+                            span_fp,
                         );
-                        active.style_fp ^= span_fp;
+                        layouter.row_has_content = true;
                     }
-                    active.emit_glyph('^', cur_c, a0, &style, default_bg, font_size, ascent, line_h, true);
-                    active.emit_glyph(second, cur_c, a1, &style, default_bg, font_size, ascent, line_h, false);
+                    layouter
+                        .active
+                        .emit_glyph('^', cur_c, a0, &style, palette, default_bg, true);
+                    layouter.active.emit_glyph(
+                        second,
+                        cur_c,
+                        a1,
+                        &style,
+                        palette,
+                        default_bg,
+                        false,
+                    );
                 } else {
                     let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
-                    let adv = palette.char_advance(ch);
-                    if active.x + adv > wrap_w && active.x > 0.0 {
-                        if ctx.wrap_mode == LineWrapMode::Truncate {
-                            active.truncated = true;
-                            skip_to_newline = true;
+                    let adv = measure_char_advance(palette, assets, &style, ch);
+                    if layouter.active.x + adv > layouter.wrap_w
+                        && layouter.active.x > layouter.row_min_x
+                    {
+                        if layouter.wrap_mode == LineWrapMode::Truncate {
+                            layouter.active.truncated = true;
+                            layouter.skip_to_newline = true;
                             local_b += clen;
                             cur_c = next_c;
                             continue;
                         }
-                        let finished = std::mem::replace(
-                            &mut active,
-                            ActiveVisualRow::new(char_abs_b, cur_c, true, base_row_hash),
-                        )
-                        .finish(char_abs_b, cur_c, false, wrap_w, line_h, ascent, None, default_bg);
-                        commit_row(
-                            finished,
-                            &mut lines,
-                            &mut total_visual_rows,
-                            &mut total_height_px,
-                            &mut max_width_px,
+                        layouter.finish_and_start_row(
+                            char_abs_b,
+                            cur_c,
+                            false,
+                            true,
+                            false,
+                            None,
+                            span_fp,
                         );
-                        active.style_fp ^= span_fp;
+                        layouter.row_has_content = true;
                     }
-                    active.emit_glyph(ch, cur_c, adv, &style, default_bg, font_size, ascent, line_h, true);
+                    layouter
+                        .active
+                        .emit_glyph(ch, cur_c, adv, &style, palette, default_bg, true);
                 }
 
                 local_b += clen;
@@ -1257,25 +2605,33 @@ impl TreeBlockModel for BodyBlockModel {
             }
         }
 
-        if row_has_content || lines.is_empty() {
-            logical_lines += 1;
-            let finished = active.finish(
+        // 块尾发射边界 affix：
+        // - phase 0（非空 overlay 的 after-string 结束于 end_b）归当前块发射；
+        // - 若 end_b == total_buf_bytes（缓冲末尾 EOB），同步发射零宽 overlay 与 EOB before-string。
+        if !layouter.skip_to_newline {
+            let at_eob = end_b >= layouter.total_buf_bytes;
+            layouter.emit_affixes_at(end_b, last_char, true, at_eob, 0);
+        }
+
+        if layouter.row_has_content || layouter.lines.is_empty() {
+            layouter.logical_lines += 1;
+            let finished = layouter.active.finish(
                 last_byte.max(end_b),
                 last_char,
                 false,
                 wrap_w,
-                line_h,
-                ascent,
-                None,
+                base_line_h,
+                base_ascent,
+                base_descent,
+                Some(&last_style),
                 default_bg,
             );
-            commit_row(
-                finished,
-                &mut lines,
-                &mut total_visual_rows,
-                &mut total_height_px,
-                &mut max_width_px,
-            );
+            layouter.total_visual_rows += 1;
+            layouter.total_height_px += finished.height_px;
+            if finished.width_px > layouter.max_width_px {
+                layouter.max_width_px = finished.width_px;
+            }
+            layouter.lines.push(finished);
         }
 
         let block = Arc::new(SceneBlock {
@@ -1284,11 +2640,11 @@ impl TreeBlockModel for BodyBlockModel {
             base_char: start_char_0,
             buf_bytes: end_b - start_b,
             buf_chars,
-            logical_lines,
-            visual_rows: total_visual_rows,
-            height_px: total_height_px,
-            max_width_px,
-            lines,
+            logical_lines: layouter.logical_lines,
+            visual_rows: layouter.total_visual_rows,
+            height_px: layouter.total_height_px,
+            max_width_px: layouter.max_width_px,
+            lines: layouter.lines,
         });
         let mut out = SmallVec::new();
         out.push(BlockSlot::Measured(block));
@@ -2187,5 +3543,373 @@ mod tests {
             "CoalescedBgInterp 遇 P1 UserInput 抢占必须立即取消离屏后台预热"
         );
         assert_eq!(bg_park.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn body_view_transient_align_to_and_compact_separator() {
+        // 构造类似 `cm/agent-shell-menu` 的中文多列 Transient 缓冲：
+        // 行 0：1px 彩色分隔线（`__` 带 `(space :height (1))` + `:extend t` 背景）
+        // 行 1/2：不同长度中英文首列 + `(space :align-to (240))` + 第二列 `v 粘贴图片`
+        let text = "__\nn 新建（new） v 粘贴图片\ng 新建 Antigravity s 追加\n";
+        let (mut eval, buf_id) = make_context_with_buffer(text);
+
+        let sym_display = Value::symbol("display");
+        let sym_face = Value::symbol("face");
+        let sep_disp_val = Value::symbol("mock-sep-space");
+        let align_disp_val = Value::symbol("mock-align-240");
+        let sep_face_val = Value::symbol("mock-sep-face");
+
+        let line1_start = "__\n".len();
+        let line1_align_b = line1_start + "n 新建（new）".len();
+        let line2_start = "__\nn 新建（new） v 粘贴图片\n".len();
+        let line2_align_b = line2_start + "g 新建 Antigravity".len();
+
+        let snap = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(2)),
+                sym_display,
+                sep_disp_val,
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(3)),
+                sym_face,
+                sep_face_val,
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(
+                    EmacsBytePos::new(line1_align_b),
+                    EmacsBytePos::new(line1_align_b + 1),
+                ),
+                sym_display,
+                align_disp_val,
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(
+                    EmacsBytePos::new(line2_align_b),
+                    EmacsBytePos::new(line2_align_b + 1),
+                ),
+                sym_display,
+                align_disp_val,
+            );
+            buf.capture_snapshot()
+        };
+
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x1122_3344,
+            ..WindowRenderAssets::default()
+        };
+        let sep_color = Color::from_pixel(0x0051_AFEF);
+        assets.extra_faces.insert(
+            sep_face_val.bits() as u64,
+            BodyStyleEntry {
+                bg: sep_color,
+                has_bg: true,
+                extend: true,
+                ..BodyStyleEntry::default()
+            },
+        );
+        assets.displays.insert(
+            sep_disp_val.bits() as u64,
+            ResolvedDisplayItem::Space(ResolvedSpaceSpec {
+                width_px: Some(8.0),
+                align_to_px: None,
+                relative_width: None,
+                height_px: Some(1.0),
+                ascent_px: Some(1.0),
+                zero_width_ok: false,
+            }),
+        );
+        assets.displays.insert(
+            align_disp_val.bits() as u64,
+            ResolvedDisplayItem::Space(ResolvedSpaceSpec {
+                width_px: None,
+                align_to_px: Some(240.0),
+                relative_width: None,
+                height_px: None,
+                ascent_px: None,
+                zero_width_ok: true,
+            }),
+        );
+
+        let ctx = BodyLayoutContext {
+            text_area_width_px_bits: 640.0f32.to_bits(),
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let step = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        );
+        let MvStep::Ready(slots) = step else {
+            panic!("expected Ready");
+        };
+        let block = slots[0].measured_block().unwrap();
+        assert_eq!(block.lines.len(), 3, "应产出分隔线 + 两行菜单");
+
+        // 行 0：紧凑 1px 分隔线且背景延伸至整窗宽度 640px
+        let sep_row = &block.lines[0];
+        assert!(
+            (sep_row.height_px - 1.0).abs() < 0.01,
+            "Transient 分隔线应为 1px 高度，实际 {}",
+            sep_row.height_px
+        );
+        let max_bg_right = sep_row
+            .local_primitives
+            .bg_quads
+            .iter()
+            .map(|q| q.bounds.right())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (max_bg_right - 640.0).abs() < 0.5,
+            "带 :extend t 的分隔线背景应延伸到 wrap_w=640，实际 {max_bg_right}"
+        );
+
+        // 行 1 与行 2：第二列首字符 'v' 与 's' 均必须精确落在 x = 240.0px！
+        let v_x = block.lines[1]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .find(|g| g.ch == 'v')
+            .expect("行 1 应包含 'v'")
+            .x;
+        let s_x = block.lines[2]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .find(|g| g.ch == 's')
+            .expect("行 2 应包含 's'")
+            .x;
+        assert!(
+            (v_x - 240.0).abs() < 0.01 && (s_x - 240.0).abs() < 0.01,
+            "Transient 第二列必须像素级对齐到 240.0px：v_x={v_x}, s_x={s_x}"
+        );
+    }
+
+    #[test]
+    fn body_view_contiguous_image_display_emits_once_and_expands_row_height() {
+        let text = "before [IMG_PLACEHOLDER] after\n";
+        let (mut eval, buf_id) = make_context_with_buffer(text);
+        let sym_display = Value::symbol("display");
+        let img_disp = Value::symbol("mock-img-display");
+        let img_start = "before ".len();
+        let img_end = img_start + "[IMG_PLACEHOLDER]".len();
+
+        let snap = {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(img_start), EmacsBytePos::new(img_end)),
+                sym_display,
+                img_disp,
+            );
+            buf.capture_snapshot()
+        };
+
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x2233_4455,
+            ..WindowRenderAssets::default()
+        };
+        assets.displays.insert(
+            img_disp.bits() as u64,
+            ResolvedDisplayItem::Image(ResolvedImageRun {
+                image_id: ImageId::new(77),
+                source_rect: ImageSourceRect::FULL,
+                width: 64.0,
+                height: 48.0,
+                ascent: 40.0,
+                h_margin: 2.0,
+                v_margin: 2.0,
+                fallback_bg: Color::TRANSPARENT,
+                presentation: ImageGlyphPresentation::Texture,
+                animated: true,
+            }),
+        );
+
+        let ctx = BodyLayoutContext {
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let row = &slots[0].measured_block().unwrap().lines[0];
+        assert_eq!(
+            row.local_primitives.images.len(),
+            1,
+            "连续同 display 占位符区间必须合并发射单张图片"
+        );
+        assert_eq!(row.local_primitives.images[0].image_id, ImageId::new(77));
+        assert!(
+            row.height_px >= 52.0,
+            "图片高度(48+2*2)应自动撑开整行高度，实际 {}",
+            row.height_px
+        );
+        assert_eq!(row.animated_images.as_slice(), &[ImageId::new(77)]);
+        // 后续文字 'a'（来自 " after"）应紧跟在图片(64 + 4 margin = 68)之后
+        let after_a = row
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .find(|g| g.ch == 'a')
+            .expect("应保留图片后的 'after'");
+        assert!(
+            after_a.x >= 7.0 * 8.0 + 68.0,
+            "图片后文本横坐标应越过图片宽，实际 {}",
+            after_a.x
+        );
+    }
+
+    #[test]
+    fn body_view_zero_width_multiline_overlay_affix_and_invisible_ellipsis() {
+        let text = "head hidden_body tail\n";
+        let (eval, buf_id) = make_context_with_buffer(text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+
+        let hide_start = "head ".len();
+        let hide_end = hide_start + "hidden_body".len();
+
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x3344_5566,
+            has_invisibility_rules: true,
+            ..WindowRenderAssets::default()
+        };
+        // 零宽 overlay 在字节 0 处插入带换行的横幅（模拟 agent-shell 休眠提示条）
+        assets.point_affixes.push(PointAffix {
+            byte_pos: 0,
+            phase: 1,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("BANNER\n"),
+                style: None,
+            }]),
+        });
+        // 折叠区间后跟 after-string
+        assets.point_affixes.push(PointAffix {
+            byte_pos: hide_end,
+            phase: 0,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("[FOLDED]"),
+                style: None,
+            }]),
+        });
+        assets.invisible_ranges.push(InvisibleByteRange {
+            start_byte: hide_start,
+            end_byte: hide_end,
+            ellipsis: Some(Box::from("...")),
+        });
+
+        let ctx = BodyLayoutContext {
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let lines = &slots[0].measured_block().unwrap().lines;
+        assert_eq!(lines.len(), 2, "多行 before-string 应切分为横幅行 + 正文行");
+        let banner_str: String = lines[0]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .map(|g| g.ch)
+            .collect();
+        assert_eq!(banner_str, "BANNER");
+        let body_str: String = lines[1]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .map(|g| g.ch)
+            .collect();
+        assert_eq!(body_str, "head...[FOLDED]tail");
+    }
+
+    #[test]
+    fn body_view_line_numbers_and_line_wrap_prefixes() {
+        let text = "abcdefghij\n12345\n";
+        let (eval, buf_id) = make_context_with_buffer(text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x4455_6677,
+            line_numbers: Some(LineNumberConfig {
+                mode: 1,
+                width_px: 32.0,
+                current_line: 2,
+                normal_style: BodyStyleEntry::default(),
+                current_style: BodyStyleEntry {
+                    bold: true,
+                    ..BodyStyleEntry::default()
+                },
+            }),
+            ..WindowRenderAssets::default()
+        };
+        assets.line_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: snap.total_bytes(),
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("> "),
+                style: None,
+            }]),
+        });
+        assets.wrap_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: snap.total_bytes(),
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("| "),
+                style: None,
+            }]),
+        });
+
+        // 行宽 88px = 32(行号) + 16(前缀) + 40(5字符) -> 第一行 10 字符自动折成 2 行
+        let ctx = BodyLayoutContext {
+            text_area_width_px_bits: 88.0f32.to_bits(),
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let lines = &slots[0].measured_block().unwrap().lines;
+        assert_eq!(lines.len(), 3, "第 1 行折成 2 个视觉行 + 第 2 行 = 3 行");
+        // 行 0 首字符 'a' 锚点必须位于 行号槽(32) + line-prefix(16) = 48px
+        let (a_x, _) = lines[0].locate_rel_char_x(0, 8.0).unwrap();
+        assert!((a_x - 48.0).abs() < 0.01, "正文首字符应在 x=48px，实际 {a_x}");
+        // 行 1（续行）含 wrap-prefix '|'，且不含逻辑行号数字
+        assert!(lines[1].wrapped);
+        let row1_chars: String = lines[1]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .map(|g| g.ch)
+            .collect();
+        assert!(row1_chars.starts_with("|f"), "续行应带 wrap-prefix '| '，实际 {row1_chars}");
+        // 行 2（第 2 行）行号为 '2' 且使用 current_style (overstrike=bold)
+        let num2 = lines[2]
+            .local_primitives
+            .text_glyphs
+            .iter()
+            .find(|g| g.ch == '2' && g.x < 32.0)
+            .expect("第 2 行行号槽应显示 '2'");
+        assert!(num2.overstrike, "当前行行号应应用 current_style");
     }
 }
