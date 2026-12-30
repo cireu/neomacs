@@ -138,6 +138,9 @@ struct ChromeCacheKey {
 pub struct XdispSceneComposer {
     palette_cache: FxHashMap<FrameId, CachedFramePalette>,
     chrome_row_cache: FxHashMap<ChromeCacheKey, Arc<RowSceneNode>>,
+    /// 按窗口记忆已扩张后的视口结束字节 `(buffer_id, start_byte, modiff, demand_end_byte)`，
+    /// 避免含大段折叠 `invisible` 块的缓冲区在每次移动光标时反复重置 `BodyLayoutContext`。
+    last_viewport_end: FxHashMap<WindowId, (BufferId, usize, u64, usize)>,
     last_layout_stats: LayoutStats,
     frame_seq: u64,
 }
@@ -153,6 +156,7 @@ impl XdispSceneComposer {
         Self {
             palette_cache: FxHashMap::default(),
             chrome_row_cache: FxHashMap::default(),
+            last_viewport_end: FxHashMap::default(),
             last_layout_stats: LayoutStats::default(),
             frame_seq: 0,
         }
@@ -168,6 +172,9 @@ impl XdispSceneComposer {
         self.palette_cache.retain(|fid, _| live_frames.contains(fid));
         if self.chrome_row_cache.len() > 256 {
             self.chrome_row_cache.clear();
+        }
+        if self.last_viewport_end.len() > 256 {
+            self.last_viewport_end.clear();
         }
     }
 
@@ -324,6 +331,7 @@ impl XdispSceneComposer {
         let tab_line_format_sym = intern("tab-line-format");
         let truncate_lines_sym = intern("truncate-lines");
         let word_wrap_sym = intern("word-wrap");
+        let word_wrap_by_category_sym = intern("word-wrap-by-category");
         let tab_width_sym = intern("tab-width");
 
         let mut win_specs: Vec<WindowSpec> = Vec::with_capacity(leaf_ids.len());
@@ -340,6 +348,9 @@ impl XdispSceneComposer {
                 raw_win_point,
                 left_fringe_px,
                 right_fringe_px,
+                left_margin_cols,
+                right_margin_cols,
+                fringes_outside_margins,
             ) = {
                 let Some(frame) = evaluator.frame_manager().get(frame_id) else {
                     return None;
@@ -357,18 +368,21 @@ impl XdispSceneComposer {
                     .window_start()
                     .map(|p| p.to_one_based_usize().saturating_sub(1))
                     .unwrap_or(0);
-                let wpt = match win {
-                    neovm_core::window::Window::Leaf { point, .. } => {
-                        point.to_one_based_usize().saturating_sub(1)
-                    }
-                    _ => 0,
+                let (wpt, lm_cols, rm_cols) = match win {
+                    neovm_core::window::Window::Leaf { point, margins, .. } => (
+                        point.to_one_based_usize().saturating_sub(1),
+                        if is_mini { 0 } else { margins.left() },
+                        if is_mini { 0 } else { margins.right() },
+                    ),
+                    _ => (0, 0, 0),
                 };
-                let (lf, rf) = if is_mini {
-                    (0.0f32, 0.0f32)
+                let (lf, rf, f_outside) = if is_mini {
+                    (0.0f32, 0.0f32, true)
                 } else {
                     let disp = win.display();
                     let raw_l = disp.map_or(-1, |d| d.left_fringe_width);
                     let raw_r = disp.map_or(-1, |d| d.right_fringe_width);
+                    let outside = disp.map_or(true, |d| d.fringes_outside_margins);
                     let def_l = frame
                         .known_parameter(neovm_core::window::FrameParam::LeftFringe)
                         .and_then(|v| v.as_fixnum())
@@ -379,7 +393,7 @@ impl XdispSceneComposer {
                         .map_or(8, |n| n.max(0) as i32);
                     let l = if raw_l < 0 { def_l } else { raw_l } as f32;
                     let r = if raw_r < 0 { def_r } else { raw_r } as f32;
-                    (l, r)
+                    (l, r, outside)
                 };
                 (
                     is_mini,
@@ -395,6 +409,9 @@ impl XdispSceneComposer {
                     wpt,
                     lf,
                     rf,
+                    lm_cols,
+                    rm_cols,
+                    f_outside,
                 )
             };
 
@@ -463,16 +480,55 @@ impl XdispSceneComposer {
             } else {
                 (0.0, 0.0)
             };
-            let left_fringe_rect =
-                (lf_w > 0.0 && body_h > 0.0).then(|| Rect::new(win_bounds.x, body_y, lf_w, body_h));
-            let text_body = Rect::new(
-                win_bounds.x + lf_w,
-                body_y,
-                (win_bounds.width - lf_w - rf_w).max(0.0),
-                body_h,
-            );
-            let right_fringe_rect = (rf_w > 0.0 && body_h > 0.0)
-                .then(|| Rect::new(text_body.right(), body_y, rf_w, body_h));
+            let raw_lm_w = (left_margin_cols as f32) * char_w;
+            let raw_rm_w = (right_margin_cols as f32) * char_w;
+            let avail_after_fringes = (win_bounds.width - lf_w - rf_w).max(0.0);
+            let (lm_w, rm_w) = if !is_minibuffer
+                && raw_lm_w + raw_rm_w + char_w * 2.0 <= avail_after_fringes
+            {
+                (raw_lm_w, raw_rm_w)
+            } else if !is_minibuffer && (raw_lm_w > 0.0 || raw_rm_w > 0.0) {
+                let budget = (avail_after_fringes - char_w * 2.0).max(0.0);
+                let lm = raw_lm_w.min(budget);
+                let rm = raw_rm_w.min((budget - lm).max(0.0));
+                (lm, rm)
+            } else {
+                (0.0, 0.0)
+            };
+            let (left_fringe_rect, left_margin_rect, text_body, right_margin_rect, right_fringe_rect) =
+                if fringes_outside_margins {
+                    let lf_r = (lf_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(win_bounds.x, body_y, lf_w, body_h));
+                    let lm_r = (lm_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(win_bounds.x + lf_w, body_y, lm_w, body_h));
+                    let tb = Rect::new(
+                        win_bounds.x + lf_w + lm_w,
+                        body_y,
+                        (win_bounds.width - lf_w - rf_w - lm_w - rm_w).max(0.0),
+                        body_h,
+                    );
+                    let rm_r = (rm_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(tb.right(), body_y, rm_w, body_h));
+                    let rf_r = (rf_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(tb.right() + rm_w, body_y, rf_w, body_h));
+                    (lf_r, lm_r, tb, rm_r, rf_r)
+                } else {
+                    let lm_r = (lm_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(win_bounds.x, body_y, lm_w, body_h));
+                    let lf_r = (lf_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(win_bounds.x + lm_w, body_y, lf_w, body_h));
+                    let tb = Rect::new(
+                        win_bounds.x + lm_w + lf_w,
+                        body_y,
+                        (win_bounds.width - lf_w - rf_w - lm_w - rm_w).max(0.0),
+                        body_h,
+                    );
+                    let rf_r = (rf_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(tb.right(), body_y, rf_w, body_h));
+                    let rm_r = (rm_w > 0.0 && body_h > 0.0)
+                        .then(|| Rect::new(tb.right() + rf_w, body_y, rm_w, body_h));
+                    (lf_r, lm_r, tb, rm_r, rf_r)
+                };
             let mode_line_rect = (mode_line_h > 0.0).then(|| {
                 Rect::new(
                     win_bounds.x,
@@ -487,6 +543,9 @@ impl XdispSceneComposer {
                 .is_some_and(|v| !v.is_nil());
             let word_wrap = visible_display_value(evaluator, buf_id, word_wrap_sym)
                 .is_some_and(|v| !v.is_nil());
+            let word_wrap_by_category = word_wrap
+                && visible_display_value(evaluator, buf_id, word_wrap_by_category_sym)
+                    .is_some_and(|v| !v.is_nil());
             let wrap_mode = if truncate_lines {
                 LineWrapMode::Truncate
             } else if word_wrap {
@@ -504,6 +563,26 @@ impl XdispSceneComposer {
             };
             let total_bytes = buf.total_emacs_byte_end_pos().get();
             let total_chars = buf.total_char_end_pos().get();
+            let begv_byte = if is_echo_display {
+                0
+            } else {
+                buf.point_min_emacs_byte_pos().get().min(total_bytes)
+            };
+            let zv_byte = if is_echo_display {
+                total_bytes
+            } else {
+                buf.point_max_emacs_byte_pos().get().clamp(begv_byte, total_bytes)
+            };
+            let begv_char = if is_echo_display {
+                0
+            } else {
+                buf.point_min_char_pos().get().min(total_chars)
+            };
+            let zv_char = if is_echo_display {
+                total_chars
+            } else {
+                buf.point_max_char_pos().get().clamp(begv_char, total_chars)
+            };
             let buf_modiff = buf.modified_tick() as u64;
             let buf_name = buf.name_runtime_string_owned();
             let buf_file_name = buf
@@ -513,29 +592,29 @@ impl XdispSceneComposer {
 
             // 选中窗使用 buffer 的 live point，非选中窗使用窗口记录的 point（echo 区无光标）
             let point_char = if is_echo_display {
-                0
+                begv_char
             } else if is_selected {
-                buf.point_char_pos().get().min(total_chars)
+                buf.point_char_pos().get().clamp(begv_char, zv_char)
             } else {
-                raw_win_point.min(total_chars)
+                raw_win_point.clamp(begv_char, zv_char)
             };
             let point_byte = if is_echo_display {
-                0
+                begv_byte
             } else {
                 buf.char_pos_to_emacs_byte_pos_clamped_no_alloc(CharPos0::new(point_char))
                     .get()
-                    .min(total_bytes)
+                    .clamp(begv_byte, zv_byte)
             };
 
             let mut start_char = if is_echo_display {
-                0
+                begv_char
             } else {
-                raw_start_char.min(total_chars)
+                raw_start_char.clamp(begv_char, zv_char)
             };
             let mut start_byte = buf
                 .char_pos_to_emacs_byte_pos_clamped_no_alloc(CharPos0::new(start_char))
                 .get()
-                .min(total_bytes);
+                .clamp(begv_byte, zv_byte);
 
             // 若 point 跑到 window_start 之前，立即按行首回拉（避免光标滚出视口上方）
             let mut start_adjusted = false;
@@ -543,8 +622,8 @@ impl XdispSceneComposer {
                 let snap_tmp = buf.capture_snapshot();
                 start_byte = snap_tmp
                     .text
-                    .prev_newline(point_byte, 0)
-                    .map_or(0, |nl| nl + 1);
+                    .prev_newline(point_byte, begv_byte)
+                    .map_or(begv_byte, |nl| (nl + 1).max(begv_byte));
                 start_char = if snap_tmp.is_all_ascii() || !snap_tmp.is_multibyte() {
                     start_byte
                 } else {
@@ -555,7 +634,29 @@ impl XdispSceneComposer {
 
             let visible_rows_est = ((text_body.height / line_h).ceil() as usize).max(1) + 4;
             let snap_preview = buf.capture_snapshot();
-            let demand = compute_viewport_demand(&snap_preview, start_byte, visible_rows_est);
+            let base_demand =
+                compute_viewport_demand(&snap_preview, start_byte, zv_byte, visible_rows_est);
+            let demand = match base_demand {
+                TreeDemand::ByteRange(rng) => {
+                    let mut end_b = rng.end().get().clamp(start_byte, zv_byte);
+                    // 若上一帧因折叠块扩张过视口，同 (buffer, start_byte, modiff) 直接复用已扩张终点，
+                    // 确保稳态移动光标时 `assets.semantic_hash` 100% 不变、零重排！
+                    if let Some(&(prev_bid, prev_start, prev_modiff, prev_end)) =
+                        self.last_viewport_end.get(&wid)
+                        && prev_bid == buf_id
+                        && prev_start == start_byte
+                        && prev_modiff == buf_modiff
+                        && prev_end > end_b
+                    {
+                        end_b = prev_end.min(zv_byte);
+                    }
+                    TreeDemand::ByteRange(EmacsByteRange::new(
+                        EmacsBytePos::new(start_byte),
+                        EmacsBytePos::new(end_b),
+                    ))
+                }
+                other => other,
+            };
 
             // 若当前 buffer 开启了 fontification-functions（如 jit-lock / font-lock-mode），
             // 利用 TextPropsSnapshot 的 O(log N) all_fontified 幺半群秒检视口内是否存在未着色文本；
@@ -606,18 +707,26 @@ impl XdispSceneComposer {
             } else {
                 snap_preview
             };
+            let zv_byte = if is_echo_display {
+                snap_for_assets.total_bytes()
+            } else {
+                buf.point_max_emacs_byte_pos()
+                    .get()
+                    .clamp(begv_byte, snap_for_assets.total_bytes())
+            };
             let demand = if did_fontify {
                 compute_viewport_demand(
                     &snap_for_assets,
-                    start_byte.min(snap_for_assets.total_bytes()),
+                    start_byte.min(zv_byte),
+                    zv_byte,
                     visible_rows_est,
                 )
             } else {
                 demand
             };
             let demand_end_byte = match demand {
-                TreeDemand::ByteRange(rng) => rng.end().get(),
-                _ => snap_for_assets.total_bytes(),
+                TreeDemand::ByteRange(rng) => rng.end().get().min(zv_byte),
+                _ => zv_byte,
             };
 
             // 采集当前视口内的富渲染资产（Overlay 前后缀、图片/切片/动图、(space :align-to ...)、
@@ -631,11 +740,16 @@ impl XdispSceneComposer {
                     wid,
                     buf_id,
                     &snap_for_assets,
+                    begv_byte,
+                    zv_byte,
                     start_byte,
                     demand_end_byte,
                     text_body,
                     lf_w,
                     rf_w,
+                    lm_w,
+                    rm_w,
+                    fringes_outside_margins,
                     point_byte,
                     frame_snapshot.image_scale_environment,
                     frame_snapshot.window_system.clone(),
@@ -657,6 +771,7 @@ impl XdispSceneComposer {
                 char_width_px_bits: char_w.to_bits(),
                 line_height_px_bits: line_h.to_bits(),
                 wrap_mode,
+                word_wrap_by_category,
                 tab_width,
                 font_epoch: face_change_count,
                 display_vars_hash: palette_hash,
@@ -704,14 +819,25 @@ impl XdispSceneComposer {
                 tab_line_rect,
                 header_line_rect,
                 left_fringe_rect,
+                left_margin_rect,
                 text_body,
+                right_margin_rect,
                 right_fringe_rect,
                 mode_line_rect,
                 left_fringe_w: lf_w,
                 right_fringe_w: rf_w,
+                left_margin_w: lm_w,
+                right_margin_w: rm_w,
+                left_margin_cols,
+                right_margin_cols,
+                fringes_outside_margins,
                 line_number_width_px,
+                begv_byte,
+                zv_char,
+                zv_byte,
                 start_char,
                 start_byte,
+                demand_end_byte,
                 start_adjusted,
                 point_char,
                 point_byte,
@@ -776,7 +902,112 @@ impl XdispSceneComposer {
             window_outputs.push(out);
         }
 
-        // 5. 若某选中窗的 point 滚出了视口底部，自动重定位 window_start 并单窗复算一次
+        // 4.5 折叠 `invisible` 块自适应视口填满：
+        // 若某窗口因存在折叠块（如 `agent-shell-ui` 上百行隐藏工具输出）导致初始估算字节段
+        // 产出的可见行高不足填满视口，按几何步长扩张 `demand_end_byte` 直至填满视口或抵达 `zv_byte`，
+        // 彻底避免视口截断与后续 `point_is_below_viewport` 误判导致光标移动时频繁跳动 `window-start`！
+        const EXPAND_STEPS: [usize; 6] = [
+            16 * 1024,
+            64 * 1024,
+            256 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            usize::MAX,
+        ];
+        for idx in 0..win_specs.len() {
+            if win_specs[idx].is_echo_display || win_specs[idx].text_body.height < line_h {
+                continue;
+            }
+            for &step in &EXPAND_STEPS {
+                let Some(out) = window_outputs[idx].as_ref() else {
+                    break;
+                };
+                let (filled_h, frontier_b, hit_unmeasured) =
+                    measure_viewport_coverage(&win_specs[idx], out);
+                if filled_h >= win_specs[idx].text_body.height
+                    || !hit_unmeasured
+                    || frontier_b >= win_specs[idx].zv_byte
+                {
+                    break;
+                }
+                let next_end = expand_viewport_end_aligned(
+                    &win_specs[idx].snap,
+                    frontier_b.max(win_specs[idx].demand_end_byte),
+                    step,
+                    win_specs[idx].zv_byte,
+                );
+                if next_end <= win_specs[idx].demand_end_byte {
+                    break;
+                }
+                let expanded_demand = TreeDemand::ByteRange(EmacsByteRange::new(
+                    EmacsBytePos::new(win_specs[idx].start_byte),
+                    EmacsBytePos::new(next_end),
+                ));
+                let refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
+                    let spec = &win_specs[idx];
+                    collect_window_render_assets(
+                        evaluator,
+                        &mut cached.registry,
+                        font_metrics,
+                        spec.window_id,
+                        spec.buffer_id,
+                        &spec.snap,
+                        spec.begv_byte,
+                        spec.zv_byte,
+                        spec.start_byte,
+                        next_end,
+                        spec.text_body,
+                        spec.left_fringe_w,
+                        spec.right_fringe_w,
+                        spec.left_margin_w,
+                        spec.right_margin_w,
+                        spec.fringes_outside_margins,
+                        spec.point_byte,
+                        frame_snapshot.image_scale_environment,
+                        frame_snapshot.window_system.clone(),
+                        font_sizing,
+                        frame_snapshot.near_same_threshold,
+                        line_number_style,
+                        line_number_current_style,
+                    )
+                });
+                let mut exp_ctx = win_specs[idx].ctx.clone();
+                exp_ctx.assets = refreshed_assets;
+                if let Some(buf) = evaluator.edit.buffers.get(win_specs[idx].buffer_id) {
+                    let since_lsn = wm
+                        .window(win_specs[idx].window_id)
+                        .map_or(Lsn::default(), |w| w.applied_lsn());
+                    let exp_in = WindowEvalInput::capture_from_buffer(
+                        frame_id,
+                        buf,
+                        since_lsn,
+                        exp_ctx.clone(),
+                        expanded_demand,
+                    );
+                    let exp_sig = wm.eval_window_budgeted(
+                        win_specs[idx].window_id,
+                        &frame_input,
+                        &exp_in,
+                        Instant::now(),
+                        Duration::from_millis(4),
+                    );
+                    if let IncSignal::Ready(o) | IncSignal::Degraded { value: Some(o), .. } =
+                        exp_sig
+                    {
+                        window_outputs[idx] = Some(o);
+                        win_specs[idx].demand_end_byte = next_end;
+                        win_specs[idx].snap = exp_in.snap;
+                        win_specs[idx].ctx = exp_ctx;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // 5. 若某选中窗的 point 滚出了视口底部，自动重定位 window_start（跳过折叠不可见区）并单窗复算一次
         for idx in 0..win_specs.len() {
             if win_specs[idx].is_echo_display || win_specs[idx].text_body.height < line_h {
                 continue;
@@ -789,8 +1020,14 @@ impl XdispSceneComposer {
                 continue;
             }
             let target_lines_above = (spec.visible_rows_est / 2).max(1);
-            let new_start_byte =
-                rewind_lines_from_byte(&spec.snap, spec.point_byte, target_lines_above);
+            let new_start_byte = rewind_lines_from_byte_visible(
+                evaluator,
+                spec.buffer_id,
+                &spec.snap,
+                spec.begv_byte,
+                spec.point_byte,
+                target_lines_above,
+            );
             if new_start_byte == spec.start_byte {
                 continue;
             }
@@ -799,12 +1036,27 @@ impl XdispSceneComposer {
             } else {
                 spec.snap.text.byte_to_char(new_start_byte)
             };
-            let new_demand =
-                compute_viewport_demand(&spec.snap, new_start_byte, spec.visible_rows_est);
-            let new_demand_end_byte = match new_demand {
-                TreeDemand::ByteRange(rng) => rng.end().get(),
-                _ => spec.snap.total_bytes(),
+            let base_new_demand = compute_viewport_demand(
+                &spec.snap,
+                new_start_byte,
+                spec.zv_byte,
+                spec.visible_rows_est,
+            );
+            let new_demand_end_byte = match base_new_demand {
+                TreeDemand::ByteRange(rng) => {
+                    let pt_line_end = spec
+                        .snap
+                        .text
+                        .next_newline(spec.point_byte.min(spec.zv_byte), spec.zv_byte)
+                        .map_or(spec.zv_byte, |nl| nl + 1);
+                    rng.end().get().max(pt_line_end).min(spec.zv_byte)
+                }
+                _ => spec.zv_byte,
             };
+            let new_demand = TreeDemand::ByteRange(EmacsByteRange::new(
+                EmacsBytePos::new(new_start_byte),
+                EmacsBytePos::new(new_demand_end_byte),
+            ));
             let refreshed_assets = self.palette_cache.get_mut(&frame_id).and_then(|cached| {
                 collect_window_render_assets(
                     evaluator,
@@ -813,11 +1065,16 @@ impl XdispSceneComposer {
                     spec.window_id,
                     spec.buffer_id,
                     &spec.snap,
+                    spec.begv_byte,
+                    spec.zv_byte,
                     new_start_byte,
                     new_demand_end_byte,
                     spec.text_body,
                     spec.left_fringe_w,
                     spec.right_fringe_w,
+                    spec.left_margin_w,
+                    spec.right_margin_w,
+                    spec.fringes_outside_margins,
                     spec.point_byte,
                     frame_snapshot.image_scale_environment,
                     frame_snapshot.window_system.clone(),
@@ -852,10 +1109,26 @@ impl XdispSceneComposer {
                     window_outputs[idx] = Some(o);
                     win_specs[idx].start_byte = new_start_byte;
                     win_specs[idx].start_char = new_start_char;
+                    win_specs[idx].demand_end_byte = new_demand_end_byte;
                     win_specs[idx].start_adjusted = true;
                     win_specs[idx].snap = retry_in.snap;
                     win_specs[idx].ctx = retry_ctx;
                 }
+            }
+        }
+
+        // 记录本帧各窗最终视口终点，供下帧稳态零重排复用
+        for spec in &win_specs {
+            if !spec.is_echo_display {
+                self.last_viewport_end.insert(
+                    spec.window_id,
+                    (
+                        spec.buffer_id,
+                        spec.start_byte,
+                        spec.buf_modiff,
+                        spec.demand_end_byte,
+                    ),
+                );
             }
         }
 
@@ -950,12 +1223,18 @@ impl XdispSceneComposer {
                                     let line_abs_c0 = block_abs_char + rel_c0;
                                     let line_abs_c1 = block_abs_char + rel_c1;
 
-                                    // 跳过 start_byte 之前已经结束的行
+                                    // 跳过 start_byte 之前已经结束的行；越过窄化上界 zv_byte 立即止步
                                     if line_abs_b1 <= spec.start_byte
                                         && !(line_abs_b0 == spec.start_byte
                                             && line_abs_b1 == spec.start_byte)
                                     {
                                         continue;
+                                    }
+                                    if line_abs_b0 >= spec.zv_byte
+                                        && !(line_abs_b0 == spec.zv_byte
+                                            && line_abs_b1 == spec.zv_byte)
+                                    {
+                                        break 'walk_blocks;
                                     }
 
                                     let row_h = line.height_px.max(1.0);
@@ -1036,23 +1315,28 @@ impl XdispSceneComposer {
                                         && line_abs_b0 == line_abs_b1
                                         && !line.ends_at_newline
                                         && line.char_anchors.is_empty()
-                                        && line_abs_c1 < spec.total_chars;
+                                        && line_abs_c1 < spec.zv_char;
                                     let mut cursor_on_this_row = false;
                                     if !spec.is_echo_display
                                         && !is_pure_virtual_leading_row
                                         && found_cursor.is_none()
                                         && spec.point_char >= line_abs_c0
                                     {
-                                        let fits_this_row = if line.ends_at_newline {
-                                            spec.point_char < line_abs_c1
-                                        } else {
+                                        // 只有缓冲/窄化真正末尾行（`!ends_at_newline && line_abs_c1 >= zv_char`）
+                                        // 才允许接收 `point_char == line_abs_c1`；普通折行或 `display "\n"` 尾行的
+                                        // `line_abs_c1` 属于下一视觉行的首字符，绝不能被前一行右边界截胡！
+                                        let is_eob_row =
+                                            !line.ends_at_newline && line_abs_c1 >= spec.zv_char;
+                                        let fits_this_row = if is_eob_row {
                                             spec.point_char <= line_abs_c1
+                                        } else {
+                                            spec.point_char < line_abs_c1
                                         };
                                         if fits_this_row {
                                             let rel = spec.point_char - line_abs_c0;
                                             let (cx, cw) = line
                                                 .locate_rel_char_x(rel, char_w)
-                                                .unwrap_or((0.0, char_w));
+                                                .unwrap_or((line.content_start_x, char_w));
                                             let col = ((cx / char_w).round().max(0.0) as u16)
                                                 .min(u16::MAX);
                                             let cw_clamped = cw.max(char_w * 0.5);
@@ -1335,10 +1619,10 @@ impl XdispSceneComposer {
             }
             window_end_updates.push((
                 spec.window_id,
-                spec.total_chars,
-                spec.total_bytes,
-                last_visible_char.min(spec.total_chars),
-                last_visible_byte.min(spec.total_bytes),
+                spec.zv_char,
+                spec.zv_byte,
+                last_visible_char.min(spec.zv_char),
+                last_visible_byte.min(spec.zv_byte),
                 body_rows.len(),
             ));
 
@@ -1534,10 +1818,10 @@ impl XdispSceneComposer {
             let regions = PresentedWindowRegions {
                 outer: spec.outer_bounds,
                 text_body: spec.text_body,
-                left_margin_columns: 0,
-                right_margin_columns: 0,
-                left_margin: None,
-                right_margin: None,
+                left_margin_columns: spec.left_margin_cols as i64,
+                right_margin_columns: spec.right_margin_cols as i64,
+                left_margin: spec.left_margin_rect,
+                right_margin: spec.right_margin_rect,
                 left_fringe: spec.left_fringe_rect,
                 right_fringe: spec.right_fringe_rect,
                 left_scroll_bar: None,
@@ -1591,6 +1875,18 @@ impl XdispSceneComposer {
                     }
                 }
             }
+            if let Some(lm) = regions.left_margin {
+                if lm.width > 0.0 && lm.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(lm.x, lm.y, lm.width, lm.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::LeftMargin,
+                            fr,
+                            0,
+                        ));
+                    }
+                }
+            }
             if regions.text_body.width > 0.0 && regions.text_body.height > 0.0 {
                 if let Ok(fr) = FrameRect::new(
                     regions.text_body.x,
@@ -1604,6 +1900,18 @@ impl XdispSceneComposer {
                         fr,
                         0,
                     ));
+                }
+            }
+            if let Some(rm) = regions.right_margin {
+                if rm.width > 0.0 && rm.height > 0.0 {
+                    if let Ok(fr) = FrameRect::new(rm.x, rm.y, rm.width, rm.height) {
+                        hit_regions.push(PresentedHitRegion::new(
+                            Some(spec.display_window_id),
+                            PresentedRegionKind::RightMargin,
+                            fr,
+                            0,
+                        ));
+                    }
                 }
             }
             if let Some(rf) = regions.right_fringe {
@@ -1871,12 +2179,32 @@ impl XdispSceneComposer {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         self.last_layout_stats = stats.clone();
 
+        let total_layout_us = t_start.elapsed().as_micros() as u64;
+        if neomacs_display_protocol::slow_frame_trace::is_enabled() {
+            let relaid_rows = stats.relaid_rows() as u32;
+            let reused_rows = (stats.reused_rows + stats.reused_chrome_rows) as u32;
+            neomacs_display_protocol::slow_frame_trace::record_layout(
+                presentation_id,
+                neomacs_display_protocol::slow_frame_trace::LayoutFrameTiming {
+                    layout_us: total_layout_us,
+                    snap_us,
+                    comp_us: eval_us,
+                    walk_us,
+                    relaid_rows,
+                    reused_rows,
+                    started_at: Some(t_start),
+                    finished_at: Some(Instant::now()),
+                    ..neomacs_display_protocol::slow_frame_trace::LayoutFrameTiming::default()
+                },
+            );
+        }
+
         append_scene_layout_stats(
             &stats,
             snap_us,
             eval_us,
             walk_us,
-            t_start.elapsed().as_micros() as u64,
+            total_layout_us,
         );
 
         let _ = default_fg;
@@ -1918,14 +2246,25 @@ struct WindowSpec {
     tab_line_rect: Option<Rect>,
     header_line_rect: Option<Rect>,
     left_fringe_rect: Option<Rect>,
+    left_margin_rect: Option<Rect>,
     text_body: Rect,
+    right_margin_rect: Option<Rect>,
     right_fringe_rect: Option<Rect>,
     mode_line_rect: Option<Rect>,
     left_fringe_w: f32,
     right_fringe_w: f32,
+    left_margin_w: f32,
+    right_margin_w: f32,
+    left_margin_cols: usize,
+    right_margin_cols: usize,
+    fringes_outside_margins: bool,
     line_number_width_px: f32,
+    begv_byte: usize,
+    zv_char: usize,
+    zv_byte: usize,
     start_char: usize,
     start_byte: usize,
+    demand_end_byte: usize,
     start_adjusted: bool,
     point_char: usize,
     point_byte: usize,
@@ -2032,6 +2371,7 @@ fn build_frame_palette(
         ascent: 0.0,
         char_width: 0.0,
         raise_px: 0.0,
+        space_width_factor: 1.0,
     };
 
     let mut semantic_hasher = FxHasher::default();
@@ -2077,6 +2417,7 @@ fn build_frame_palette(
         face_font_specs: FxHashMap::default(),
         face_ascii_advances: FxHashMap::default(),
         measured_char_advances: FxHashMap::default(),
+        measured_char_verticals: FxHashMap::default(),
         known_ascii_masks: FxHashMap::default(),
         known_non_ascii: FxHashSet::default(),
     };
@@ -2244,22 +2585,23 @@ fn build_frame_palette(
     }
 }
 
-/// 从 `start_byte` 起按逻辑行数快速估算紧致视口字节需求（避免对 50 万行文件一次拉满过多字节）。
+/// 从 `start_byte` 起按逻辑行数快速估算紧致视口字节需求（严格对齐到 `\n + 1` 或 `zv_byte`，绝不截断单行/多字节字符）。
 fn compute_viewport_demand(
     snap: &BufferSnapshot,
     start_byte: usize,
+    zv_byte: usize,
     target_lines: usize,
 ) -> TreeDemand {
-    let total = snap.total_bytes();
-    let start = start_byte.min(total);
-    if start >= total {
+    let limit = zv_byte.min(snap.total_bytes());
+    let start = start_byte.min(limit);
+    if start >= limit {
         return TreeDemand::ByteRange(EmacsByteRange::new(
-            EmacsBytePos::new(total),
-            EmacsBytePos::new(total),
+            EmacsBytePos::new(limit),
+            EmacsBytePos::new(limit),
         ));
     }
     let max_scan_bytes = (target_lines.saturating_mul(512)).clamp(8192, 65536);
-    let scan_limit = (start + max_scan_bytes).min(total);
+    let scan_limit = (start + max_scan_bytes).min(limit);
     let mut cur = start;
     let mut lines_seen = 0usize;
     while lines_seen < target_lines && cur < scan_limit {
@@ -2269,29 +2611,227 @@ fn compute_viewport_demand(
                 lines_seen += 1;
             }
             None => {
-                cur = scan_limit;
+                // 对齐到该行真正的 `\n + 1`（或 `limit`），避免长行被腰斩。
+                cur = snap.text.next_newline(scan_limit, limit).map_or(limit, |nl| nl + 1);
                 break;
             }
         }
     }
-    let end = cur.max((start + 2048).min(total)).min(total);
+    let min_end = (start + 2048).min(limit);
+    let end = if cur >= min_end {
+        cur.min(limit)
+    } else {
+        snap.text
+            .next_newline(min_end, limit)
+            .map_or(limit, |nl| nl + 1)
+    };
     TreeDemand::ByteRange(EmacsByteRange::new(
         EmacsBytePos::new(start),
         EmacsBytePos::new(end),
     ))
 }
 
-/// 从 `byte_pos` 向前倒退至多 `lines_back` 个逻辑行首。
-fn rewind_lines_from_byte(snap: &BufferSnapshot, byte_pos: usize, lines_back: usize) -> usize {
+/// 扩张视口终点字节并严格对齐至 `\n + 1` 或 `zv_byte`。
+fn expand_viewport_end_aligned(
+    snap: &BufferSnapshot,
+    from_byte: usize,
+    step_bytes: usize,
+    zv_byte: usize,
+) -> usize {
+    let limit = zv_byte.min(snap.total_bytes());
+    let target = from_byte.saturating_add(step_bytes).min(limit);
+    if target >= limit {
+        return limit;
+    }
+    snap.text
+        .next_newline(target, limit)
+        .map_or(limit, |nl| nl + 1)
+}
+
+/// 测量当前已物化块覆盖的可见像素高度，以及首个未测冷块边界（供折叠块自适应扩张使用）。
+fn measure_viewport_coverage(spec: &WindowSpec, out: &WindowEvalOutput) -> (f32, usize, bool) {
+    let tree = &out.body.value.focus.view.tree;
+    let Some((start_leaf_idx, prefix, _)) = seek_start_leaf(tree, spec.start_byte) else {
+        return (0.0, spec.start_byte, false);
+    };
+    let mut block_abs_byte = prefix.buf_bytes;
+    let mut filled_h = 0.0f32;
+    for leaf_idx in start_leaf_idx..tree.len() {
+        let Some(leaf) = tree.get(leaf_idx) else {
+            break;
+        };
+        match leaf {
+            BlockSlot::Measured(block) => {
+                for line in &block.lines {
+                    let line_abs_b0 = block_abs_byte + line.byte_start.saturating_sub(block.base_byte);
+                    let line_abs_b1 = block_abs_byte + line.byte_end.saturating_sub(block.base_byte);
+                    if line_abs_b1 <= spec.start_byte
+                        && !(line_abs_b0 == spec.start_byte && line_abs_b1 == spec.start_byte)
+                    {
+                        continue;
+                    }
+                    if line_abs_b0 >= spec.zv_byte {
+                        return (filled_h, spec.zv_byte, false);
+                    }
+                    filled_h += line.height_px.max(1.0);
+                    if filled_h >= spec.text_body.height {
+                        return (filled_h, line_abs_b1.min(spec.zv_byte), false);
+                    }
+                }
+                block_abs_byte += block.buf_bytes;
+                if block_abs_byte >= spec.zv_byte {
+                    return (filled_h, spec.zv_byte, false);
+                }
+            }
+            BlockSlot::Unmeasured { .. } => {
+                return (filled_h, block_abs_byte.min(spec.zv_byte), true);
+            }
+        }
+    }
+    (filled_h, block_abs_byte.min(spec.zv_byte), false)
+}
+
+/// 从 `byte_pos` 向前倒退至多 `lines_back` 个**可见**逻辑行首（自动跳过折叠 `invisible` 块，避免 `window-start` 落入折叠内部）。
+fn rewind_lines_from_byte_visible(
+    evaluator: &Context,
+    buffer_id: BufferId,
+    snap: &BufferSnapshot,
+    begv_byte: usize,
+    byte_pos: usize,
+    lines_back: usize,
+) -> usize {
+    let min_b = begv_byte.min(snap.total_bytes());
     let mut cur = snap
         .text
-        .prev_newline(byte_pos.min(snap.total_bytes()), 0)
-        .map_or(0, |nl| nl + 1);
-    for _ in 0..lines_back {
-        if cur == 0 {
+        .prev_newline(byte_pos.clamp(min_b, snap.total_bytes()), min_b)
+        .map_or(min_b, |nl| (nl + 1).max(min_b));
+    let Some(buf) = evaluator.edit.buffers.get(buffer_id) else {
+        for _ in 0..lines_back {
+            if cur <= min_b {
+                break;
+            }
+            cur = snap
+                .text
+                .prev_newline(cur - 1, min_b)
+                .map_or(min_b, |nl| (nl + 1).max(min_b));
+        }
+        return cur;
+    };
+    let sym_invisible = Value::symbol("invisible");
+    let has_invis_prop = !buf.text_props_is_empty() && buf.text_props_has_property_anywhere(sym_invisible);
+    let has_overlays = !buf.overlays().is_empty();
+    if !has_invis_prop && !has_overlays {
+        for _ in 0..lines_back {
+            if cur <= min_b {
+                break;
+            }
+            cur = snap
+                .text
+                .prev_newline(cur - 1, min_b)
+                .map_or(min_b, |nl| (nl + 1).max(min_b));
+        }
+        return cur;
+    }
+
+    let invis_spec =
+        visible_display_value(evaluator, buffer_id, intern("buffer-invisibility-spec"))
+            .unwrap_or(Value::T);
+    let is_byte_invisible = |bpos: usize| -> Option<usize> {
+        // 若 `bpos` 落在不可见区间内，返回该不可见区间的起点字节（供 O(1) 跳过整个折叠块）。
+        if has_invis_prop {
+            let cpos = if snap.is_all_ascii() || !snap.is_multibyte() {
+                bpos
+            } else {
+                snap.text.byte_to_char(bpos)
+            };
+            let (val_opt, run_start, _) =
+                buf.get_property_run_at_char_pos(CharPos0::new(cpos), sym_invisible);
+            if let Some(inv_val) = val_opt
+                && !inv_val.is_nil()
+                && !matches!(
+                    neovm_core::emacs_core::invisibility::text_prop_means_invisible(
+                        inv_val, invis_spec
+                    ),
+                    neovm_core::emacs_core::invisibility::Invisibility::Visible
+                )
+            {
+                let rs_b = if snap.is_all_ascii() || !snap.is_multibyte() {
+                    run_start.get()
+                } else {
+                    snap.text.char_to_byte(run_start.get())
+                };
+                return Some(rs_b.max(min_b));
+            }
+        }
+        if has_overlays {
+            let ovs = buf
+                .overlays()
+                .overlays_at_emacs_byte_pos(EmacsBytePos::new(bpos));
+            let mut earliest: Option<usize> = None;
+            for ov in ovs {
+                if let Some(inv_val) = buf.overlays().overlay_get_named(ov, sym_invisible)
+                    && !inv_val.is_nil()
+                    && !matches!(
+                        neovm_core::emacs_core::invisibility::text_prop_means_invisible(
+                            inv_val, invis_spec
+                        ),
+                        neovm_core::emacs_core::invisibility::Invisibility::Visible
+                    )
+                    && let Some(s) = buf.overlays().overlay_start_emacs_byte_pos(ov)
+                    && let Some(e) = buf.overlays().overlay_end_emacs_byte_pos(ov)
+                    && s.get() < e.get()
+                    && bpos >= s.get()
+                    && bpos < e.get()
+                {
+                    let sb = s.get().max(min_b);
+                    earliest = Some(earliest.map_or(sb, |prev| prev.min(sb)));
+                }
+            }
+            if earliest.is_some() {
+                return earliest;
+            }
+        }
+        None
+    };
+
+    // 若初始 `cur` 就陷在折叠块内部，先跳出到折叠块所在可见行的行首
+    let mut guard = 0usize;
+    while cur > min_b && guard < 128 {
+        guard += 1;
+        if let Some(inv_start) = is_byte_invisible(cur) {
+            cur = snap
+                .text
+                .prev_newline(inv_start, min_b)
+                .map_or(min_b, |nl| (nl + 1).max(min_b));
+        } else {
             break;
         }
-        cur = snap.text.prev_newline(cur - 1, 0).map_or(0, |nl| nl + 1);
+    }
+
+    let mut counted = 0usize;
+    while counted < lines_back && cur > min_b && guard < 512 {
+        guard += 1;
+        let prev_line = snap
+            .text
+            .prev_newline(cur - 1, min_b)
+            .map_or(min_b, |nl| (nl + 1).max(min_b));
+        if let Some(inv_start) = is_byte_invisible(prev_line) {
+            let escaped = snap
+                .text
+                .prev_newline(inv_start, min_b)
+                .map_or(min_b, |nl| (nl + 1).max(min_b));
+            if escaped >= cur {
+                break;
+            }
+            cur = escaped;
+            // 折叠块跨过的隐藏行不计入可见行数，仅在到达可见行头时计 1 行
+            if is_byte_invisible(cur).is_none() {
+                counted += 1;
+            }
+        } else {
+            cur = prev_line;
+            counted += 1;
+        }
     }
     cur
 }
@@ -2339,6 +2879,11 @@ fn point_is_below_viewport(spec: &WindowSpec, out: &WindowEvalOutput, line_h: f3
                 && !(line_abs_b0 == spec.start_byte && line_abs_b1 == spec.start_byte)
             {
                 continue;
+            }
+            if line_abs_b0 >= spec.zv_byte
+                && !(line_abs_b0 == spec.zv_byte && line_abs_b1 == spec.zv_byte)
+            {
+                break 'outer;
             }
             let row_h = line.height_px.max(1.0);
             if cur_y >= body_bottom {

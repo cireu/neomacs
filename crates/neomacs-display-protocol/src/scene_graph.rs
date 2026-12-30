@@ -2532,6 +2532,19 @@ fn find_covered_glyph_in_scene(scene: &FrameScene, c: &WindowCursor) -> Option<S
             return Some(g.clone());
         }
     }
+    // 直出 Scene IR 路径的 `text_glyphs` 跳过空格且按字形顺序编号 `slot_id.col`，
+    // 而光标的 `slot_id.col` 按像素列估算；此时直接按帧全局坐标 `(c.x, c.y)` 回退匹配被覆盖字形
+    // （`RowSceneNode::from_local_subscene` 已将 `row.primitives.text_glyphs` 平移至帧全局坐标）。
+    for row in win.body_rows.iter().chain(win.chrome_rows.iter()) {
+        if c.y + 0.5 < row.bounds.y || c.y >= row.bounds.bottom() - 0.5 {
+            continue;
+        }
+        if let Some(g) = row.primitives.text_glyphs.iter().find(|g| {
+            (g.x - c.x).abs() < 1.5 || (c.x >= g.x - 0.5 && c.x < g.x + g.width - 0.5)
+        }) {
+            return Some(g.clone());
+        }
+    }
     None
 }
 

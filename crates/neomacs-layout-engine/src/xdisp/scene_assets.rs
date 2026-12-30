@@ -89,6 +89,8 @@ pub(crate) struct FrameFaceRegistry {
     pub(crate) face_ascii_advances: FxHashMap<FaceId, [f32; 128]>,
     /// 跨帧持久化的 `(FaceId, char) -> advance_px` 实测缓存（稳态帧零重复测字）。
     pub(crate) measured_char_advances: FxHashMap<(FaceId, char), f32>,
+    /// 跨帧持久化的非 ASCII 回退字形垂直度量 `(FaceId, char) -> Option<(ascent, descent)>`。
+    pub(crate) measured_char_verticals: FxHashMap<(FaceId, char), Option<(f32, f32)>>,
     /// 已全部登记过 ASCII 字符位掩码的 Face。
     pub(crate) known_ascii_masks: FxHashMap<FaceId, [u64; 2]>,
     pub(crate) known_non_ascii: FxHashSet<(FaceId, char)>,
@@ -221,6 +223,7 @@ impl FrameFaceRegistry {
             ascent: if differs { asc } else { 0.0 },
             char_width: if differs { cw } else { 0.0 },
             raise_px: 0.0,
+            space_width_factor: 1.0,
         }
     }
 
@@ -324,6 +327,65 @@ impl FrameFaceRegistry {
         adv
     }
 
+    /// 按需实测单个非 ASCII `(FaceId, char)` 回退字体的垂直度量 `(ascent, descent)`（跨帧缓存 O(1) 命中）。
+    pub(crate) fn measure_char_vertical(
+        &mut self,
+        face_id: FaceId,
+        ch: char,
+        font_metrics: &mut FontMetricsService,
+    ) -> Option<(f32, f32)> {
+        if (ch as u32) < 128 {
+            return None;
+        }
+        if let Some(&hit) = self.measured_char_verticals.get(&(face_id, ch)) {
+            return hit;
+        }
+        let (family, weight, italic, fsize, base_asc, base_lh) = self
+            .face_font_specs
+            .get(&face_id)
+            .map(|s| {
+                (
+                    Arc::clone(&s.family),
+                    s.weight,
+                    s.italic,
+                    s.font_size,
+                    s.ascent,
+                    s.line_height,
+                )
+            })
+            .unwrap_or_else(|| {
+                let fam = if self.default_resolved.font_family.is_empty() {
+                    Arc::from("monospace")
+                } else {
+                    Arc::from(self.default_resolved.font_family.as_ref())
+                };
+                (
+                    fam,
+                    self.default_resolved.font_weight,
+                    self.default_resolved.font_slant.is_italic(),
+                    self.palette.font_size,
+                    self.palette.ascent,
+                    self.palette.line_height,
+                )
+            });
+        let selection = RealizedFaceFontSelection::new(&family, weight, italic, fsize);
+        let vert = font_metrics
+            .vertical_metrics_for_realized_face_char(ch, selection)
+            .and_then(|vm| {
+                let asc = vm.ascent.max(1.0);
+                let desc = (vm.line_height - asc).max(vm.descent).max(1.0);
+                let base_desc = (base_lh - base_asc).max(1.0);
+                // 仅当回退字体确实比基础行盒更高时记录，避免无谓增大资产表与哈希
+                if asc > base_asc + 0.25 || desc > base_desc + 0.25 {
+                    Some((asc, desc))
+                } else {
+                    None
+                }
+            });
+        self.measured_char_verticals.insert((face_id, ch), vert);
+        vert
+    }
+
     /// 当有新动态 Face 注册时，增量补齐主字体到 `ResolvedFontTable`。
     pub(crate) fn flush_new_primary_fonts(&mut self, font_metrics: &mut FontMetricsService) {
         realize_face_map_primary_fonts(&mut self.faces, &mut self.fonts, font_metrics);
@@ -389,11 +451,16 @@ pub(crate) fn collect_window_render_assets(
     window_id: WindowId,
     buffer_id: BufferId,
     snap: &BufferSnapshot,
+    begv_byte: usize,
+    zv_byte: usize,
     start_byte: usize,
     demand_end_byte: usize,
     text_body: Rect,
     left_fringe_w: f32,
     right_fringe_w: f32,
+    left_margin_w: f32,
+    right_margin_w: f32,
+    fringes_outside_margins: bool,
     point_byte: usize,
     image_scale_env: ImageScaleEnvironment,
     frame_window_system: Option<String>,
@@ -404,8 +471,10 @@ pub(crate) fn collect_window_render_assets(
 ) -> Option<Arc<WindowRenderAssets>> {
     let buf = evaluator.edit.buffers.get(buffer_id)?;
     let total_bytes = snap.total_bytes();
-    let start_b = start_byte.min(total_bytes);
-    let end_b = demand_end_byte.min(total_bytes).max(start_b);
+    let begv_b = begv_byte.min(total_bytes);
+    let zv_b = zv_byte.min(total_bytes).max(begv_b);
+    let start_b = start_byte.clamp(begv_b, zv_b);
+    let end_b = demand_end_byte.clamp(start_b, zv_b);
 
     // 1. 行号配置检测（display-line-numbers）
     let lnum_sym = intern("display-line-numbers");
@@ -418,7 +487,7 @@ pub(crate) fn collect_window_render_assets(
         })
         .unwrap_or(0u8);
     let line_numbers_cfg = if lnum_mode_code != 0 {
-        let total_lines = snap.text.count_newlines(0, total_bytes) + 1;
+        let total_lines = snap.text.count_newlines(begv_b, zv_b) + 1;
         let digits = decimal_digits(total_lines).max(2);
         let min_width =
             visible_display_value(evaluator, buffer_id, intern("display-line-numbers-width"))
@@ -428,7 +497,7 @@ pub(crate) fn collect_window_render_assets(
         let cols = (digits.max(min_width) + 2).max(4);
         let char_w = registry.palette.char_width.max(1.0);
         let width_px = (cols as f32) * char_w;
-        let current_line = snap.text.count_newlines(0, point_byte.min(total_bytes)) + 1;
+        let current_line = snap.text.count_newlines(0, point_byte.min(zv_b)) + 1;
         Some(LineNumberConfig {
             mode: lnum_mode_code,
             width_px,
@@ -590,6 +659,17 @@ pub(crate) fn collect_window_render_assets(
     let platform_colors = resolver.platform_colors_arc();
 
     let lnum_w = line_numbers_cfg.map_or(0.0, |c| c.width_px) as f64;
+    let text_area_left = (left_fringe_w + left_margin_w) as f64;
+    let left_margin_left = if fringes_outside_margins {
+        left_fringe_w as f64
+    } else {
+        0.0
+    };
+    let right_margin_left = if fringes_outside_margins {
+        text_area_left + text_body.width as f64
+    } else {
+        text_area_left + text_body.width as f64 + right_fringe_w as f64
+    };
     let base_pctx = PixelCalcContext {
         frame_column_width: registry.palette.char_width as f64,
         frame_line_height: registry.palette.line_height as f64,
@@ -597,16 +677,16 @@ pub(crate) fn collect_window_render_assets(
         frame_res_y: 96.0,
         face_font_height: registry.palette.line_height as f64,
         face_font_width: registry.palette.char_width as f64,
-        text_area_left: left_fringe_w as f64,
-        text_area_right: (left_fringe_w + text_body.width) as f64,
+        text_area_left,
+        text_area_right: text_area_left + text_body.width as f64,
         text_area_width: text_body.width as f64,
-        left_margin_left: left_fringe_w as f64,
-        left_margin_width: 0.0,
-        right_margin_left: (left_fringe_w + text_body.width) as f64,
-        right_margin_width: 0.0,
+        left_margin_left,
+        left_margin_width: left_margin_w as f64,
+        right_margin_left,
+        right_margin_width: right_margin_w as f64,
         left_fringe_width: left_fringe_w as f64,
         right_fringe_width: right_fringe_w as f64,
-        fringes_outside_margins: true,
+        fringes_outside_margins,
         scroll_bar_width: 0.0,
         scroll_bar_on_left: false,
         line_number_pixel_width: lnum_w,
@@ -682,7 +762,8 @@ pub(crate) fn collect_window_render_assets(
         // GNU 规则：priority 升序（叠加时后者优先）；同位置 before/after 按 priority 排列
         sorted_ovs.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.1.cmp(&b.1)).then_with(|| b.2.cmp(&a.2)));
 
-        for (ov, ov_start, ov_end, _prio) in sorted_ovs {
+        for (ov_order, (ov, ov_start, ov_end, prio)) in sorted_ovs.into_iter().enumerate() {
+            let ov_order = ov_order as u32;
             let is_zero_width = ov_start == ov_end;
             let direct_face = buf.overlays().overlay_get_named(ov, sym_face);
             let cat_face = if direct_face.is_none_or(|v| v.is_nil()) {
@@ -732,6 +813,9 @@ pub(crate) fn collect_window_render_assets(
                     assets.extra_byte_faces.push(ByteRangeStyle {
                         start_byte: ov_start.max(start_b),
                         end_byte: ov_end.min(end_b),
+                        is_overlay: true,
+                        priority: prio,
+                        order: ov_order,
                         style: st,
                     });
                 }
@@ -809,6 +893,9 @@ pub(crate) fn collect_window_render_assets(
             }
 
             if !is_zero_width {
+                // 注意：显式空串 `""` 也必须入表（`segments` 为空），以允许高优先级 overlay
+                //（如 `agent-shell-chat-mode` priority=100 `me-label` 的 `line-prefix ""`）
+                // 正确屏蔽外层低优先级 overlay 的 `"  "` 缩进！
                 if let Some(lp) =
                     overlay_prop_with_category(evaluator, buf, ov, sym_line_prefix, sym_category)
                         .filter(|v| !v.is_nil())
@@ -821,10 +908,15 @@ pub(crate) fn collect_window_render_assets(
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    if !segs.is_empty() {
+                    let r_start = ov_start.max(start_b);
+                    let r_end = ov_end.min(end_b);
+                    if r_start < r_end && (!segs.is_empty() || lp.is_string()) {
                         assets.line_prefixes.push(ByteRangeSegments {
-                            start_byte: ov_start.max(start_b),
-                            end_byte: ov_end.min(end_b),
+                            start_byte: r_start,
+                            end_byte: r_end,
+                            is_overlay: true,
+                            priority: prio,
+                            order: ov_order,
                             segments: Arc::from(segs),
                         });
                     }
@@ -841,10 +933,15 @@ pub(crate) fn collect_window_render_assets(
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    if !segs.is_empty() {
+                    let r_start = ov_start.max(start_b);
+                    let r_end = ov_end.min(end_b);
+                    if r_start < r_end && (!segs.is_empty() || wp.is_string()) {
                         assets.wrap_prefixes.push(ByteRangeSegments {
-                            start_byte: ov_start.max(start_b),
-                            end_byte: ov_end.min(end_b),
+                            start_byte: r_start,
+                            end_byte: r_end,
+                            is_overlay: true,
+                            priority: prio,
+                            order: ov_order,
                             segments: Arc::from(segs),
                         });
                     }
@@ -979,6 +1076,9 @@ pub(crate) fn collect_window_render_assets(
                     assets.extra_byte_faces.push(ByteRangeStyle {
                         start_byte: char_to_byte(c),
                         end_byte: char_to_byte(r_end),
+                        is_overlay: false,
+                        priority: (i64::MIN, i64::MIN),
+                        order: 0,
                         style: st,
                     });
                 }
@@ -1006,10 +1106,13 @@ pub(crate) fn collect_window_render_assets(
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    if !segs.is_empty() {
+                    if !segs.is_empty() || lp.is_string() {
                         assets.line_prefixes.push(ByteRangeSegments {
                             start_byte: char_to_byte(c),
                             end_byte: char_to_byte(r_end),
+                            is_overlay: false,
+                            priority: (i64::MIN, i64::MIN),
+                            order: 0,
                             segments: Arc::from(segs),
                         });
                     }
@@ -1038,10 +1141,13 @@ pub(crate) fn collect_window_render_assets(
                         &default_face_clone,
                         &mut newly_registered_faces,
                     );
-                    if !segs.is_empty() {
+                    if !segs.is_empty() || wp.is_string() {
                         assets.wrap_prefixes.push(ByteRangeSegments {
                             start_byte: char_to_byte(c),
                             end_byte: char_to_byte(r_end),
+                            is_overlay: false,
+                            priority: (i64::MIN, i64::MIN),
+                            order: 0,
                             segments: Arc::from(segs),
                         });
                     }
@@ -1077,6 +1183,9 @@ pub(crate) fn collect_window_render_assets(
                             assets.extra_byte_faces.push(ByteRangeStyle {
                                 start_byte: char_to_byte(c),
                                 end_byte: char_to_byte(r_end),
+                                is_overlay: false,
+                                priority: (i64::MIN, i64::MIN),
+                                order: 0,
                                 style: st,
                             });
                         }
@@ -1250,6 +1359,9 @@ pub(crate) fn collect_window_render_assets(
     for &(fid, ch) in &needed_char_pairs {
         let adv = registry.measure_char_advance(fid, ch, font_metrics);
         assets.char_advances.insert((fid, ch), adv);
+        if let Some(vert) = registry.measure_char_vertical(fid, ch, font_metrics) {
+            assets.char_verticals.insert((fid, ch), vert);
+        }
     }
     for &fid in &active_face_ids {
         if let Some(tbl) = registry.face_ascii_advances.get(&fid) {
@@ -1266,6 +1378,7 @@ pub(crate) fn collect_window_render_assets(
         && assets.line_prefixes.is_empty()
         && assets.wrap_prefixes.is_empty()
         && assets.char_advances.is_empty()
+        && assets.char_verticals.is_empty()
         && assets.face_ascii_advances.is_empty()
         && assets.line_numbers.is_none()
     {
@@ -1516,7 +1629,11 @@ pub(crate) fn resolve_display_value(
                 false,
                 depth + 1,
             );
-            Some(ResolvedDisplayItem::String(Arc::from(segs)))
+            if segs.is_empty() {
+                Some(ResolvedDisplayItem::Empty)
+            } else {
+                Some(ResolvedDisplayItem::String(Arc::from(segs)))
+            }
         }
         Some(DisplayReplacementProperty::Stretch(parsed_space)) => {
             let spec = resolve_parsed_space(
@@ -2059,16 +2176,25 @@ fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
     for r in &assets.extra_byte_faces {
         r.start_byte.hash(&mut h);
         r.end_byte.hash(&mut h);
+        r.is_overlay.hash(&mut h);
+        r.priority.hash(&mut h);
+        r.order.hash(&mut h);
         hash_style_entry(&r.style, &mut h);
     }
     for r in &assets.line_prefixes {
         r.start_byte.hash(&mut h);
         r.end_byte.hash(&mut h);
+        r.is_overlay.hash(&mut h);
+        r.priority.hash(&mut h);
+        r.order.hash(&mut h);
         hash_rich_segments(&r.segments, &mut h);
     }
     for r in &assets.wrap_prefixes {
         r.start_byte.hash(&mut h);
         r.end_byte.hash(&mut h);
+        r.is_overlay.hash(&mut h);
+        r.priority.hash(&mut h);
+        r.order.hash(&mut h);
         hash_rich_segments(&r.segments, &mut h);
     }
     let mut adv_keys: Vec<(FaceId, char)> = assets.char_advances.keys().copied().collect();
@@ -2077,6 +2203,15 @@ fn compute_assets_semantic_hash(assets: &WindowRenderAssets) -> u64 {
         k.0.get().hash(&mut h);
         (k.1 as u32).hash(&mut h);
         assets.char_advances[&k].to_bits().hash(&mut h);
+    }
+    let mut vert_keys: Vec<(FaceId, char)> = assets.char_verticals.keys().copied().collect();
+    vert_keys.sort_unstable_by_key(|&(fid, ch)| (fid.get(), ch as u32));
+    for k in vert_keys {
+        k.0.get().hash(&mut h);
+        (k.1 as u32).hash(&mut h);
+        let (a, d) = assets.char_verticals[&k];
+        a.to_bits().hash(&mut h);
+        d.to_bits().hash(&mut h);
     }
     if let Some(lnum) = assets.line_numbers {
         lnum.mode.hash(&mut h);

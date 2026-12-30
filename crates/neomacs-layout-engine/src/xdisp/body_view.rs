@@ -75,6 +75,8 @@ pub struct BodyStyleEntry {
     pub char_width: f32,
     /// 垂直基线偏移（正值上移、负值下移，支持 `(raise F)`）。
     pub raise_px: f32,
+    /// 空格宽度缩放因子（支持 `(space-width F)`；默认 `1.0`）。
+    pub space_width_factor: f32,
 }
 
 impl Default for BodyStyleEntry {
@@ -100,6 +102,7 @@ impl Default for BodyStyleEntry {
             ascent: 0.0,
             char_width: 0.0,
             raise_px: 0.0,
+            space_width_factor: 1.0,
         }
     }
 }
@@ -193,14 +196,20 @@ pub struct InvisibleByteRange {
 pub struct ByteRangeStyle {
     pub start_byte: usize,
     pub end_byte: usize,
+    pub is_overlay: bool,
+    pub priority: (i64, i64),
+    pub order: u32,
     pub style: BodyStyleEntry,
 }
 
-/// 字节区间前缀段（用于 `line-prefix` / `wrap-prefix`）。
+/// 字节区间前缀段（用于 `line-prefix` / `wrap-prefix`，保留显式 `""` 空串覆盖与 GNU 优先级）。
 #[derive(Clone, Debug)]
 pub struct ByteRangeSegments {
     pub start_byte: usize,
     pub end_byte: usize,
+    pub is_overlay: bool,
+    pub priority: (i64, i64),
+    pub order: u32,
     pub segments: Arc<[RichSegment]>,
 }
 
@@ -238,6 +247,8 @@ pub struct WindowRenderAssets {
     pub wrap_prefixes: Vec<ByteRangeSegments>,
     /// 经 `FontMetricsService` 实测的 `(FaceId, char) -> advance_px`（精确对齐 CJK/框线/Nerd Font/Emoji）。
     pub char_advances: FxHashMap<(FaceId, char), f32>,
+    /// 经 `FontMetricsService` 实测的非 ASCII 回退字形垂直度量 `(FaceId, char) -> (ascent, descent)`。
+    pub char_verticals: FxHashMap<(FaceId, char), (f32, f32)>,
     /// 非默认字体/字号 Face 的 ASCII 0..128 实测字宽表。
     pub face_ascii_advances: FxHashMap<FaceId, [f32; 128]>,
     /// 可选行号槽配置（`display-line-numbers`）。
@@ -253,13 +264,20 @@ impl WindowRenderAssets {
         let idx = self
             .extra_byte_faces
             .partition_point(|r| r.start_byte <= byte_pos);
-        if idx > 0 {
-            let r = &self.extra_byte_faces[idx - 1];
+        let mut best: Option<&ByteRangeStyle> = None;
+        for r in &self.extra_byte_faces[..idx] {
             if byte_pos < r.end_byte {
-                return Some(r.style);
+                let better = match best {
+                    None => true,
+                    Some(prev) => (r.is_overlay, r.priority, r.order)
+                        >= (prev.is_overlay, prev.priority, prev.order),
+                };
+                if better {
+                    best = Some(r);
+                }
             }
         }
-        None
+        best.map(|r| r.style)
     }
 
     #[inline]
@@ -296,13 +314,21 @@ fn find_byte_segments(table: &[ByteRangeSegments], byte_pos: usize) -> Option<&[
         return None;
     }
     let idx = table.partition_point(|r| r.start_byte <= byte_pos);
-    if idx > 0 {
-        let r = &table[idx - 1];
+    let mut best: Option<&ByteRangeSegments> = None;
+    for r in &table[..idx] {
         if byte_pos < r.end_byte {
-            return Some(&r.segments);
+            let better = match best {
+                None => true,
+                Some(prev) => (r.is_overlay, r.priority, r.order)
+                    >= (prev.is_overlay, prev.priority, prev.order),
+            };
+            if better {
+                best = Some(r);
+            }
         }
     }
-    None
+    // 最高优先级条目若为显式空串 `""`（`segments.is_empty()`），代表取消外层前缀，直接返回 None。
+    best.and_then(|r| (!r.segments.is_empty()).then_some(r.segments.as_ref()))
 }
 
 /// 跨线程只读字体度量与 Face 调色板快照（按帧/主题变化构建一次，零 GC 根、`Send + Sync`）。
@@ -459,6 +485,11 @@ pub fn merge_body_style(base: BodyStyleEntry, top: BodyStyleEntry) -> BodyStyleE
             base.char_width
         },
         raise_px: base.raise_px + top.raise_px,
+        space_width_factor: if (top.space_width_factor - 1.0).abs() > 0.001 {
+            base.space_width_factor * top.space_width_factor
+        } else {
+            base.space_width_factor
+        },
     }
 }
 
@@ -470,25 +501,53 @@ fn measure_char_advance(
     ch: char,
 ) -> f32 {
     let cp = ch as u32;
-    if let Some(a) = assets {
+    let base = if let Some(a) = assets {
         if cp < 128 {
             if let Some(tbl) = a.face_ascii_advances.get(&style.face_id) {
-                return tbl[cp as usize];
+                Some(tbl[cp as usize])
+            } else {
+                None
             }
-        } else if let Some(&w) = a.char_advances.get(&(style.face_id, ch)) {
-            return w;
+        } else {
+            a.char_advances.get(&(style.face_id, ch)).copied()
         }
-    }
-    let scale = if style.font_size > 0.0 && (style.font_size - palette.font_size).abs() > 0.25 {
-        style.font_size / palette.font_size.max(1.0)
     } else {
-        1.0
+        None
     };
-    if cp < 128 {
-        palette.ascii_advances[cp as usize] * scale
+    let raw = match base {
+        Some(w) => w,
+        None => {
+            let scale = if style.font_size > 0.0 && (style.font_size - palette.font_size).abs() > 0.25
+            {
+                style.font_size / palette.font_size.max(1.0)
+            } else {
+                1.0
+            };
+            if cp < 128 {
+                palette.ascii_advances[cp as usize] * scale
+            } else {
+                palette.char_advance(ch) * scale
+            }
+        }
+    };
+    if ch == ' ' && style.space_width_factor > 0.0 && (style.space_width_factor - 1.0).abs() > 0.001
+    {
+        (raw * style.space_width_factor).max(0.0)
     } else {
-        palette.char_advance(ch) * scale
+        raw
     }
+}
+
+#[inline]
+fn lookup_char_vertical_metrics(
+    assets: Option<&WindowRenderAssets>,
+    face_id: FaceId,
+    ch: char,
+) -> Option<(f32, f32)> {
+    if (ch as u32) < 128 {
+        return None;
+    }
+    assets.and_then(|a| a.char_verticals.get(&(face_id, ch)).copied())
 }
 
 #[inline]
@@ -549,6 +608,21 @@ fn is_wide_unicode(ch: char) -> bool {
     )
 }
 
+/// 行内字符或显示替换区间的定位锚点（供 O(log L) 精确光标定位与鼠标点击反查）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowCharAnchor {
+    /// 相对 `BodyVisualLine::char_start` 的起始字符偏移（含）。
+    pub rel_start: u32,
+    /// 相对 `BodyVisualLine::char_start` 的结束字符偏移（不含；普通单字符为 `rel_start + 1`）。
+    pub rel_end: u32,
+    /// 锚点在行内的左边界 X 像素坐标。
+    pub x: f32,
+    /// 光标恰好落在 `rel_start` 时的光标宽度。
+    pub cursor_w: f32,
+    /// 锚点可视区域的右边界 X 像素坐标（普通字符为 `x + cursor_w`；多字 display 替换串为串尾 X）。
+    pub end_x: f32,
+}
+
 /// 单个已排版视觉行的纯值 Scene IR 布局结果（无 GC 句柄，内置局部坐标 `Arc<SubScene>` 直通 GPU）。
 #[derive(Clone, Debug)]
 pub struct BodyVisualLine {
@@ -557,6 +631,8 @@ pub struct BodyVisualLine {
     pub char_start: usize,
     pub char_end: usize,
     pub width_px: f32,
+    /// 本行正文内容起始 X（跳过行号槽与 `line-prefix`/`wrap-prefix` 之后，避免光标回退落入 `x = 0`）。
+    pub content_start_x: f32,
     pub height_px: f32,
     pub ascent_px: f32,
     pub wrapped: bool,
@@ -569,8 +645,8 @@ pub struct BodyVisualLine {
     pub local_primitives: Arc<RowPrimitives>,
     /// 在 Rayon worker 中预构建好的不可变局部 `Arc<SubScene>`（帧组装零重建直挂 `RowSceneNode`）。
     pub sub_scene: Arc<SubScene>,
-    /// 逐字符相对定位锚点 `(char_offset_from_char_start, x_px, advance_px)`，供 O(log L) 精确光标与鼠标命中。
-    pub char_anchors: Arc<[(u32, f32, f32)]>,
+    /// 逐字符/替换区间相对定位锚点，供 O(log L) 精确光标与鼠标命中。
+    pub char_anchors: Arc<[RowCharAnchor]>,
     /// 本视觉行内出现的活跃动图 ID（供组装器汇总至 `FrameScene::active_dynamic_surfaces.animated_images`）。
     pub animated_images: SmallVec<[ImageId; 2]>,
 }
@@ -584,21 +660,28 @@ impl BodyVisualLine {
             return None;
         }
         let target = rel_char as u32;
-        if let Ok(idx) = self.char_anchors.binary_search_by_key(&target, |&(off, _, _)| off) {
-            let (_, x, w) = self.char_anchors[idx];
-            return Some((x, w.max(default_char_w * 0.5)));
+        let pos = self.char_anchors.partition_point(|a| a.rel_start <= target);
+        if pos > 0 {
+            let a = &self.char_anchors[pos - 1];
+            if target == a.rel_start {
+                return Some((a.x, a.cursor_w.max(default_char_w * 0.5)));
+            }
+            if target < a.rel_end {
+                // 光标落在多字符 `display` 替换区间内部：遵循 GNU `set_cursor_from_row` 契约，
+                // 停在替换串/图元右边界 `end_x`（零宽替换时 `end_x == x`）。
+                return Some((a.end_x, default_char_w));
+            }
         }
         // 位于行尾换行符或 EOB 处
         if rel_char == row_chars || (self.ends_at_newline && rel_char + 1 == row_chars) {
             return Some((self.width_px, default_char_w));
         }
-        // 落在锚点之间（如折叠/不可见/截断区域）：回退到前驱锚点右边界
-        let pos = self.char_anchors.partition_point(|&(off, _, _)| off < target);
+        // 落在锚点之间（如折叠/不可见/截断区域）：回退到前驱锚点右边界或正文起始 X（绝不落入行号槽/前缀）
         if pos > 0 {
-            let (_, x, w) = self.char_anchors[pos - 1];
-            Some((x + w, default_char_w))
+            let a = &self.char_anchors[pos - 1];
+            Some((a.end_x, default_char_w))
         } else {
-            Some((0.0, default_char_w))
+            Some((self.content_start_x, default_char_w))
         }
     }
 
@@ -614,12 +697,12 @@ impl BodyVisualLine {
     /// 按行局部 X 像素坐标反查对应的 0-based `charpos`（供鼠标点击命中测试）。
     #[inline]
     pub fn charpos_at_x(&self, local_x: f32) -> usize {
-        if self.char_anchors.is_empty() || local_x <= 0.0 {
+        if self.char_anchors.is_empty() || local_x <= self.content_start_x {
             return self.char_start;
         }
-        for &(off, x, w) in self.char_anchors.iter() {
-            if local_x < x + w {
-                return self.char_start + off as usize;
+        for a in self.char_anchors.iter() {
+            if local_x < a.end_x {
+                return self.char_start + a.rel_start as usize;
             }
         }
         if self.ends_at_newline && self.char_end > self.char_start {
@@ -803,6 +886,8 @@ pub struct BodyLayoutContext {
     pub char_width_px_bits: u32,
     pub line_height_px_bits: u32,
     pub wrap_mode: LineWrapMode,
+    /// `word-wrap-by-category` 开关（开启时允许在 CJK 宽字符边界折行）。
+    pub word_wrap_by_category: bool,
     pub tab_width: u16,
     pub font_epoch: u64,
     pub display_vars_hash: u64,
@@ -822,6 +907,7 @@ impl PartialEq for BodyLayoutContext {
             && self.char_width_px_bits == other.char_width_px_bits
             && self.line_height_px_bits == other.line_height_px_bits
             && self.wrap_mode == other.wrap_mode
+            && self.word_wrap_by_category == other.word_wrap_by_category
             && self.tab_width == other.tab_width
             && self.font_epoch == other.font_epoch
             && self.display_vars_hash == other.display_vars_hash
@@ -844,6 +930,7 @@ impl Default for BodyLayoutContext {
             char_width_px_bits: 8.0f32.to_bits(),
             line_height_px_bits: 16.0f32.to_bits(),
             wrap_mode: LineWrapMode::WindowWrap,
+            word_wrap_by_category: false,
             tab_width: 8,
             font_epoch: 1,
             display_vars_hash: 0,
@@ -1015,6 +1102,62 @@ impl TreeBlockModel for BodyBlockModel {
         EmacsByteRange::new(EmacsBytePos::new(line_start), EmacsBytePos::new(line_end))
     }
 
+    fn align_chunk_end(
+        snap: &Self::Snapshot,
+        ctx: &Self::Context,
+        start: usize,
+        _target_end: usize,
+        limit: usize,
+    ) -> usize {
+        let lim = limit.min(snap.total_bytes());
+        // 采用全局 2KiB 网格点再吸附至 `\n + 1`：既绝不把逻辑行或 UTF-8 多字节字符拦腰斩断，
+        // 又保证视口按任意行数滚动时，重合区间切出的块键 100% 一致（FlightScope 零双发复用）。
+        let mut target = ((start / Self::CHUNK_BYTES) + 1).saturating_mul(Self::CHUNK_BYTES);
+        if target >= lim {
+            return lim;
+        }
+        // 若目标切点落在折叠 `invisible` 区间内部，直接跨过该折叠区间终点并从 `inv.end_byte`
+        // 起向后吸纳完整可见行尾（折叠末尾的 `\n` 不可见，不可停在 `inv.end_byte - 1` 拆断省略号行）！
+        let mut search_from = target.saturating_sub(1);
+        if let Some(assets) = ctx.assets.as_deref()
+            && let Some((_, inv)) = assets.find_invisible_range(target)
+        {
+            target = inv.end_byte.min(lim);
+            if target >= lim {
+                return lim;
+            }
+            search_from = target;
+        }
+        if let Some(nl) = snap.text.next_newline(search_from, lim) {
+            let after_nl = nl + 1;
+            if after_nl > start && after_nl <= lim {
+                return after_nl;
+            }
+        }
+        // 若 `[target - 1, lim)` 内没有换行，回退寻找 `(start, target]` 内最近的换行。
+        if let Some(nl) = snap.text.prev_newline(target, start) {
+            let after_nl = nl + 1;
+            if after_nl > start && after_nl <= lim {
+                return after_nl;
+            }
+        }
+        // 单行本身超过 CHUNK_BYTES 且无换行：至少保证绝不切在 UTF-8 续字节（0x80..0xBF）中间。
+        if snap.is_multibyte() && !snap.is_all_ascii() {
+            let mut probe = Vec::with_capacity(8);
+            let probe_end = (target + 8).min(lim);
+            snap.text.copy_byte_range(target, probe_end, &mut probe);
+            let mut off = 0usize;
+            while off < probe.len() && (probe[off] & 0xC0) == 0x80 {
+                off += 1;
+            }
+            let aligned = target + off;
+            if aligned > start && aligned <= lim {
+                return aligned;
+            }
+        }
+        target.clamp(start + 1, lim)
+    }
+
     /// 每线程（主线程与各 Rayon worker 线程）各自持有一份持久化 `BodyWorkerScratch`，
     /// 让 `LineLayoutCache` 与 `RunCache` 真正跨块跨帧零锁复用，避免每次块排版新建哈希表。
     #[inline]
@@ -1118,6 +1261,7 @@ impl TreeBlockModel for BodyBlockModel {
             byte_start: usize,
             char_start: usize,
             x: f32,
+            content_start_x: f32,
             row_ascent: f32,
             row_descent: f32,
             has_normal_glyph: bool,
@@ -1129,7 +1273,7 @@ impl TreeBlockModel for BodyBlockModel {
             prims: RowPrimitives,
             /// 与 `prims.decorations` 等长：0=underline, 1=strike-through, 2=overline，供 finish 时按最终基线对齐。
             deco_kinds: Vec<u8>,
-            anchors: Vec<(u32, f32, f32)>,
+            anchors: Vec<RowCharAnchor>,
             animated_images: SmallVec<[ImageId; 2]>,
             bg_run: Option<(f32, f32, Color)>,
             box_run: Option<(f32, f32, Color, f32)>,
@@ -1148,6 +1292,7 @@ impl TreeBlockModel for BodyBlockModel {
                     byte_start,
                     char_start,
                     x: 0.0,
+                    content_start_x: 0.0,
                     row_ascent: 0.0,
                     row_descent: 0.0,
                     has_normal_glyph: false,
@@ -1229,7 +1374,17 @@ impl TreeBlockModel for BodyBlockModel {
                         kind: QuadKind::RoundedBox,
                         wave_params: [0.0; 3],
                     });
-                    (4u8, x0.to_bits(), x1.to_bits(), bc.r.to_bits()).hash(&mut self.hasher);
+                    (
+                        4u8,
+                        x0.to_bits(),
+                        x1.to_bits(),
+                        bc.r.to_bits(),
+                        bc.g.to_bits(),
+                        bc.b.to_bits(),
+                        bc.a.to_bits(),
+                        bw.to_bits(),
+                    )
+                        .hash(&mut self.hasher);
                 }
             }
 
@@ -1248,7 +1403,17 @@ impl TreeBlockModel for BodyBlockModel {
                         clip_rect: None,
                     });
                     self.deco_kinds.push(0);
-                    (1u8, ustyle_code, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
+                    (
+                        1u8,
+                        ustyle_code,
+                        x0.to_bits(),
+                        x1.to_bits(),
+                        color.r.to_bits(),
+                        color.g.to_bits(),
+                        color.b.to_bits(),
+                        color.a.to_bits(),
+                    )
+                        .hash(&mut self.hasher);
                 }
             }
 
@@ -1267,7 +1432,16 @@ impl TreeBlockModel for BodyBlockModel {
                         clip_rect: None,
                     });
                     self.deco_kinds.push(1);
-                    (2u8, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
+                    (
+                        2u8,
+                        x0.to_bits(),
+                        x1.to_bits(),
+                        color.r.to_bits(),
+                        color.g.to_bits(),
+                        color.b.to_bits(),
+                        color.a.to_bits(),
+                    )
+                        .hash(&mut self.hasher);
                 }
             }
 
@@ -1286,7 +1460,16 @@ impl TreeBlockModel for BodyBlockModel {
                         clip_rect: None,
                     });
                     self.deco_kinds.push(2);
-                    (3u8, x0.to_bits(), x1.to_bits()).hash(&mut self.hasher);
+                    (
+                        3u8,
+                        x0.to_bits(),
+                        x1.to_bits(),
+                        color.r.to_bits(),
+                        color.g.to_bits(),
+                        color.b.to_bits(),
+                        color.a.to_bits(),
+                    )
+                        .hash(&mut self.hasher);
                 }
             }
 
@@ -1386,11 +1569,19 @@ impl TreeBlockModel for BodyBlockModel {
                 adv: f32,
                 style: &BodyStyleEntry,
                 palette: &BodyStylePalette,
+                assets: Option<&WindowRenderAssets>,
                 default_bg: Color,
                 record_anchor: bool,
             ) {
-                let (eff_fsize, eff_asc, eff_lh) = effective_style_metrics(style, palette);
-                let eff_desc = (eff_lh - eff_asc).max(1.0);
+                let (eff_fsize, mut eff_asc, mut eff_lh) = effective_style_metrics(style, palette);
+                let mut eff_desc = (eff_lh - eff_asc).max(1.0);
+                if let Some((fb_asc, fb_desc)) =
+                    lookup_char_vertical_metrics(assets, style.face_id, ch)
+                {
+                    eff_asc = eff_asc.max(fb_asc);
+                    eff_desc = eff_desc.max(fb_desc);
+                    eff_lh = eff_lh.max(eff_asc + eff_desc);
+                }
                 let raise = style.raise_px;
                 self.has_normal_glyph = true;
                 self.row_ascent = self.row_ascent.max(eff_asc + raise.max(0.0));
@@ -1399,7 +1590,13 @@ impl TreeBlockModel for BodyBlockModel {
                 let gx = self.x;
                 if record_anchor {
                     let rel_c = char_pos.saturating_sub(self.char_start) as u32;
-                    self.anchors.push((rel_c, gx, adv));
+                    self.anchors.push(RowCharAnchor {
+                        rel_start: rel_c,
+                        rel_end: rel_c.saturating_add(1),
+                        x: gx,
+                        cursor_w: adv,
+                        end_x: gx + adv,
+                    });
                 }
                 self.push_bg(gx, gx + adv, style.bg, default_bg, eff_lh);
                 self.push_decorations(gx, gx + adv, style, eff_asc, eff_lh);
@@ -1433,9 +1630,12 @@ impl TreeBlockModel for BodyBlockModel {
                     gx.to_bits().hash(&mut self.hasher);
                     style.face_id.get().hash(&mut self.hasher);
                     eff_fsize.to_bits().hash(&mut self.hasher);
+                    style.bold.hash(&mut self.hasher);
+                    raise.to_bits().hash(&mut self.hasher);
                     style.fg.r.to_bits().hash(&mut self.hasher);
                     style.fg.g.to_bits().hash(&mut self.hasher);
                     style.fg.b.to_bits().hash(&mut self.hasher);
+                    style.fg.a.to_bits().hash(&mut self.hasher);
                 }
                 self.x += adv;
             }
@@ -1445,6 +1645,7 @@ impl TreeBlockModel for BodyBlockModel {
                 &mut self,
                 spec: &ResolvedSpaceSpec,
                 char_pos: usize,
+                char_end: usize,
                 style: &BodyStyleEntry,
                 palette: &BodyStylePalette,
                 assets: Option<&WindowRenderAssets>,
@@ -1484,8 +1685,17 @@ impl TreeBlockModel for BodyBlockModel {
 
                 let gx = self.x;
                 if record_anchor {
-                    let rel_c = char_pos.saturating_sub(self.char_start) as u32;
-                    self.anchors.push((rel_c, gx, adv.max(char_w * 0.5)));
+                    let rel_s = char_pos.saturating_sub(self.char_start) as u32;
+                    let rel_e = char_end
+                        .max(char_pos + 1)
+                        .saturating_sub(self.char_start) as u32;
+                    self.anchors.push(RowCharAnchor {
+                        rel_start: rel_s,
+                        rel_end: rel_e,
+                        x: gx,
+                        cursor_w: adv.max(char_w * 0.5),
+                        end_x: gx + adv,
+                    });
                 }
                 if adv > 0.0 {
                     self.push_bg(gx, gx + adv, style.bg, default_bg, eff_lh);
@@ -1499,6 +1709,7 @@ impl TreeBlockModel for BodyBlockModel {
                 &mut self,
                 img: &ResolvedImageRun,
                 char_pos: usize,
+                char_end: usize,
                 style: &BodyStyleEntry,
                 default_bg: Color,
                 record_anchor: bool,
@@ -1513,8 +1724,17 @@ impl TreeBlockModel for BodyBlockModel {
 
                 let gx = self.x;
                 if record_anchor {
-                    let rel_c = char_pos.saturating_sub(self.char_start) as u32;
-                    self.anchors.push((rel_c, gx, total_w));
+                    let rel_s = char_pos.saturating_sub(self.char_start) as u32;
+                    let rel_e = char_end
+                        .max(char_pos + 1)
+                        .saturating_sub(self.char_start) as u32;
+                    self.anchors.push(RowCharAnchor {
+                        rel_start: rel_s,
+                        rel_end: rel_e,
+                        x: gx,
+                        cursor_w: total_w,
+                        end_x: gx + total_w,
+                    });
                 }
                 self.push_bg(gx, gx + total_w, style.bg, default_bg, total_h);
                 self.prims.images.push(ImagePrimitive {
@@ -1533,12 +1753,23 @@ impl TreeBlockModel for BodyBlockModel {
                     0x49u8,
                     img.image_id.get(),
                     gx.to_bits(),
+                    img.h_margin.to_bits(),
+                    img.v_margin.to_bits(),
+                    img.ascent.to_bits(),
                     img.width.to_bits(),
                     img.height.to_bits(),
+                )
+                    .hash(&mut self.hasher);
+                (
                     img.source_rect.x().to_bits(),
                     img.source_rect.y().to_bits(),
                     img.source_rect.width().to_bits(),
                     img.source_rect.height().to_bits(),
+                    img.presentation as u8,
+                    img.fallback_bg.r.to_bits(),
+                    img.fallback_bg.g.to_bits(),
+                    img.fallback_bg.b.to_bits(),
+                    img.fallback_bg.a.to_bits(),
                 )
                     .hash(&mut self.hasher);
                 self.x += total_w;
@@ -1628,6 +1859,7 @@ impl TreeBlockModel for BodyBlockModel {
                     char_start: self.char_start,
                     char_end,
                     width_px: self.x,
+                    content_start_x: self.content_start_x,
                     height_px: final_line_h,
                     ascent_px: final_ascent,
                     wrapped: self.wrapped,
@@ -1644,15 +1876,17 @@ impl TreeBlockModel for BodyBlockModel {
             }
         }
 
+        // 严禁将整窗级 `assets.semantic_hash` 混入行基础哈希：
+        // 行内所有实际绘制的图元（字形/行号/Overlay/图片/颜色/边框/行高）均已逐项哈希，
+        // 剥离整窗哈希后，移动光标（更新行号当前行）或滚动进入新字符/新 Overlay 时，
+        // 未变动行的 `content_hash` 100% 保持不变，渲染端 `node_cache` 零重编译直通命中！
         let base_row_hash = {
             let mut h = FxHasher::default();
             ctx.font_epoch.hash(&mut h);
             palette.semantic_hash.hash(&mut h);
-            if let Some(a) = assets {
-                a.semantic_hash.hash(&mut h);
-            }
             wrap_w.to_bits().hash(&mut h);
             ctx.wrap_mode_code().hash(&mut h);
+            ctx.word_wrap_by_category.hash(&mut h);
             ctx.tab_width.hash(&mut h);
             h.finish()
         };
@@ -1669,6 +1903,17 @@ impl TreeBlockModel for BodyBlockModel {
             1
         };
 
+        /// `LineWrapMode::WordWrap` 前瞻词缓冲条目（仅在词折行模式使用，零回溯、精确保持背景/装饰合并与行哈希）。
+        #[derive(Clone, Copy)]
+        struct PendingWordChar {
+            ch: char,
+            byte_pos: usize,
+            char_pos: usize,
+            adv: f32,
+            style: BodyStyleEntry,
+            span_fp: u64,
+        }
+
         struct ChunkLayouter<'a> {
             palette: &'a BodyStylePalette,
             assets: Option<&'a WindowRenderAssets>,
@@ -1680,6 +1925,7 @@ impl TreeBlockModel for BodyBlockModel {
             tab_w: f32,
             default_bg: Color,
             wrap_mode: LineWrapMode,
+            word_wrap_by_category: bool,
             base_row_hash: u64,
             total_buf_bytes: usize,
             active: ActiveVisualRow,
@@ -1694,7 +1940,10 @@ impl TreeBlockModel for BodyBlockModel {
             skip_to_newline: bool,
             affix_idx: usize,
             last_invisible_emitted: Option<usize>,
+            skipped_invisible: bool,
             active_display_owner: Option<DisplayRunOwner>,
+            word_buf: Vec<PendingWordChar>,
+            word_buf_width: f32,
         }
 
         impl<'a> ChunkLayouter<'a> {
@@ -1707,14 +1956,215 @@ impl TreeBlockModel for BodyBlockModel {
                 self.lines.push(row);
             }
 
-            fn init_row_prefix(&mut self, byte_pos: usize, is_continuation: bool, is_virtual: bool) {
+            /// 将前瞻词缓冲中已积攒的字符依次落入当前视觉行（若因续行 `wrap-prefix` 变宽而溢出则自动字内折行）。
+            fn flush_word_buf(&mut self) {
+                if self.word_buf.is_empty() {
+                    return;
+                }
+                let mut pending = std::mem::take(&mut self.word_buf);
+                self.word_buf_width = 0.0;
+                for item in pending.drain(..) {
+                    if self.active.x + item.adv > self.wrap_w && self.active.x > self.row_min_x {
+                        self.finish_and_start_row(
+                            item.byte_pos,
+                            item.char_pos,
+                            false,
+                            true,
+                            true,
+                            false,
+                            None,
+                            item.span_fp,
+                        );
+                    }
+                    self.row_has_content = true;
+                    self.active.emit_glyph(
+                        item.ch,
+                        item.char_pos,
+                        item.adv,
+                        &item.style,
+                        self.palette,
+                        self.assets,
+                        self.default_bg,
+                        true,
+                    );
+                }
+                self.word_buf = pending;
+            }
+
+            /// 按 GNU `word-wrap`（及可选 `word-wrap-by-category`）语义消费单个普通字符。
+            #[allow(clippy::too_many_arguments)]
+            fn push_word_wrap_char(
+                &mut self,
+                ch: char,
+                byte_pos: usize,
+                char_pos: usize,
+                adv: f32,
+                style: &BodyStyleEntry,
+                span_fp: u64,
+            ) {
+                let is_space = ch == ' ';
+                let is_cjk_break = self.word_wrap_by_category && is_wide_unicode(ch);
+
+                // 开启 `word-wrap-by-category` 时，CJK 宽字符前可折行，先把此前未冲刷的词落盘。
+                if is_cjk_break && !self.word_buf.is_empty() {
+                    self.flush_word_buf();
+                }
+
+                if self.active.x + self.word_buf_width + adv <= self.wrap_w {
+                    self.word_buf.push(PendingWordChar {
+                        ch,
+                        byte_pos,
+                        char_pos,
+                        adv,
+                        style: *style,
+                        span_fp,
+                    });
+                    self.word_buf_width += adv;
+                    if is_space || is_cjk_break {
+                        self.flush_word_buf();
+                    }
+                    return;
+                }
+
+                // 溢出处理：
+                // 1) 若当前字符是空格，前导词本身已装得下当前行——先把词落盘在本行，再把空格折到续行。
+                if is_space {
+                    self.flush_word_buf();
+                    if self.active.x > self.row_min_x {
+                        self.finish_and_start_row(
+                            byte_pos,
+                            char_pos,
+                            false,
+                            true,
+                            true,
+                            false,
+                            None,
+                            span_fp,
+                        );
+                    }
+                    self.row_has_content = true;
+                    self.active.emit_glyph(
+                        ch,
+                        char_pos,
+                        adv,
+                        style,
+                        self.palette,
+                        self.assets,
+                        self.default_bg,
+                        true,
+                    );
+                    return;
+                }
+
+                // 2) 若本行之前已有可断点（`active.x > row_min_x`）且词缓冲非空，整词带入下一续行！
+                if self.active.x > self.row_min_x && !self.word_buf.is_empty() {
+                    let first = self.word_buf[0];
+                    self.finish_and_start_row(
+                        first.byte_pos,
+                        first.char_pos,
+                        false,
+                        true,
+                        true,
+                        false,
+                        None,
+                        first.span_fp,
+                    );
+                    // 续行可能因 `wrap-prefix` 更宽导致词缓冲本身就需要落盘并再折
+                    if self.active.x + self.word_buf_width + adv > self.wrap_w {
+                        self.flush_word_buf();
+                        if self.active.x + adv > self.wrap_w && self.active.x > self.row_min_x {
+                            self.finish_and_start_row(
+                                byte_pos,
+                                char_pos,
+                                false,
+                                true,
+                                true,
+                                false,
+                                None,
+                                span_fp,
+                            );
+                        }
+                        self.row_has_content = true;
+                        self.active.emit_glyph(
+                            ch,
+                            char_pos,
+                            adv,
+                            style,
+                            self.palette,
+                            self.assets,
+                            self.default_bg,
+                            true,
+                        );
+                    } else {
+                        self.word_buf.push(PendingWordChar {
+                            ch,
+                            byte_pos,
+                            char_pos,
+                            adv,
+                            style: *style,
+                            span_fp,
+                        });
+                        self.word_buf_width += adv;
+                        if is_cjk_break {
+                            self.flush_word_buf();
+                        }
+                    }
+                    return;
+                }
+
+                // 3) 单个超长词占满整行（`active.x <= row_min_x`）或词缓冲为空：落盘已有词并在 `ch` 处字内折行。
+                self.flush_word_buf();
+                if self.active.x > self.row_min_x {
+                    self.finish_and_start_row(
+                        byte_pos,
+                        char_pos,
+                        false,
+                        true,
+                        true,
+                        false,
+                        None,
+                        span_fp,
+                    );
+                }
+                if is_cjk_break {
+                    self.row_has_content = true;
+                    self.active.emit_glyph(
+                        ch,
+                        char_pos,
+                        adv,
+                        style,
+                        self.palette,
+                        self.assets,
+                        self.default_bg,
+                        true,
+                    );
+                } else {
+                    self.word_buf.push(PendingWordChar {
+                        ch,
+                        byte_pos,
+                        char_pos,
+                        adv,
+                        style: *style,
+                        span_fp,
+                    });
+                    self.word_buf_width += adv;
+                }
+            }
+
+            fn init_row_prefix(
+                &mut self,
+                byte_pos: usize,
+                is_continuation: bool,
+                suppress_line_number: bool,
+                suppress_line_prefix: bool,
+            ) {
                 self.row_min_x = 0.0;
                 if let Some(a) = self.assets
                     && let Some(lnum) = a.line_numbers
                 {
                     let gw = lnum.width_px.max(0.0);
                     let is_cur = !is_continuation
-                        && !is_virtual
+                        && !suppress_line_number
                         && self.cur_logical_line == lnum.current_line;
                     let gutter_style = if is_cur {
                         lnum.current_style
@@ -1729,7 +2179,7 @@ impl TreeBlockModel for BodyBlockModel {
                             self.default_bg,
                             self.base_line_h,
                         );
-                        if !is_continuation && !is_virtual {
+                        if !is_continuation && !suppress_line_number {
                             let disp_num = match lnum.mode {
                                 2 | 3 if self.cur_logical_line != lnum.current_line => {
                                     self.cur_logical_line.abs_diff(lnum.current_line)
@@ -1764,6 +2214,7 @@ impl TreeBlockModel for BodyBlockModel {
                                     adv,
                                     &gutter_style,
                                     self.palette,
+                                    self.assets,
                                     self.default_bg,
                                     false,
                                 );
@@ -1774,7 +2225,7 @@ impl TreeBlockModel for BodyBlockModel {
                         self.row_min_x = gw;
                     }
                 }
-                if !is_virtual
+                if !suppress_line_prefix
                     && let Some(a) = self.assets
                 {
                     let pref = if is_continuation {
@@ -1788,6 +2239,7 @@ impl TreeBlockModel for BodyBlockModel {
                         self.row_min_x = self.active.x;
                     }
                 }
+                self.active.content_start_x = self.active.x;
             }
 
             #[allow(clippy::too_many_arguments)]
@@ -1797,7 +2249,8 @@ impl TreeBlockModel for BodyBlockModel {
                 char_end: usize,
                 ends_at_newline: bool,
                 next_wrapped: bool,
-                next_is_virtual: bool,
+                suppress_line_number: bool,
+                suppress_line_prefix: bool,
                 extend_style: Option<&BodyStyleEntry>,
                 span_fp: u64,
             ) {
@@ -1823,7 +2276,12 @@ impl TreeBlockModel for BodyBlockModel {
                 self.commit_finished(finished);
                 self.active.style_fp ^= span_fp;
                 self.row_has_content = false;
-                self.init_row_prefix(byte_end, next_wrapped, next_is_virtual);
+                self.init_row_prefix(
+                    byte_end,
+                    next_wrapped,
+                    suppress_line_number,
+                    suppress_line_prefix,
+                );
             }
 
             fn emit_rich_segments_nonbreaking(
@@ -1852,13 +2310,21 @@ impl TreeBlockModel for BodyBlockModel {
                                     adv,
                                     &eff,
                                     self.palette,
+                                    self.assets,
                                     self.default_bg,
                                     false,
                                 );
                             }
                         }
                         RichSegment::Image(img) => {
-                            self.active.emit_image(img, char_pos, base_style, self.default_bg, false);
+                            self.active.emit_image(
+                                img,
+                                char_pos,
+                                char_pos + 1,
+                                base_style,
+                                self.default_bg,
+                                false,
+                            );
                         }
                         RichSegment::Space { spec, style } => {
                             let eff = style
@@ -1866,6 +2332,7 @@ impl TreeBlockModel for BodyBlockModel {
                             self.active.emit_space(
                                 spec,
                                 char_pos,
+                                char_pos + 1,
                                 &eff,
                                 self.palette,
                                 self.assets,
@@ -1878,34 +2345,89 @@ impl TreeBlockModel for BodyBlockModel {
                 }
             }
 
+            #[allow(clippy::too_many_arguments)]
             fn emit_rich_segments(
                 &mut self,
                 segments: &[RichSegment],
                 byte_pos: usize,
+                span_end_b: usize,
                 char_pos: usize,
+                span_char_end: usize,
                 base_style: &BodyStyleEntry,
-                record_first_anchor: bool,
+                is_display_replacement: bool,
+                record_span_anchor: bool,
                 span_fp: u64,
             ) {
-                let mut anchor_pending = record_first_anchor;
+                let mut anchor_idx: Option<usize> = None;
+                let mut anchor_started_row_count = self.lines.len();
                 let mut virtual_truncated = false;
-                for seg in segments {
+                let seg_count = segments.len();
+
+                let has_more_after_seg = |next_seg_idx: usize| -> bool {
+                    segments[next_seg_idx..].iter().any(|s| match s {
+                        RichSegment::Text { text, .. } => !text.is_empty(),
+                        RichSegment::Image(_) | RichSegment::Space { .. } => true,
+                    })
+                };
+
+                for (seg_idx, seg) in segments.iter().enumerate() {
                     match seg {
                         RichSegment::Text { text, style } => {
                             let eff = style
                                 .map_or(*base_style, |s| merge_body_style(*base_style, s));
-                            for ch in text.chars() {
+                            let mut chars = text.chars().peekable();
+                            while let Some(ch) = chars.next() {
                                 if ch == '\n' {
                                     virtual_truncated = false;
-                                    self.finish_and_start_row(
-                                        byte_pos,
-                                        char_pos,
-                                        false,
-                                        false,
-                                        true,
-                                        Some(&eff),
-                                        span_fp,
-                                    );
+                                    let more_in_this_seg = chars.peek().is_some();
+                                    let is_trailing_nl =
+                                        !more_in_this_seg && !has_more_after_seg(seg_idx + 1);
+                                    if let Some(aidx) = anchor_idx
+                                        && self.lines.len() == anchor_started_row_count
+                                        && let Some(a) = self.active.anchors.get_mut(aidx)
+                                    {
+                                        a.end_x = self.active.x;
+                                    }
+                                    if is_trailing_nl && is_display_replacement {
+                                        // 替换串末尾换行（如 `agent-shell` `(display " Me \n")`）：
+                                        // 当前行承接被替换区间 `[byte_pos, span_end_b)`，随后紧跟的真实正文行
+                                        // 必须正常执行 `find_line_prefix(span_end_b)` 以恢复 `"  "` 缩进！
+                                        self.finish_and_start_row(
+                                            span_end_b,
+                                            span_char_end,
+                                            false,
+                                            false,
+                                            true,
+                                            false,
+                                            Some(&eff),
+                                            span_fp,
+                                        );
+                                    } else if is_trailing_nl {
+                                        // `before-string` / `after-string` 末尾换行：下一行是真实缓冲正文行，
+                                        // 恢复正常行号与 `line-prefix`。
+                                        self.finish_and_start_row(
+                                            byte_pos,
+                                            char_pos,
+                                            false,
+                                            false,
+                                            false,
+                                            false,
+                                            Some(&eff),
+                                            span_fp,
+                                        );
+                                    } else {
+                                        // 串内中间换行：下一行仍属虚拟片段内部。
+                                        self.finish_and_start_row(
+                                            byte_pos,
+                                            char_pos,
+                                            false,
+                                            false,
+                                            true,
+                                            true,
+                                            Some(&eff),
+                                            span_fp,
+                                        );
+                                    }
                                     continue;
                                 }
                                 if virtual_truncated || ch == '\r' {
@@ -1913,7 +2435,8 @@ impl TreeBlockModel for BodyBlockModel {
                                 }
                                 self.row_has_content = true;
                                 let adv = if ch == '\t' {
-                                    let next_stop = ((self.active.x / self.tab_w).floor() + 1.0) * self.tab_w;
+                                    let next_stop =
+                                        ((self.active.x / self.tab_w).floor() + 1.0) * self.tab_w;
                                     (next_stop - self.active.x).max(self.char_w)
                                 } else {
                                     measure_char_advance(self.palette, self.assets, &eff, ch)
@@ -1930,10 +2453,27 @@ impl TreeBlockModel for BodyBlockModel {
                                         false,
                                         true,
                                         true,
+                                        true,
                                         None,
                                         span_fp,
                                     );
                                     self.row_has_content = true;
+                                }
+                                if record_span_anchor && anchor_idx.is_none() {
+                                    let rel_s =
+                                        char_pos.saturating_sub(self.active.char_start) as u32;
+                                    let rel_e = span_char_end
+                                        .max(char_pos + 1)
+                                        .saturating_sub(self.active.char_start) as u32;
+                                    anchor_started_row_count = self.lines.len();
+                                    anchor_idx = Some(self.active.anchors.len());
+                                    self.active.anchors.push(RowCharAnchor {
+                                        rel_start: rel_s,
+                                        rel_end: rel_e,
+                                        x: self.active.x,
+                                        cursor_w: adv,
+                                        end_x: self.active.x + adv,
+                                    });
                                 }
                                 let draw_ch = if ch == '\t' { ' ' } else { ch };
                                 self.active.emit_glyph(
@@ -1942,10 +2482,10 @@ impl TreeBlockModel for BodyBlockModel {
                                     adv,
                                     &eff,
                                     self.palette,
+                                    self.assets,
                                     self.default_bg,
-                                    anchor_pending,
+                                    false,
                                 );
-                                anchor_pending = false;
                             }
                         }
                         RichSegment::Image(img) => {
@@ -1968,19 +2508,25 @@ impl TreeBlockModel for BodyBlockModel {
                                     false,
                                     true,
                                     true,
+                                    true,
                                     None,
                                     span_fp,
                                 );
                                 self.row_has_content = true;
                             }
+                            let rec = record_span_anchor && anchor_idx.is_none();
+                            if rec {
+                                anchor_started_row_count = self.lines.len();
+                                anchor_idx = Some(self.active.anchors.len());
+                            }
                             self.active.emit_image(
                                 img,
                                 char_pos,
+                                span_char_end,
                                 base_style,
                                 self.default_bg,
-                                anchor_pending,
+                                rec,
                             );
-                            anchor_pending = false;
                         }
                         RichSegment::Space { spec, style } => {
                             if virtual_truncated {
@@ -1989,20 +2535,54 @@ impl TreeBlockModel for BodyBlockModel {
                             self.row_has_content = true;
                             let eff = style
                                 .map_or(*base_style, |s| merge_body_style(*base_style, s));
+                            let rec = record_span_anchor && anchor_idx.is_none();
+                            if rec {
+                                anchor_started_row_count = self.lines.len();
+                                anchor_idx = Some(self.active.anchors.len());
+                            }
                             self.active.emit_space(
                                 spec,
                                 char_pos,
+                                span_char_end,
                                 &eff,
                                 self.palette,
                                 self.assets,
                                 None,
                                 self.default_bg,
-                                anchor_pending,
+                                rec,
                             );
-                            anchor_pending = false;
                         }
                     }
+                    let _ = seg_count;
                 }
+                // 更新同行的替换区间右边界 `end_x`（使多字符 display 串内部光标精确停在串尾）
+                if let Some(aidx) = anchor_idx
+                    && self.lines.len() == anchor_started_row_count
+                    && let Some(a) = self.active.anchors.get_mut(aidx)
+                {
+                    a.end_x = self.active.x;
+                }
+            }
+
+            #[inline]
+            fn has_affix_at(&mut self, byte_pos: usize, allow_phase0: bool, allow_other: bool) -> bool {
+                let Some(a) = self.assets else {
+                    return false;
+                };
+                while self.affix_idx < a.point_affixes.len()
+                    && a.point_affixes[self.affix_idx].byte_pos < byte_pos
+                {
+                    self.affix_idx += 1;
+                }
+                let mut i = self.affix_idx;
+                while i < a.point_affixes.len() && a.point_affixes[i].byte_pos == byte_pos {
+                    let ph = a.point_affixes[i].phase;
+                    if (ph == 0 && allow_phase0) || (ph != 0 && allow_other) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
             }
 
             #[inline]
@@ -2020,6 +2600,10 @@ impl TreeBlockModel for BodyBlockModel {
                 if self.affix_idx >= a.point_affixes.len() {
                     return;
                 }
+                if !self.has_affix_at(byte_pos, allow_phase0, allow_other) {
+                    return;
+                }
+                self.flush_word_buf();
                 let default_st = self.palette.default_style;
                 while self.affix_idx < a.point_affixes.len() {
                     let aff = &a.point_affixes[self.affix_idx];
@@ -2046,8 +2630,11 @@ impl TreeBlockModel for BodyBlockModel {
                     self.emit_rich_segments(
                         &aff.segments,
                         byte_pos,
+                        byte_pos,
+                        char_pos,
                         char_pos,
                         &default_st,
+                        false,
                         false,
                         span_fp,
                     );
@@ -2091,6 +2678,7 @@ impl TreeBlockModel for BodyBlockModel {
             tab_w,
             default_bg,
             wrap_mode: ctx.wrap_mode,
+            word_wrap_by_category: ctx.word_wrap_by_category,
             base_row_hash,
             total_buf_bytes,
             active: ActiveVisualRow::new(start_b, start_char_0, false, base_row_hash),
@@ -2105,9 +2693,12 @@ impl TreeBlockModel for BodyBlockModel {
             skip_to_newline: false,
             affix_idx: initial_affix_idx,
             last_invisible_emitted: None,
+            skipped_invisible: false,
             active_display_owner: None,
+            word_buf: Vec::new(),
+            word_buf_width: 0.0,
         };
-        layouter.init_row_prefix(start_b, false, false);
+        layouter.init_row_prefix(start_b, false, false, false);
 
         let mut buf_chars = 0usize;
         let mut last_byte = start_b;
@@ -2170,6 +2761,8 @@ impl TreeBlockModel for BodyBlockModel {
                 let invisible = span.prop_style.invisible
                     || span.active_overlays.iter().any(|ov| ov.invisible);
                 if invisible {
+                    layouter.flush_word_buf();
+                    layouter.skipped_invisible = true;
                     layouter.active_display_owner = None;
                     if !layouter.skip_to_newline {
                         layouter.emit_affixes_at(
@@ -2191,7 +2784,7 @@ impl TreeBlockModel for BodyBlockModel {
                 Some(ResolvedDisplayItem::Modifiers {
                     raise_factor,
                     height_factor,
-                    space_width_factor: _,
+                    space_width_factor,
                 }) => {
                     layouter.active_display_owner = None;
                     if let Some(hf) = height_factor {
@@ -2209,8 +2802,12 @@ impl TreeBlockModel for BodyBlockModel {
                         let (_, _, eff_lh) = effective_style_metrics(&style, palette);
                         style.raise_px += rf * eff_lh;
                     }
+                    if let Some(swf) = space_width_factor {
+                        style.space_width_factor *= *swf;
+                    }
                 }
                 Some(replacement) => {
+                    layouter.flush_word_buf();
                     // 若起点处于精确不可见区间内，优先按不可见跳过
                     let hidden_by_invis = use_precise_invis
                         && assets.is_some_and(|a| a.find_invisible_range(span_start_b).is_some());
@@ -2242,6 +2839,7 @@ impl TreeBlockModel for BodyBlockModel {
                                                 span.char_start,
                                                 false,
                                                 true,
+                                                true,
                                                 false,
                                                 None,
                                                 span_fp,
@@ -2253,6 +2851,7 @@ impl TreeBlockModel for BodyBlockModel {
                                         layouter.active.emit_image(
                                             img,
                                             span.char_start,
+                                            span.char_end,
                                             &style,
                                             default_bg,
                                             true,
@@ -2264,6 +2863,7 @@ impl TreeBlockModel for BodyBlockModel {
                                     layouter.active.emit_space(
                                         spec,
                                         span.char_start,
+                                        span.char_end,
                                         &style,
                                         palette,
                                         assets,
@@ -2276,19 +2876,41 @@ impl TreeBlockModel for BodyBlockModel {
                                     layouter.emit_rich_segments(
                                         segs,
                                         span_start_b,
+                                        span_end_b,
                                         span.char_start,
+                                        span.char_end,
                                         &style,
+                                        true,
                                         true,
                                         span_fp,
                                     );
                                 }
                                 ResolvedDisplayItem::Empty => {
-                                    let rel_c =
-                                        span.char_start.saturating_sub(layouter.active.char_start)
-                                            as u32;
-                                    layouter.active.anchors.push((rel_c, layouter.active.x, 0.0));
+                                    let rel_s = span
+                                        .char_start
+                                        .saturating_sub(layouter.active.char_start)
+                                        as u32;
+                                    let rel_e = span
+                                        .char_end
+                                        .max(span.char_start + 1)
+                                        .saturating_sub(layouter.active.char_start)
+                                        as u32;
+                                    layouter.active.anchors.push(RowCharAnchor {
+                                        rel_start: rel_s,
+                                        rel_end: rel_e,
+                                        x: layouter.active.x,
+                                        cursor_w: char_w,
+                                        end_x: layouter.active.x,
+                                    });
                                 }
                                 ResolvedDisplayItem::Modifiers { .. } => unreachable!(),
+                            }
+                        } else if let Some(last_a) = layouter.active.anchors.last_mut() {
+                            // 同一 display 属主跨多个 span_scan 切片时同步延展其锚点覆盖终点
+                            let rel_e =
+                                span.char_end.saturating_sub(layouter.active.char_start) as u32;
+                            if rel_e > last_a.rel_end {
+                                last_a.rel_end = rel_e;
                             }
                         }
                     }
@@ -2334,6 +2956,7 @@ impl TreeBlockModel for BodyBlockModel {
                             true,
                             false,
                             false,
+                            false,
                             Some(&style),
                             span_fp,
                         );
@@ -2354,6 +2977,8 @@ impl TreeBlockModel for BodyBlockModel {
                     && let Some(a) = assets
                     && let Some((inv_idx, inv_rng)) = a.find_invisible_range(char_abs_b)
                 {
+                    layouter.flush_word_buf();
+                    layouter.skipped_invisible = true;
                     if char_abs_b == inv_rng.start_byte {
                         layouter.emit_affixes_at(
                             char_abs_b,
@@ -2363,7 +2988,8 @@ impl TreeBlockModel for BodyBlockModel {
                             span_fp,
                         );
                     }
-                    if layouter.last_invisible_emitted != Some(inv_idx) {
+                    // 仅在真正进入不可见区间起点时发射一次省略号，避免跨块边界重复渲染 "..."
+                    if char_abs_b == inv_rng.start_byte && layouter.last_invisible_emitted != Some(inv_idx) {
                         layouter.last_invisible_emitted = Some(inv_idx);
                         if let Some(ell) = inv_rng.ellipsis.as_deref() {
                             layouter.row_has_content = true;
@@ -2382,6 +3008,7 @@ impl TreeBlockModel for BodyBlockModel {
                                         cur_c,
                                         false,
                                         true,
+                                        true,
                                         false,
                                         None,
                                         span_fp,
@@ -2394,6 +3021,7 @@ impl TreeBlockModel for BodyBlockModel {
                                     adv,
                                     &style,
                                     palette,
+                                    assets,
                                     default_bg,
                                     ei == 0,
                                 );
@@ -2431,10 +3059,12 @@ impl TreeBlockModel for BodyBlockModel {
                 let next_c = cur_c + 1;
 
                 if code == b'\n' as u32 {
+                    layouter.flush_word_buf();
                     layouter.finish_and_start_row(
                         next_b,
                         next_c,
                         true,
+                        false,
                         false,
                         false,
                         Some(&style),
@@ -2449,6 +3079,7 @@ impl TreeBlockModel for BodyBlockModel {
 
                 // 计算该字符（或控制符/原始字节转义）的总前进宽度
                 if code == b'\t' as u32 {
+                    layouter.flush_word_buf();
                     let content_x = (layouter.active.x - layouter.row_min_x).max(0.0);
                     let next_stop = layouter.row_min_x + ((content_x / tab_w).floor() + 1.0) * tab_w;
                     let adv = (next_stop - layouter.active.x).max(char_w);
@@ -2467,6 +3098,7 @@ impl TreeBlockModel for BodyBlockModel {
                             cur_c,
                             false,
                             true,
+                            true,
                             false,
                             None,
                             span_fp,
@@ -2483,10 +3115,12 @@ impl TreeBlockModel for BodyBlockModel {
                         adv2,
                         &style,
                         palette,
+                        assets,
                         default_bg,
                         true,
                     );
                 } else if let Some(raw_b) = is_raw_byte_code(code, encoding) {
+                    layouter.flush_word_buf();
                     let esc = [
                         '\\',
                         (b'0' + ((raw_b >> 6) & 7)) as char,
@@ -2512,6 +3146,7 @@ impl TreeBlockModel for BodyBlockModel {
                             cur_c,
                             false,
                             true,
+                            true,
                             false,
                             None,
                             span_fp,
@@ -2526,11 +3161,13 @@ impl TreeBlockModel for BodyBlockModel {
                             a,
                             &style,
                             palette,
+                            assets,
                             default_bg,
                             ei == 0,
                         );
                     }
                 } else if code < 0x20 || code == 0x7F {
+                    layouter.flush_word_buf();
                     let second = if code == 0x7F {
                         '?'
                     } else {
@@ -2553,41 +3190,6 @@ impl TreeBlockModel for BodyBlockModel {
                             cur_c,
                             false,
                             true,
-                            false,
-                            None,
-                            span_fp,
-                        );
-                        layouter.row_has_content = true;
-                    }
-                    layouter
-                        .active
-                        .emit_glyph('^', cur_c, a0, &style, palette, default_bg, true);
-                    layouter.active.emit_glyph(
-                        second,
-                        cur_c,
-                        a1,
-                        &style,
-                        palette,
-                        default_bg,
-                        false,
-                    );
-                } else {
-                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
-                    let adv = measure_char_advance(palette, assets, &style, ch);
-                    if layouter.active.x + adv > layouter.wrap_w
-                        && layouter.active.x > layouter.row_min_x
-                    {
-                        if layouter.wrap_mode == LineWrapMode::Truncate {
-                            layouter.active.truncated = true;
-                            layouter.skip_to_newline = true;
-                            local_b += clen;
-                            cur_c = next_c;
-                            continue;
-                        }
-                        layouter.finish_and_start_row(
-                            char_abs_b,
-                            cur_c,
-                            false,
                             true,
                             false,
                             None,
@@ -2595,15 +3197,73 @@ impl TreeBlockModel for BodyBlockModel {
                         );
                         layouter.row_has_content = true;
                     }
-                    layouter
-                        .active
-                        .emit_glyph(ch, cur_c, adv, &style, palette, default_bg, true);
+                    layouter.active.emit_glyph(
+                        '^',
+                        cur_c,
+                        a0,
+                        &style,
+                        palette,
+                        assets,
+                        default_bg,
+                        true,
+                    );
+                    layouter.active.emit_glyph(
+                        second,
+                        cur_c,
+                        a1,
+                        &style,
+                        palette,
+                        assets,
+                        default_bg,
+                        false,
+                    );
+                } else {
+                    let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                    let adv = measure_char_advance(palette, assets, &style, ch);
+                    if layouter.wrap_mode == LineWrapMode::WordWrap {
+                        layouter.push_word_wrap_char(ch, char_abs_b, cur_c, adv, &style, span_fp);
+                    } else {
+                        if layouter.active.x + adv > layouter.wrap_w
+                            && layouter.active.x > layouter.row_min_x
+                        {
+                            if layouter.wrap_mode == LineWrapMode::Truncate {
+                                layouter.active.truncated = true;
+                                layouter.skip_to_newline = true;
+                                local_b += clen;
+                                cur_c = next_c;
+                                continue;
+                            }
+                            layouter.finish_and_start_row(
+                                char_abs_b,
+                                cur_c,
+                                false,
+                                true,
+                                true,
+                                false,
+                                None,
+                                span_fp,
+                            );
+                            layouter.row_has_content = true;
+                        }
+                        layouter.active.emit_glyph(
+                            ch,
+                            cur_c,
+                            adv,
+                            &style,
+                            palette,
+                            assets,
+                            default_bg,
+                            true,
+                        );
+                    }
                 }
 
                 local_b += clen;
                 cur_c = next_c;
             }
         }
+
+        layouter.flush_word_buf();
 
         // 块尾发射边界 affix：
         // - phase 0（非空 overlay 的 after-string 结束于 end_b）归当前块发射；
@@ -2613,7 +3273,7 @@ impl TreeBlockModel for BodyBlockModel {
             layouter.emit_affixes_at(end_b, last_char, true, at_eob, 0);
         }
 
-        if layouter.row_has_content || layouter.lines.is_empty() {
+        if layouter.row_has_content || (layouter.lines.is_empty() && !layouter.skipped_invisible) {
             layouter.logical_lines += 1;
             let finished = layouter.active.finish(
                 last_byte.max(end_b),
@@ -3361,9 +4021,13 @@ mod tests {
         let mut cur_focus = BodyFocusView::unmeasured_full(snap1.clone(), snap1.lsn, ctx.clone());
         let mut flight = FlightScope::new();
 
+        // 按行对齐后的真实 2KiB 全局网格边界（57B/行：72 行 = 4104B，144 行 = 8208B，216 行 = 12312B）
+        let vp_b2 = line.len() * 72; // 4104
+        let vp_b4 = line.len() * 144; // 8208
+        let vp_b6 = line.len() * 216; // 12312
         let vp1 = TreeDemand::ByteRange(EmacsByteRange::new(
             EmacsBytePos::new(0),
-            EmacsBytePos::new(8192), // 4 块: [0..2K), [2K..4K), [4K..6K), [6K..8K)
+            EmacsBytePos::new(vp_b4), // 4 块: [0..2052), [2052..4104), [4104..6156), [6156..8208)
         ));
         let r_vp1 = {
             let mut bud1 = BudgetedFrameInterp::<DepGuard, HostEffectReq, IncError<()>>::new(
@@ -3380,10 +4044,10 @@ mod tests {
         assert_eq!(flight.total_dispatched(), 4);
         assert_eq!(flight.in_flight_count(), 4);
 
-        // 热切换到新视口 [4096..12288)：放行重合块 [4096..8192)，[0..4096) 2 块在帧末被 Mark-and-Sweep 精准取消，新增 [8192..12288) 2 块！
+        // 热切换到新视口 [4104..12312)：放行重合块 [4104..8208)，[0..4104) 2 块在帧末被 Mark-and-Sweep 精准取消，新增 [8208..12312) 2 块！
         let vp2 = TreeDemand::ByteRange(EmacsByteRange::new(
-            EmacsBytePos::new(4096),
-            EmacsBytePos::new(12288),
+            EmacsBytePos::new(vp_b2),
+            EmacsBytePos::new(vp_b6),
         ));
         gate_overlap.open();
         let r_vp2 = {
@@ -3854,6 +4518,9 @@ mod tests {
         assets.line_prefixes.push(ByteRangeSegments {
             start_byte: 0,
             end_byte: snap.total_bytes(),
+            is_overlay: false,
+            priority: (0, 0),
+            order: 0,
             segments: Arc::from(vec![RichSegment::Text {
                 text: Box::from("> "),
                 style: None,
@@ -3862,6 +4529,9 @@ mod tests {
         assets.wrap_prefixes.push(ByteRangeSegments {
             start_byte: 0,
             end_byte: snap.total_bytes(),
+            is_overlay: false,
+            priority: (0, 0),
+            order: 0,
             segments: Arc::from(vec![RichSegment::Text {
                 text: Box::from("| "),
                 style: None,
@@ -3905,5 +4575,344 @@ mod tests {
             .find(|g| g.ch == '2' && g.x < 32.0)
             .expect("第 2 行行号槽应显示 '2'");
         assert!(num2.overstrike, "当前行行号应应用 current_style");
+    }
+
+    #[test]
+    fn body_view_row_content_hash_stable_when_window_assets_change() {
+        let text = "line one\nline two\nline three\nline four\n";
+        let (eval, buf_id) = make_context_with_buffer(text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+
+        let make_ctx = |cur_line: usize, hash: u64| {
+            let assets = WindowRenderAssets {
+                semantic_hash: hash,
+                line_numbers: Some(LineNumberConfig {
+                    mode: 1,
+                    width_px: 32.0,
+                    current_line: cur_line,
+                    normal_style: BodyStyleEntry::default(),
+                    current_style: BodyStyleEntry {
+                        bold: true,
+                        fg: Color::from_pixel(0x00FF_AA00),
+                        has_fg: true,
+                        ..BodyStyleEntry::default()
+                    },
+                }),
+                ..WindowRenderAssets::default()
+            };
+            BodyLayoutContext {
+                assets: Some(Arc::new(assets)),
+                ..BodyLayoutContext::default()
+            }
+        };
+
+        let mut scratch = BodyWorkerScratch::default();
+        let rng = EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes()));
+        let MvStep::Ready(s1) =
+            BodyBlockModel::compute_chunk(&snap, &make_ctx(1, 0xAAAA), rng, &mut scratch)
+        else {
+            panic!("expected Ready");
+        };
+        let MvStep::Ready(s2) =
+            BodyBlockModel::compute_chunk(&snap, &make_ctx(2, 0xBBBB), rng, &mut scratch)
+        else {
+            panic!("expected Ready");
+        };
+        let lines1 = &s1[0].measured_block().unwrap().lines;
+        let lines2 = &s2[0].measured_block().unwrap().lines;
+        assert_eq!(lines1.len(), 4);
+        assert_eq!(lines2.len(), 4);
+
+        // 光标从第 1 行移到第 2 行：仅第 1、2 行 content_hash 改变，第 3、4 行必须严格保持不变！
+        assert_ne!(lines1[0].content_hash, lines2[0].content_hash);
+        assert_ne!(lines1[1].content_hash, lines2[1].content_hash);
+        assert_eq!(
+            lines1[2].content_hash, lines2[2].content_hash,
+            "未变动的第 3 行 content_hash 不应受整窗 assets.semantic_hash 变化污染"
+        );
+        assert_eq!(
+            lines1[3].content_hash, lines2[3].content_hash,
+            "未变动的第 4 行 content_hash 不应受整窗 assets.semantic_hash 变化污染"
+        );
+    }
+
+    #[test]
+    fn body_view_aligns_multibyte_chunks_to_newlines_without_splitting_lines() {
+        let mut text = String::new();
+        for i in 0..80 {
+            text.push_str(&format!(
+                "消息 {:03}：测试超 2048 字节分块边界与多字节中文字符偏移 abcdefghij {}\n",
+                i, i
+            ));
+        }
+        assert!(text.len() > 6000);
+        let (eval, buf_id) = make_context_with_buffer(&text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let pool = MvComputePool::with_threads(2);
+        let ctx = BodyLayoutContext {
+            text_area_width_px_bits: 1600.0f32.to_bits(),
+            ..BodyLayoutContext::default()
+        };
+        let cancel = CancelToken::never();
+        let mut view = BodyView::rebuild(&snap, &ctx, &pool, &cancel).unwrap();
+        let vp = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(snap.total_bytes()),
+        ));
+        assert_eq!(view.materialize(&snap, &ctx, &vp, &pool, &cancel), MvStep::Ready(()));
+        assert!(view.measured_block_count() >= 3, "6KB 文本应分成多块并跑");
+        let mut total_lines = 0usize;
+        let mut total_chars = 0usize;
+        for slot in view.tree.iter() {
+            let block = slot.measured_block().expect("all blocks measured");
+            total_chars += block.buf_chars;
+            for line in &block.lines {
+                assert!(
+                    line.ends_at_newline,
+                    "每行都必须完整以换行结束，绝不能在 2048 字节处拦腰截断：{:?}",
+                    (line.byte_start, line.byte_end)
+                );
+                total_lines += 1;
+            }
+        }
+        assert_eq!(total_lines, 80, "80 行多字节文本不应因分块产生任何假拆分行");
+        assert_eq!(total_chars, text.chars().count(), "多字节分块总字符数必须严格守恒");
+    }
+
+    #[test]
+    fn body_view_word_wrap_breaks_at_whitespace_and_applies_wrap_prefix() {
+        // 宽度 120px = 15 列；前缀 "  " (16px) 后剩 104px (13 列)
+        // "hello world alignment" -> "hello world " (12 列 = 96px, x=112) + "alignment" (9 列 = 72px -> 溢出)
+        // 必须在 "alignment" 之前整词折行，而非把 "alignment" 拦腰切开！
+        let text = "hello world alignment\n";
+        let (eval, buf_id) = make_context_with_buffer(text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x1122,
+            ..WindowRenderAssets::default()
+        };
+        assets.line_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: snap.total_bytes(),
+            is_overlay: false,
+            priority: (0, 0),
+            order: 0,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("  "),
+                style: None,
+            }]),
+        });
+        assets.wrap_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: snap.total_bytes(),
+            is_overlay: false,
+            priority: (0, 0),
+            order: 0,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("  "),
+                style: None,
+            }]),
+        });
+        let ctx = BodyLayoutContext {
+            text_area_width_px_bits: 120.0f32.to_bits(),
+            wrap_mode: LineWrapMode::WordWrap,
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let lines = &slots[0].measured_block().unwrap().lines;
+        assert_eq!(lines.len(), 2, "应按词边界折成 2 行");
+        assert_eq!(lines[0].char_start, 0);
+        assert_eq!(lines[0].char_end, 12, "第一行应止于 'hello world ' 之后");
+        assert!(lines[1].wrapped);
+        assert_eq!(lines[1].char_start, 12, "续行应从 'alignment' 的 'a'（偏移 12）开始");
+        let (ax, _) = lines[1].locate_rel_char_x(0, 8.0).unwrap();
+        assert!((ax - 16.0).abs() < 0.01, "续行首字 'a' 应紧随 wrap-prefix 位于 x=16，实际 {ax}");
+    }
+
+    #[test]
+    fn body_view_priority_empty_line_prefix_and_display_trailing_newline_preserve_body_indent() {
+        // 复现 agent-shell-chat-mode：
+        // - [0..15) "PROMPT_RAW_TEXT" 外层 overlay (priority 0): display "", line-prefix "  "
+        // - [0..1)  内层 overlay (priority 100): display " Me \n", line-prefix ""
+        // - [15..)  "hello\n" 文本属性: line-prefix "  "
+        let (mut eval, buf_id) = make_context_with_buffer("PROMPT_RAW_TEXThello\n");
+        let disp_label = Value::string(" Me \n");
+        let disp_empty = Value::string("");
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(1)),
+                Value::symbol("display"),
+                disp_label,
+            );
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(1), EmacsBytePos::new(15)),
+                Value::symbol("display"),
+                disp_empty,
+            );
+        }
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x3344,
+            ..WindowRenderAssets::default()
+        };
+        assets.displays.insert(
+            disp_label.bits() as u64,
+            ResolvedDisplayItem::String(Arc::from(vec![RichSegment::Text {
+                text: Box::from(" Me \n"),
+                style: None,
+            }])),
+        );
+        assets
+            .displays
+            .insert(disp_empty.bits() as u64, ResolvedDisplayItem::Empty);
+        assets.line_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: 15,
+            is_overlay: true,
+            priority: (0, 0),
+            order: 0,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("  "),
+                style: None,
+            }]),
+        });
+        assets.line_prefixes.push(ByteRangeSegments {
+            start_byte: 0,
+            end_byte: 1,
+            is_overlay: true,
+            priority: (100, 0),
+            order: 1,
+            segments: Arc::from(Vec::new()),
+        });
+        assets.line_prefixes.push(ByteRangeSegments {
+            start_byte: 15,
+            end_byte: snap.total_bytes(),
+            is_overlay: false,
+            priority: (i64::MIN, i64::MIN),
+            order: 0,
+            segments: Arc::from(vec![RichSegment::Text {
+                text: Box::from("  "),
+                style: None,
+            }]),
+        });
+        let ctx = BodyLayoutContext {
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let lines = &slots[0].measured_block().unwrap().lines;
+        assert_eq!(lines.len(), 2, "Me 标签行 + 正文 hello 行共 2 行");
+        // 第 0 行 (Me 标签) 必须屏蔽外层 "  " 前缀，首锚点在 x=0
+        let (me_x, _) = lines[0].locate_rel_char_x(0, 8.0).unwrap();
+        assert!((me_x - 0.0).abs() < 0.01, "Me 标签行不应继承外层缩进，实际 x={me_x}");
+        assert_eq!(lines[0].char_end, 1);
+        // 第 1 行 ("hello") 必须恢复 "  " 前缀，'h' (char 15, rel 14) 位于 x=16
+        assert_eq!(lines[1].char_start, 1);
+        let (h_x, _) = lines[1].locate_char_x(15, 8.0).unwrap();
+        assert!((h_x - 16.0).abs() < 0.01, "正文首字符 'h' 应位于 line-prefix 后 x=16，实际 x={h_x}");
+    }
+
+    #[test]
+    fn body_view_multichar_display_string_anchor_matches_gnu_start_and_end_edges() {
+        let (mut eval, buf_id) = make_context_with_buffer("AVATAR_PLACEHOLDER ok\n");
+        let disp_img = Value::string("[IMG]");
+        {
+            let buf = eval.edit.buffers.get_mut(buf_id).unwrap();
+            buf.text_props_put_property_in_emacs_byte_range(
+                EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(18)),
+                Value::symbol("display"),
+                disp_img,
+            );
+        }
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x5566,
+            ..WindowRenderAssets::default()
+        };
+        assets.displays.insert(
+            disp_img.bits() as u64,
+            ResolvedDisplayItem::String(Arc::from(vec![RichSegment::Text {
+                text: Box::from("[IMG]"),
+                style: None,
+            }])),
+        );
+        let ctx = BodyLayoutContext {
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let mut scratch = BodyWorkerScratch::default();
+        let MvStep::Ready(slots) = BodyBlockModel::compute_chunk(
+            &snap,
+            &ctx,
+            EmacsByteRange::new(EmacsBytePos::new(0), EmacsBytePos::new(snap.total_bytes())),
+            &mut scratch,
+        ) else {
+            panic!("expected Ready");
+        };
+        let line = &slots[0].measured_block().unwrap().lines[0];
+        let (x_start, _) = line.locate_char_x(0, 8.0).unwrap();
+        let (x_mid, _) = line.locate_char_x(7, 8.0).unwrap();
+        assert!((x_start - 0.0).abs() < 0.01, "替换起点光标应在 x=0，实际 {x_start}");
+        assert!((x_mid - 40.0).abs() < 0.01, "替换内部光标应在 '[IMG]' 尾边界 x=40，实际 {x_mid}");
+    }
+
+    #[test]
+    fn body_view_large_folded_invisible_block_produces_zero_phantom_rows() {
+        let mut text = String::from("header\n");
+        let hide_start = text.len();
+        for i in 0..120 {
+            text.push_str(&format!("hidden tool line {:03}: status=ok payload=中文数据\n", i));
+        }
+        let hide_end = text.len();
+        text.push_str("after fold 0\nafter fold 1\n");
+
+        let (eval, buf_id) = make_context_with_buffer(&text);
+        let snap = eval.edit.buffers.get(buf_id).unwrap().capture_snapshot();
+        let mut assets = WindowRenderAssets {
+            semantic_hash: 0x7788,
+            has_invisibility_rules: true,
+            ..WindowRenderAssets::default()
+        };
+        assets.invisible_ranges.push(InvisibleByteRange {
+            start_byte: hide_start,
+            end_byte: hide_end,
+            ellipsis: Some(Box::from("...")),
+        });
+        let ctx = BodyLayoutContext {
+            assets: Some(Arc::new(assets)),
+            ..BodyLayoutContext::default()
+        };
+        let pool = MvComputePool::with_threads(2);
+        let cancel = CancelToken::never();
+        let mut view = BodyView::rebuild(&snap, &ctx, &pool, &cancel).unwrap();
+        let vp = TreeDemand::ByteRange(EmacsByteRange::new(
+            EmacsBytePos::new(0),
+            EmacsBytePos::new(snap.total_bytes()),
+        ));
+        assert_eq!(view.materialize(&snap, &ctx, &vp, &pool, &cancel), MvStep::Ready(()));
+        // 期望视觉行：1("header") + 1("...after fold 0") + 1("after fold 1") = 3 行，绝无多余幽灵空行！
+        assert_eq!(
+            view.total_visual_rows(),
+            3,
+            "120 行折叠块不得产出幽灵空行或重复省略号"
+        );
     }
 }
